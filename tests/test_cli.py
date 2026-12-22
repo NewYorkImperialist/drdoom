@@ -88,14 +88,14 @@ def test_run_header_has_config_panel():
         assert s in text
 
 
-def test_prove_normal_prints_header_and_stub(tmp_path):
+def test_prove_normal_prints_header_then_bad_binary_error(tmp_path):
     binary = tmp_path / "t.bin"
     binary.write_bytes(b"\x7fELF")
     r = run(["prove", str(binary), "--model", "m-1"])
-    assert r.exit_code == 0
+    assert r.exit_code == 1
     assert "███╗   ███╗" in r.stdout
     assert "Run configuration" in r.stdout and "m-1" in r.stdout
-    assert "prove pipeline not wired yet" in r.stdout
+    assert "could not read" in r.stderr
 
 
 # -- output modes --------------------------------------------------------------------
@@ -167,9 +167,10 @@ def test_cli_json_prints_only_json(tmp_path):
     binary = tmp_path / "t.bin"
     binary.write_bytes(b"\x7fELF")
     r = run(["--json", "prove", str(binary), "-f", "main"])
-    assert r.exit_code == 0
+    assert r.exit_code == 1
     doc = json.loads(r.stdout)  # the whole of stdout is one document
     assert doc["command"] == "prove" and doc["functions"] == ["main"]
+    assert doc["status"] == "error" and "could not read" in doc["errors"][0]
     assert "██" not in r.output
 
 
@@ -190,7 +191,7 @@ def test_version_command():
 def test_config_defaults_and_round_trip(isolated_home):
     assert config.config_path() == isolated_home / "config.toml"
     cfg = config.load()
-    assert (cfg.ghidra_dir, cfg.model, cfg.effort) == (None, "claude-fable-5-2", "high")
+    assert (cfg.ghidra_dir, cfg.model, cfg.effort) == (None, "claude-opus-5-5", "high")
     weird = 'C:\\odd "path"\twith\nstuff'
     config.save(config.Config(ghidra_dir=weird, model="claude-opus-5-6", effort="max"))
     back = config.load()

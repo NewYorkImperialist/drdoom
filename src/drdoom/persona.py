@@ -100,6 +100,10 @@ VERDICT_STYLES: dict[str, str] = {
     "TESTED": "bold cyan",
     "COUNTEREXAMPLE": "bold red",
     "UNSUPPORTED": "dim",
+    "UNKNOWN": "dim",
+    "FAILED": "bold red",
+    "REFUSED": "bold magenta",
+    "PROVER_BUG": "bold white on red",
 }
 
 MODES = ("normal", "quiet", "json")

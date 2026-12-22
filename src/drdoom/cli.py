@@ -12,7 +12,7 @@ from drdoom import config as _config
 from drdoom import setup as _setup
 from drdoom.persona import Events, Output
 
-NOT_WIRED = "prove pipeline not wired yet"
+NOT_WIRED = "conquer (whole-program mode) is not wired yet"
 
 
 @click.group(context_settings={"help_option_names": ["-h", "--help"]})
@@ -140,10 +140,47 @@ def _default_out_dir(binary: Path) -> Path:
     return Path("drdoom-out") / binary.name
 
 
+class _Abort(Exception):
+    """A setup problem that stops `prove` before any function is attempted."""
+
+
+def _make_scribe(model: str, effort: str | None):
+    """The Claude client for a run (tests replace this with a fake)."""
+    from drdoom.scribe import Scribe
+    try:
+        return Scribe(model=model, effort=effort)
+    except ValueError as e:
+        raise _Abort(str(e)) from e
+
+
+def _make_analyzer(cfg: _config.Config, out: Output):
+    """`binary -> {entry: DecompiledFunction}` using the configured Ghidra (tests replace this)."""
+    from functools import partial
+
+    from drdoom import decompile
+    found = _setup.find_ghidra(None, cfg)
+    if found.path is None:
+        out.persona(Events.missing_ghidra)
+        raise _Abort("no Ghidra install found: run `drdoom setup` (or set GHIDRA_INSTALL_DIR)")
+    if not decompile.pyghidra_available():
+        raise _Abort("pyghidra is not installed: run `uv sync --extra ghidra`")
+    return partial(decompile.analyze, ghidra_dir=found.path,
+                   project_dir=_config.home() / "ghidra-projects")
+
+
+def _check_credentials(out: Output) -> None:
+    c = _setup.check_credentials()
+    if not c.ok:
+        out.persona(Events.missing_credentials)
+        raise _Abort(f"no Claude credentials ({c.detail}). Log in with `ant auth login`, "
+                     "or set ANTHROPIC_API_KEY, then run this again.")
+
+
 @main.command()
 @click.argument("binary", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("--function", "-f", "functions", multiple=True, metavar="NAME",
-              help="Only this function (repeatable). Default: all functions.")
+              help="Only this function (repeatable; Ghidra name, symbol or hex address). "
+                   "Default: all functions.")
 @click.option("--out", "out_dir", type=click.Path(file_okay=False, path_type=Path),
               help="Output directory (default: drdoom-out/<binary name>).")
 @click.option("--model", help="Claude model (default: from config).")
@@ -151,17 +188,37 @@ def _default_out_dir(binary: Path) -> Path:
 def prove(ctx: click.Context, binary: Path, functions: tuple[str, ...],
           out_dir: Path | None, model: str | None) -> None:
     """Recover C for BINARY and prove each function equivalent."""
+    from drdoom import binfmt, pipeline
+
     out: Output = ctx.obj
     cfg = _config.load()
     model = model or cfg.model
     out_dir = out_dir or _default_out_dir(binary)
     out.run_header(str(binary), str(out_dir), model)
-    # TODO(pipeline): run the prove pipeline here with (binary, functions, out_dir,
-    # model, cfg.effort, out); it reports through out.verdict/out.persona/out.summary.
-    out.info(NOT_WIRED)
-    out.emit_json({"command": "prove", "status": "not_wired", "binary": str(binary),
-                   "functions": list(functions), "out": str(out_dir), "model": model,
-                   "verdicts": out.verdicts, "messages": out.messages})
+    doc: dict = {"command": "prove", "binary": str(binary), "functions": list(functions),
+                 "out": str(out_dir), "model": model}
+    code = 0
+    try:
+        try:
+            binfmt.load(binary)
+        except Exception as e:  # noqa: BLE001 - lief raises many kinds
+            out.persona(Events.bad_binary)
+            raise _Abort(f"could not read {binary}: {e}") from e
+        _check_credentials(out)
+        scribe = _make_scribe(model, cfg.effort)
+        analyze = _make_analyzer(cfg, out)
+        report = pipeline.run(binary, out_dir, scribe, out, functions=functions, analyze=analyze)
+        doc.update(status="ok", report=report.to_dict(), summary={
+            "counts": report.counts, "cost_usd": report.cost_usd, "tokens": report.tokens})
+        if any(f.verdict == pipeline.PROVER_BUG for f in report.functions):
+            code = 1
+    except (_Abort, pipeline.PipelineError) as e:
+        out.error(str(e))
+        doc["status"] = "error"
+        code = 1
+    doc.update(verdicts=out.verdicts, messages=out.messages, errors=out.errors)
+    out.emit_json(doc)
+    ctx.exit(code)
 
 
 @main.command()
