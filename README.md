@@ -20,31 +20,66 @@
 
 ## What is drdoom?
 
-drdoom takes a stripped binary and recovers readable, named C for each function.
-Then it proves, with an SMT solver, that the recovered C compiles back to machine
-code that behaves the same as the original. When it can't finish a proof, it says
-so, tells you what it checked instead, and shows you any input on which the two
-versions differ.
+LLMs have gotten good at reverse engineering. Give one a stripped function and
+it hands back C with sensible names, real types, and clean control flow, in
+seconds instead of hours. They also hallucinate, and in reverse engineering a
+hallucination doesn't look like one. Recovered code with a flipped comparison,
+an off-by-one, or a dropped side effect reads just as cleanly as correct code.
+The names are plausible, the structure is tidy, and your understanding of the
+binary is now wrong in a way you can't see by reading it.
 
-For every function you get readable C and a verdict. Every proof comes with an
-SMT-LIB certificate that anyone can re-check with an off-the-shelf solver.
+drdoom is an agentic reverse engineer that proves its output. It takes a
+stripped binary and has Claude recover readable, named C for each function. Then
+it recompiles that C and uses an SMT solver to prove, function by function, that
+it behaves the same as the original machine code, or to find an input where it
+doesn't. `FUN_00401a30` becomes `parse_http_header`, and it comes with a verdict
+that tells you whether to believe it:
+
+```
+FUN_00401a30  ->  parse_http_header
+  PROVEN          certificate: parse_http_header.smt2
+
+FUN_00402b10  ->  read_chunk_length
+  COUNTEREXAMPLE  input len=0: original returns 0, recovered returns -1
+                  sent back to Claude for repair (round 1 of 3)
+```
+
+*Illustrative output: the CLI is under construction.*
+
+A PROVEN function comes with an SMT-LIB certificate that anyone can re-check
+with an off-the-shelf solver, without running drdoom. A COUNTEREXAMPLE comes
+with an input you can replay on both versions, and the agent uses that input to
+repair the C.
 
 ### Why this exists
 
-LLM decompilers produce code that looks right. Looking right is a low bar: a study
-of LLM decompilers ("Decompile-Diverge", 2026) found that LLM-decompiled code can
-compile and pass its tests and still behave differently from the original binary
-on 4.9 to 13% of functions. Nothing flags those functions. You find out later,
-when the code you relied on does something the binary never did.
+Most of reverse engineering is recovering what the compiler threw away: names,
+types, struct layouts, intent. That work is mostly pattern matching, and pattern
+matching is what LLMs do best, so pointing a model at decompiler output is the
+obvious way to automate it.
 
-Reviewing every function by hand defeats the point of automating the work. Tests
-help, but tests only cover the inputs someone thought to try.
+The problem is checking the result. A decompiler-plus-LLM pipeline gives you an
+answer and no way to know if it's right. A 2026 study of LLM decompilers
+("Decompile-Diverge") found that their output can compile and pass its tests
+and still behave differently from the original binary on 4.9 to 13% of
+functions. Nothing flags those functions. You find out later, when the code you
+relied on does something the binary never did. Tests only cover the inputs
+someone thought to try, and reviewing every function by hand defeats the point
+of automating the work.
 
-drdoom doesn't ask you to trust the model. Claude does the part LLMs are good at:
-reading decompiler output and writing C with sensible names, types, and structure.
-Then drdoom checks that C against the original machine code, function by function.
-Each function is either proven equivalent, or drdoom tells you exactly where and
-how it differs, with a concrete input you can replay on both versions.
+drdoom splits the job: the LLM proposes, and the solver checks. Claude does what
+LLMs are good at, reading decompiler output and writing C a person can follow.
+drdoom then lifts the original machine code and the recompiled C through the
+same instruction semantics and asks Z3 whether any input can make their
+observable behavior differ. If none can, the function is proven equivalent to
+the original, under the [stated assumptions](#trusted-base-and-assumptions),
+for the recovered C as compiled with the recorded clang flags. If one can, you
+get that input, and so does Claude, which revises the C and tries again.
+
+Not every function ends in a full proof. Functions with loops will get bounded
+proofs (BOUNDED, planned), and code the prover can't handle falls back to
+differential testing (TESTED). Each function carries its verdict, so you always
+know which parts of the output rest on a proof and which don't.
 
 ## In action
 
@@ -56,8 +91,7 @@ how it differs, with a concrete input you can replay on both versions.
   binary's instructions and the recompiled output, both lifted through Ghidra's
   SLEIGH semantics. drdoom never compares two of its own intermediate forms.
 - **A verdict per function.** Every function ends as PROVEN, BOUNDED (planned),
-  TESTED, or COUNTEREXAMPLE, so you know which parts of the output rest on a proof
-  and which don't.
+  TESTED, or COUNTEREXAMPLE.
 - **Re-checkable certificates.** Each proof is exported as a standard SMT-LIB
   `.smt2` file. Re-run it with z3 or cvc5 without running drdoom at all.
 - **Concrete counterexamples.** When the versions differ, drdoom produces an input
