@@ -546,6 +546,8 @@ class Executor:
             return self._branch(st, insn, op, op.inputs[0])
         if z3.is_false(cond):
             return None
+        if self._skips_rest_of_insn(insn, op, st.idx):
+            return self._merge_conditional_tail(st, insn, cond)
         if self.looped and self.loop_bound:
             # Inside loops, unrolling multiplies paths that can't happen (e.g. a vector loop entered for
             # n < 4): drop a side the path condition rules out. Unknown keeps both sides.
@@ -562,6 +564,39 @@ class Executor:
             self._extra_exits.append(res[1])
             return ("fork", [st])
         return ("fork", [taken, st])
+
+    # Ops that may run in a conditionally skipped instruction tail and still be merged with If: no control
+    # flow, no stores (memory is not merged), no calls.
+    _MERGE_BLOCKERS = frozenset({OP.BRANCH, OP.CBRANCH, OP.BRANCHIND, OP.CALL, OP.CALLIND, OP.RETURN,
+                                 OP.STORE, OP.CALLOTHER})
+
+    def _skips_rest_of_insn(self, insn: Insn, op, idx: int) -> bool:
+        """A CBRANCH to the next instruction that only skips register writes later in the same instruction
+        (x86 CMOVcc is lifted this way). Forking there would double the paths at every cmov."""
+        target = op.inputs[0]
+        if self._space(target) != "ram" or target.offset != insn.addr + insn.length:
+            return False
+        tail = insn.ops[idx + 1:]
+        return bool(tail) and all(t.opcode not in self._MERGE_BLOCKERS and
+                                  (t.output is None or self._space(t.output) in ("register", "unique"))
+                                  for t in tail)
+
+    def _merge_conditional_tail(self, st: State, insn: Insn, taken: z3.BoolRef):
+        """Run the rest of the instruction, then keep each register it wrote as If(taken, old, new)."""
+        written = []
+        for t in insn.ops[st.idx + 1:]:
+            if t.output is not None and self._space(t.output) == "register" and \
+                    (t.output.offset, t.output.size) not in [(w.offset, w.size) for w in written]:
+                written.append(t.output)
+        old = [self.read(st, vn) for vn in written]
+        for t in insn.ops[st.idx + 1:]:
+            if self.step(st, insn, t) is not None:          # excluded by _skips_rest_of_insn
+                raise Unsupported(f"control flow in a conditional instruction tail at {insn.addr:#x}")
+        new = [self.read(st, vn) for vn in written]
+        for vn, a, b in zip(written, old, new):
+            self.write(st, vn, z3.If(taken, a, b))
+        st.idx = len(insn.ops) - 1                          # the caller's +1 falls through to the next insn
+        return None
 
     def _feasible(self, st: State, extra: z3.BoolRef) -> bool:
         if self._solver is None:
@@ -620,7 +655,10 @@ class Executor:
         sizes = sig.arg_bytes if sig else [8] * len(regs)
         for name, nbytes in zip(regs, sizes):
             v = self.reg(st, name)
-            args.append(z3.Extract(nbytes * 8 - 1, 0, v) if nbytes < 8 else v)
+            # Only the declared width counts, but every argument stays 64 bits wide: the two versions may
+            # call different targets at the same call index (one with a signature, one without), and
+            # their arguments must still be comparable.
+            args.append(z3.ZeroExt(64 - nbytes * 8, z3.Extract(nbytes * 8 - 1, 0, v)) if nbytes < 8 else v)
         return args
 
     def _call(self, st: State, target: z3.BitVecRef) -> None:
@@ -727,7 +765,74 @@ def _widening_mul(signed: bool):
     return impl
 
 
+def _join_lanes(lanes: list[z3.BitVecRef], out_bytes: int, what: str) -> z3.BitVecRef:
+    res = z3.Concat(*reversed(lanes)) if len(lanes) > 1 else lanes[0]
+    if res.size() != out_bytes * 8:
+        raise Unsupported(f"{what}: {res.size()} bits vs {out_bytes * 8}-bit output")
+    return res
+
+
+def _uqsub_lanes(out_bytes: int, a: z3.BitVecRef, b: z3.BitVecRef, e: int, what: str) -> z3.BitVecRef:
+    """Lane-wise unsigned saturating subtract: a - b, or 0 where b > a."""
+    lanes = [z3.If(z3.ULT(x, y), z3.BitVecVal(0, e * 8), x - y) for x, y in zip(_lanes(a, e), _lanes(b, e))]
+    return _join_lanes(lanes, out_bytes, what)
+
+
+def _neon_uqsub(out_bytes: int, a: z3.BitVecRef, b: z3.BitVecRef, esize: z3.BitVecRef | None = None):
+    # UQSUB Vd.<T>, Vn.<T>, Vm.<T>; the scalar form (UQSUB Hd, Hn, Hm) has no element-size operand.
+    e = esize.as_long() if esize is not None else a.size() // 8
+    return _uqsub_lanes(out_bytes, a, b, e, "NEON_uqsub")
+
+
+def _sat_narrow_unsigned(x: z3.BitVecRef) -> z3.BitVecRef:
+    """Unsigned value of 2h bits -> h bits, saturating at 2**h - 1."""
+    h = x.size() // 2
+    return z3.If(z3.ULE(x, z3.BitVecVal((1 << h) - 1, x.size())), z3.Extract(h - 1, 0, x),
+                 z3.BitVecVal((1 << h) - 1, h))
+
+
+def _sat_narrow_signed(x: z3.BitVecRef) -> z3.BitVecRef:
+    """Signed value of 2h bits -> h bits, saturating at -2**(h-1) and 2**(h-1) - 1."""
+    h, n = x.size() // 2, x.size()
+    hi, lo = (1 << (h - 1)) - 1, -(1 << (h - 1))
+    return z3.If(x > z3.BitVecVal(hi, n), z3.BitVecVal(hi, h),
+                 z3.If(x < z3.BitVecVal(lo, n), z3.BitVecVal(lo & ((1 << h) - 1), h), z3.Extract(h - 1, 0, x)))
+
+
+def _neon_uqxtn(upper: bool):
+    """UQXTN Vd.<Tb>, Vn.<Ta>: each source element (esize bytes) narrowed to half its width with unsigned
+    saturation. UQXTN2 writes the narrowed elements to the upper half and keeps the lower half of Vd."""
+    def impl(out_bytes: int, dest: z3.BitVecRef, src: z3.BitVecRef, esize: z3.BitVecRef) -> z3.BitVecRef:
+        narrowed = [_sat_narrow_unsigned(x) for x in _lanes(src, esize.as_long())]
+        if upper:
+            narrowed = _lanes(z3.Extract(dest.size() // 2 - 1, 0, dest), esize.as_long() // 2) + narrowed
+        return _join_lanes(narrowed, out_bytes, "NEON_uqxtn2" if upper else "NEON_uqxtn")
+    return impl
+
+
+def _packssdw(out_bytes: int, a: z3.BitVecRef, b: z3.BitVecRef) -> z3.BitVecRef:
+    """PACKSSDW: the dwords of a, then those of b, each narrowed to a word with signed saturation."""
+    return _join_lanes([_sat_narrow_signed(x) for x in _lanes(a, 4) + _lanes(b, 4)], out_bytes, "packssdw")
+
+
+def _psubusw(out_bytes: int, a: z3.BitVecRef, b: z3.BitVecRef) -> z3.BitVecRef:
+    """PSUBUSW: word-wise unsigned saturating subtract a - b."""
+    return _uqsub_lanes(out_bytes, a, b, 2, "psubusw")
+
+
+def _pshuflw(out_bytes: int, dest: z3.BitVecRef, src: z3.BitVecRef, imm: z3.BitVecRef) -> z3.BitVecRef:
+    """PSHUFLW: the low four words picked from src's low four by 2-bit fields of imm; the high four copied."""
+    words, k = _lanes(src, 2), imm.as_long()
+    return _join_lanes([words[(k >> (2 * i)) & 3] for i in range(4)] + words[4:], out_bytes, "pshuflw")
+
+
 USEROPS = {
     "NEON_umull": _widening_mul(signed=False),   # UMULL Vd.<2T>, Vn.<T>, Vm.<T> (lower halves)
     "NEON_smull": _widening_mul(signed=True),    # SMULL
+    "NEON_uqsub": _neon_uqsub,                   # UQSUB (vector and scalar)
+    "NEON_uqxtn": _neon_uqxtn(upper=False),      # UQXTN Vd.<Tb>, Vn.<Ta>
+    "NEON_uqxtn2": _neon_uqxtn(upper=True),      # UQXTN2
+    "packssdw": _packssdw,                       # x86 SSE2
+    "psubusw": _psubusw,                         # x86 SSE2
+    "pshuflw": _pshuflw,                         # x86 SSE2
 }
