@@ -135,3 +135,521 @@ def _use(lifter: _Lifter, target: int, functions: dict[int, CodeRange], depth: i
                 width = max(width, r)
                 readers.append(site)
     return ReturnUse(width, sites, readers)
+
+
+# =========================================================================== demanded bits
+#
+# `return_use` answers "does any caller read the return register, and how many bytes of it". That is
+# enough to catch a wrong `void`, but not a too-narrow return type, and "bytes read" over-counts: an
+# arm64 caller of a `uint8_t` function reads all of w0 and then masks it with `and w0, w0, #0xff`.
+#
+# The *demanded bits* of a value are the bits that can affect anything observable later (memory,
+# calls, branches, the function's own result...). They are computed by a backward bit-level liveness
+# analysis over the caller's P-code: start from what is observable at the exits and walk back, op by
+# op, asking for each op "which input bits can change the demanded output bits?". `x & 0xff` needs only
+# the low 8 bits of x; `x + y` needs every bit of x and y up to the highest demanded output bit (carries
+# move up, never down); a comparison or a 64-bit store needs every bit. Any op the analysis does not
+# understand demands all of its inputs, so the result is an over-approximation: bits outside the
+# demanded mask provably cannot affect the caller's behaviour.
+
+FULL = (1 << 64) - 1
+MAX_DEPTH = 6                 # levels of "the caller returns the value straight up" followed
+
+_OP = pypcode.OpCode
+_ADDLIKE = {_OP.INT_ADD, _OP.INT_SUB, _OP.INT_MULT, _OP.INT_2COMP}
+_BITWISE = {_OP.INT_XOR, _OP.INT_NEGATE, _OP.COPY, _OP.CAST}
+
+
+def _low(nbits: int) -> int:
+    return (1 << nbits) - 1
+
+
+def _upto(mask: int) -> int:
+    """Every bit up to (and including) the highest set bit of `mask`."""
+    return _low(mask.bit_length())
+
+
+def mask_width(mask: int) -> int:
+    """Bytes of the register covered by `mask` counting from the low end (0x1ff -> 2)."""
+    return (mask.bit_length() + 7) // 8
+
+
+class _St:
+    """Liveness state: demanded-bit mask per byte of register/unique space (`full`: every byte of every
+    register is demanded unless overridden, used after an indirect jump to an unknown place)."""
+
+    __slots__ = ("full", "m")
+
+    def __init__(self, full: bool = False, m: dict | None = None):
+        self.full = full
+        self.m = m if m is not None else {}
+
+    def copy(self) -> "_St":
+        return _St(self.full, dict(self.m))
+
+    def byte(self, key) -> int:
+        v = self.m.get(key)
+        return v if v is not None else (0xFF if self.full and key[0] == "register" else 0)
+
+    def get(self, vn) -> int:
+        sp = vn.space.name
+        if sp not in ("register", "unique"):
+            return 0
+        out = 0
+        for i in range(vn.size):
+            out |= self.byte((sp, vn.offset + i)) << (8 * i)
+        return out
+
+    def kill(self, vn) -> None:
+        sp = vn.space.name
+        if sp in ("register", "unique"):
+            for i in range(vn.size):
+                self.m[(sp, vn.offset + i)] = 0
+
+    def add(self, vn, mask: int) -> None:
+        sp = vn.space.name
+        if sp not in ("register", "unique") or not mask:
+            return
+        for i in range(vn.size):
+            b = (mask >> (8 * i)) & 0xFF
+            if b:
+                k = (sp, vn.offset + i)
+                self.m[k] = self.byte(k) | b
+
+    def join(self, other: "_St") -> "_St":
+        out = _St(self.full or other.full, {})
+        for k in set(self.m) | set(other.m):
+            out.m[k] = self.byte(k) | other.byte(k)
+        return out
+
+    def same(self, other: "_St") -> bool:
+        if self.full != other.full:
+            return False
+        return all(self.byte(k) == other.byte(k) for k in set(self.m) | set(other.m))
+
+
+def _demand_inputs(op, d: int) -> list[int]:
+    """Bits of each input of a data op that can affect the demanded bits `d` of its output."""
+    ins = op.inputs
+    sizes = [8 * v.size for v in ins]
+    full_in = [_low(s) for s in sizes]
+    oc = op.opcode
+    if d == 0:
+        return [0] * len(ins)
+    const = [v.space.name == "const" for v in ins]
+    if oc in _BITWISE:
+        return [d & full_in[0]] + [0] * (len(ins) - 1)
+    if oc == _OP.INT_ZEXT:
+        return [d & full_in[0]]
+    if oc == _OP.INT_SEXT:
+        m = d & full_in[0]
+        if d >> sizes[0]:
+            m |= 1 << (sizes[0] - 1)                 # the sign bit fills the demanded upper bits
+        return [m]
+    if oc == _OP.SUBPIECE:
+        return [(d << (8 * ins[1].offset)) & full_in[0], 0]
+    if oc == _OP.PIECE:                              # PIECE(hi, lo): lo is the low part
+        return [(d >> sizes[1]) & full_in[0], d & full_in[1]]
+    if oc in (_OP.INT_AND, _OP.INT_OR):
+        if const[1] or const[0]:
+            ci, vi = (1, 0) if const[1] else (0, 1)
+            c = ins[ci].offset
+            keep = c if oc == _OP.INT_AND else ~c   # AND with 0 / OR with 1: that bit is fixed
+            out = [0, 0]
+            out[vi] = d & keep & full_in[vi]
+            return out
+        return [d & full_in[0], d & full_in[1]]
+    if oc == _OP.INT_XOR:
+        return [d & full_in[0], d & full_in[1]]
+    if oc in _ADDLIKE:
+        return [_upto(d) & f for f in full_in]
+    if oc == _OP.INT_LEFT and const[1]:
+        return [(d >> ins[1].offset) & full_in[0], 0]
+    if oc == _OP.INT_LEFT:
+        return [_upto(d) & full_in[0], full_in[1]]
+    if oc in (_OP.INT_RIGHT, _OP.INT_SRIGHT) and const[1]:
+        k = ins[1].offset
+        m = (d << k) & full_in[0]
+        if oc == _OP.INT_SRIGHT and k and (d >> max(sizes[0] - k, 0)):
+            m |= 1 << (sizes[0] - 1)
+        return [m, 0]
+    return full_in                                   # comparisons, carries, division, loads, ...
+
+
+class _Func:
+    """One function's instructions, lifted once."""
+
+    def __init__(self, lifter: _Lifter, rng: CodeRange):
+        self.rng = rng
+        self.lo, self.hi = rng.start, rng.start + len(rng.code)
+        self.insns = list(lifter.insns(rng))
+        self.index = {a: i for i, (a, _, _) in enumerate(self.insns)}
+        self.preds: dict[int, set[int]] = {a: set() for a, _, _ in self.insns}
+        for i, (a, n, ops) in enumerate(self.insns):
+            if a + n in self.preds:
+                self.preds[a + n].add(a)
+            for op in ops:
+                if op.opcode in (_OP.BRANCH, _OP.CBRANCH) and op.inputs[0].space.name == "ram":
+                    t = op.inputs[0].offset
+                    if t in self.preds:
+                        self.preds[t].add(a)
+
+    def inside(self, addr: int) -> bool:
+        return self.lo <= addr < self.hi
+
+
+@dataclass
+class SiteDemand:
+    caller: int               # entry of the calling function
+    site: int                 # address of the call (or tail-call jump)
+    mask: int                 # bits of the return register this caller demands
+    tail: bool = False        # a tail call: the caller returns the value, so its own callers decide
+    note: str = ""
+
+
+@dataclass
+class DemandedBits:
+    mask: int                 # bits of the return register some caller may depend on
+    known: int                # the union over the known direct call sites only
+    sites: list[SiteDemand]
+    open: bool                # callers we cannot see (exported, address taken, ...) or the analysis gave up
+    reasons: list[str]
+
+    @property
+    def width(self) -> int:
+        return mask_width(self.mask)
+
+
+class DemandAnalysis:
+    """Demanded bits of return values (callers' side) and of arguments (callees' side) in one binary.
+
+    `functions` maps entry -> code. `open_callers`: entries that may be called from code we cannot see
+    (exported symbols, functions whose address escapes). Either a set (those callers demand the whole
+    register) or a dict entry -> the mask assumed for the unseen callers (e.g. the ABI width of a type
+    taken from a header, or of the recovered prototype if the user accepts that assumption).
+    `interprocedural`: at a direct call to a known function, demand only the registers that callee's
+    own code can depend on (its live-in bits), instead of every argument register in full.
+    """
+
+    def __init__(self, arch: Arch, functions: dict[int, CodeRange], open_callers=frozenset(),
+                 interprocedural: bool = True, max_depth: int = MAX_DEPTH):
+        self.arch = arch
+        self.lifter = _Lifter(arch)
+        self.regs = self.lifter.ctx.registers
+        self.functions = functions
+        self.open_callers = dict(open_callers) if isinstance(open_callers, dict) else \
+            {e: FULL for e in open_callers}
+        self.interprocedural = interprocedural
+        self.max_depth = max_depth
+        self._funcs: dict[int, _Func] = {}
+        self._live: dict[tuple[int, int], tuple[dict, dict]] = {}
+        self._ret: dict[int, DemandedBits] = {}
+        self._entry: dict[int, _St] = {}
+        self._busy: set[int] = set()
+        self._ret_vn = self.regs[arch.ret_reg]
+        arg = list(arch.arg_regs)
+        if arch.name == "x86_64":
+            arg.append("AL")                         # variadic calls pass the vector-register count in AL
+        self._arg_vns = [self.regs[r] for r in arg]
+        self._clobber = [self.regs[r] for r in (*arch.caller_saved, *arch.flags)]
+        self._keep = [self.regs[r] for r in arch.callee_saved]
+
+    # -- queries -----------------------------------------------------------------------------
+
+    def ret_demand(self, target: int, depth: int = 0) -> DemandedBits:
+        """Union of the bits of `target`'s return value that its callers demand."""
+        if target in self._ret:
+            return self._ret[target]
+        if target in self._busy or depth > self.max_depth:
+            why = "recursive call chain" if target in self._busy else "call chain too deep"
+            return DemandedBits(FULL, FULL, [], True, [why])
+        self._busy.add(target)
+        try:
+            sites, reasons = [], []
+            for entry in self.functions:
+                f = self._func(entry)
+                for site, tail in self._sites_in(f, target):
+                    if tail:
+                        up = self.ret_demand(entry, depth + 1)
+                        sites.append(SiteDemand(entry, site, up.mask, True, "returned to its own callers"))
+                    else:
+                        sites.append(SiteDemand(entry, site, self._after_call(entry, site, depth)))
+            known = 0
+            for s in sites:
+                known |= s.mask
+            is_open = target in self.open_callers
+            mask = known
+            if is_open:
+                mask |= self.open_callers[target]
+                reasons.append(f"callers outside the analysed code (exported or address taken) assumed "
+                               f"to demand {self.open_callers[target]:#x}")
+            res = DemandedBits(mask, known, sites, is_open, reasons)
+        finally:
+            self._busy.discard(target)
+        if depth == 0:              # deeper results may contain cut-offs that depend on the current chain
+            self._ret[target] = res
+        return res
+
+    def param_demand(self, entry: int) -> list[int]:
+        """Bits of each argument register (in `arch.arg_regs` order) the function's code can depend on."""
+        st = self._entry_state(entry)
+        return [st.get(self.regs[r]) for r in self.arch.arg_regs]
+
+    # -- the liveness analysis ----------------------------------------------------------------
+
+    def _func(self, entry: int) -> _Func:
+        if entry not in self._funcs:
+            self._funcs[entry] = _Func(self.lifter, self.functions[entry])
+        return self._funcs[entry]
+
+    def _sites_in(self, f: _Func, target: int):
+        for a, n, ops in f.insns:
+            for op in ops:
+                if op.opcode in (_OP.CALL, _OP.BRANCH, _OP.CBRANCH) and \
+                        op.inputs[0].space.name == "ram" and op.inputs[0].offset == target:
+                    tail = op.opcode != _OP.CALL
+                    if tail and f.inside(target):
+                        continue                     # a jump inside the function, not a call
+                    yield a, tail
+                    break
+
+    def _after_call(self, entry: int, site: int, depth: int) -> int:
+        """Demanded bits of the return register just after the call at `site`. They can depend on
+        what the caller's own callers demand of *its* result: only ask when it makes a difference."""
+        lo = self._site_masks(entry, 0)[site]
+        hi = self._site_masks(entry, FULL)[site]
+        if lo == hi:
+            return lo
+        up = self.ret_demand(entry, depth + 1)
+        return self._site_masks(entry, up.mask)[site]
+
+    def _site_masks(self, entry: int, ret_mask: int) -> dict[int, int]:
+        return self._liveness(entry, ret_mask)[1]
+
+    def _entry_state(self, entry: int) -> _St:
+        if entry not in self._entry:
+            if entry in self._busy or entry not in self.functions:
+                return self._all_args()
+            self._busy.add(entry)
+            try:
+                states, _ = self._liveness(entry, FULL)
+                self._entry[entry] = states.get(entry, _St())
+            finally:
+                self._busy.discard(entry)
+        return self._entry[entry]
+
+    def _all_args(self) -> _St:
+        st = _St()
+        for vn in self._arg_vns:
+            st.add(vn, _low(8 * vn.size))
+        return st
+
+    def _call_demand(self, target: int | None) -> _St:
+        """Registers a call to `target` may read (beyond the stack pointer)."""
+        if target is not None and self.interprocedural and target in self.functions:
+            return self._entry_state(target)
+        return self._all_args()
+
+    def _exit_state(self, ret_mask: int) -> _St:
+        st = _St()
+        for vn in self._keep:
+            st.add(vn, _low(8 * vn.size))
+        st.add(self._ret_vn, ret_mask)
+        return st
+
+    def _tail_state(self, target: int | None) -> _St:
+        st = self._exit_state(0).join(self._call_demand(target))
+        return st
+
+    def _liveness(self, entry: int, ret_mask: int) -> tuple[dict[int, _St], dict[int, int]]:
+        """Fixpoint of the backward analysis: (state at each instruction's start, demanded bits of the
+        return register after each direct call in the function)."""
+        key = (entry, ret_mask)
+        if key in self._live:
+            return self._live[key]
+        f = self._func(entry)
+        states: dict[int, _St] = {}
+        work = [a for a, _, _ in reversed(f.insns)]
+        queued = set(work)
+        while work:
+            a = work.pop()
+            queued.discard(a)
+            i = f.index[a]
+            new, _ = self._insn(f, i, states, ret_mask)
+            old = states.get(a)
+            if old is None or not new.same(old):
+                states[a] = new
+                for p in f.preds.get(a, ()):
+                    if p not in queued:
+                        queued.add(p)
+                        work.append(p)
+        sites: dict[int, int] = {}
+        for i, (a, _, ops) in enumerate(f.insns):
+            if any(op.opcode == _OP.CALL for op in ops):
+                _, after = self._insn(f, i, states, ret_mask)
+                if after is not None:
+                    sites[a] = after
+        self._live[key] = (states, sites)
+        return states, sites
+
+    def _insn(self, f: _Func, i: int, states: dict[int, _St], ret_mask: int) -> tuple[_St, int | None]:
+        """State at the start of instruction i, and (for a call) the return register's demanded bits
+        right after the call op."""
+        a, n, ops = f.insns[i]
+        nxt = a + n
+
+        def at(addr: int) -> _St:
+            if f.inside(addr):
+                return states.get(addr, _St())
+            return _St(full=True)                    # falls out of the known code
+
+        exit_st = at(nxt)
+        k = len(ops)
+        before: list[_St | None] = [None] * k + [exit_st]
+        after_call: int | None = None
+        for _ in range(k + 2):                       # internal (p-code relative) branches: iterate
+            changed = False
+            for j in range(k - 1, -1, -1):
+                op = ops[j]
+                oc = op.opcode
+
+                def rel(off: int) -> _St:
+                    t = j + (off if off < (1 << 31) else off - (1 << 32))
+                    return before[t] if 0 <= t <= k and before[t] is not None else (
+                        exit_st if t >= k else _St())
+
+                nxt_st = before[j + 1] if before[j + 1] is not None else _St()
+                if oc == _OP.BRANCH:
+                    dest = op.inputs[0]
+                    if dest.space.name == "const":
+                        st = rel(dest.offset).copy()
+                    elif f.inside(dest.offset):
+                        st = at(dest.offset).copy()
+                    else:
+                        st = self._tail_state(dest.offset)
+                elif oc == _OP.CBRANCH:
+                    dest = op.inputs[0]
+                    if dest.space.name == "const":
+                        taken = rel(dest.offset)
+                    elif f.inside(dest.offset):
+                        taken = at(dest.offset)
+                    else:
+                        taken = self._tail_state(dest.offset)
+                    st = nxt_st.join(taken)
+                    st.add(op.inputs[1], _low(8 * op.inputs[1].size))
+                elif oc == _OP.RETURN:
+                    st = self._exit_state(ret_mask)
+                    st.add(op.inputs[0], _low(8 * op.inputs[0].size))
+                elif oc == _OP.BRANCHIND:
+                    st = _St(full=True)
+                elif oc in (_OP.CALL, _OP.CALLIND):
+                    if oc == _OP.CALL and j + 1 <= k:
+                        after_call = self._ret_mask_of(nxt_st)
+                    st = nxt_st.copy()
+                    for vn in self._clobber:
+                        st.kill(vn)
+                    tgt = op.inputs[0].offset if oc == _OP.CALL and op.inputs[0].space.name == "ram" else None
+                    st = st.join(self._call_demand(tgt))
+                    for vn in op.inputs:
+                        st.add(vn, _low(8 * vn.size))
+                    st.add(self.regs[self.arch.sp], FULL)
+                elif oc == _OP.STORE:
+                    st = nxt_st.copy()
+                    for vn in op.inputs[1:]:
+                        st.add(vn, _low(8 * vn.size))
+                elif oc == _OP.LOAD:
+                    st = nxt_st.copy()
+                    out = op.output
+                    st.kill(out)
+                    st.add(op.inputs[1], _low(8 * op.inputs[1].size))
+                elif oc == _OP.CALLOTHER:             # unknown side effects: demand every input
+                    st = nxt_st.copy()
+                    if op.output is not None:
+                        st.kill(op.output)
+                    for vn in op.inputs[1:]:
+                        st.add(vn, _low(8 * vn.size))
+                elif op.output is not None:
+                    st = nxt_st.copy()
+                    out = op.output
+                    if out.space.name in ("register", "unique"):
+                        d = nxt_st.get(out)
+                        st.kill(out)
+                    else:                             # a direct write to memory
+                        d = _low(8 * out.size)
+                    for vn, m in zip(op.inputs, _demand_inputs(op, d)):
+                        st.add(vn, m)
+                else:
+                    st = nxt_st.copy()
+                    for vn in op.inputs:
+                        st.add(vn, _low(8 * vn.size))
+                if before[j] is None or not st.same(before[j]):
+                    before[j] = st
+                    changed = True
+            if not changed:
+                break
+        return before[0] if k else exit_st, after_call
+
+    def _ret_mask_of(self, st: _St) -> int:
+        vn = self._ret_vn
+        out = 0
+        for i in range(vn.size):
+            out |= st.byte(("register", vn.offset + i)) << (8 * i)
+        return out
+
+
+def demanded_bits(arch: Arch, target: int, functions: dict[int, CodeRange], open_callers=frozenset(),
+                  interprocedural: bool = True) -> DemandedBits:
+    """Bits of `target`'s return register its callers (in `functions`) may depend on; see DemandAnalysis."""
+    return DemandAnalysis(arch, functions, open_callers, interprocedural).ret_demand(target)
+
+
+def address_taken(arch: Arch, functions: dict[int, CodeRange],
+                  data: list[tuple[int, bytes]] = ()) -> set[int]:
+    """Function entries whose address is used as a value: computed in code (lea / adr / adrp+add, any
+    non-branch use of the constant) or stored as a pointer in `data` (raw little-endian 8-byte words).
+    Their callers are not all visible as direct calls, so their return value must count as demanded.
+    `data` must be data sections only (not file headers or Mach-O __LINKEDIT, whose symbol tables and
+    program headers hold function addresses that are not pointers). Mach-O chained-fixup pointers are
+    not decoded here: pass already-rebased data."""
+    lifter = _Lifter(arch)
+    entries = set(functions)
+    found: set[int] = set()
+    for rng in functions.values():
+        consts: dict[tuple[str, int, int], int] = {}
+        for _, _, ops in lifter.insns(rng):
+            for op in ops:
+                if op.opcode in (_OP.CALL, _OP.BRANCH, _OP.CBRANCH):
+                    continue
+                vals = []
+                for vn in op.inputs:
+                    if vn.space.name == "const":
+                        vals.append(vn.offset)
+                    elif (vn.space.name, vn.offset, vn.size) in consts:
+                        vals.append(consts[(vn.space.name, vn.offset, vn.size)])
+                    else:
+                        vals.append(None)
+                v = None
+                if op.opcode == _OP.COPY and vals[0] is not None:
+                    v = vals[0]
+                elif op.opcode in (_OP.INT_ADD, _OP.INT_OR) and None not in vals:
+                    v = (vals[0] + vals[1]) if op.opcode == _OP.INT_ADD else (vals[0] | vals[1])
+                    v &= FULL
+                elif op.opcode == _OP.INT_ZEXT and vals[0] is not None:
+                    v = vals[0]
+                for c in vals:
+                    if c in entries:
+                        found.add(c)
+                if op.output is not None:
+                    key = (op.output.space.name, op.output.offset, op.output.size)
+                    if v is not None:
+                        consts[key] = v
+                        if v in entries:
+                            found.add(v)
+                    else:
+                        consts.pop(key, None)
+    for base, blob in data:
+        for off in range(0, len(blob) - 7, 4 if arch.name == "aarch64" else 1):
+            v = int.from_bytes(blob[off:off + 8], "little")
+            if v in entries:
+                found.add(v)
+    return found
