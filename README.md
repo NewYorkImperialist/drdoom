@@ -319,6 +319,37 @@ The proof is about the recovered C **as compiled by clang with the recorded
 flags**. A different compiler, different flags, or undefined behavior that another
 compiler exploits differently is outside what the proof covers.
 
+Names, comments, notes and types shown next to a verdict are not part of the proof:
+a function proven equal can still be badly named.
+
+> **Known gaps, being fixed (December 2026).** An internal audit found cases where the
+> prover says PROVEN but the two versions differ: floating-point and vector values,
+> stack-passed and variadic arguments, results written back through pointers to the
+> caller's locals, struct returns, crashes, some x86 bit-scan instructions, and a few
+> SLEIGH instruction descriptions that disagree with real CPUs. Details and fixes:
+> `spike/SOUNDNESS-AUDIT.md` and `spike/SEMANTICS-VALIDATION.md`.
+
+## Security
+
+DrDoom reads untrusted binaries and compiles C written by a language model, so:
+
+- **Where the binary is read.** LIEF, Ghidra (in its JVM), pypcode, Z3 and Unicorn all
+  run inside the DrDoom process. No code from the binary is ever run natively: it is
+  only lifted and emulated. Treat DrDoom like any other parser of untrusted files and
+  run it on binaries you would open in Ghidra.
+- **Text from the binary reaches your agent.** Symbol names, strings and Ghidra's
+  decompilation are passed to the model that writes the C. They are marked as data,
+  but a hostile binary can still try to steer the agent. In Claude Code, keep the
+  default permission prompts on for tools other than DrDoom's while it runs.
+- **What the compiler may do.** Only `<stdint.h>`, `<stddef.h>` and `<stdbool.h>` may be
+  included, every preprocessor line is checked, and inline assembly, compiler builtins
+  and include probes are rejected after preprocessing. clang and lld run with no stdin,
+  a time limit and file-size limits.
+- **Where output goes.** `./drdoom-out/<binary>/` (C, certificates, `report.json`).
+  Ghidra's analysis cache goes to a per-user cache directory.
+- **Cost.** In the plugin, your own Claude Code session writes the C on your plan. The
+  standalone CLI calls the Claude API with your key and shows the running cost.
+
 ## Related work
 
 | Project | Uses an LLM | Verifies output | What it checks |
