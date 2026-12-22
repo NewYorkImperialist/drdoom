@@ -88,7 +88,10 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     for addr, data in segments:                  # the binary image (code + data) is mapped as-is
         lo, hi = addr & ~(PAGE - 1), (addr + len(data) + PAGE - 1) & ~(PAGE - 1)
         for p in range(lo, hi, PAGE):
-            map_page(p)
+            # With `fixed`, bytes outside the fixed ranges get their scenario value on first read (on_read
+            # below), so the image pages need no up-front fill; that fill hashed every byte and was most of
+            # the cost of a run.
+            map_page(p, fill=fixed is None)
         mu.mem_write(addr, data)
 
     for addr, val in sc.overrides.items():
