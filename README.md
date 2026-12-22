@@ -20,6 +20,14 @@
 
 ## What is drdoom?
 
+Right now, traditional decompilers (like Ghidra or IDA) produce readable approximations, and
+standard LLMs can make those approximations look even cleaner, but both get edge cases wrong,
+drop subtle pointer arithmetic, and misinterpret undefined behavior. By pairing an autonomous
+agent with formal verification (SMT solving over symbolic execution, a form of translation
+validation), drdoom gives you mathematically guaranteed semantic equivalence between the raw
+machine code and the reconstructed source code, under its
+[stated assumptions](#trusted-base-and-assumptions).
+
 LLMs have gotten good at reverse engineering. Give one a stripped function and
 it hands back C with sensible names, real types, and clean control flow, in
 seconds instead of hours. They also hallucinate, and in reverse engineering a
