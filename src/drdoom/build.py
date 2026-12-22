@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import tempfile
@@ -39,10 +40,31 @@ def macos_sdk() -> str:
     return p.stdout.strip()
 
 
-def _run(cmd: list[str], what: str) -> None:
-    p = subprocess.run(cmd, capture_output=True, text=True)
+TOOL_TIMEOUT_S = 120                  # wall clock per clang / lld call
+TOOL_MAX_FILE = 64 << 20              # largest file a tool may write (a huge static array, #embed, ...)
+
+
+def _limits() -> None:                # runs in the child before exec
+    import resource
+    resource.setrlimit(resource.RLIMIT_FSIZE, (TOOL_MAX_FILE, TOOL_MAX_FILE))
+    resource.setrlimit(resource.RLIMIT_CPU, (TOOL_TIMEOUT_S, TOOL_TIMEOUT_S))
+
+
+def _run(cmd: list[str], what: str) -> str:
+    # stdin from /dev/null: `#include "/dev/stdin"` must not read the MCP server's protocol pipe.
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                           timeout=TOOL_TIMEOUT_S, preexec_fn=_limits)
+    except subprocess.TimeoutExpired:
+        raise BuildError(f"{what} failed: took longer than {TOOL_TIMEOUT_S} s", "") from None
     if p.returncode != 0:
         raise BuildError(f"{what} failed", p.stderr[-4000:])
+    return p.stdout
+
+
+# Checked on the preprocessed source, so macros and token pasting can't hide them.
+_PROBE = re.compile(r"\b__has_(?:include|include_next|embed)\b")
+_PP_FORBIDDEN = re.compile(r"\b(?:__asm__|__asm|asm)\b|\b__builtin_(?!offsetof\b)\w+|\.incbin\b|\b__has_(?:include|embed)\b")
 
 
 def build_original(src: Path, arch: Arch, out: Path, fmt: str) -> Path:
@@ -97,8 +119,15 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
     src.write_text(c_source)
     obj = work / f"{func}.o"
     exe = work / f"{func}.elf"
-    _run([clang(), f"--target={arch.clang_target_elf}", *COMMON_CFLAGS, *RECOMPILE_CFLAGS,
-          *arch.extra_cflags, "-c", "-o", str(obj), str(src)], "compile recovered C")
+    cflags = [clang(), f"--target={arch.clang_target_elf}", *COMMON_CFLAGS, *RECOMPILE_CFLAGS,
+              *arch.extra_cflags, "-ferror-limit=20", "-fno-color-diagnostics"]
+    pre = _run([*cflags, "-E", "-P", str(src)], "preprocess recovered C")
+    # Include probes are evaluated by the preprocessor and vanish from its output: check the raw text too.
+    m = _PP_FORBIDDEN.search(pre) or _PROBE.search(c_source.replace("\\\n", ""))
+    if m:
+        raise BuildError(f"after preprocessing, the C uses {m.group(0)!r}, which is not allowed "
+                         "(no inline assembly, compiler builtins or include probes)", "")
+    _run([*cflags, "-c", "-o", str(obj), str(src)], "compile recovered C")
     cmd = [str(LLD), "--no-pie", "-static", f"--entry={func}", f"-Ttext={base:#x}",
            f"--image-base={base - 0x1000:#x}", "-o", str(exe), str(obj)]
     for name, addr in sorted(pinned.items()):

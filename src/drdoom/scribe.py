@@ -514,16 +514,35 @@ class Scribe:
 
 # --- cheap local checks -------------------------------------------------------------------
 
-_INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.M)
 _COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
+
+
+_DIRECTIVE = re.compile(r"^\s*#\s*(\w*)(.*)$", re.M)
+_ALLOWED_DIRECTIVES = {"", "include", "define", "undef", "if", "ifdef", "ifndef", "elif", "elifdef",
+                       "elifndef", "else", "endif", "pragma"}
+
+
+def _directive_problems(c_source: str) -> list[str]:
+    """Every preprocessor line, after joining continued lines and removing comments, must be an allowed
+    directive, and an #include must name an allowed header literally (no macro, #embed, #import, ...)."""
+    code = c_source.replace("\\\n", "").replace("%:", "#")
+    code = _COMMENT.sub(" ", code)
+    problems = []
+    for name, rest in _DIRECTIVE.findall(code):
+        if name not in _ALLOWED_DIRECTIVES:
+            problems.append(f"#{name} is not allowed")
+        elif name == "include":
+            m = re.fullmatch(r'\s*[<"]([^>"]+)[>"]\s*', rest)
+            if not m:
+                problems.append("#include must name a header literally, e.g. #include <stdint.h>")
+            elif m.group(1) not in ALLOWED_HEADERS:
+                problems.append(f"#include <{m.group(1)}> is not allowed; only {', '.join(ALLOWED_HEADERS)}")
+    return problems
 
 
 def check(request: ScribeRequest, result: ScribeOutput) -> list[str]:
     """Rule violations visible without compiling. Pass a non-empty list to `repair` as feedback."""
-    problems = []
-    for h in _INCLUDE.findall(result.c_source):
-        if h not in ALLOWED_HEADERS:
-            problems.append(f"#include <{h}> is not allowed; only {', '.join(ALLOWED_HEADERS)}")
+    problems = _directive_problems(result.c_source)
     if not re.search(rf"\b{re.escape(result.name)}\s*\(", result.c_source):
         problems.append(f"c_source does not define the function {result.name!r}")
     callee_names = {c.name for c in request.callees}

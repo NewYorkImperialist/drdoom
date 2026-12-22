@@ -22,6 +22,7 @@
       "command": "uv",
       "args": [
         "run",
+        "--frozen",
         "--quiet",
         "--project",
         "${CLAUDE_PLUGIN_ROOT}",

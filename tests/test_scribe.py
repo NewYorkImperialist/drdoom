@@ -411,6 +411,21 @@ def test_check_accepts_good_output_and_flags_violations():
     assert "volatile" in problems and "builtins" in problems
 
 
+@pytest.mark.parametrize("trick", [
+    '#define P "/etc/hosts"\n#include P\n',          # macro include
+    '#/**/include "/etc/hosts"\n',                   # comment between # and include
+    '#inc\\\nlude "/etc/hosts"\n',                    # line splice
+    '#import "/etc/hosts"\n',
+    '#include_next <stdint.h>\n',
+    '#embed "/etc/hosts"\n',
+    '%:include "/etc/hosts"\n',                      # digraph for #
+])
+def test_check_blocks_include_tricks(trick):
+    """Security review F2: every way the old literal-#include regex could be bypassed."""
+    out = scribe.ScribeOutput.model_validate({**OUTPUT, "c_source": trick + OUTPUT["c_source"]})
+    assert scribe.check(request(), out), trick
+
+
 # --- the real SDK, over an in-process mock transport (still offline) ----------------------
 
 
