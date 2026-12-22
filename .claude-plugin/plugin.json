@@ -3,14 +3,36 @@
   "displayName": "DrDoom",
   "version": "0.0.1",
   "description": "Decompile stripped binaries into C that is formally proven equal to the machine code. Your agent writes the C; drdoom recompiles it with clang and proves it with Z3, or returns a concrete counterexample. No API key needed.",
-  "author": { "name": "NewYorkImperialist", "url": "https://github.com/NewYorkImperialist" },
+  "author": {
+    "name": "NewYorkImperialist",
+    "url": "https://github.com/NewYorkImperialist"
+  },
   "repository": "https://github.com/NewYorkImperialist/drdoom",
-  "keywords": ["decompiler", "reverse-engineering", "formal-verification", "ghidra", "z3", "mcp"],
+  "license": "Apache-2.0",
+  "keywords": [
+    "decompiler",
+    "reverse-engineering",
+    "formal-verification",
+    "ghidra",
+    "z3",
+    "mcp"
+  ],
   "mcpServers": {
     "drdoom": {
       "command": "uv",
-      "args": ["run", "--quiet", "--project", "${CLAUDE_PLUGIN_ROOT}", "--extra", "ghidra", "drdoom", "mcp"],
-      "env": { "UV_PROJECT_ENVIRONMENT": "${CLAUDE_PLUGIN_DATA}/venv" }
+      "args": [
+        "run",
+        "--quiet",
+        "--project",
+        "${CLAUDE_PLUGIN_ROOT}",
+        "--extra",
+        "ghidra",
+        "drdoom",
+        "mcp"
+      ],
+      "env": {
+        "UV_PROJECT_ENVIRONMENT": "${CLAUDE_PLUGIN_DATA}/venv"
+      }
     }
   }
 }

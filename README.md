@@ -368,6 +368,9 @@ claude plugin install drdoom@drdoom
 Then ask Claude to decompile a binary, or run `/drdoom:prove <binary>`. The plugin starts the
 server with `uv run drdoom mcp` from its own copy of this repo.
 
+The first start installs DrDoom's Python packages and can take a minute or two. If Claude Code
+reports that the server timed out, restart it once; later starts are fast.
+
 `drdoom mcp` is a plain stdio MCP server, so it works with any MCP client (Codex, Cursor, ...).
 From a checkout:
 
@@ -399,7 +402,7 @@ uv run drdoom prove <binary>
 
 ## License
 
-License: TBD (private pre-release).
+Apache License 2.0. See [LICENSE](LICENSE).
 
 ---
 

@@ -3,6 +3,8 @@ name = "drdoom"
 version = "0.0.1"
 description = "The world's first formally verifying agentic reverse engineer."
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "anthropic>=0.80",
