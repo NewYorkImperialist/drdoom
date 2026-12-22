@@ -1,0 +1,718 @@
+"""Ghidra integration: analyze a (usually stripped) binary in-process with PyGhidra and collect, per
+function, everything the LLM needs to write C: decompiler output, prototype, disassembly, call graph,
+data references and strings.
+
+Ghidra runs once per binary: the analyzed project is cached under `project_dir`, keyed by the binary's
+SHA-256 and the analysis settings, so a second `analyze()` on the same bytes only decompiles.
+
+The JVM can be started only once per process (a PyGhidra/JPype restriction), so `start_ghidra()` is
+guarded at module level and refuses to switch to a different Ghidra install afterwards.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import hashlib
+import logging
+import os
+import shutil
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterable, Iterator
+
+log = logging.getLogger(__name__)
+
+# Bump when the analysis recipe changes in a way that makes old cached projects wrong.
+ANALYSIS_VERSION = 1
+PROJECT_NAME = "drdoom"
+_DONE_OPTION = "drdoom.analysis"          # program-info option written once analysis has been saved
+_MASK64 = (1 << 64) - 1
+_PADDING_MNEMONICS = {"NOP", "INT3", "UDF"}
+
+
+class GhidraUnavailable(RuntimeError):
+    """PyGhidra isn't installed or no Ghidra install could be found."""
+
+
+@dataclass
+class DecompiledFunction:
+    name: str                                   # Ghidra's name (FUN_xxxx when stripped)
+    entry: int
+    body: list[tuple[int, int]]                 # address ranges [start, end) of the function body
+    c_code: str                                 # decompiler output ("" for thunks or on failure)
+    signature: str                              # prototype (the decompiler's when it ran, else Ghidra's)
+    disassembly: str                            # "addr: mnemonic operands" lines, in address order
+    callees: list[tuple[int, str]]              # (address, name) of called functions
+    callers: list[tuple[int, str]]
+    data_refs: list[tuple[int, str, str]]       # (address, label, type/size or "" if unknown)
+    strings: list[tuple[int, str]]              # strings referenced (directly or through one pointer)
+    is_thunk: bool
+    is_external: bool                           # a thunk whose target is an imported function (a stub)
+    decompile_error: str = ""                   # why c_code is empty, if the decompiler failed
+    thunk_target: tuple[int, str] | None = field(default=None)   # what a thunk jumps to (addr 0 if external)
+
+
+# ---------------------------------------------------------------------------------------------- JVM
+
+_jvm_lock = threading.RLock()
+_started_dir: Path | None = None
+
+
+def find_ghidra(ghidra_dir: str | Path | None = None) -> Path | None:
+    """The Ghidra install to use: `ghidra_dir` if given, else $GHIDRA_INSTALL_DIR; None if not a Ghidra install."""
+    cand = ghidra_dir or os.environ.get("GHIDRA_INSTALL_DIR")
+    if not cand:
+        return None
+    p = Path(cand).expanduser()
+    return p if (p / "Ghidra" / "application.properties").is_file() else None
+
+
+def pyghidra_available() -> bool:
+    try:
+        import pyghidra  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def start_ghidra(ghidra_dir: str | Path | None = None) -> Path:
+    """Start the JVM and initialize headless Ghidra (once per process). Returns the install used."""
+    global _started_dir
+    with _jvm_lock:
+        install = find_ghidra(ghidra_dir)
+        if _started_dir is not None:
+            if install is not None and install.resolve() != _started_dir.resolve():
+                raise GhidraUnavailable(f"Ghidra already started from {_started_dir}; cannot switch to {install} "
+                                        "in the same process")
+            return _started_dir
+        if install is None:
+            raise GhidraUnavailable("no Ghidra install: pass ghidra_dir or set GHIDRA_INSTALL_DIR "
+                                    f"(got {ghidra_dir or os.environ.get('GHIDRA_INSTALL_DIR')!r})")
+        try:
+            import pyghidra
+        except ImportError as e:
+            raise GhidraUnavailable("pyghidra is not installed: `uv sync --extra ghidra`") from e
+        if not pyghidra.started():
+            pyghidra.start(install_dir=install)
+            _quiet_java_logging()
+        _started_dir = install
+        return install
+
+
+def _quiet_java_logging() -> None:
+    """Ghidra logs every analyzer step at INFO to the console; keep warnings and errors only."""
+    try:
+        from org.apache.logging.log4j import Level  # type: ignore
+        from org.apache.logging.log4j.core.config import Configurator  # type: ignore
+        Configurator.setRootLevel(Level.WARN)
+    except Exception:  # pragma: no cover - logging is cosmetic
+        pass
+
+
+# -------------------------------------------------------------------------------------------- cache
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def default_project_dir() -> Path:
+    return Path.cwd() / ".drdoom" / "ghidra-projects"
+
+
+def _settings_tag(find_unreferenced: bool, param_id: bool) -> str:
+    return f"v{ANALYSIS_VERSION}{'u' if find_unreferenced else ''}{'p' if param_id else ''}"
+
+
+@contextlib.contextmanager
+def _file_lock(path: Path) -> Iterator[None]:
+    """Serialize processes working on the same cached project (Ghidra projects are single-writer)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+# ---------------------------------------------------------------------------------------- analysis
+
+def _u(addr) -> int:
+    return int(addr.getOffset()) & _MASK64
+
+
+def _set_analysis_options(program, find_unreferenced: bool, param_id: bool) -> None:
+    import pyghidra
+    opts = pyghidra.analysis_properties(program)
+    names = set(opts.getOptionNames())
+
+    def setb(name: str, value: bool) -> None:
+        if name in names:
+            opts.setBoolean(name, value)
+
+    # Commit the decompiler's inferred parameters to each function, so callers decompile with real
+    # arguments (`clamp(x * 3, -100, 100)` instead of `clamp()`).
+    setb("Decompiler Parameter ID", param_id)
+    # Our own gap filler (below) replaces this; Ghidra's version finds nothing in a fully stripped binary.
+    setb("Aggressive Instruction Finder", False)
+
+
+def _executable_set(program):
+    from ghidra.program.model.address import AddressSet
+    s = AddressSet()
+    for b in program.getMemory().getBlocks():
+        if b.isExecute() and b.isInitialized() and b.isLoaded():
+            s.add(b.getStart(), b.getEnd())
+    return s
+
+
+def _is_padding(ins) -> bool:
+    if ins.getMnemonicString().upper() in _PADDING_MNEMONICS:
+        return True
+    return all(b == 0 for b in ins.getBytes())
+
+
+def _fill_gaps(program, monitor, mgr) -> int:
+    """Create functions in executable bytes nothing reaches (stripped binaries with no entry point, or
+    unreferenced functions): skip padding at the start of each undefined run, then make a function at the
+    first instruction if it starts a plausible subroutine. Repeats until no run yields a new function.
+
+    Jump-table case blocks look like unreferenced code until their switch is found, so:
+      - auto-analysis runs after every round, resolving new functions' jump tables (claiming their blocks);
+      - a run that directly follows orphan code (instructions in no function, e.g. case blocks found
+        through an address table) is deferred while other candidates exist;
+      - at the end, a created function that turns out to be reached only by jumps from one other function
+        is folded back into that function.
+    """
+    from ghidra.app.cmd.disassemble import DisassembleCommand
+    from ghidra.app.cmd.function import CreateFunctionCmd
+    from ghidra.app.util import PseudoDisassembler
+
+    listing = program.getListing()
+    fm = program.getFunctionManager()
+    pd = PseudoDisassembler(program)
+    exec_set = _executable_set(program)
+    created: list = []
+    tried: set[int] = set()
+    while True:
+        good, deferred = [], []
+        for rng in list(listing.getUndefinedRanges(exec_set, False, monitor).getAddressRanges()):
+            start, end = rng.getMinAddress(), rng.getMaxAddress()
+            a, ins = start, None
+            while a is not None and a.compareTo(end) <= 0:
+                try:
+                    ins = pd.disassemble(a)
+                except Exception:
+                    ins = None
+                if ins is None or not _is_padding(ins):
+                    break
+                try:
+                    a = a.add(ins.getLength())
+                except Exception:       # ran off the end of the address space
+                    a = None
+            if a is None or a.compareTo(end) > 0 or ins is None or _u(a) in tried:
+                continue
+            prev = listing.getInstructionBefore(start)
+            orphan_before = (a.equals(start) and prev is not None
+                             and _u(prev.getMaxAddress()) + 1 == _u(start)
+                             and fm.getFunctionContaining(prev.getAddress()) is None)
+            (deferred if orphan_before else good).append(a)
+        batch = good or deferred[:1]
+        new = 0
+        for a in batch:
+            tried.add(_u(a))
+            if not pd.isValidSubroutine(a, False):
+                continue
+            DisassembleCommand(a, None, True).applyTo(program, monitor)
+            if fm.getFunctionContaining(a) is None:
+                CreateFunctionCmd(a).applyTo(program, monitor)
+            if fm.getFunctionAt(a) is not None:
+                created.append(a)
+                new += 1
+        if new:
+            program.flushEvents()
+            mgr.startAnalysis(monitor, True)
+        elif not good and not deferred:
+            break
+    merged = _fold_jump_only_functions(program, created, monitor)
+    if merged:
+        program.flushEvents()
+        mgr.startAnalysis(monitor, True)
+    return len(created) - merged
+
+
+def _fold_jump_only_functions(program, entries, monitor) -> int:
+    """Remove functions (that we created) whose only references are jumps from a single other function,
+    and regrow that function's body over the freed blocks. Returns how many were removed."""
+    from ghidra.app.cmd.function import CreateFunctionCmd
+    fm = program.getFunctionManager()
+    refs = program.getReferenceManager()
+    removed = 0
+    for a in entries:
+        f = fm.getFunctionAt(a)
+        if f is None:
+            continue
+        owners, ok = set(), True
+        for r in refs.getReferencesTo(a):
+            rt = r.getReferenceType()
+            g = fm.getFunctionContaining(r.getFromAddress())
+            if not (rt.isJump() and not rt.isCall()) or g is None or g.getEntryPoint().equals(a):
+                ok = False
+                break
+            owners.add(_u(g.getEntryPoint()))
+        if not ok or len(owners) != 1:
+            continue
+        owner = fm.getFunctionContaining(next(iter(refs.getReferencesTo(a))).getFromAddress())
+        fm.removeFunction(a)
+        CreateFunctionCmd.fixupFunctionBody(program, owner, monitor)
+        removed += 1
+    return removed
+
+
+def _section_addresses(binary: Path) -> dict[str, int]:
+    """Section name -> link-time virtual address, as the file states it (what binfmt reports)."""
+    import lief
+    b = lief.parse(str(binary))
+    if isinstance(b, lief.MachO.FatBinary):
+        b = b.at(0)
+    out: dict[str, int] = {}
+    if isinstance(b, lief.ELF.Binary):
+        for sec in b.sections:
+            if sec.name and sec.virtual_address and sec.flags & lief.ELF.Section.FLAGS.ALLOC.value:
+                out.setdefault(sec.name, int(sec.virtual_address))
+    elif isinstance(b, lief.MachO.Binary):
+        for sec in b.sections:
+            if sec.name and sec.size:
+                out.setdefault(sec.name, int(sec.virtual_address))
+    return out
+
+
+def _align_image_base(program, binary: Path) -> None:
+    """Ghidra loads position-independent ELF images (vaddr 0) at 0x100000. Move the image back to the
+    file's own addresses, so entries and data addresses match the binary (and binfmt.load) exactly."""
+    import pyghidra
+    try:
+        want = _section_addresses(binary)
+    except Exception:
+        return
+    deltas = set()
+    for block in program.getMemory().getBlocks():
+        name = str(block.getName())
+        if name in want and block.isLoaded():
+            deltas.add(_u(block.getStart()) - want[name])
+    if len(deltas) != 1:
+        return                      # nothing to compare, or inconsistent: leave Ghidra's layout alone
+    delta = deltas.pop()
+    if delta == 0:
+        return
+    base = (_u(program.getImageBase()) - delta) & _MASK64
+    with pyghidra.transaction(program, "drdoom: restore file addresses"):
+        program.setImageBase(_addr(program, base), True)
+    log.info("rebased %s by %#x to match the file's addresses", binary.name, -delta)
+
+
+def _run_analysis(program, find_unreferenced: bool, param_id: bool, done_tag: str) -> None:
+    import pyghidra
+    from ghidra.app.plugin.core.analysis import AutoAnalysisManager
+    from ghidra.app.script import GhidraScriptUtil
+    from ghidra.program.util import GhidraProgramUtilities
+
+    monitor = pyghidra.task_monitor()
+    with pyghidra.transaction(program, "drdoom analysis"):
+        GhidraScriptUtil.acquireBundleHostReference()
+        try:
+            mgr = AutoAnalysisManager.getAnalysisManager(program)
+            mgr.initializeOptions()
+            _set_analysis_options(program, find_unreferenced, param_id)
+            mgr.reAnalyzeAll(None)
+            mgr.startAnalysis(monitor, True)
+            if find_unreferenced:
+                n = _fill_gaps(program, monitor, mgr)
+                if n:
+                    log.info("created %d functions nothing references", n)
+            GhidraProgramUtilities.markProgramAnalyzed(program)
+            pyghidra.program_info(program).setString(_DONE_OPTION, done_tag)
+        finally:
+            GhidraScriptUtil.releaseBundleHostReference()
+    program.save("drdoom analysis", monitor)
+
+
+@contextlib.contextmanager
+def open_analyzed(binary: Path, project_dir: Path | None = None, *, find_unreferenced: bool = True,
+                  param_id: bool = True, ghidra_dir: str | Path | None = None):
+    """Yield an analyzed Ghidra Program for `binary`, importing and analyzing it only the first time."""
+    import pyghidra
+    start_ghidra(ghidra_dir)
+    binary = Path(binary).resolve()
+    sha = sha256_file(binary)
+    tag = _settings_tag(find_unreferenced, param_id)
+    root = Path(project_dir) if project_dir is not None else default_project_dir()
+    pdir = root / f"{sha[:24]}-{tag}"
+    done_tag = f"{sha}:{tag}"
+    with _jvm_lock, _file_lock(root / f"{pdir.name}.lock"):
+        try:
+            project = _open_project(pdir)
+        except Exception as e:   # a project left corrupt by a killed process: start over
+            log.warning("cached Ghidra project %s unusable (%s); re-analyzing", pdir, e)
+            shutil.rmtree(pdir, ignore_errors=True)
+            project = _open_project(pdir)
+        with project:
+            files = list(project.getProjectData().getRootFolder().getFiles())
+            if not files:
+                loader = pyghidra.program_loader().project(project).source(str(binary)).name(binary.name)
+                with loader.load() as results:
+                    results.save(pyghidra.task_monitor())
+                files = list(project.getProjectData().getRootFolder().getFiles())
+            with pyghidra.program_context(project, files[0].getPathname()) as program:
+                # Not marked done: fresh import, or an earlier run died mid-analysis. Analyze (again).
+                if pyghidra.program_info(program).getString(_DONE_OPTION, "") != done_tag:
+                    _align_image_base(program, binary)
+                    _run_analysis(program, find_unreferenced, param_id, done_tag)
+                yield program
+
+
+def _open_project(pdir: Path):
+    import pyghidra
+    pdir.mkdir(parents=True, exist_ok=True)
+    return pyghidra.open_project(str(pdir), PROJECT_NAME, create=True)
+
+
+def clear_cache(binary: Path, project_dir: Path | None = None) -> None:
+    """Delete every cached project for `binary` (all analysis settings)."""
+    root = Path(project_dir) if project_dir is not None else default_project_dir()
+    sha = sha256_file(Path(binary))
+    for p in root.glob(f"{sha[:24]}-*"):
+        shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
+
+
+# ------------------------------------------------------------------------------------- extraction
+
+def _addr(program, value: int):
+    return program.getAddressFactory().getDefaultAddressSpace().getAddress(value)
+
+
+def _ensure_functions(program, entries: Iterable[int]) -> None:
+    """Make functions at requested entries Ghidra didn't find (saved, so the cache keeps them)."""
+    import pyghidra
+    from ghidra.app.cmd.disassemble import DisassembleCommand
+    from ghidra.app.cmd.function import CreateFunctionCmd
+
+    fm = program.getFunctionManager()
+    missing = [e for e in entries if fm.getFunctionAt(_addr(program, e)) is None]
+    if not missing:
+        return
+    monitor = pyghidra.task_monitor()
+    with pyghidra.transaction(program, "drdoom: create requested functions"):
+        for e in missing:
+            a = _addr(program, e)
+            if program.getListing().getInstructionAt(a) is None:
+                DisassembleCommand(a, None, True).applyTo(program, monitor)
+            CreateFunctionCmd(a).applyTo(program, monitor)
+            if fm.getFunctionAt(a) is None:
+                log.warning("could not create a function at %#x", e)
+    program.save("drdoom: create requested functions", monitor)
+
+
+def _is_typed(data) -> bool:
+    return data is not None and data.isDefined() and not data.getDataType().getName().startswith("undefined")
+
+
+def _data_type_text(data, target) -> str:
+    """'int (4 bytes)' / 'point (12 bytes) +0x4' for typed data; '' when Ghidra has no type for it."""
+    if not _is_typed(data):
+        return ""
+    dt = data.getDataType()
+    text = f"{dt.getDisplayName()} ({data.getLength()} bytes)"
+    off = _u(target) - _u(data.getAddress())
+    return f"{text} +{off:#x}" if off else text
+
+
+def _access_sizes(ins, target) -> set[int]:
+    """Byte widths of the instruction's memory accesses (from its p-code): loads/stores through a pointer,
+    and direct accesses to `target` (x86 absolute operands become plain RAM varnodes, not LOAD/STORE)."""
+    from ghidra.program.model.pcode import PcodeOp
+    sizes = set()
+    t = _u(target)
+    for op in ins.getPcode():
+        code = op.getOpcode()
+        if code == PcodeOp.LOAD and op.getOutput() is not None:
+            sizes.add(int(op.getOutput().getSize()))
+        elif code == PcodeOp.STORE and op.getNumInputs() > 2:
+            sizes.add(int(op.getInput(2).getSize()))
+        for vn in [op.getOutput(), *op.getInputs()]:
+            if vn is not None and vn.getAddress().isMemoryAddress() and not vn.isConstant() \
+                    and _u(vn.getAddress()) == t:
+                sizes.add(int(vn.getSize()))
+    return sizes
+
+
+def _has_real_name(program, target) -> bool:
+    from ghidra.program.model.symbol import SourceType
+    sym = program.getSymbolTable().getPrimarySymbol(target)
+    return sym is not None and sym.getSource() != SourceType.DEFAULT
+
+
+def _label(program, target) -> str:
+    sym = program.getSymbolTable().getPrimarySymbol(target)
+    if sym is not None:
+        return sym.getName()
+    return f"DAT_{_u(target):08x}"
+
+
+def _string_at(program, target) -> str | None:
+    """A NUL-terminated string at `target`: Ghidra's string data if defined, else printable ASCII bytes."""
+    data = program.getListing().getDataAt(target)
+    if data is not None and data.hasStringValue():
+        v = data.getValue()
+        return str(v) if v is not None else None
+    if _is_typed(data):
+        return None
+    mem = program.getMemory()
+    out = bytearray()
+    try:
+        for i in range(256):
+            b = mem.getByte(target.add(i)) & 0xFF
+            if b == 0:
+                break
+            if not (32 <= b < 127 or b in (9, 10, 13)):
+                return None
+            out.append(b)
+        else:
+            return None
+    except Exception:
+        return None
+    return out.decode() if len(out) >= 4 else None
+
+
+def _describe_ref(d: dict) -> str:
+    """e.g. 'int (4 bytes), read+write', '4 bytes, read+write' (untyped), 'address' (address taken only)."""
+    what = d["typed"] or ("/".join(str(n) for n in sorted(d["sizes"])) + " bytes" if d["sizes"] else "")
+    kinds = "+".join(k for k in ("read", "write", "address") if k in d["kinds"])
+    return ", ".join(x for x in (what, kinds) if x)
+
+
+def _function_info(program, ifc, f, timeout: int, monitor) -> DecompiledFunction:
+    listing = program.getListing()
+    fm = program.getFunctionManager()
+    refs = program.getReferenceManager()
+    entry = f.getEntryPoint()
+    body = f.getBody()
+
+    ranges = [(_u(r.getMinAddress()), _u(r.getMaxAddress()) + 1) for r in body.getAddressRanges()]
+    lines = []
+    callees: dict[int, str] = {}
+    data_refs: dict[int, dict] = {}
+    strings: dict[int, str] = {}
+
+    def note_string(target) -> None:
+        s = _string_at(program, target)
+        if s is not None:
+            strings.setdefault(_u(target), s)
+
+    for ins in listing.getInstructions(body, True):
+        lines.append(f"{_u(ins.getAddress()):08x}: {ins}")
+        for ref in ins.getReferencesFrom():
+            to = ref.getToAddress()
+            if not to.isMemoryAddress() or to.isExternalAddress():
+                continue
+            rtype = ref.getReferenceType()
+            target_fn = fm.getFunctionAt(to)
+            if rtype.isFlow():
+                if target_fn is not None and target_fn.getEntryPoint() != entry:
+                    callees[_u(to)] = target_fn.getName()
+                continue
+            if body.contains(to):
+                continue
+            if target_fn is not None:                       # function pointer taken
+                data_refs[_u(to)] = {"label": str(target_fn.getName()), "typed": "function", "named": True,
+                                     "sizes": set(), "kinds": {"address"}}
+                continue
+            data = listing.getDataContaining(to)
+            d = data_refs.setdefault(_u(to), {"label": str(_label(program, to)), "typed": _data_type_text(data, to),
+                                              "named": _has_real_name(program, to), "sizes": set(),
+                                              "kinds": set()})
+            if rtype.isRead() or rtype.isWrite():
+                d["sizes"] |= _access_sizes(ins, to)
+            d["kinds"] |= ({"read"} if rtype.isRead() else set()) | ({"write"} if rtype.isWrite() else set())
+            if not (rtype.isRead() or rtype.isWrite()):
+                d["kinds"].add("address")
+            note_string(to)
+            if data is not None and data.isPointer() and _u(data.getAddress()) == _u(to):
+                p = data.getValue()
+                if p is not None and hasattr(p, "isMemoryAddress") and p.isMemoryAddress():
+                    note_string(p)
+
+    callers: dict[int, str] = {}
+    for ref in refs.getReferencesTo(entry):
+        if not ref.getReferenceType().isFlow():
+            continue
+        caller = fm.getFunctionContaining(ref.getFromAddress())
+        if caller is not None and caller.getEntryPoint() != entry:
+            callers[_u(caller.getEntryPoint())] = caller.getName()
+
+    is_thunk = bool(f.isThunk())
+    is_external = False
+    thunk_target = None
+    c_code, error = "", ""
+    signature = str(f.getSignature().getPrototypeString())
+    if is_thunk:
+        tgt = f.getThunkedFunction(True)
+        if tgt is not None:
+            is_external = bool(tgt.isExternal())
+            taddr = 0 if is_external else _u(tgt.getEntryPoint())
+            thunk_target = (taddr, str(tgt.getName()))
+            if not is_external:
+                callees[taddr] = str(tgt.getName())
+    else:
+        res = ifc.decompileFunction(f, timeout, monitor)
+        if res is not None and res.decompileCompleted() and res.getDecompiledFunction() is not None:
+            dfn = res.getDecompiledFunction()
+            c_code = str(dfn.getC())
+            signature = str(dfn.getSignature()).strip().rstrip(";")
+        else:
+            error = str(res.getErrorMessage()) if res is not None else "decompiler returned nothing"
+            error = error.strip() or "decompilation did not complete"
+
+    if c_code:
+        # Ghidra's constant propagation tags plain numbers that happen to equal an address in the image
+        # (`mov w8, #0x7fff` in a dylib based at 0) as address references. Keep an address-only reference
+        # only if the target is named or typed, or the decompiled C actually uses it.
+        for a in [a for a, d in data_refs.items() if d["kinds"] == {"address"} and not d["typed"]
+                  and not d["named"] and d["label"] not in c_code]:
+            del data_refs[a]
+            strings.pop(a, None)
+
+    return DecompiledFunction(
+        name=str(f.getName()),
+        entry=_u(entry),
+        body=ranges,
+        c_code=c_code,
+        signature=signature,
+        disassembly="\n".join(lines),
+        callees=sorted(callees.items()),
+        callers=sorted(callers.items()),
+        data_refs=[(a, d["label"], _describe_ref(d)) for a, d in sorted(data_refs.items())],
+        strings=sorted(strings.items()),
+        is_thunk=is_thunk,
+        is_external=is_external,
+        decompile_error=error,
+        thunk_target=thunk_target,
+    )
+
+
+def _decompiler(program):
+    from ghidra.app.decompiler import DecompileOptions, DecompInterface
+    ifc = DecompInterface()
+    opts = DecompileOptions()
+    opts.grabFromProgram(program)
+    ifc.setOptions(opts)
+    ifc.toggleCCode(True)
+    ifc.toggleSyntaxTree(True)
+    ifc.setSimplificationStyle("decompile")
+    if not ifc.openProgram(program):
+        raise RuntimeError(f"Ghidra decompiler failed to start: {ifc.getLastMessage()}")
+    return ifc
+
+
+def analyze(binary: Path, ghidra_dir: Path | None = None, project_dir: Path | None = None,
+            only: Iterable[int] | None = None, timeout_per_function: int = 60, *,
+            include_thunks: bool = True, find_unreferenced: bool = True,
+            param_id: bool = True) -> dict[int, DecompiledFunction]:
+    """Analyze `binary` with Ghidra (cached per SHA-256) and decompile its functions, keyed by entry address.
+
+    Addresses are Ghidra's, which for the ELF and Mach-O images drdoom builds are the link-time virtual
+    addresses (the same ones `binfmt.load()` reports). External (imported) functions have no address in
+    the image and are never returned; import stubs and other thunks are returned flagged (`is_thunk`,
+    `is_external`) unless `include_thunks=False`, and are not decompiled.
+
+    only: decompile just these entries (functions are created at any Ghidra missed).
+    find_unreferenced: also make functions from executable bytes nothing reaches (needed for stripped
+        binaries without an entry point; part of the cache key).
+    param_id: run Ghidra's Decompiler Parameter ID so callers see callee prototypes (part of the cache key).
+    """
+    import pyghidra
+
+    wanted = None if only is None else sorted({int(a) & _MASK64 for a in only})
+    out: dict[int, DecompiledFunction] = {}
+    with open_analyzed(Path(binary), project_dir, find_unreferenced=find_unreferenced, param_id=param_id,
+                       ghidra_dir=ghidra_dir) as program:
+        if wanted:
+            _ensure_functions(program, wanted)
+        fm = program.getFunctionManager()
+        if wanted is None:
+            funcs = list(fm.getFunctions(True))
+        else:
+            funcs = [f for f in (fm.getFunctionAt(_addr(program, a)) for a in wanted) if f is not None]
+        ifc = _decompiler(program)
+        monitor = pyghidra.task_monitor()
+        try:
+            for f in funcs:
+                if f.isExternal() or (f.isThunk() and not include_thunks):
+                    continue
+                info = _function_info(program, ifc, f, timeout_per_function, monitor)
+                out[info.entry] = info
+        finally:
+            ifc.dispose()
+    return out
+
+
+# ------------------------------------------------------------------------------------- call graph
+
+def call_graph_order(funcs: dict[int, DecompiledFunction]) -> list[int]:
+    """Entries bottom-up: every function after the functions it calls (within `funcs`).
+
+    Recursion (call-graph cycles) is broken deterministically: each strongly connected component is
+    emitted as a block, in ascending address order, after everything it calls outside the cycle.
+    Deterministic for a given input (Tarjan's algorithm over sorted nodes and edges, iterative).
+    """
+    edges = {e: sorted({c for c, _ in f.callees if c in funcs and c != e}) for e, f in funcs.items()}
+    index: dict[int, int] = {}
+    low: dict[int, int] = {}
+    on_stack: set[int] = set()
+    stack: list[int] = []
+    order: list[int] = []
+    counter = 0
+
+    for root in sorted(funcs):
+        if root in index:
+            continue
+        work: list[tuple[int, int]] = [(root, 0)]
+        index[root] = low[root] = counter
+        counter += 1
+        stack.append(root)
+        on_stack.add(root)
+        while work:
+            v, i = work[-1]
+            succ = edges[v]
+            if i < len(succ):
+                work[-1] = (v, i + 1)
+                w = succ[i]
+                if w not in index:
+                    index[w] = low[w] = counter
+                    counter += 1
+                    stack.append(w)
+                    on_stack.add(w)
+                    work.append((w, 0))
+                elif w in on_stack:
+                    low[v] = min(low[v], index[w])
+                continue
+            work.pop()
+            if work:
+                parent = work[-1][0]
+                low[parent] = min(low[parent], low[v])
+            if low[v] == index[v]:
+                comp = []
+                while True:
+                    w = stack.pop()
+                    on_stack.discard(w)
+                    comp.append(w)
+                    if w == v:
+                        break
+                order.extend(sorted(comp))
+    return order

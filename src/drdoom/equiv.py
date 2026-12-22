@@ -76,6 +76,7 @@ def assumptions(arch: Arch, inputs: Inputs) -> list[z3.BoolRef]:
         a.append(z3.Not(inputs.in_stack_window(inputs.named[name])))
     if "DF" in inputs.named:
         a.append(inputs.named["DF"] == 0)
+    a.extend(inputs.facts)              # initial memory holds both binaries' read-only data
     return a
 
 

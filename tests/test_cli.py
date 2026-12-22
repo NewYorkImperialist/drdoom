@@ -1,0 +1,375 @@
+"""CLI shell tests: banner, output modes, config, and `drdoom setup` (network mocked)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import stat
+import zipfile
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+from rich.console import Console
+
+from drdoom import __version__
+from drdoom import banner, config, persona
+from drdoom import setup as dsetup
+from drdoom.cli import main
+from drdoom.persona import LINES, Events, Output
+
+
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch):
+    home = tmp_path / "drdoom-home"
+    monkeypatch.setenv("DRDOOM_HOME", str(home))
+    monkeypatch.delenv("GHIDRA_INSTALL_DIR", raising=False)
+    return home
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("unexpected network access in tests")
+    monkeypatch.setattr(dsetup, "_http_get_json", boom)
+    monkeypatch.setattr(dsetup, "_http_download", boom)
+
+
+@pytest.fixture
+def fast_checks(monkeypatch):
+    """Replace the slow/host-dependent checks; Ghidra detection stays real."""
+    ok = lambda name: (lambda *a, **k: dsetup.Check(name, True, "stub"))  # noqa: E731
+    monkeypatch.setattr(dsetup, "check_python", ok("Python >= 3.12"))
+    monkeypatch.setattr(dsetup, "check_clang", ok("clang"))
+    monkeypatch.setattr(dsetup, "check_lld", ok("ld.lld"))
+    monkeypatch.setattr(dsetup, "check_macos_sdk", ok("macOS SDK"))
+    monkeypatch.setattr(dsetup, "check_modules", lambda: [dsetup.Check("python module z3", True)])
+    monkeypatch.setattr(dsetup, "check_java", ok("JDK 21+"))
+    monkeypatch.setattr(dsetup, "check_credentials", ok("Claude credentials"))
+
+
+def make_ghidra(parent: Path, version: str = "9.9.1", name: str | None = None) -> Path:
+    d = parent / (name or f"ghidra_{version}_PUBLIC")
+    (d / "Ghidra").mkdir(parents=True)
+    (d / "Ghidra" / "application.properties").write_text(
+        f"application.name=Ghidra\napplication.version={version}\napplication.release.name=PUBLIC\n")
+    return d
+
+
+def run(args, **kw):
+    return CliRunner().invoke(main, args, catch_exceptions=False, **kw)
+
+
+# -- banner ------------------------------------------------------------------------
+
+
+def render(fn, *args) -> str:
+    c = Console(record=True, width=100, color_system=None)
+    fn(c, *args)
+    return c.export_text()
+
+
+def test_banner_renders_art_subtitle_and_version():
+    text = render(banner.print_banner)
+    assert "██████╗ ██████╗ ██████╗  ██████╗  ██████╗ ███╗   ███╗" in text
+    assert "The world's first formally verifying agentic reverse engineer" in text
+    assert f"v{__version__}" in text
+    panel = banner.banner_panel()
+    assert panel.border_style == "yellow"
+    assert panel.padding == (0, 2)
+    assert panel.renderable.spans[0].style == "bold bright_green"
+
+
+def test_run_header_has_config_panel():
+    text = render(banner.print_run_header, "a.out", "out/a", "claude-fable-5-2")
+    assert "Run configuration" in text
+    for s in ("Target:", "a.out", "Output:", "out/a", "Model:", "claude-fable-5-2"):
+        assert s in text
+
+
+def test_prove_normal_prints_header_and_stub(tmp_path):
+    binary = tmp_path / "t.bin"
+    binary.write_bytes(b"\x7fELF")
+    r = run(["prove", str(binary), "--model", "m-1"])
+    assert r.exit_code == 0
+    assert "███╗   ███╗" in r.stdout
+    assert "Run configuration" in r.stdout and "m-1" in r.stdout
+    assert "prove pipeline not wired yet" in r.stdout
+
+
+# -- output modes --------------------------------------------------------------------
+
+
+def test_lines_cover_every_event_and_are_placeholders():
+    assert set(LINES) == set(Events)
+    src = Path(persona.__file__).read_text()
+    for event, lines in LINES.items():
+        assert lines
+        for line in lines:
+            assert line.startswith("[placeholder]")
+            src_line = next(ln for ln in src.splitlines() if json.dumps(line) in ln)
+            assert src_line.rstrip().endswith("# TODO-approve"), src_line
+
+
+def recording_output(mode: str) -> tuple[Output, Console]:
+    c = Console(record=True, width=120, color_system=None)
+    return Output(mode, console=c, err_console=c), c
+
+
+def test_quiet_suppresses_persona_and_banner():
+    out, c = recording_output("quiet")
+    out.banner()
+    out.persona(Events.proven)
+    out.verdict(1, 2, "FUN_1000", "parse_header", "PROVEN", "z3, 0.4s")
+    text = c.export_text()
+    assert "[placeholder]" not in text and "██" not in text
+    assert "PROVEN" in text and "parse_header" in text
+
+
+def test_normal_shows_persona_and_formats_fields():
+    out, c = recording_output("normal")
+    out.persona(Events.repair_round, round=3)
+    out.persona(Events.function_start)  # missing field stays literal
+    text = c.export_text()
+    assert "[placeholder] repair round 3" in text
+    assert "{name}" in text
+
+
+def test_verdict_running_cost_and_summary():
+    out, c = recording_output("normal")
+    out.verdict(2, 10, "FUN_2000", "checksum", "counterexample", "x=5", cost_usd=0.0312)
+    data = out.summary({"proven": 7, "counterexample": 1}, cost_usd=1.5,
+                       tokens={"input": 12000, "output": 3400})
+    text = c.export_text()
+    assert "COUNTEREXAMPLE" in text and "$0.0312 so far" in text
+    assert "PROVEN 7" in text and "cost $1.50" in text and "12,000" in text
+    assert data["counts"]["proven"] == 7
+
+
+def test_json_mode_prints_nothing_until_emit(capsys):
+    out, c = recording_output("json")
+    out.banner()
+    out.persona(Events.proven)
+    out.verdict(1, 1, "f", "g", "TESTED")
+    out.info("hello")
+    out.error("bad")
+    out.summary({"tested": 1})
+    assert c.export_text() == ""
+    out.emit_json({"verdicts": out.verdicts, "errors": out.errors})
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["verdicts"][0]["verdict"] == "TESTED" and doc["errors"] == ["bad"]
+    with pytest.raises(RuntimeError):
+        out.emit_json({})
+
+
+def test_cli_json_prints_only_json(tmp_path):
+    binary = tmp_path / "t.bin"
+    binary.write_bytes(b"\x7fELF")
+    r = run(["--json", "prove", str(binary), "-f", "main"])
+    assert r.exit_code == 0
+    doc = json.loads(r.stdout)  # the whole of stdout is one document
+    assert doc["command"] == "prove" and doc["functions"] == ["main"]
+    assert "██" not in r.output
+
+
+def test_quiet_and_json_are_exclusive():
+    r = CliRunner().invoke(main, ["--quiet", "--json", "version"])
+    assert r.exit_code == 2
+    assert "mutually exclusive" in r.output
+
+
+def test_version_command():
+    assert run(["version"]).stdout.strip() == f"drdoom {__version__}"
+    assert json.loads(run(["--json", "version"]).stdout) == {"version": __version__}
+
+
+# -- config --------------------------------------------------------------------------
+
+
+def test_config_defaults_and_round_trip(isolated_home):
+    assert config.config_path() == isolated_home / "config.toml"
+    cfg = config.load()
+    assert (cfg.ghidra_dir, cfg.model, cfg.effort) == (None, "claude-fable-5-2", "high")
+    weird = 'C:\\odd "path"\twith\nstuff'
+    config.save(config.Config(ghidra_dir=weird, model="claude-opus-5-6", effort="max"))
+    back = config.load()
+    assert (back.ghidra_dir, back.model, back.effort) == (weird, "claude-opus-5-6", "max")
+
+
+# -- setup: detection ---------------------------------------------------------------
+
+
+def test_setup_detects_ghidra_from_env(tmp_path, monkeypatch, fast_checks, isolated_home):
+    g = make_ghidra(tmp_path, "11.4.2")
+    monkeypatch.setenv("GHIDRA_INSTALL_DIR", str(g))
+    r = run(["setup"])
+    assert r.exit_code == 0, r.output
+    assert "11.4.2" in r.stdout and "GHIDRA_INSTALL_DIR" in r.stdout
+    assert not (isolated_home / "config.toml").exists()  # env detection saves nothing
+
+
+def test_setup_detection_order(tmp_path, monkeypatch):
+    a, b, c = (make_ghidra(tmp_path / n, v) for n, v in (("a", "1.0"), ("b", "2.0"), ("c", "3.0")))
+    managed = make_ghidra(dsetup.managed_ghidra_root(), "4.0")
+    cfg = config.Config(ghidra_dir=str(c))
+    monkeypatch.setenv("GHIDRA_INSTALL_DIR", str(b))
+    assert dsetup.find_ghidra(str(a), cfg).version == "1.0"
+    assert dsetup.find_ghidra(None, cfg).version == "2.0"
+    monkeypatch.setenv("GHIDRA_INSTALL_DIR", str(tmp_path / "nope"))
+    f = dsetup.find_ghidra(None, cfg)
+    assert f.version == "3.0" and f.rejected
+    assert dsetup.find_ghidra(None, config.Config()).path == managed.resolve()
+    # an explicit --ghidra that is invalid is not replaced by another install
+    assert dsetup.find_ghidra(str(tmp_path / "nope"), cfg).path is None
+
+
+def test_setup_ghidra_flag_saves_config(tmp_path, fast_checks, isolated_home):
+    g = make_ghidra(tmp_path / "parent", "12.0")
+    r = run(["setup", "--ghidra", str(g.parent)])  # unzip parent dir is accepted too
+    assert r.exit_code == 0, r.output
+    assert config.load().ghidra_dir == str(g.resolve())
+    assert sorted(p.name for p in g.rglob("*")) == ["Ghidra", "application.properties"]
+
+
+def test_setup_ghidra_flag_invalid_fails_without_download(tmp_path, fast_checks):
+    bad = tmp_path / "empty"
+    bad.mkdir()
+    r = run(["setup", "--ghidra", str(bad), "--yes"])  # no_network would raise if contacted
+    assert r.exit_code == 1
+    assert config.load().ghidra_dir is None
+
+
+def test_setup_json_and_quiet(tmp_path, monkeypatch, fast_checks):
+    monkeypatch.setattr(dsetup, "check_credentials",
+                        lambda: dsetup.Check("Claude credentials", False, "none",
+                                             dsetup.ANT_LOGIN_HINT))
+    monkeypatch.setenv("GHIDRA_INSTALL_DIR", str(make_ghidra(tmp_path, "8.8")))
+    r = run(["--json", "setup"])
+    doc = json.loads(r.stdout)
+    assert r.exit_code == 1 and doc["ok"] is False
+    assert doc["ghidra_dir"].endswith("ghidra_8.8_PUBLIC")
+    assert {c["name"]: c["ok"] for c in doc["checks"]}["Claude credentials"] is False
+
+    normal = run(["setup"])
+    assert "[placeholder]" in normal.stdout
+    quiet = run(["--quiet", "setup"])
+    assert "[placeholder]" not in quiet.output and "██" not in quiet.output
+    assert "Claude credentials" in quiet.stdout
+    assert "ant auth login   # or set ANTHROPIC_API_KEY" in quiet.stdout
+
+
+def test_credentials_hint_when_ant_missing(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    monkeypatch.setattr(dsetup.shutil, "which", lambda name: None)
+    c = dsetup.check_credentials()
+    assert not c.ok
+    assert c.hint.splitlines() == [dsetup.ANT_INSTALL_HINT, "ant auth login   # or set ANTHROPIC_API_KEY"]
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    assert dsetup.check_credentials().ok
+
+
+def test_ant_status_parsing():
+    active = "Active profile: default\n\nCredentials\n  Profile default (active)\n  Env  -\n"
+    inactive = "Active profile: default\n\nCredentials\n  none\n\nNotes (active) elsewhere\n"
+    assert dsetup.ant_has_active_credential(active)
+    assert not dsetup.ant_has_active_credential(inactive)
+
+
+# -- setup: download (network mocked) ----------------------------------------------
+
+
+def fake_release_zip(tmp_path: Path, version: str = "12.9") -> Path:
+    src = make_ghidra(tmp_path / "zipsrc", version)
+    support = src / "support"
+    support.mkdir()
+    launcher = support / "analyzeHeadless"
+    launcher.write_text("#!/bin/sh\n")
+    launcher.chmod(0o755)
+    zpath = tmp_path / f"ghidra_{version}_PUBLIC_20261201.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        for p in sorted(src.rglob("*")):
+            zf.write(p, p.relative_to(src.parent).as_posix())
+    return zpath
+
+
+def mock_release(monkeypatch, zpath: Path, body: str, calls: list):
+    rel = {"tag_name": "Ghidra_12.9_build", "body": body, "assets": [
+        {"name": zpath.name, "size": zpath.stat().st_size,
+         "browser_download_url": f"https://example.invalid/{zpath.name}"},
+        {"name": "something_else.txt", "size": 1, "browser_download_url": "x"}]}
+    monkeypatch.setattr(dsetup, "_http_get_json", lambda url: rel)
+
+    def download(url, dest, progress=None):
+        calls.append(url)
+        dest.write_bytes(zpath.read_bytes())
+    monkeypatch.setattr(dsetup, "_http_download", download)
+
+
+def sha(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def test_download_installs_after_checksum(tmp_path, monkeypatch, fast_checks, isolated_home):
+    zpath = fake_release_zip(tmp_path)
+    calls: list = []
+    mock_release(monkeypatch, zpath, f"* [What's New](x)\n* SHA-256: `{sha(zpath)}`\n", calls)
+    r = run(["setup", "--yes"])
+    assert r.exit_code == 0, r.output
+    install = isolated_home / "ghidra" / "ghidra_12.9_PUBLIC"
+    assert dsetup.ghidra_version(install) == "12.9"
+    assert os.stat(install / "support" / "analyzeHeadless").st_mode & stat.S_IXUSR
+    assert config.load().ghidra_dir == str(install.resolve())
+    assert [p.name for p in (isolated_home / "ghidra").iterdir()] == ["ghidra_12.9_PUBLIC"]
+    assert len(calls) == 1
+    # next run finds the managed install without downloading again
+    calls.clear()
+    assert run(["setup"]).exit_code == 0 and calls == []
+
+
+def test_download_needs_consent(tmp_path, monkeypatch, fast_checks, isolated_home):
+    zpath = fake_release_zip(tmp_path)
+    calls: list = []
+    mock_release(monkeypatch, zpath, f"SHA-256: {sha(zpath)}", calls)
+    r = run(["setup"], input="n\n")
+    assert r.exit_code == 1 and calls == []
+    assert "Download ghidra_12.9_PUBLIC_20261201.zip" in r.output
+    r = run(["--json", "setup"])  # json mode never prompts
+    assert calls == [] and json.loads(r.stdout)["ghidra_dir"] is None
+    r = run(["setup"], input="y\n")
+    assert r.exit_code == 0 and len(calls) == 1
+
+
+def test_download_refuses_checksum_mismatch(tmp_path, monkeypatch, fast_checks, isolated_home):
+    zpath = fake_release_zip(tmp_path)
+    calls: list = []
+    mock_release(monkeypatch, zpath, "* SHA-256: `" + "0" * 64 + "`", calls)
+    r = run(["setup", "--yes"])
+    assert r.exit_code == 1
+    assert "mismatch" in r.output and "refusing" in r.output
+    assert len(calls) == 1
+    root = isolated_home / "ghidra"
+    assert not root.exists() or list(root.iterdir()) == []
+    assert config.load().ghidra_dir is None
+
+
+def test_download_refuses_missing_hash(tmp_path, monkeypatch, fast_checks, isolated_home):
+    zpath = fake_release_zip(tmp_path)
+    calls: list = []
+    mock_release(monkeypatch, zpath, "release notes without a hash", calls)
+    r = run(["setup", "--yes"])
+    assert r.exit_code == 1 and "publishes no SHA-256" in r.output
+    assert calls == []  # nothing downloaded at all
+    assert config.load().ghidra_dir is None
+
+
+def test_safe_extract_rejects_traversal(tmp_path):
+    zpath = tmp_path / "evil.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("../escape.txt", "x")
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    with pytest.raises(dsetup.SetupError):
+        dsetup._safe_extract(zpath, dest)
+    assert not (tmp_path / "escape.txt").exists()

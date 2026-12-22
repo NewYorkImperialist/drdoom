@@ -1,0 +1,114 @@
+"""The prover must PROVE correct rewrites and find counterexamples for subtly wrong ones, on both targets.
+
+The "recovered" C here is hand-written to look like decompiler output (different structure, names and
+temporaries than the original) so the proofs are about behaviour, not identical code generation.
+"""
+
+from pathlib import Path
+
+import pytest
+
+from drdoom.equiv import COUNTEREXAMPLE, PROVEN
+from drdoom.symex import Signature
+from tests.helpers import original, prove
+
+TARGET = (Path(__file__).parent.parent / "spike" / "target.c").read_text()
+S = Signature
+
+HDR = "#include <stdint.h>\nstruct point { int x, y; short flags; };\nextern int g_counter;\n"
+
+# name: (signature, good recovered C, bad recovered C, symbols to pin, callee signatures by name)
+CASES = {
+    "clamp": (S(4, [4, 4, 4]),
+              "int clamp(int v, int a, int b) { if (v < a) return a; if (v > b) return b; return v; }",
+              "int clamp(int v, int a, int b) { if (v <= a) return a; if (v > b) return b; return v; }",
+              [], {}),
+    "abs_diff": (S(4, [4, 4]),
+                 "unsigned abs_diff(unsigned a, unsigned b) { unsigned d = a - b; return (int)(a > b) ? d : 0u - d; }",
+                 "unsigned abs_diff(unsigned a, unsigned b) { return (int)a > (int)b ? a - b : b - a; }",
+                 [], {}),
+    "rotl32": (S(4, [4, 4]),
+               "uint32_t rotl32(uint32_t x, unsigned n) { n = n % 32; if (!n) return x; return (x << n) | (x >> (32 - n)); }",
+               "uint32_t rotl32(uint32_t x, unsigned n) { n = n % 32; return (x << n) | (x >> (31 - n)); }",
+               [], {}),
+    "is_pow2": (S(4, [8]),
+                "int is_pow2(uint64_t x) { if (x == 0) return 0; return __builtin_popcountll(x) == 1; }",
+                "int is_pow2(uint64_t x) { return (x & (x - 1)) == 0; }",
+                [], {}),
+    "sat16": (S(2, [4]),
+              "int16_t sat16(int v) { int r = v; if (r >= 32768) r = 32767; else if (r <= -32769) r = -32768; return (int16_t)r; }",
+              "int16_t sat16(int v) { if (v > 32767) return 32767; if (v < -32768) return -32767; return (int16_t)v; }",
+              [], {}),
+    "move_point": (S(0, [8, 4, 4]),
+                   HDR + "void move_point(struct point *p, int dx, int dy) { int nx = p->x + dx; p->y = p->y + dy; p->x = nx; if (nx < 0) p->flags = p->flags | 1; }",
+                   HDR + "void move_point(struct point *p, int dx, int dy) { int nx = p->x + dx; p->y = p->y + dy; p->x = nx; if (nx <= 0) p->flags = p->flags | 1; }",
+                   [], {}),
+    "header_sum": (S(4, [8]),
+                   "#include <stdint.h>\nuint32_t header_sum(const uint8_t *p) { uint32_t s = p[6] ^ p[7]; s += p[0]; s += p[1] * 3u; s += p[2] * 5u; s += p[3] * 7u; s += (uint32_t)p[5] << 16; s += (uint32_t)p[4] << 8; return s; }",
+                   "#include <stdint.h>\nuint32_t header_sum(const uint8_t *p) { uint32_t s = p[6] | p[7]; s += p[0]; s += p[1] * 3u; s += p[2] * 5u; s += p[3] * 7u; s += (uint32_t)p[5] << 16; s += (uint32_t)p[4] << 8; return s; }",
+                   [], {}),
+    "next_state": (S(4, [4, 4]),
+                   "int next_state(int s, int e) { if (s == 0) return e == 1; if (s == 1) { if (e == 2) return 2; return e == 9 ? 0 : 1; } if (s == 2) return e == 3 ? 3 : 5; if (s == 3) return e == 4 ? 4 : 2; if (s == 4) return 0; if (s == 5) return e != 0 ? 5 : 0; if (s == 6) return e & 7; return -1; }",
+                   "int next_state(int s, int e) { if (s == 0) return e == 1; if (s == 1) { if (e == 2) return 2; return e == 9 ? 0 : 1; } if (s == 2) return e == 3 ? 3 : 5; if (s == 3) return e == 4 ? 4 : 2; if (s == 4) return 0; if (s == 5) return e != 0 ? 5 : 0; if (s == 6) return e & 3; return -1; }",
+                   [], {}),
+    "scaled_clamp": (S(4, [4]),
+                     "extern int clamp(int, int, int);\nint scaled_clamp(int x) { int r = clamp(x + x + x, -100, 100); return r + 1; }",
+                     "extern int clamp(int, int, int);\nint scaled_clamp(int x) { int r = clamp(x + x + x, -100, 101); return r + 1; }",
+                     ["clamp"], {"clamp": S(4, [4, 4, 4])}),
+    "bump": (S(4, [4]),
+             HDR + "int bump(int by) { int v = g_counter + by; g_counter = v; return v; }",
+             HDR + "int bump(int by) { int v = g_counter + by; g_counter = v; return v - (by == 1000); }",
+             ["g_counter"], {}),
+}
+
+
+@pytest.fixture(scope="module", params=["aarch64-macho", "x86_64-elf"])
+def orig(request):
+    return original(TARGET, request.param)
+
+
+# Known gaps: the original uses an instruction the prover can't model yet (verdict falls to testing).
+KNOWN_GAPS: dict[tuple[str, str], str] = {}
+
+
+def _gap(orig, name):
+    reason = KNOWN_GAPS.get((orig.arch.name, name))
+    if reason:
+        pytest.xfail(reason)
+
+
+def _run(orig, name, which):
+    sig, good, bad, pins, callee_names = CASES[name]
+    callee_sigs = {orig.symbols[n]: s for n, s in callee_names.items()}
+    src = "#include <stdint.h>\n" + (good if which == "good" else bad)
+    return prove(orig, name, src, sig, callee_sigs, pins)
+
+
+@pytest.mark.parametrize("name", list(CASES))
+def test_correct_rewrite_is_proven(orig, name):
+    _gap(orig, name)
+    r = _run(orig, name, "good")
+    assert r.verdict == PROVEN, (r.verdict, r.reason)
+
+
+@pytest.mark.parametrize("name", list(CASES))
+def test_buggy_rewrite_gets_counterexample(orig, name):
+    _gap(orig, name)
+    r = _run(orig, name, "bad")
+    assert r.verdict == COUNTEREXAMPLE, (r.verdict, r.reason)
+    assert r.counterexample is not None
+
+
+@pytest.mark.parametrize("name", list(CASES))
+def test_verdicts_hold_up_concretely(orig, name):
+    """Counterexamples reproduce in the emulator; PROVEN functions never disagree under fuzzing."""
+    from tests.helpers import prove_and_replay
+    _gap(orig, name)
+    sig, good, bad, pins, callee_names = CASES[name]
+    callee_sigs = {orig.symbols[n]: s for n, s in callee_names.items()}
+    res, _, fuzz_fail = prove_and_replay(orig, name, "#include <stdint.h>\n" + good, sig, callee_sigs, pins)
+    assert res.verdict == PROVEN
+    assert not fuzz_fail, f"prover said PROVEN but fuzzing found a difference: {fuzz_fail}"
+    res, diffs, _ = prove_and_replay(orig, name, "#include <stdint.h>\n" + bad, sig, callee_sigs, pins)
+    assert res.verdict == COUNTEREXAMPLE
+    assert diffs, f"counterexample did not reproduce concretely ({res.reason}; {res.counterexample})"

@@ -1,7 +1,7 @@
 [project]
 name = "drdoom"
 version = "0.0.1"
-description = "The world's first agentic reverse engineer with formally verified output."
+description = "The world's first formally verifying agentic reverse engineer."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
@@ -16,7 +16,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-ghidra = ["pyghidra>=2"]
+ghidra = ["pyghidra>=3,<4", "jpype1==1.5.2"]
 
 [project.scripts]
 drdoom = "drdoom.cli:main"

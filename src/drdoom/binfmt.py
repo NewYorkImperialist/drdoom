@@ -32,6 +32,7 @@ class Image:
     segments: list[Segment]
     rodata: list[tuple[int, bytes]]          # read-only, non-code bytes (jump tables, constants, strings)
     functions: dict[str, Function] = field(default_factory=dict)
+    symbols: dict[str, int] = field(default_factory=dict)   # every named symbol (functions and data)
 
     def read(self, addr: int, n: int) -> bytes:
         for s in self.segments:
@@ -100,11 +101,13 @@ def _load_elf(path: Path, b: lief.ELF.Binary, arch: Arch) -> Image:
         execi = bool(flags & lief.ELF.Section.FLAGS.EXECINSTR.value)
         if alloc and not write and not execi and sec.type != lief.ELF.Section.TYPE.NOBITS and sec.size:
             rodata.append((sec.virtual_address, bytes(sec.content)))
-    funcs = {}
+    funcs, syms = {}, {}
     for sym in b.symbols:
+        if sym.name and sym.value:
+            syms[sym.name] = sym.value
         if sym.type == lief.ELF.Symbol.TYPE.FUNC and sym.value and sym.size:
             funcs[sym.name] = Function(sym.name, sym.value, sym.size)
-    return Image(path, arch, segs, rodata, funcs)
+    return Image(path, arch, segs, rodata, funcs, syms)
 
 
 def _load_macho(path: Path, b: lief.MachO.Binary, arch: Arch) -> Image:
@@ -137,13 +140,24 @@ def _load_macho(path: Path, b: lief.MachO.Binary, arch: Arch) -> Image:
         end = min(nxt, sec_end) if nxt is not None else sec_end
         name = names.get(a, f"sub_{a:x}")
         funcs[name] = Function(name, a, end - a)
-    return Image(path, arch, segs, rodata, funcs)
+    syms = {(s.name[1:] if s.name.startswith("_") else s.name): s.value
+            for s in b.symbols if s.name and s.value}
+    return Image(path, arch, segs, rodata, funcs, syms)
 
 
 def merged_rodata(*images: Image) -> list[tuple[int, bytes]]:
-    """All images' read-only data, sorted; images must not overlap."""
-    out = sorted(r for im in images for r in im.rodata)
-    for (a, d), (b, _) in zip(out, out[1:]):
-        if a + len(d) > b:
-            raise ValueError(f"overlapping read-only data at {b:#x}")
-    return out
+    """All images' read-only data as sorted, non-overlapping runs (overlapping copies must agree)."""
+    byte_at: dict[int, int] = {}
+    for im in images:
+        for addr, data in im.rodata:
+            for i, v in enumerate(data):
+                old = byte_at.setdefault(addr + i, v)
+                if old != v:
+                    raise ValueError(f"conflicting read-only data at {addr + i:#x}")
+    runs: list[tuple[int, bytearray]] = []
+    for a in sorted(byte_at):
+        if runs and runs[-1][0] + len(runs[-1][1]) == a:
+            runs[-1][1].append(byte_at[a])
+        else:
+            runs.append((a, bytearray([byte_at[a]])))
+    return [(a, bytes(d)) for a, d in runs]

@@ -59,7 +59,7 @@ class Program:
             if not self.contains(addr):
                 raise Unsupported(f"jump outside the function to {addr:#x}")
             try:
-                tx = self.ctx.translate(self.code, self.base, offset=addr - self.base, max_instructions=1)
+                tx = self.ctx.translate(self.code, addr, offset=addr - self.base, max_instructions=1)
             except (pypcode.BadDataError, pypcode.UnimplError) as e:
                 raise Unsupported(f"cannot lift instruction at {addr:#x}: {e}") from e
             ops = list(tx.ops)
@@ -69,20 +69,37 @@ class Program:
         return self._cache[addr]
 
     def disasm(self, addr: int) -> str:
-        d = self.ctx.disassemble(self.code, self.base, offset=addr - self.base, max_instructions=1)
+        d = self.ctx.disassemble(self.code, addr, offset=addr - self.base, max_instructions=1)
         ins = d.instructions[0]
         return f"{ins.mnem} {ins.body}"
 
 
 # --------------------------------------------------------------------------- shared symbolic inputs
 
+@dataclass(frozen=True)
+class _Space:
+    name: str
+
+
+@dataclass(frozen=True)
+class RegRef:
+    """A register as (offset, size) in the register space; safe to keep after its pypcode Context is gone."""
+    offset: int
+    size: int
+    space: _Space = _Space("register")
+
+
+def register_table(arch: Arch) -> dict[str, RegRef]:
+    ctx = pypcode.Context(arch.sleigh)
+    return {name: RegRef(vn.offset, vn.size) for name, vn in ctx.registers.items()}
+
+
 class Inputs:
     """Symbolic inputs shared by both versions: entry registers, initial memory, callee results."""
 
     def __init__(self, arch: Arch, rodata: list[tuple[int, bytes]], stack_max: int = 0x10000):
         self.arch = arch
-        ctx = pypcode.Context(arch.sleigh)
-        self.regs = ctx.registers
+        self.regs = register_table(arch)
         self.named: dict[str, z3.BitVecRef] = {}
         self._byte_owner: dict[int, tuple[z3.BitVecRef, int]] = {}
         for name in arch.seeded:
@@ -96,11 +113,11 @@ class Inputs:
         self.sp0 = self.named[arch.sp]
         self.rodata = rodata
         self.mem0_raw = z3.Array("mem0", BV64, z3.BitVecSort(8))
-        base = self.mem0_raw
-        for addr, data in rodata:
-            for i, byte in enumerate(data):
-                base = z3.Store(base, z3.BitVecVal(addr + i, 64), z3.BitVecVal(byte, 8))
-        self.mem0 = base
+        self.mem0 = self.mem0_raw
+        # Read-only data is stated as facts about initial memory rather than built in as a chain of stores:
+        # same meaning, but symbolic loads stay small instead of expanding into nested if-then-elses.
+        self.facts = [z3.Select(self.mem0_raw, z3.BitVecVal(addr + i, 64)) == z3.BitVecVal(byte, 8)
+                      for addr, data in rodata for i, byte in enumerate(data)]
         self._call_results: dict[int, z3.BitVecRef] = {}
         self._call_mems: dict[int, z3.ArrayRef] = {}
 
@@ -132,6 +149,37 @@ class Inputs:
         return None
 
 
+
+def join_bytes(parts: list[z3.BitVecRef]) -> z3.BitVecRef:
+    """Concatenate little-endian bytes, merging adjacent extracts of one value back into that value.
+
+    z3.simplify would turn concat(extract(63,8,x+5), extract(7,0,x+5)) into concat(extract(63,8,x+5),
+    extract(7,0,x)+5), which hides that the result is just x+5 (and makes addresses opaque to the solver).
+    """
+    runs: list[list] = []                      # [expr, hi, lo] with expr = None for opaque parts
+    for p in parts:                            # least significant first
+        if z3.is_app_of(p, z3.Z3_OP_EXTRACT):
+            hi, lo = p.params()
+            src = p.arg(0)
+            if runs and runs[-1][0] is not None and runs[-1][0].eq(src) and runs[-1][1] + 1 == lo:
+                runs[-1][1] = hi
+                continue
+            runs.append([src, hi, lo])
+        else:
+            runs.append([None, p, None])
+    pieces = []
+    for src, hi, lo in runs:
+        if src is None:
+            pieces.append(hi)
+        elif lo == 0 and hi == src.size() - 1:
+            pieces.append(src)
+        else:
+            pieces.append(z3.Extract(hi, lo, src))
+    if len(pieces) == 1:
+        return pieces[0] if not z3.is_app_of(pieces[0], z3.Z3_OP_EXTRACT) else z3.simplify(pieces[0])
+    return z3.simplify(z3.Concat(*reversed(pieces)))
+
+
 # --------------------------------------------------------------------------- memory
 
 class Memory:
@@ -152,7 +200,7 @@ class Memory:
         new = list(self.stores)
         for i in range(nbytes):
             a = z3.simplify(addr + i)
-            new.append((a, z3.simplify(z3.Extract(8 * i + 7, 8 * i, value))))
+            new.append((a, z3.Extract(8 * i + 7, 8 * i, value) if nbytes > 1 else value))
         return Memory(self.inputs, self.base, self.prev, tuple(new))
 
     def after_call(self, k: int) -> "Memory":
@@ -184,7 +232,7 @@ class Memory:
 
     def load(self, a: z3.BitVecRef, nbytes: int) -> z3.BitVecRef:
         parts = [self.byte(a + i) for i in range(nbytes)]
-        return z3.simplify(z3.Concat(*reversed(parts))) if nbytes > 1 else z3.simplify(parts[0])
+        return join_bytes(parts)
 
 
 # --------------------------------------------------------------------------- state and results
@@ -259,14 +307,14 @@ class Executor:
         if space == "register":
             parts = [st.regs[o] if o in st.regs else self.inputs.reg_byte(o)
                      for o in range(vn.offset, vn.offset + vn.size)]
-            return z3.simplify(z3.Concat(*reversed(parts))) if len(parts) > 1 else parts[0]
+            return join_bytes(parts)
         if space == "unique":
             parts = []
             for o in range(vn.offset, vn.offset + vn.size):
                 if o not in st.uniq:
                     raise Unsupported(f"read of undefined temporary unique[{vn.offset:x}]")
                 parts.append(st.uniq[o])
-            return z3.simplify(z3.Concat(*reversed(parts))) if len(parts) > 1 else parts[0]
+            return join_bytes(parts)
         if space == "ram":
             return st.mem.load(z3.BitVecVal(vn.offset, 64), vn.size)
         raise Unsupported(f"varnode in space {space}")
@@ -284,8 +332,11 @@ class Executor:
             return
         else:
             raise Unsupported(f"write to space {space}")
+        # Bytes are kept as raw extracts of the whole value: simplifying each byte on its own lets z3 push
+        # the extract into arithmetic (x+1 -> extract(x)+1), and the reassembled value then no longer
+        # simplifies back to x+1, which makes addresses opaque to the solver.
         for i in range(vn.size):
-            target[vn.offset + i] = z3.simplify(z3.Extract(8 * i + 7, 8 * i, value))
+            target[vn.offset + i] = z3.Extract(8 * i + 7, 8 * i, value) if vn.size > 1 else value
 
     def reg(self, st: State, name: str) -> z3.BitVecRef:
         return self.read(st, self.regs[name])
@@ -425,7 +476,11 @@ class Executor:
             self._call(st, self._addr64(r(0)))
         elif o == OP.CALLOTHER:
             name = ins[0].getUserDefinedOpName() if hasattr(ins[0], "getUserDefinedOpName") else "?"
-            raise Unsupported(f"CALLOTHER {name} at {insn.addr:#x} ({self.p.disasm(insn.addr)})")
+            impl = USEROPS.get(name)
+            if impl is None or out is None:
+                raise Unsupported(f"CALLOTHER {name} at {insn.addr:#x} ({self.p.disasm(insn.addr)})")
+            args = [r(i) for i in range(1, len(ins))]
+            self.write(st, out, impl(out.size, *args))
         elif o.name.startswith("FLOAT_"):
             raise Unsupported(f"floating point ({o.name}) at {insn.addr:#x}")
         else:
@@ -595,4 +650,31 @@ _CMPOPS = {
     OP.INT_LESSEQUAL: lambda a, b: z3.ULE(a, b),
     OP.INT_SLESS: lambda a, b: a < b,
     OP.INT_SLESSEQUAL: lambda a, b: a <= b,
+}
+
+
+# --------------------------------------------------------------------------- SLEIGH user-defined ops
+# Ghidra models some SIMD instructions as named CALLOTHER ops instead of P-code. Each entry gives exact
+# lane-wise semantics (per the Arm ARM) so those instructions can be proven rather than skipped.
+
+def _lanes(v: z3.BitVecRef, esize: int) -> list[z3.BitVecRef]:
+    bits = esize * 8
+    return [z3.Extract(i * bits + bits - 1, i * bits, v) for i in range(v.size() // bits)]
+
+
+def _widening_mul(signed: bool):
+    def impl(out_bytes: int, a: z3.BitVecRef, b: z3.BitVecRef, esize: z3.BitVecRef) -> z3.BitVecRef:
+        e = esize.as_long()                    # source element size in bytes; results are 2*e wide
+        ext = z3.SignExt if signed else z3.ZeroExt
+        prods = [ext(e * 8, x) * ext(e * 8, y) for x, y in zip(_lanes(a, e), _lanes(b, e))]
+        res = z3.Concat(*reversed(prods)) if len(prods) > 1 else prods[0]
+        if res.size() != out_bytes * 8:
+            raise Unsupported(f"widening multiply: {res.size()} bits vs {out_bytes * 8}-bit output")
+        return res
+    return impl
+
+
+USEROPS = {
+    "NEON_umull": _widening_mul(signed=False),   # UMULL Vd.<2T>, Vn.<T>, Vm.<T> (lower halves)
+    "NEON_smull": _widening_mul(signed=True),    # SMULL
 }
