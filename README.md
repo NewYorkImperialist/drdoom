@@ -293,7 +293,7 @@ No benchmarks have been run and no results are claimed yet.
   functions with loops.
 - Whole-binary runs, with functions processed in call-graph order.
 - Benchmarks on zlib and liblzma.
-- Model comparison: Claude Fable 5.2 vs Claude Opus 5.6.
+- Model comparison: Claude Opus 5.5 (the default) vs Claude Opus 5.6 and Claude Fable 5.2.
 
 ## Stack
 

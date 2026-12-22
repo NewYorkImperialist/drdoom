@@ -271,11 +271,11 @@ def test_repair_rejects_mismatched_entry():
 # --- request parameters -------------------------------------------------------------------
 
 
-def test_fable_params_no_thinking_effort_high():
-    client = FakeClient([message()])
+def test_default_model_is_opus_55_no_thinking_effort_high():
+    client = FakeClient([message(model="claude-opus-5-5")])
     Scribe(client=client).recover(request())
     p = client.requests[0]
-    assert p["model"] == "claude-fable-5-2"
+    assert p["model"] == "claude-opus-5-5"
     assert "thinking" not in p
     assert p["output_config"]["effort"] == "high"
     assert p["output_config"]["format"]["type"] == "json_schema"

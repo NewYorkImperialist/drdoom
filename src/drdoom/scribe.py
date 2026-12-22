@@ -42,11 +42,12 @@ log = logging.getLogger(__name__)
 
 FABLE = "claude-fable-5-2"
 OPUS = "claude-opus-5-6"
-DEFAULT_MODEL = FABLE
-SUPPORTED_MODELS = (FABLE, OPUS)
-# Fable 5.2: the docs say start at `high`. Opus 5.6 defaults to `medium`; exact behavioural
+OPUS_55 = "claude-opus-5-5"
+DEFAULT_MODEL = OPUS_55          # the project owner's choice (2026-12-22)
+SUPPORTED_MODELS = (OPUS_55, OPUS, FABLE)
+# Fable 5.2: the docs say start at `high`. Opus 5.5 and 5.6 default to `medium`; exact behavioural
 # equivalence is intelligence-sensitive work, so drdoom asks for `high` there too.
-DEFAULT_EFFORT = {FABLE: "high", OPUS: "high"}
+DEFAULT_EFFORT = {FABLE: "high", OPUS: "high", OPUS_55: "high"}
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
@@ -71,9 +72,9 @@ class Price:
 PRICES: dict[str, Price] = {
     FABLE: Price(8.0, 40.0, 0.20, 10.0),
     OPUS: Price(4.0, 20.0, 0.20, 5.0),
+    OPUS_55: Price(4.0, 20.0, 0.20, 5.0),
     # Server-side fallback targets: a fallback attempt bills at its own model's rates.
     "claude-fable-5-1": Price(10.0, 50.0, 0.25, 12.5),
-    "claude-opus-5-5": Price(4.0, 20.0, 0.20, 5.0),
     "claude-opus-5": Price(5.0, 25.0, 0.50, 6.25),
     "claude-opus-4-8": Price(5.0, 25.0, 0.50, 6.25),
 }
