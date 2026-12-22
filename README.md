@@ -237,6 +237,35 @@ Each proof is exported as a standard SMT-LIB certificate (`.smt2`). You don't ha
 to trust DrDoom's own solver run: re-check any certificate with an independent
 solver such as [z3](https://github.com/Z3Prover/z3) or [cvc5](https://cvc5.github.io/).
 
+Before solving, DrDoom rewrites bit-vector arithmetic into a canonical linear form,
+so two adder trees that compute the same sum in a different order become the same
+term. Without this step, solvers often time out on proofs that are easy once
+normalised. Normalisation means `<name>.smt2` is a rewritten query, so two more
+files sit next to it, and nothing about the rewriting has to be taken on trust:
+
+| File | What it is | Expected answer |
+|---|---|---|
+| `<name>.smt2` | The normalised query: is there an input where the two versions differ? | `unsat` |
+| `<name>.original.smt2` | The same query before normalisation. | `unsat` (may be slow; this is why normalisation exists) |
+| `<name>.lemmas.smt2` | One small lemma per rewrite, each in its own `(push)`/`(pop)` block. | `unsat` for every block |
+
+```bash
+z3 clamp.smt2                         # unsat
+z3 clamp.lemmas.smt2 | sort | uniq -c # e.g. "28 unsat", and nothing else
+```
+
+Each lemma states one rewrite as an identity: an operator applied to its operands'
+normal forms equals the normal form of the result. The values the rewrite treats as
+opaque (memory loads, inputs, products of two unknowns) are replaced by fresh
+variables, constrained only by the bit-range facts the rewrite relied on. Those
+facts get their own lemmas. Abstracting values only makes a lemma stronger, so a
+lemma that checks `unsat` holds whatever DrDoom got wrong.
+
+If every lemma holds, induction over the formula shows that each term equals its
+normal form. So the normalised query is `unsat` only if the original query is.
+The induction itself is the one step done by hand rather than by a solver; it is
+spelled out in `lemmas()` in `src/drdoom/equiv.py`.
+
 ## What "equivalent" means
 
 Two versions of a function are equivalent when, for every input, these observables

@@ -237,7 +237,7 @@ class Session:
             stem = f"{stem}_{e:x}"
         self.out_dir.mkdir(parents=True, exist_ok=True)
         if st.stem and st.stem != stem:
-            for ext in (".c", ".smt2"):
+            for ext in (".c", *pipeline.CERT_SUFFIXES):
                 (self.out_dir / f"{st.stem}{ext}").unlink(missing_ok=True)
         st.stem = stem
         header = f"/* drdoom: {rep.verdict}. {cand.name} recovered from {f.name} @ {e:#x} */\n"
@@ -246,11 +246,11 @@ class Session:
         rep.c_file = str(path)
         cert = self.out_dir / f"{stem}.smt2"
         if rep.certificate:
-            cert.write_text(rep.certificate)
-            rep.certificate = str(cert)
+            pipeline.write_certificate(rep, cert)
             rep.detail = f"certificate {cert.name}; {rep.detail}"
         else:
-            cert.unlink(missing_ok=True)
+            for suffix in pipeline.CERT_SUFFIXES:
+                (self.out_dir / f"{stem}{suffix}").unlink(missing_ok=True)
         if rep.verdict == PROVER_BUG:
             return
         try:
@@ -586,7 +586,8 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
         "signature": rep.signature, "fuzz": rep.fuzz}
     head = f"{data['verdict']}: {rep.name} for {s.funcs[e].name} @ {e:#x} (attempt {st.attempts})"
     if check.done:
-        data.update(c_file=rep.c_file, certificate=rep.certificate, next=f"{nxt:#x}" if nxt is not None else None)
+        data.update(c_file=rep.c_file, certificate=rep.certificate,
+                    certificate_extra=rep.certificate_extra or None, next=f"{nxt:#x}" if nxt is not None else None)
         if rep.verdict == PROVEN:
             body = (f"The compiled C equals the machine code for every input ({rep.detail}).\n"
                     f"Wrote {rep.c_file} and {rep.certificate}.\n"

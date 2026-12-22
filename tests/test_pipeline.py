@@ -100,6 +100,8 @@ def test_proven_path_writes_c_certificate_and_report(x86, tmp_path):
     out = tmp_path / "out"
     assert "int clamp(int v, int a, int b)" in (out / "clamp.c").read_text()
     assert (out / "clamp.smt2").read_text().startswith("; drdoom equivalence certificate")
+    assert (out / "clamp.lemmas.smt2").read_text().startswith("; drdoom normalisation lemmas")
+    assert (out / "clamp.original.smt2").exists()
     doc = json.loads((out / "report.json").read_text())
     assert doc["counts"] == {"PROVEN": 1}
     rf = doc["functions"][0]

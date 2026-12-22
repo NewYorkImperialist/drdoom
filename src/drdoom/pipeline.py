@@ -91,6 +91,8 @@ class FunctionReport:
     fuzz: dict | None = None
     c_file: str | None = None
     certificate: str | None = None
+    # PROVEN via the normaliser: {".original.smt2": ..., ".lemmas.smt2": ...} (text, then file paths)
+    certificate_extra: dict[str, str] = field(default_factory=dict)
     notes: str = ""
     rounds: list[Round] = field(default_factory=list)
 
@@ -98,6 +100,33 @@ class FunctionReport:
         d = asdict(self)
         d["entry"] = f"{self.entry:#x}"
         return d
+
+
+CERT_SUFFIXES = (".smt2", ".original.smt2", ".lemmas.smt2")
+
+
+def certificate_extra(res: equiv.Result) -> dict[str, str]:
+    out = {}
+    if res.original_smt2:
+        out[".original.smt2"] = res.original_smt2
+    if res.lemmas_smt2:
+        out[".lemmas.smt2"] = res.lemmas_smt2
+    return out
+
+
+def write_certificate(rep: FunctionReport, cert: Path) -> None:
+    """Write rep's certificate to cert (<stem>.smt2) and its companions next to it; keep the paths in rep."""
+    stem = cert.name[: -len(".smt2")]
+    cert.write_text(rep.certificate)
+    rep.certificate = str(cert)
+    for suffix in CERT_SUFFIXES[1:]:
+        path = cert.with_name(stem + suffix)
+        text = rep.certificate_extra.get(suffix)
+        if text is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_text(text)
+            rep.certificate_extra[suffix] = str(path)
 
 
 @dataclass
@@ -389,6 +418,7 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
             return Check(True)
         rep.verdict, rep.counterexample = PROVEN, None
         rep.certificate = res.smt2
+        rep.certificate_extra = certificate_extra(res)
         rep.detail = f"{fz.runs} random runs agree" + (f", {rnd} repair(s)" if rnd else "")
         rep.rounds.append(Round(rnd, "prove", PROVEN))
         return Check(True)
@@ -571,8 +601,7 @@ class Pipeline:
         rep.c_file = str(path)
         if rep.certificate:
             cert = self.out_dir / f"{stem}.smt2"
-            cert.write_text(rep.certificate)
-            rep.certificate = str(cert)
+            write_certificate(rep, cert)
             rep.detail = f"certificate {cert.name}; {rep.detail}"
         # Callers get this function's recovered name and prototype, even when it isn't proven.
         try:

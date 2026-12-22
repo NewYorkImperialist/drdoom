@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from drdoom.equiv import COUNTEREXAMPLE, PROVEN
+from drdoom.equiv import COUNTEREXAMPLE, PROVEN, check_lemmas
 from drdoom.symex import Signature
 from tests.helpers import original, prove
 
@@ -89,6 +89,10 @@ def test_correct_rewrite_is_proven(orig, name):
     _gap(orig, name)
     r = _run(orig, name, "good")
     assert r.verdict == PROVEN, (r.verdict, r.reason)
+    # The normaliser's rewrites come with lemmas that check on their own.
+    assert r.lemmas_smt2 and r.original_smt2
+    n, bad = check_lemmas(r.lemmas_smt2)
+    assert n > 0 and not bad, bad
 
 
 @pytest.mark.parametrize("name", list(CASES))
@@ -184,3 +188,62 @@ def test_normaliser_preserves_meaning():
             s.set("timeout", 2000)
             s.add(nf != f)
             assert s.check() != z3.sat, (f, nf, s.model())
+
+
+def _random_formulas(seed: int, n: int):
+    import random
+
+    import z3
+    rng = random.Random(seed)
+    vs = {(w, i): z3.BitVec(f"v{w}_{i}", w) for w in (8, 64) for i in range(3)}
+    for _ in range(n):
+        w = rng.choice([8, 16, 24, 32])
+        a = _random_bv(rng, w, 4, vs)
+        b = _random_bv(rng, w, 4, vs) if rng.random() < 0.5 else a + z3.BitVecVal(0, w)
+        yield from (a == b, a != b, z3.ULT(a, b))
+
+
+def test_normaliser_lemmas_all_check():
+    """Every rewrite the normaliser makes, on random formulas, comes out as a lemma z3 proves on its own."""
+    from drdoom.equiv import _normalise, lemma_certificate
+    total = 0
+    for f in _random_formulas(2, 60):
+        norm, out = _normalise([f])
+        n, bad = check_lemmas(lemma_certificate(norm, "random formula"))
+        assert not bad, (f, bad)
+        total += n
+    assert total > 100
+
+
+def test_lemmas_catch_a_broken_normaliser(monkeypatch):
+    """Plant a wrong rewrite (~x = -x instead of -x - 1): its lemma must fail to check."""
+    import z3
+
+    from drdoom import equiv
+    real = equiv._Normaliser._lin
+
+    def broken(self, e):
+        if z3.is_app(e) and e.decl().kind() == z3.Z3_OP_BNOT:
+            return self.add(e.size(), self.lin(e.children()[0]), scale=[-1])
+        return real(self, e)
+
+    monkeypatch.setattr(equiv._Normaliser, "_lin", broken)
+    x, y = z3.BitVec("x", 32), z3.BitVec("y", 32)
+    norm, out = equiv._normalise([~x + y == z3.BitVecVal(7, 32)])
+    n, bad = check_lemmas(equiv.lemma_certificate(norm, "planted bug"))
+    assert any("bvnot" in b for b in bad), bad
+
+
+def test_lemma_file_checks_in_z3_cli(tmp_path):
+    """The lemma file is plain SMT-LIB: the z3 command-line tool answers unsat to every block."""
+    import shutil
+    import subprocess
+
+    from tests.helpers import original as build_original
+    if not shutil.which("z3"):
+        pytest.skip("z3 CLI not installed")
+    r = _run(build_original(TARGET, "x86_64-elf"), "header_sum", "good")
+    path = tmp_path / "header_sum.lemmas.smt2"
+    path.write_text(r.lemmas_smt2)
+    out = subprocess.run(["z3", str(path)], capture_output=True, text=True, timeout=120).stdout.split()
+    assert out and set(out) == {"unsat"}, out[:5]

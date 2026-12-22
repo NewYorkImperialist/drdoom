@@ -50,5 +50,5 @@ def prove_and_replay(orig: binfmt.Image, func: str, recovered_c: str, sig: Signa
     if res.verdict == equiv.PROVEN:
         rep = pair.fuzz(fuzz, seed=f"{orig.arch.name}:{func}")
         if not rep.ok:
-            fuzz_fail.append((rep.failing_run, rep.failure))
+            fuzz_fail.append((rep.failing_run, rep.failure, rep.scenario))
     return res, replay_diffs, fuzz_fail

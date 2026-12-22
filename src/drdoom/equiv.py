@@ -21,6 +21,7 @@ Assumptions (part of the trusted base, recorded in every certificate):
 
 from __future__ import annotations
 
+import re
 import sys
 import time
 from dataclasses import dataclass, field
@@ -63,6 +64,10 @@ class Result:
     seconds: float = 0.0
     smt2: str | None = None
     counterexample: Counterexample | None = None
+    # PROVEN with the normaliser: the original (un-normalised) query, and one SMT-LIB lemma per rewrite.
+    # Together with smt2 they make the proof checkable without trusting drdoom (see lemma_certificate).
+    original_smt2: str | None = None
+    lemmas_smt2: str | None = None
     assumptions: list[str] = field(default_factory=list)
 
 
@@ -153,12 +158,13 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
             explain.append((pa, pb, parts))
 
     query = [*assume, z3.Or(*disjuncts) if len(disjuncts) > 1 else disjuncts[0]]
-    normalised = normalise(query)
+    norm, normalised = _normalise(query)
     s = z3.Solver()
     s.set("timeout", timeout_ms)
     s.add(*(normalised or query))
     smt2 = _certificate(s, arch, a, b, normalised is not None)
     res = s.check()
+    used_norm = normalised is not None
     if res == z3.sat and normalised is not None and not _satisfies(s.model(), query):
         # Can't happen if the normaliser is right (its rewrites are identities); never trust it over the
         # original query.
@@ -166,11 +172,19 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
         s.set("timeout", timeout_ms)
         s.add(*query)
         smt2 = _certificate(s, arch, a, b, False)
+        used_norm = False
         res = s.check()
     secs = time.monotonic() - t0
     paths = (len(paths_a), len(paths_b))
     if res == z3.unsat:
-        return Result(PROVEN, paths=paths, seconds=secs, smt2=smt2, assumptions=_assumption_text(arch))
+        extra = {}
+        if used_norm and norm is not None:
+            o = z3.Solver()
+            o.add(*query)
+            extra = dict(original_smt2=_certificate(o, arch, a, b, False),
+                         lemmas_smt2=lemma_certificate(norm, f"{a.label} vs {b.label} ({arch.name})"))
+        return Result(PROVEN, paths=paths, seconds=secs, smt2=smt2, assumptions=_assumption_text(arch),
+                      **extra)
     if res == z3.unknown:
         return Result(UNKNOWN, s.reason_unknown(), paths=paths, seconds=secs, smt2=smt2)
     m = s.model()
@@ -200,7 +214,8 @@ def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: b
         "; unsat = no such state exists = equivalent (under the assumptions in drdoom/equiv.py).",
     ]
     if normalised:
-        header.append("; Bit-vector arithmetic is in drdoom's linear normal form (equiv._Normaliser: identities only).")
+        header += ["; Bit-vector arithmetic is in drdoom's linear normal form (equiv._Normaliser: identities only).",
+                   "; <name>.lemmas.smt2 proves each rewrite; <name>.original.smt2 is the query before them."]
     header += [
         "(set-logic QF_ABV)",
     ]
@@ -535,14 +550,144 @@ class _Normaliser:
         return self.leaf(e.decl()(*args), mask)
 
 
-def normalise(fs: list[z3.BoolRef]) -> list[z3.BoolRef] | None:
-    """Value-preserving rewrite of a set of formulas (see _Normaliser); None if the terms are too deep."""
+def _normalise(fs: list[z3.BoolRef]) -> tuple[_Normaliser | None, list[z3.BoolRef] | None]:
     n = _Normaliser()
     limit = sys.getrecursionlimit()
     sys.setrecursionlimit(max(limit, 50000))
     try:
-        return [n.expr(f) for f in fs]
+        return n, [n.expr(f) for f in fs]
     except (RecursionError, z3.Z3Exception):
-        return None
+        return None, None
     finally:
         sys.setrecursionlimit(limit)
+
+
+def normalise(fs: list[z3.BoolRef]) -> list[z3.BoolRef] | None:
+    """Value-preserving rewrite of a set of formulas (see _Normaliser); None if the terms are too deep."""
+    return _normalise(fs)[1]
+
+
+# --------------------------------------------------------------------------- independent lemma certificates
+
+@dataclass
+class Lemma:
+    """hyps -> concl, for all values of the fresh leaf variables. Valid iff (hyps and not concl) is unsat."""
+    name: str
+    hyps: list[z3.BoolRef]
+    concl: z3.BoolRef
+
+
+def _maximal_leaves(n: _Normaliser, root: z3.ExprRef, inside: bool = True) -> list[z3.BitVecRef]:
+    """Leaf terms occurring in root (strictly inside it if `inside`), not counting leaves nested in leaves."""
+    out, seen = [], set()
+    todo = (list(root.children()) if z3.is_app(root) else []) if inside else [root]
+    if inside:
+        seen.add(root.get_id())
+    while todo:
+        e = todo.pop()
+        k = e.get_id()
+        if k in seen:
+            continue
+        seen.add(k)
+        if k in n.leaves:
+            out.append(n.leaves[k][0])
+        elif z3.is_app(e):
+            todo.extend(e.children())
+    return out
+
+
+def _abstract(n: _Normaliser, leaves: list[z3.BitVecRef],
+              exprs: list[z3.ExprRef]) -> tuple[list[z3.ExprRef], list[z3.BoolRef]]:
+    """Replace the given leaf terms by fresh variables (in every expr); hypotheses: their bit masks."""
+    pairs, hyps, seen = [], [], set()
+    for t in leaves:
+        if t.get_id() in seen:
+            continue
+        seen.add(t.get_id())
+        v = z3.BitVec(f"leaf_{len(pairs)}", t.size())
+        pairs.append((t, v))
+        m = n.leaves[t.get_id()][1]
+        if m != (1 << t.size()) - 1:
+            hyps.append(v & z3.BitVecVal(~m & ((1 << t.size()) - 1), t.size()) == 0)
+    if not pairs:
+        return exprs, hyps
+    return [z3.substitute(x, *pairs) for x in exprs], hyps
+
+
+def lemmas(n: _Normaliser) -> list[Lemma]:
+    """The normaliser's work as small stand-alone lemmas.
+
+    * Mask lemmas: for each leaf t with mask m narrower than its width, t & ~m == 0, with the leaves
+      inside t abstracted to variables that satisfy their own masks. (Well-founded: a leaf only depends on
+      the masks of strictly smaller leaves.)
+    * Node lemmas: for each rewritten node e = op(c1..ck), op(N(c1)..N(ck)) == N(e), where N is the normal
+      form, with the leaves of the children's linear forms abstracted the same way (new leaves made at e
+      stay written out in terms of those).
+    By induction over the term DAG, every node equals its normal form, so the normalised query has a model
+    iff the original one does. Abstracting leaves only makes a lemma stronger, so a lemma that checks
+    unsat is sound whatever drdoom got wrong.
+    """
+    out: list[Lemma] = []
+    for k, (t, m) in sorted(n.leaves.items()):
+        w = t.size()
+        if m == (1 << w) - 1:
+            continue
+        (tt,), hyps = _abstract(n, _maximal_leaves(n, t), [t])
+        out.append(Lemma(f"mask of leaf {k}", hyps, tt & z3.BitVecVal(~m & ((1 << w) - 1), w) == 0))
+
+    def nf(c: z3.ExprRef) -> z3.ExprRef:
+        hit = n.memo.get(c.get_id())
+        if hit is None:
+            return c
+        return n.build(hit[1]) if z3.is_bv(c) else hit[1]
+
+    def leaves_of(c: z3.ExprRef) -> list[z3.BitVecRef]:
+        """The leaves the normaliser treated as opaque in child c (the leaves of its linear form)."""
+        hit = n.memo.get(c.get_id())
+        if hit is not None and z3.is_bv(c):
+            return [n.leaves[k][0] for k in hit[1].coef]
+        return _maximal_leaves(n, nf(c), inside=False)
+
+    for k, (e, val) in sorted(n.memo.items()):
+        if not z3.is_app(e) or e.num_args() == 0:
+            continue
+        rhs = n.build(val) if z3.is_bv(e) else val
+        lhs = e.decl()(*[nf(c) for c in e.children()])
+        if lhs.eq(rhs):
+            continue
+        (lhs, rhs), hyps = _abstract(n, [t for c in e.children() for t in leaves_of(c)], [lhs, rhs])
+        if lhs.eq(rhs):
+            continue
+        out.append(Lemma(f"node {k} ({e.decl().name()})", hyps, lhs == rhs))
+    return out
+
+
+def lemma_certificate(n: _Normaliser, about: str) -> str:
+    """One SMT-LIB script, a (push)/(pop) block per lemma; every (check-sat) must answer unsat."""
+    ls = lemmas(n)
+    lines = [
+        f"; drdoom normalisation lemmas for the certificate of {about}",
+        f"; {len(ls)} lemmas. Each block asks for a counterexample to one rewrite; every answer must be unsat.",
+        "; With these, the normalised query (<name>.smt2) is unsat only if the original query",
+        "; (<name>.original.smt2) is: see lemmas() in drdoom/equiv.py for the induction.",
+        "(set-logic ALL)",
+    ]
+    for lem in ls:
+        s = z3.Solver()
+        s.add(*lem.hyps, z3.Not(lem.concl))
+        body = "\n".join(ln for ln in s.to_smt2().splitlines() if not ln.startswith("(set-info"))
+        lines += [f"; lemma: {lem.name}", "(push 1)", body, "(pop 1)"]
+    return "\n".join(lines) + "\n"
+
+
+def check_lemmas(text: str, timeout_ms: int = 10000) -> tuple[int, list[str]]:
+    """Re-check a lemma certificate block by block; returns (lemmas checked, names of those not unsat)."""
+    blocks = re.findall(r"; lemma: (.*?)\n\(push 1\)\n(.*?)\n\(pop 1\)", text, re.S)
+    bad = []
+    for name, body in blocks:
+        s = z3.Solver()
+        s.set("timeout", timeout_ms)
+        s.from_string(body)
+        if s.check() != z3.unsat:
+            bad.append(name)
+    return len(blocks), bad
