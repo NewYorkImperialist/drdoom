@@ -297,6 +297,11 @@ class Signature:
 
 # --------------------------------------------------------------------------- executor
 
+def _enum_check(s: z3.Solver):
+    """Solver check for jump-table enumeration (a seam for tests that inject `unknown`)."""
+    return s.check()
+
+
 class Executor:
     def __init__(self, program: Program, inputs: Inputs, tag: str,
                  callee_sigs: dict[int, Signature] | None = None,
@@ -527,9 +532,12 @@ class Executor:
     # ---- control flow
     def _branch(self, st: State, insn: Insn, op, target_vn):
         if self._space(target_vn) == "const":                  # P-code relative jump inside the instruction
-            rel = target_vn.offset
-            if rel >= 1 << 63:
-                rel -= 1 << 64
+            # A signed offset in the constant's own width: pypcode gives 4-byte constants, so a jump back
+            # by 6 ops is 0xfffffffa (x86 bsf/bsr/tzcnt/pext/pdep loop this way).
+            bits = target_vn.size * 8
+            rel = target_vn.offset & ((1 << bits) - 1)
+            if rel >= 1 << (bits - 1):
+                rel -= 1 << bits
             st.idx += rel
             if st.idx < 0:
                 raise Unsupported("negative P-code relative branch")
@@ -624,7 +632,14 @@ class Executor:
         s.add(*st.cond)
         s.add(self._assumptions_for_enum())
         targets = []
-        while len(targets) < 512 and s.check() == z3.sat:
+        while len(targets) < 512:
+            res = _enum_check(s)
+            if res == z3.unsat:
+                break
+            if res != z3.sat:
+                # Stopping here would drop the remaining targets, and the inputs reaching them, from the
+                # proof: the paths would no longer cover every input.
+                raise Unsupported(f"jump-table targets at {insn.addr:#x}: the solver gave up ({res})")
             v = s.model().eval(target, model_completion=True).as_long()
             targets.append(v)
             s.add(target != v)

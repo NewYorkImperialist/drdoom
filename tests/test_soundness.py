@@ -1,0 +1,57 @@
+"""Regression tests for the wrong-PROVEN classes found by the soundness audit (spike/SOUNDNESS-AUDIT.md).
+
+Each test is the audit's pair: the two versions behave differently on real hardware, so the prover must
+not say PROVEN.
+"""
+
+import pytest
+import z3
+
+from drdoom import symex
+from drdoom.equiv import COUNTEREXAMPLE, PROVEN
+from drdoom.symex import Signature as S
+from tests.helpers import original, prove, prove_and_replay
+
+H = "#include <stdint.h>\n#include <stddef.h>\n"
+
+
+def test_f1_x86_bsf_backward_pcode_branch():
+    """F1: rep bsf / tzcnt lift to a P-code loop whose backward branch is a 4-byte constant."""
+    orig = original("int f(unsigned x) { return x ? __builtin_ctz(x) : 32; }\n", "x86_64-elf")
+    r, replay_diffs, _ = prove_and_replay(orig, "f", "int f(unsigned x) { return (x & 1) ? 0 : 32; }\n",
+                                          S(4, [4]), {}, [], fuzz=0)
+    assert r.verdict == COUNTEREXAMPLE, (r.verdict, r.reason)
+    assert replay_diffs, "the counterexample did not replay"
+
+
+def test_f1_correct_ctz_rewrite_is_proven():
+    """F1's other face: the correct loop-free rewrite must not get a spurious counterexample."""
+    orig = original("int f(unsigned x) { return x ? __builtin_ctz(x) : 32; }\n", "x86_64-elf")
+    good = ("int f(unsigned x) { if (!x) return 32; int n = 0; "
+            "if (!(x & 0xffff)) { n += 16; x >>= 16; } if (!(x & 0xff)) { n += 8; x >>= 8; } "
+            "if (!(x & 0xf)) { n += 4; x >>= 4; } if (!(x & 3)) { n += 2; x >>= 2; } "
+            "if (!(x & 1)) n += 1; return n; }\n")
+    assert prove(orig, "f", good, S(4, [4])).verdict == PROVEN
+
+
+SWITCH = """int f(unsigned x, int a) { switch (x) {
+ case 0: return a + 1; case 1: return a * 3; case 2: return a - 7; case 3: return a ^ 5;
+ case 4: return a << 2; case 5: return a >> 1; case 6: return ~a; case 7: return a * a;
+ default: return 0; } }
+"""
+
+
+def test_f10_jump_table_unknown_is_not_proven(monkeypatch):
+    """F10: if enumerating jump-table targets stops on `unknown`, the remaining cases must not vanish."""
+    orig = original(SWITCH, "x86_64-elf")
+    bad = SWITCH.replace("return a * a;", "return a * a + 1;")
+    real_check = symex._enum_check
+    calls = {"n": 0}
+
+    def flaky_check(s):
+        calls["n"] += 1
+        return z3.unknown if calls["n"] > 3 else real_check(s)
+
+    monkeypatch.setattr(symex, "_enum_check", flaky_check)
+    r = prove(orig, "f", bad, S(4, [4, 4]))
+    assert r.verdict != PROVEN, r.verdict
