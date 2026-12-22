@@ -27,7 +27,7 @@ from drdoom.symex import Signature
 @dataclass
 class FuzzReport:
     runs: int = 0
-    conclusive: int = 0                         # runs where at least one version finished normally
+    conclusive: int = 0                         # runs that say something (replay.conclusive)
     failure: list[str] = field(default_factory=list)   # the first difference found, if any
     failing_run: int | None = None
     scenario: replay.Scenario | None = field(default=None, repr=False)   # the failing run's inputs
@@ -69,14 +69,15 @@ class Pair:
         )
 
     def run(self, sc: replay.Scenario) -> tuple[list[str], bool]:
-        """(differences, conclusive) for one scenario; inconclusive = both versions faulted."""
+        """(differences, conclusive) for one scenario; inconclusive = both versions faulted, or the
+        emulator couldn't model memory one of them touched (replay.conclusive)."""
         kw = dict(protect=self.code_ranges, fixed=self.fixed)
         ra = replay.execute(self.arch, self.segments, self.entry, sc, self.callee_sigs, self.callees, **kw)
         rb = replay.execute(self.arch, self.segments, self.rec.base, sc, self.callee_sigs, self.callees, **kw)
         diffs = replay.compare(self.arch, self.sig, sc.regs[self.arch.sp], ra, rb,
                                replay._final_byte(ra, sc, self.segments, self.fixed),
                                replay._final_byte(rb, sc, self.segments, self.fixed))
-        return diffs, not (ra.error is not None and rb.error is not None)
+        return diffs, replay.conclusive(ra, rb)
 
     def replay(self, cx: equiv.Counterexample) -> list[str]:
         """The concrete difference on the solver's counterexample (empty: it did not reproduce)."""

@@ -25,6 +25,15 @@ from drdoom.symex import Signature
 
 PAGE = 0x1000
 STACK_MAX = 0x10000
+MASK64 = 2**64 - 1
+
+# Unicorn's x86-64 CPU runs without paging and truncates every address to its 52-bit physical address
+# space; memory hooks see the truncated address. The last virtual page (0xFFFF_FFFF_FFFF_F000 and up)
+# truncates to this page, and Unicorn 2.1 can't serve it reliably: the unmapped-memory hook maps the
+# page, then the access almost always stops with UC_ERR_MAP, and very rarely (a few times in a few
+# thousand runs, depending on process state) the identical access succeeds. Small negative pointers land
+# there.
+X86_TOP_ALIAS = (1 << 52) - PAGE
 
 
 @dataclass
@@ -34,6 +43,9 @@ class Run:
     writes: dict[int, int]                    # final value of every byte written
     events: list[tuple[int, tuple[int, ...]]] = field(default_factory=list)
     error: str | None = None
+    # Set when the run touched memory the emulator can't model faithfully (see X86_TOP_ALIAS). Such a
+    # run says nothing about the code, so comparing it with another run is inconclusive.
+    emulator_limit: str | None = None
 
 
 @dataclass
@@ -100,20 +112,27 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         map_page(addr & ~(PAGE - 1))
         mu.mem_write(addr, bytes([val & 0xFF]))
 
+    writes: dict[int, int] = {}
+    run = Run({}, writes)
+
     def on_unmapped(mu_, access, address, size, value, user):
+        # An access may wrap around the top of the address space: its last byte is then on page 0.
+        pages = {address & ~(PAGE - 1), ((address + size - 1) & MASK64) & ~(PAGE - 1)}
+        if arch.name != "aarch64" and X86_TOP_ALIAS in pages:
+            run.emulator_limit = (f"access at {address:#x} is in the page Unicorn can't serve reliably "
+                                  "(x86-64 top of memory)")
         try:
-            for p in {address & ~(PAGE - 1), (address + size - 1) & ~(PAGE - 1)}:
+            for p in pages:
                 map_page(p)
             return True
         except uc.UcError:
             return False
 
     mu.hook_add(uc.UC_HOOK_MEM_UNMAPPED, on_unmapped)
-    writes: dict[int, int] = {}
 
     def on_write(mu_, access, address, size, value, user):
         for i in range(size):
-            writes[(address + i) & (2**64 - 1)] = (value >> (8 * i)) & 0xFF
+            writes[(address + i) & MASK64] = (value >> (8 * i)) & 0xFF
 
     mu.hook_add(uc.UC_HOOK_MEM_WRITE, on_write)
 
@@ -132,7 +151,6 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
 
         mu.hook_add(uc.UC_HOOK_MEM_READ, on_read)
 
-    run = Run({}, writes)
     k = [0]
 
     def on_callee(mu_, address, size, user):
@@ -182,6 +200,10 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         mu.emu_start(entry, ret_target, count=max_insns)
     except uc.UcError as e:
         run.error = str(e)
+        if e.errno == uc.UC_ERR_MAP:
+            # Our unmapped-memory hook mapped the page and reported success, yet the emulator still
+            # couldn't use it: a limit of the emulator, not a fault of the code.
+            run.emulator_limit = run.emulator_limit or f"emulator could not use a page it mapped ({e})"
     pc = mu.reg_read(ids["pc" if arch.name == "aarch64" else "RIP"])
     if run.error is None and pc != ret_target:
         run.error = f"stopped at {pc:#x} (instruction limit?)"
@@ -189,12 +211,25 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     return run
 
 
+def conclusive(a: Run, b: Run) -> bool:
+    """Whether comparing two runs says anything about the code.
+
+    Not when both faulted (both hit memory the emulator can't map), nor when either touched memory the
+    emulator can't model (Run.emulator_limit): the prover treats that memory as ordinary, so a fault or
+    a result there reflects the emulator. Every other fault (an invalid instruction, a jump the emulator
+    can't follow, the instruction limit) still counts against the version that hit it.
+    """
+    if a.emulator_limit is not None or b.emulator_limit is not None:
+        return False
+    return a.error is None or b.error is None
+
+
 def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
             final_byte_a: Callable[[int], int], final_byte_b: Callable[[int], int]) -> list[str]:
     """Differences between two runs, in the prover's terms (empty list = same behaviour)."""
     diffs = []
-    if a.error is not None and b.error is not None:
-        return []          # both hit memory the emulator can't map: inconclusive, not a difference
+    if not conclusive(a, b):
+        return []          # the emulator, not the code, decided at least one run: not a difference
     if (a.error is None) != (b.error is None):
         diffs.append(f"one version faulted: A={a.error} B={b.error}")
         return diffs

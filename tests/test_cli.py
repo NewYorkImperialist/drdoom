@@ -98,6 +98,37 @@ def test_prove_normal_prints_header_then_bad_binary_error(tmp_path):
     assert "could not read" in r.stderr
 
 
+@pytest.fixture
+def prove_options(monkeypatch):
+    """Run `drdoom prove` up to pipeline.run with everything external faked; returns the Options seen."""
+    from drdoom import binfmt, cli, equiv, pipeline
+    seen: list[pipeline.Options] = []
+
+    def fake_run(binary, out_dir, scribe, output, *, functions=(), analyze=None, options=None):
+        seen.append(options)
+        return pipeline.RunReport(str(binary), "x86_64", "m", None, str(out_dir))
+    monkeypatch.setattr(binfmt, "load", lambda path: None)
+    monkeypatch.setattr(cli, "_check_credentials", lambda out: None)
+    monkeypatch.setattr(cli, "_make_scribe", lambda model, effort: None)
+    monkeypatch.setattr(cli, "_make_analyzer", lambda cfg, out: None)
+    monkeypatch.setattr(pipeline, "run", fake_run)
+    assert pipeline.Options().loop_bound == equiv.DEFAULT_LOOP_BOUND == 8   # the default --help states
+    return seen
+
+
+def test_prove_loop_bound_flag(tmp_path, prove_options):
+    binary = tmp_path / "t.bin"
+    binary.write_bytes(b"\x7fELF")
+    assert run(["prove", str(binary)]).exit_code == 0
+    assert run(["prove", str(binary), "--loop-bound", "3"]).exit_code == 0
+    assert run(["prove", str(binary), "--loop-bound", "0"]).exit_code == 0
+    assert [o.loop_bound for o in prove_options] == [8, 3, 0]
+    r = CliRunner().invoke(main, ["prove", str(binary), "--loop-bound", "-1"])
+    assert r.exit_code == 2 and len(prove_options) == 3
+    help_text = run(["prove", "--help"]).output
+    assert "--loop-bound K" in help_text and "Default 8; 0 = no loop proofs" in help_text
+
+
 # -- output modes --------------------------------------------------------------------
 
 

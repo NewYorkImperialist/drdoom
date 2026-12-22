@@ -184,15 +184,21 @@ def _check_credentials(out: Output) -> None:
 @click.option("--out", "out_dir", type=click.Path(file_okay=False, path_type=Path),
               help="Output directory (default: drdoom-out/<binary name>).")
 @click.option("--model", help="Claude model (default: from config).")
+@click.option("--loop-bound", "loop_bound", type=click.IntRange(min=0), metavar="K",
+              help="Prove functions with loops for up to K iterations of each loop (BOUNDED). "
+                   "Default 8; 0 = no loop proofs (loops are only tested).")
 @click.pass_context
 def prove(ctx: click.Context, binary: Path, functions: tuple[str, ...],
-          out_dir: Path | None, model: str | None) -> None:
+          out_dir: Path | None, model: str | None, loop_bound: int | None) -> None:
     """Recover C for BINARY and prove each function equivalent."""
     from drdoom import binfmt, pipeline
 
     out: Output = ctx.obj
     cfg = _config.load()
     model = model or cfg.model
+    options = pipeline.Options()
+    if loop_bound is not None:
+        options.loop_bound = loop_bound
     out_dir = out_dir or _default_out_dir(binary)
     out.run_header(str(binary), str(out_dir), model)
     doc: dict = {"command": "prove", "binary": str(binary), "functions": list(functions),
@@ -207,7 +213,8 @@ def prove(ctx: click.Context, binary: Path, functions: tuple[str, ...],
         _check_credentials(out)
         scribe = _make_scribe(model, cfg.effort)
         analyze = _make_analyzer(cfg, out)
-        report = pipeline.run(binary, out_dir, scribe, out, functions=functions, analyze=analyze)
+        report = pipeline.run(binary, out_dir, scribe, out, functions=functions, analyze=analyze,
+                              options=options)
         doc.update(status="ok", report=report.to_dict(), summary={
             "counts": report.counts, "cost_usd": report.cost_usd, "tokens": report.tokens})
         if any(f.verdict == pipeline.PROVER_BUG for f in report.functions):
