@@ -285,6 +285,99 @@ def _prover_dict(res: equiv.Result) -> dict:
             "seconds": round(res.seconds, 3)}
 
 
+# ------------------------------------------------------------------------- checking one candidate
+
+@dataclass
+class CheckContext:
+    """What checking a candidate needs to know about the binary (shared by `Pipeline` and the MCP server)."""
+    image: binfmt.Image
+    base: int                         # build.recompile_base(image)
+    work: Path                        # scratch directory for recompiles
+    options: Options
+
+
+@dataclass
+class Check:
+    """One candidate's outcome. `done`: `rep.verdict` is final (PROVEN, TESTED, UNKNOWN or PROVER_BUG);
+    otherwise `kind` names the problem and `feedback` is the repair text the scribe gets."""
+    done: bool
+    kind: str = ""                    # "lint" | "build error" | "counterexample"
+    feedback: str = ""
+    lint: list[str] = field(default_factory=list)
+    build_log: str = ""
+
+
+def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: ScribeRequest,
+                    result: ScribeResult, code: bytes, callee_sigs: dict[int, Signature],
+                    event: Callable[[str], Any] = lambda _e: None) -> Check:
+    """Lint, recompile, prove, then replay the counterexample or fuzz, for one candidate `result`.
+    Fills in `rep` (signature, prover, counterexample, fuzz, rounds, and on success verdict, detail and
+    the certificate text). `event` receives persona events."""
+    problems = lint(request, result)
+    if problems:
+        text = "\n".join(f"- {p}" for p in problems)
+        rep.rounds.append(Round(rnd, "lint", "rejected", text))
+        return Check(False, "lint", "drdoom's checks rejected the result before compiling:\n" + text,
+                     lint=problems)
+    sig = cproto.parse_prototype(result.prototype)
+    rep.signature = {"ret_bytes": sig.ret_bytes, "arg_bytes": list(sig.arg_bytes)}
+    pinned = {c.name: c.address for c in request.callees}
+    pinned.update(result.pinned(request))
+    try:
+        rec = build.recompile(result.c_source, result.name, ctx.image.arch, pinned,
+                              workdir=ctx.work / f"{rep.entry:x}-{rnd}", base=ctx.base)
+    except build.BuildError as e:
+        rep.rounds.append(Round(rnd, "build", "build error", f"{e.msg}\n{e.log}".strip()))
+        return Check(False, "build error", f"BUILD ERROR: {e.msg}.\n{e.log}".strip(),
+                     build_log=f"{e.msg}\n{e.log}".strip())
+    pair = verify.Pair(ctx.image, rep.entry, code, rec, sig, callee_sigs, result.name)
+    res = pair.prove(ctx.options.timeout_ms)
+    rep.prover = _prover_dict(res)
+
+    if res.verdict == equiv.COUNTEREXAMPLE:
+        event(Events.counterexample)
+        diffs = pair.replay(res.counterexample)
+        rep.counterexample = {"source": "prover", "differs": res.reason, "replayed": bool(diffs),
+                              "replay": diffs}
+        rep.rounds.append(Round(rnd, "prove", equiv.COUNTEREXAMPLE, res.reason))
+        return Check(False, "counterexample", counterexample_feedback(pair, res, diffs))
+
+    if res.verdict == equiv.PROVEN:
+        fz = pair.fuzz(ctx.options.fuzz_proven)
+        rep.fuzz = fz.to_dict()
+        if not fz.ok:
+            rep.verdict = PROVER_BUG
+            rep.detail = ("the prover said PROVEN but random testing found a difference: "
+                          + "; ".join(fz.failure))
+            rep.rounds.append(Round(rnd, "fuzz", PROVER_BUG, rep.detail))
+            return Check(True)
+        rep.verdict, rep.counterexample = PROVEN, None
+        rep.certificate = res.smt2
+        rep.detail = f"{fz.runs} random runs agree" + (f", {rnd} repair(s)" if rnd else "")
+        rep.rounds.append(Round(rnd, "prove", PROVEN))
+        return Check(True)
+
+    # UNKNOWN (e.g. solver timeout), UNSUPPORTED, LOOP: no proof; fall back to differential testing.
+    if res.verdict == equiv.UNKNOWN:
+        event(Events.solver_timeout)
+    rep.rounds.append(Round(rnd, "prove", res.verdict, res.reason))
+    fz = pair.fuzz(ctx.options.fuzz_tested)
+    rep.fuzz = fz.to_dict()
+    if not fz.ok:
+        event(Events.counterexample)
+        rep.counterexample = {"source": "fuzz", "differs": "; ".join(fz.failure), "replayed": True,
+                              "replay": fz.failure}
+        rep.rounds.append(Round(rnd, "fuzz", COUNTEREXAMPLE, "; ".join(fz.failure)))
+        return Check(False, "counterexample", fuzz_feedback(pair, fz, res))
+    why = f"prover {res.verdict}" + (f" ({res.reason})" if res.reason else "")
+    rep.counterexample = None
+    if fz.conclusive:
+        rep.verdict, rep.detail = TESTED, f"{why}; {fz.conclusive}/{fz.runs} random runs agree"
+    else:
+        rep.verdict, rep.detail = UNKNOWN, f"{why}; every random run faulted, nothing tested"
+    return Check(True)
+
+
 # ------------------------------------------------------------------------------------- the run
 
 class Pipeline:
@@ -428,67 +521,9 @@ class Pipeline:
     def _evaluate(self, rep: FunctionReport, rnd: int, request: ScribeRequest, result: ScribeResult,
                   code: bytes, callee_sigs: dict[int, Signature]) -> tuple[bool, str, str]:
         """(done, kind of problem, repair feedback) for one scribe answer; fills in `rep`."""
-        problems = lint(request, result)
-        if problems:
-            text = "\n".join(f"- {p}" for p in problems)
-            rep.rounds.append(Round(rnd, "lint", "rejected", text))
-            return False, "lint", "drdoom's checks rejected the result before compiling:\n" + text
-        sig = cproto.parse_prototype(result.prototype)
-        rep.signature = {"ret_bytes": sig.ret_bytes, "arg_bytes": list(sig.arg_bytes)}
-        pinned = {c.name: c.address for c in request.callees}
-        pinned.update(result.pinned(request))
-        try:
-            rec = build.recompile(result.c_source, result.name, self.image.arch, pinned,
-                                  workdir=self.work / f"{rep.entry:x}-{rnd}", base=self.base)
-        except build.BuildError as e:
-            rep.rounds.append(Round(rnd, "build", "build error", f"{e.msg}\n{e.log}".strip()))
-            return False, "build error", f"BUILD ERROR: {e.msg}.\n{e.log}".strip()
-        pair = verify.Pair(self.image, rep.entry, code, rec, sig, callee_sigs, result.name)
-        res = pair.prove(self.opt.timeout_ms)
-        rep.prover = _prover_dict(res)
-
-        if res.verdict == equiv.COUNTEREXAMPLE:
-            self.out.persona(Events.counterexample)
-            diffs = pair.replay(res.counterexample)
-            rep.counterexample = {"source": "prover", "differs": res.reason, "replayed": bool(diffs),
-                                  "replay": diffs}
-            rep.rounds.append(Round(rnd, "prove", equiv.COUNTEREXAMPLE, res.reason))
-            return False, "counterexample", counterexample_feedback(pair, res, diffs)
-
-        if res.verdict == equiv.PROVEN:
-            fz = pair.fuzz(self.opt.fuzz_proven)
-            rep.fuzz = fz.to_dict()
-            if not fz.ok:
-                rep.verdict = PROVER_BUG
-                rep.detail = ("the prover said PROVEN but random testing found a difference: "
-                              + "; ".join(fz.failure))
-                rep.rounds.append(Round(rnd, "fuzz", PROVER_BUG, rep.detail))
-                return True, "", ""
-            rep.verdict, rep.counterexample = PROVEN, None
-            rep.certificate = res.smt2
-            rep.detail = f"{fz.runs} random runs agree" + (f", {rnd} repair(s)" if rnd else "")
-            rep.rounds.append(Round(rnd, "prove", PROVEN))
-            return True, "", ""
-
-        # UNKNOWN (e.g. solver timeout), UNSUPPORTED, LOOP: no proof; fall back to differential testing.
-        if res.verdict == equiv.UNKNOWN:
-            self.out.persona(Events.solver_timeout)
-        rep.rounds.append(Round(rnd, "prove", res.verdict, res.reason))
-        fz = pair.fuzz(self.opt.fuzz_tested)
-        rep.fuzz = fz.to_dict()
-        if not fz.ok:
-            self.out.persona(Events.counterexample)
-            rep.counterexample = {"source": "fuzz", "differs": "; ".join(fz.failure), "replayed": True,
-                                  "replay": fz.failure}
-            rep.rounds.append(Round(rnd, "fuzz", COUNTEREXAMPLE, "; ".join(fz.failure)))
-            return False, "counterexample", fuzz_feedback(pair, fz, res)
-        why = f"prover {res.verdict}" + (f" ({res.reason})" if res.reason else "")
-        rep.counterexample = None
-        if fz.conclusive:
-            rep.verdict, rep.detail = TESTED, f"{why}; {fz.conclusive}/{fz.runs} random runs agree"
-        else:
-            rep.verdict, rep.detail = UNKNOWN, f"{why}; every random run faulted, nothing tested"
-        return True, "", ""
+        ctx = CheckContext(self.image, self.base, self.work, self.opt)
+        c = check_candidate(ctx, rep, rnd, request, result, code, callee_sigs, event=self.out.persona)
+        return c.done, c.kind, c.feedback
 
     def _save(self, rep: FunctionReport, f: DecompiledFunction, result: ScribeResult) -> None:
         stem = self._file_stem(result.name or f.name, f.entry)

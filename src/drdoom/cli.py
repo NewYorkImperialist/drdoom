@@ -236,6 +236,18 @@ def conquer(ctx: click.Context, binary: Path) -> None:
                    "messages": out.messages})
 
 
+@main.command("mcp")
+@click.option("--ghidra", "ghidra_path", type=click.Path(file_okay=False, path_type=Path),
+              help="Ghidra install to use (default: GHIDRA_INSTALL_DIR, then the config).")
+def mcp_command(ghidra_path: Path | None) -> None:
+    """Serve drdoom's tools over MCP (stdio) for Claude Code, Codex, Cursor or any MCP client.
+
+    The client's agent writes the C; drdoom analyzes, checks and proves it. No API key needed.
+    Logs go to stderr; stdout carries only the MCP protocol."""
+    from drdoom import mcp_server
+    mcp_server.main(ghidra_dir=str(ghidra_path) if ghidra_path else None)
+
+
 @main.command()
 @click.pass_context
 def version(ctx: click.Context) -> None:

@@ -1,0 +1,623 @@
+"""drdoom as an MCP server: the client's own agent writes the C, drdoom proves it.
+
+`drdoom mcp` serves these tools over stdio (any MCP client: Claude Code, Codex, Cursor, ...):
+
+  drdoom_open(binary)          load + Ghidra-analyze; the function list in call-graph order (callees first)
+  drdoom_function(binary, f)   everything needed to write C for one function (what the scribe is sent)
+  drdoom_rules()               how to write C the prover can prove (also an MCP prompt)
+  drdoom_prove(binary, f, ...) lint, recompile, prove, replay/fuzz one candidate (`pipeline.check_candidate`)
+  drdoom_status(binary)        progress table; writes report.json
+
+State is kept per binary for the life of the server (the JVM can start only once per process anyway), and
+report.json in the output directory lets a restarted server pick up the recovered names and verdicts.
+Nothing but MCP protocol goes to stdout: the SDK points fd 1 at stderr while it serves, and logs go to
+stderr.
+
+Ghidra only works from the process's main thread here (on macOS, PyGhidra's project calls hang on any other
+thread), so `main()` runs the MCP event loop on a background thread and keeps the main thread for Ghidra jobs
+(`MainThread`).
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import logging
+import queue
+import re
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
+from importlib.resources import files
+from pathlib import Path
+from typing import Annotated, Any, Callable
+
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import BaseModel, Field
+
+from drdoom import __version__, binfmt, build, cproto, pipeline
+from drdoom import config as _config
+from drdoom import decompile as _decompile
+from drdoom import setup as _setup
+from drdoom.decompile import DecompiledFunction
+from drdoom.pipeline import (
+    COUNTEREXAMPLE,
+    FAILED,
+    PROVEN,
+    PROVER_BUG,
+    TESTED,
+    UNKNOWN,
+    FunctionReport,
+    Options,
+    Round,
+    RunReport,
+)
+from drdoom.scribe import SYSTEM_PROMPT, GlobalRef, ScribeResult, render_request
+
+log = logging.getLogger("drdoom.mcp")
+
+Analyzer = Callable[[Path], dict[int, DecompiledFunction]]
+
+FINAL = (PROVEN, TESTED, UNKNOWN)                  # verdicts a function can rest at
+_RANK = {PROVEN: 3, TESTED: 2, UNKNOWN: 1}         # a weaker result never replaces a stronger one
+_STATUS_OF_KIND = {"counterexample": "counterexample", "build error": "build_error", "lint": "rejected"}
+_LABEL_OF_KIND = {"counterexample": "COUNTEREXAMPLE", "build error": "BUILD ERROR", "lint": "REJECTED"}
+
+INSTRUCTIONS = """\
+drdoom recovers C from a stripped binary and proves it: for each function you write C, drdoom recompiles \
+it with clang and proves with an SMT solver that it behaves exactly like the original machine code, or \
+returns a concrete counterexample.
+
+Workflow:
+1. drdoom_open(binary): analyze the binary; lists its functions in call-graph order (callees first).
+2. drdoom_rules() once: the rules for writing C the prover can prove.
+3. For each function in that order: drdoom_function(binary, function) for its decompilation, \
+disassembly, callees and data; write the C; drdoom_prove(...). On COUNTEREXAMPLE, BUILD ERROR or \
+REJECTED, fix the C from the feedback and submit again (at most 3 fixes per function), then move on.
+4. drdoom_status(binary) for the final table.
+Work bottom-up: a proven function's name and prototype are what its callers are given.\
+"""
+
+
+# --------------------------------------------------------------------------------------- the rules
+
+def agent_rules() -> str:
+    """The scribe's rules (prompts/scribe_system.md), adapted for an agent that calls drdoom's tools.
+
+    prompts/agent_rules.md holds the agent-specific parts and pulls the shared sections in by heading, so
+    the rules about what the prover compares and how to write provable C have one source."""
+    template = (files("drdoom") / "prompts" / "agent_rules.md").read_text(encoding="utf-8")
+    parts = re.split(r"^## ", SYSTEM_PROMPT, flags=re.M)
+    intro = [p.strip() for p in parts[0].strip().split("\n\n")]
+    sections = {p.split("\n", 1)[0].strip(): "## " + p.strip() for p in parts[1:]}
+
+    def sub(m: re.Match) -> str:
+        kind, key = m.group(1), m.group(2)
+        if kind == "intro":
+            return intro[int(key) - 1]
+        if key not in sections:
+            raise KeyError(f"scribe_system.md has no section {key!r}")
+        return sections[key]
+
+    return re.sub(r"<<(intro|section):([^>]+)>>", sub, template)
+
+
+# ------------------------------------------------------------------------------------------- state
+
+@dataclass
+class FunctionState:
+    rep: FunctionReport | None = None      # the current result (best final verdict, else the last attempt)
+    status: str = "todo"                   # todo | proven | tested | unknown | counterexample | build_error
+    attempts: int = 0                      #   | rejected | prover_bug
+    feedback: str = ""                     # the last attempt's repair feedback ("" if it passed)
+    stem: str | None = None                # file stem of <stem>.c / <stem>.smt2 in out_dir
+
+
+@dataclass
+class Session:
+    """One binary: its analysis, the functions' states, and where results go."""
+    binary: Path
+    out_dir: Path
+    image: binfmt.Image
+    sha256: str
+    funcs: dict[int, DecompiledFunction]
+    order: list[int]                        # provable functions, callees first
+    options: Options
+    work: tempfile.TemporaryDirectory = field(
+        default_factory=lambda: tempfile.TemporaryDirectory(prefix="drdoom-mcp-"))
+    states: dict[int, FunctionState] = field(default_factory=dict)
+    started: float = field(default_factory=time.monotonic)
+
+    def __post_init__(self) -> None:
+        self.base = build.recompile_base(self.image)
+        # Pipeline holds the callee bookkeeping (recovered names/prototypes -> what callers see).
+        self.pipe = pipeline.Pipeline(self.binary, self.out_dir, scribe=None, output=None)  # type: ignore[arg-type]
+        self.pipe.image, self.pipe.funcs = self.image, self.funcs
+        for e in self.order:
+            self.states.setdefault(e, FunctionState())
+
+    # -- lookups ---------------------------------------------------------------------------
+
+    def entry(self, function: str) -> int:
+        """`function`: a recovered name, Ghidra's name, a symbol, or a hex entry address."""
+        f = function.strip()
+        hits = [e for e, (name, _) in self.pipe.recovered.items() if name == f]
+        if hits:
+            return hits[0]
+        try:
+            (e, *_) = pipeline.select(self.funcs, self.image, [f])
+        except pipeline.PipelineError as err:
+            raise ToolError(f"{err}. Call drdoom_open to list the functions.") from None
+        if e not in self.states:
+            raise ToolError(f"{function!r} is a thunk or import stub, not a function drdoom proves")
+        return e
+
+    def label(self, e: int) -> str:
+        f = self.funcs[e]
+        rec = self.pipe.recovered.get(e)
+        return f"{f.name} @ {e:#x}" + (f" (recovered as {rec[0]})" if rec and rec[0] != f.name else "")
+
+    def next_todo(self, after: int | None = None) -> int | None:
+        """The first function in call-graph order that isn't done (after `after`, wrapping around)."""
+        order = self.order
+        if after in order:
+            i = order.index(after) + 1
+            order = order[i:] + order[:i]
+        for e in order:
+            if e != after and self.states[e].status not in ("proven", "tested", "unknown"):
+                return e
+        return None
+
+    def function_row(self, e: int) -> dict[str, Any]:
+        f, st = self.funcs[e], self.states[e]
+        size = sum(hi - lo for lo, hi in f.body)
+        rec = self.pipe.recovered.get(e)
+        return {"entry": f"{e:#x}", "ghidra_name": f.name, "size": size, "status": st.status,
+                "attempts": st.attempts, "name": rec[0] if rec else None,
+                "prototype": rec[1] if rec else None}
+
+    # -- one function ----------------------------------------------------------------------
+
+    def request(self, e: int):
+        f = self.funcs[e]
+        callees = self.pipe._callees(f)
+        return pipeline.build_request(self.image.arch.name, f, callees), callees
+
+    def prove(self, e: int, cand: ScribeResult) -> tuple[FunctionReport, pipeline.Check, FunctionState]:
+        f, st = self.funcs[e], self.states[e]
+        request, callees = self.request(e)
+        callee_sigs = {c.address: self.pipe._callee_sig(c) for c in callees}
+        code = pipeline.function_code(self.image, f)
+        rnd = st.attempts
+        prior_rounds = list(st.rep.rounds) if st.rep else []
+        rep = FunctionReport(e, f.name, name=cand.name, prototype=cand.prototype, notes=cand.notes,
+                             model="mcp", attempts=rnd + 1, repairs=rnd, rounds=prior_rounds)
+        ctx = pipeline.CheckContext(self.image, self.base, Path(self.work.name), self.options)
+        try:
+            check = pipeline.check_candidate(ctx, rep, rnd, request, cand, code, callee_sigs)
+        except Exception as err:  # noqa: BLE001 - report it to the agent; the server keeps going
+            log.exception("check_candidate crashed on %#x", e)
+            rep.verdict, rep.detail = FAILED, f"internal error: {type(err).__name__}: {err}"
+            rep.rounds.append(Round(rnd, "internal", "error", rep.detail))
+            check = pipeline.Check(False, "internal error", f"drdoom internal error: {type(err).__name__}: {err}")
+        st.attempts = rnd + 1
+        st.feedback = "" if check.done else check.feedback
+        if not check.done:
+            if check.kind == "counterexample":
+                rep.verdict = COUNTEREXAMPLE
+                rep.detail = f"differs in {(rep.counterexample or {}).get('differs') or 'behaviour'}"
+            else:
+                rep.verdict = FAILED
+                rep.detail = f"{check.kind}: {rep.rounds[-1].detail[:200] if rep.rounds else ''}"
+        old = st.rep
+        keep_old = (old is not None and old.verdict in FINAL
+                    and _RANK.get(rep.verdict, 0) < _RANK[old.verdict])
+        if keep_old:
+            old.rounds = rep.rounds          # the history still records the attempt
+        else:
+            st.rep = rep
+            st.status = (rep.verdict.lower() if check.done
+                         else _STATUS_OF_KIND.get(check.kind, "failed"))
+            self._save(e, rep, cand)
+        self.write_report()
+        return rep, check, st
+
+    def _save(self, e: int, rep: FunctionReport, cand: ScribeResult) -> None:
+        """Write <stem>.c (and <stem>.smt2 when PROVEN); callers get the recovered name and prototype."""
+        f, st = self.funcs[e], self.states[e]
+        stem = pipeline._c_ident(cand.name or f.name)
+        taken = {s.stem for k, s in self.states.items() if k != e}
+        if stem in taken:
+            stem = f"{stem}_{e:x}"
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        if st.stem and st.stem != stem:
+            for ext in (".c", ".smt2"):
+                (self.out_dir / f"{st.stem}{ext}").unlink(missing_ok=True)
+        st.stem = stem
+        header = f"/* drdoom: {rep.verdict}. {cand.name} recovered from {f.name} @ {e:#x} */\n"
+        path = self.out_dir / f"{stem}.c"
+        path.write_text(header + cand.c_source.rstrip() + "\n")
+        rep.c_file = str(path)
+        cert = self.out_dir / f"{stem}.smt2"
+        if rep.certificate:
+            cert.write_text(rep.certificate)
+            rep.certificate = str(cert)
+            rep.detail = f"certificate {cert.name}; {rep.detail}"
+        else:
+            cert.unlink(missing_ok=True)
+        if rep.verdict == PROVER_BUG:
+            return
+        try:
+            if cproto.prototype_name(cand.prototype) == cand.name:
+                self.pipe.sigs[e] = cproto.parse_prototype(cand.prototype)
+                self.pipe.recovered[e] = (cand.name, cand.prototype)
+        except cproto.PrototypeError:
+            pass
+
+    # -- report.json -----------------------------------------------------------------------
+
+    def report(self) -> RunReport:
+        rr = RunReport(str(self.binary), self.image.arch.name, "mcp", None, str(self.out_dir))
+        rr.functions = [self.states[e].rep for e in self.order if self.states[e].rep is not None]
+        rr.seconds = time.monotonic() - self.started
+        return rr
+
+    def report_dict(self) -> dict[str, Any]:
+        d = self.report().to_dict()
+        d.update(source="drdoom mcp", sha256=self.sha256,
+                 status={f"{e:#x}": self.states[e].status for e in self.order},
+                 todo=[f"{e:#x}" for e in self.order if self.states[e].status == "todo"])
+        return d
+
+    def write_report(self) -> Path:
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        path = self.out_dir / "report.json"
+        path.write_text(json.dumps(self.report_dict(), indent=2, default=str) + "\n")
+        return path
+
+    def restore(self) -> int:
+        """Pick up an earlier server's results for the same bytes from report.json; returns how many."""
+        path = self.out_dir / "report.json"
+        try:
+            doc = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return 0
+        if doc.get("sha256") != self.sha256 or doc.get("source") != "drdoom mcp":
+            return 0
+        n = 0
+        status = doc.get("status", {})
+        for d in doc.get("functions", []):
+            try:
+                e = int(d["entry"], 16)
+                if e not in self.states:
+                    continue
+                d = dict(d, entry=e, rounds=[Round(**r) for r in d.get("rounds", [])])
+                rep = FunctionReport(**d)
+            except (KeyError, TypeError, ValueError):
+                continue
+            st = self.states[e]
+            st.rep, st.attempts = rep, rep.attempts
+            st.status = status.get(f"{e:#x}", rep.verdict.lower())
+            st.stem = Path(rep.c_file).stem if rep.c_file else None
+            if rep.verdict != PROVER_BUG and rep.name:
+                try:
+                    if cproto.prototype_name(rep.prototype) == rep.name:
+                        self.pipe.sigs[e] = cproto.parse_prototype(rep.prototype)
+                        self.pipe.recovered[e] = (rep.name, rep.prototype)
+                except cproto.PrototypeError:
+                    pass
+            n += 1
+        return n
+
+
+class MainThread:
+    """Runs jobs on the main thread while `serve_until` loops there; otherwise runs them in place."""
+
+    def __init__(self) -> None:
+        self.jobs: queue.Queue = queue.Queue()
+        self.serving = False
+
+    def call(self, fn: Callable[..., Any], *args: Any, **kw: Any) -> Any:
+        if not self.serving or threading.current_thread() is threading.main_thread():
+            return fn(*args, **kw)
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+        self.jobs.put((fut, fn, args, kw))
+        return fut.result()
+
+    def serve_until(self, worker: threading.Thread) -> None:
+        self.serving = True
+        try:
+            while worker.is_alive():
+                try:
+                    fut, fn, args, kw = self.jobs.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if fut.set_running_or_notify_cancel():
+                    try:
+                        fut.set_result(fn(*args, **kw))
+                    except BaseException as e:  # noqa: BLE001 - handed to the waiting tool call
+                        fut.set_exception(e)
+        finally:
+            self.serving = False
+
+
+class Store:
+    """Sessions by binary path; Ghidra analyses by file hash (analyze once per server per binary)."""
+
+    def __init__(self, analyze: Analyzer | None = None, options: Options | None = None,
+                 ghidra_dir: str | None = None):
+        self._analyze = analyze
+        self.options = options or Options()
+        self.ghidra_dir = ghidra_dir
+        self.main_thread = MainThread()
+        self.sessions: dict[Path, Session] = {}
+        self.analyses: dict[str, dict[int, DecompiledFunction]] = {}
+        self.lock = threading.RLock()      # one heavy operation at a time (Ghidra, z3, unicorn)
+
+    def analyze(self, binary: Path) -> dict[int, DecompiledFunction]:
+        if self._analyze is not None:
+            return self._analyze(binary)
+        found = _setup.find_ghidra(self.ghidra_dir, _config.load())
+        if found.path is None:
+            raise ToolError("no Ghidra install found. Run `drdoom setup` in a terminal (it offers to download "
+                            "Ghidra), or set GHIDRA_INSTALL_DIR for the MCP server.")
+        if not _decompile.pyghidra_available():
+            raise ToolError("pyghidra is not installed in drdoom's environment: run `uv sync --extra ghidra`.")
+        return self.main_thread.call(_decompile.analyze, binary, ghidra_dir=found.path,
+                                     project_dir=_config.home() / "ghidra-projects")
+
+    def open(self, binary: str, out_dir: str | None = None) -> Session:
+        path = Path(binary).expanduser()
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        path = path.resolve()
+        if not path.is_file():
+            raise ToolError(f"no such file: {path} (pass an absolute path)")
+        out = Path(out_dir).expanduser().resolve() if out_dir else None
+        s = self.sessions.get(path)
+        sha = _decompile.sha256_file(path)
+        if s is not None and s.sha256 == sha and (out is None or out == s.out_dir):
+            return s
+        try:
+            image = binfmt.load(path)
+        except Exception as e:  # noqa: BLE001 - lief raises many kinds
+            raise ToolError(f"could not read {path}: {e}") from None
+        if sha not in self.analyses:
+            log.info("analyzing %s with Ghidra", path)
+            self.analyses[sha] = self.analyze(path)
+        funcs = self.analyses[sha]
+        provable = set(pipeline.select(funcs, image, ()))
+        order = [e for e in _decompile.call_graph_order(funcs) if e in provable]
+        out = out or (Path.cwd() / "drdoom-out" / path.name).resolve()
+        s = Session(path, out, image, sha, funcs, order, self.options)
+        restored = s.restore()
+        if restored:
+            log.info("restored %d function results from %s", restored, out / "report.json")
+        self.sessions[path] = s
+        return s
+
+    def get(self, binary: str) -> Session:
+        """The session for `binary`, opening it (with the default output directory) if needed."""
+        return self.open(binary)
+
+
+# --------------------------------------------------------------------------------------- formatting
+
+def _result(text: str, data: dict[str, Any]) -> CallToolResult:
+    return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=data)
+
+
+def _table(s: Session) -> str:
+    lines = [f"{'#':>3}  {'entry':<12} {'ghidra name':<22} {'size':>5}  {'status':<14} recovered as"]
+    for i, e in enumerate(s.order, 1):
+        r = s.function_row(e)
+        tries = f" ({r['attempts']}x)" if r["attempts"] > 1 else ""
+        lines.append(f"{i:>3}  {r['entry']:<12} {r['ghidra_name'][:22]:<22} {r['size']:>5}  "
+                     f"{(r['status'] + tries):<14} {r['name'] or ''}")
+    return "\n".join(lines)
+
+
+def _counts(s: Session) -> dict[str, int]:
+    c: dict[str, int] = {}
+    for e in s.order:
+        c[s.states[e].status] = c.get(s.states[e].status, 0) + 1
+    return c
+
+
+def _counts_line(c: dict[str, int]) -> str:
+    return ", ".join(f"{k} {v}" for k, v in sorted(c.items(), key=lambda kv: -kv[1]))
+
+
+# ------------------------------------------------------------------------------------------ server
+
+class GlobalArg(BaseModel):
+    name: str = Field(description="The extern's name as declared in c_source.")
+    address: str = Field(description="The object's original address in hex, exactly as listed under "
+                                     "<data_refs> or <strings>, e.g. \"0x100008010\".")
+
+
+BinaryArg = Annotated[str, Field(description="Absolute path to the binary (ELF or Mach-O, x86-64 or arm64).")]
+FunctionArg = Annotated[str, Field(description="The function: hex entry address (e.g. \"0x100003f40\"), "
+                                               "Ghidra name (FUN_...), symbol, or the name it was recovered as.")]
+
+
+def create_server(store: Store | None = None) -> MCPServer:
+    store = store or Store()
+    server = MCPServer("drdoom", instructions=INSTRUCTIONS, version=__version__)
+    ro = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
+                                             idempotent_hint=True, open_world_hint=False))
+    def drdoom_open(binary: BinaryArg, out_dir: Annotated[str | None, Field(
+            description="Where <name>.c, <name>.smt2 certificates and report.json go. Default: "
+                        "./drdoom-out/<binary name> under the server's working directory. Results already in "
+                        "<out_dir>/report.json for the same binary are picked up.")] = None) -> CallToolResult:
+        """Load a binary and analyze it with Ghidra (first call per binary takes seconds to minutes; later
+        calls are instant). Returns every function drdoom can prove, in call-graph order (callees before
+        their callers): recover them in this order so each caller sees its callees' recovered names and
+        prototypes. Status per function: todo, proven, tested, unknown, counterexample, build_error,
+        rejected, prover_bug."""
+        with store.lock:
+            s = store.open(binary, out_dir)
+            counts = _counts(s)
+            nxt = s.next_todo()
+            text = (f"{s.binary} ({s.image.arch.name}): {len(s.order)} functions, callees first. "
+                    f"Output: {s.out_dir}\n{_counts_line(counts)}\n\n{_table(s)}\n\n"
+                    + (f"Next: drdoom_function(binary, \"{nxt:#x}\")." if nxt is not None else
+                       "Every function is done; drdoom_status for the report."))
+            return _result(text, {"binary": str(s.binary), "arch": s.image.arch.name,
+                                  "out_dir": str(s.out_dir), "counts": counts,
+                                  "next": f"{nxt:#x}" if nxt is not None else None,
+                                  "functions": [s.function_row(e) for e in s.order]})
+
+    @server.tool(annotations=ro)
+    def drdoom_function(binary: BinaryArg, function: FunctionArg) -> str:
+        """Everything needed to write C for one function: target and calling convention, the callees with
+        the exact names and prototypes your C must declare and call, the global data and strings it
+        references (with the addresses to give in `globals`), Ghidra's decompilation and the disassembly.
+        Write the C following drdoom_rules, then submit it with drdoom_prove."""
+        with store.lock:
+            s = store.get(binary)
+            e = s.entry(function)
+            st = s.states[e]
+            request, _ = s.request(e)
+            body = render_request(request).rstrip()
+            last = body.rsplit("\n", 1)
+            if last[-1].startswith("Recover this function as C"):
+                body = last[0].rstrip()
+            pos = s.order.index(e) + 1
+            head = [f"function {e:#x} {s.funcs[e].name}: {pos} of {len(s.order)} in call-graph order; "
+                    f"status {st.status}" + (f" after {st.attempts} attempt(s)" if st.attempts else "")]
+            if st.status in ("proven", "tested", "unknown") and st.rep:
+                head.append(f"Already {st.rep.verdict} as {st.rep.prototype}. Resubmitting is allowed; a "
+                            "weaker result will not replace it.")
+            elif st.feedback:
+                first = st.feedback.splitlines()[0]
+                head.append(f"Last attempt ({st.rep.name if st.rep else '?'}): {first}")
+            body = "\n".join(head) + "\n\n" + body + (
+                f"\n\nWrite C for this function following drdoom_rules, then call drdoom_prove(binary, "
+                f"function=\"{e:#x}\", name, prototype, c_source, globals, callees_used).")
+            return body
+
+    @server.tool(annotations=ro)
+    def drdoom_rules() -> str:
+        """The rules for writing C that drdoom can prove equivalent to the machine code: what the prover
+        compares (return value at the prototype's width, calls and their arguments, memory writes and
+        their order), exact types, no undefined behaviour, no string literals for referenced strings, how
+        to declare callees and globals, and how to read a counterexample. Read once before the first
+        drdoom_prove."""
+        return agent_rules()
+
+    @server.prompt(name="drdoom_rules", description="How to write C that drdoom can prove.")
+    def rules_prompt() -> str:
+        return agent_rules()
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
+                                             idempotent_hint=False, open_world_hint=False))
+    def drdoom_prove(
+        binary: BinaryArg,
+        function: FunctionArg,
+        name: Annotated[str, Field(description="The function's new name, exactly as defined in c_source.")],
+        prototype: Annotated[str, Field(description="One-line prototype matching the definition, e.g. "
+                                        "\"uint32_t crc32_update(uint32_t crc, const uint8_t *buf, size_t len)\". "
+                                        "The proof compares arguments and return value at its widths.")],
+        c_source: Annotated[str, Field(description="The complete C translation unit: includes (only stdint.h, "
+                                       "stddef.h, stdbool.h), extern declarations, types, and the one function.")],
+        globals: Annotated[list[GlobalArg] | None, Field(
+            description="Every extern data object c_source declares, with its address from <data_refs> or "
+                        "<strings>.")] = None,
+        callees_used: Annotated[list[str] | None, Field(
+            description="Names of the listed callees the C calls, exactly as given under <callees>.")] = None,
+        notes: Annotated[str, Field(description="Optional remarks for the human reviewer.")] = "",
+    ) -> CallToolResult:
+        """Check a candidate C translation of one function: lint, compile with clang (externs linked at the
+        original addresses), prove equivalence with an SMT solver, then replay a counterexample or fuzz.
+
+        PROVEN: equal for every input; writes <name>.c and the <name>.smt2 certificate, and callers will see
+        `name` and `prototype`. TESTED: no proof (e.g. a loop) but random testing agrees; accepted.
+        COUNTEREXAMPLE / BUILD ERROR / REJECTED: the feedback says what differs (with the concrete inputs:
+        argument values at your prototype's widths, bytes behind pointers, callee results) or what failed to
+        build; fix the C and call again with the whole translation unit."""
+        with store.lock:
+            s = store.get(binary)
+            e = s.entry(function)
+            try:
+                cand = ScribeResult(name=name.strip(), prototype=prototype.strip().rstrip(";"),
+                                    c_source=c_source,
+                                    globals=[GlobalRef(name=g.name, address=g.address) for g in globals or []],
+                                    callees_used=list(callees_used or []), notes=notes, entry=e, model="mcp")
+            except ValueError as err:
+                raise ToolError(f"bad arguments: {err}") from None
+            rep, check, st = s.prove(e, cand)
+            return _prove_result(s, e, rep, check, st)
+
+    @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
+                                             idempotent_hint=True, open_world_hint=False))
+    def drdoom_status(binary: BinaryArg) -> CallToolResult:
+        """Progress for a binary: every function in call-graph order with its status and recovered name,
+        totals, and the output directory. Writes report.json there."""
+        with store.lock:
+            s = store.get(binary)
+            path = s.write_report()
+            counts = _counts(s)
+            text = (f"{s.binary}: {len(s.order)} functions; {_counts_line(counts)}\n"
+                    f"Output: {s.out_dir} (report: {path.name})\n\n{_table(s)}")
+            return _result(text, {"binary": str(s.binary), "out_dir": str(s.out_dir), "report": str(path),
+                                  "counts": counts, "functions": [s.function_row(e) for e in s.order]})
+
+    return server
+
+
+def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check,
+                  st: FunctionState) -> CallToolResult:
+    nxt = s.next_todo(after=e)
+    nxt_text = (f"Next: drdoom_function(binary, \"{nxt:#x}\") ({s.funcs[nxt].name})." if nxt is not None
+                else "Every function is done; call drdoom_status for the report.")
+    data: dict[str, Any] = {
+        "function": f"{e:#x}", "ghidra_name": s.funcs[e].name, "name": rep.name, "attempt": st.attempts,
+        "verdict": rep.verdict if check.done else _LABEL_OF_KIND.get(check.kind, "FAILED"),
+        "status": st.status, "detail": rep.detail, "prover": rep.prover,
+        "signature": rep.signature, "fuzz": rep.fuzz}
+    head = f"{data['verdict']}: {rep.name} for {s.funcs[e].name} @ {e:#x} (attempt {st.attempts})"
+    if check.done:
+        data.update(c_file=rep.c_file, certificate=rep.certificate, next=f"{nxt:#x}" if nxt is not None else None)
+        if rep.verdict == PROVEN:
+            body = (f"The compiled C equals the machine code for every input ({rep.detail}).\n"
+                    f"Wrote {rep.c_file} and {rep.certificate}.\n"
+                    f"Callers now get: {rep.prototype}")
+        elif rep.verdict == PROVER_BUG:
+            body = (f"{rep.detail}\nThis is a drdoom bug, not a problem with your C: nothing was recorded as "
+                    "proven. Please report it, and move on.")
+        else:   # TESTED / UNKNOWN
+            body = (f"No proof: {rep.detail}. Accepted as {rep.verdict}; wrote {rep.c_file}.\n"
+                    f"Callers now get: {rep.prototype}")
+        if st.rep is not rep:
+            body += f"\n(The earlier {st.rep.verdict} result for this function stands.)"
+        return _result(f"{head}\n\n{body}\n\n{nxt_text}", data)
+
+    data.update(feedback=check.feedback, lint=check.lint or None, build_log=check.build_log or None,
+                counterexample=rep.counterexample)
+    tail = "Fix the C and call drdoom_prove again with the complete translation unit."
+    if st.attempts >= 4:
+        tail = (f"That was attempt {st.attempts}. Unless you can see the fix, leave this function as "
+                f"{st.status} and move on. {nxt_text}")
+    if st.rep is not rep:
+        tail += f"\nThe earlier {st.rep.verdict} result for this function still stands."
+    return _result(f"{head}\n\n{check.feedback}\n\n{tail}", data)
+
+
+def main(ghidra_dir: str | None = None) -> None:
+    logging.basicConfig(stream=sys.stderr, level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    store = Store(ghidra_dir=ghidra_dir)
+    server = create_server(store)
+    worker = threading.Thread(target=server.run, args=("stdio",), name="mcp-server", daemon=True)
+    worker.start()
+    try:
+        store.main_thread.serve_until(worker)
+    except KeyboardInterrupt:
+        pass

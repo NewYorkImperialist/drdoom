@@ -310,12 +310,35 @@ No benchmarks have been run and no results are claimed yet.
 
 *Planned CLI, under construction. These commands don't all work yet.*
 
+### Install as a Claude Code plugin / MCP server
+
+No API key needed. Your own agent writes the C on your existing plan, and DrDoom supplies the
+tools: `drdoom_open`, `drdoom_function`, `drdoom_rules`, `drdoom_prove` and `drdoom_status`.
+
+```sh
+claude plugin marketplace add NewYorkImperialist/drdoom
+claude plugin install drdoom@drdoom
+```
+
+Then ask Claude to decompile a binary, or run `/drdoom:prove <binary>`. The plugin starts the
+server with `uv run drdoom mcp` from its own copy of this repo.
+
+`drdoom mcp` is a plain stdio MCP server, so it works with any MCP client (Codex, Cursor, ...).
+From a checkout:
+
+```sh
+claude mcp add drdoom -- uv run --project /path/to/drdoom --extra ghidra drdoom mcp
+codex mcp add drdoom -- uv run --project /path/to/drdoom --extra ghidra drdoom mcp
+```
+
+It still needs the prerequisites below, except the Claude credentials.
+
 ### Prerequisites
 
 - **Python 3.12** and **[uv](https://docs.astral.sh/uv/getting-started/installation/)**
 - **clang and lld**
 - **Ghidra with JDK 21.** `drdoom setup` offers to download Ghidra if it's missing.
-- **Claude API credentials**, through the `ant` CLI or `ANTHROPIC_API_KEY`
+- **Claude API credentials**, through the `ant` CLI or `ANTHROPIC_API_KEY` (only for `drdoom prove`)
 
 ### Quick start
 

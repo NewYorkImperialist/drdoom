@@ -1,0 +1,12 @@
+{
+  "name": "drdoom",
+  "description": "DrDoom: a decompiler that proves its output.",
+  "owner": { "name": "NewYorkImperialist", "url": "https://github.com/NewYorkImperialist" },
+  "plugins": [
+    {
+      "name": "drdoom",
+      "source": "./",
+      "description": "MCP server and skill: your agent writes C for each function of a stripped binary, drdoom proves it equal to the machine code."
+    }
+  ]
+}
