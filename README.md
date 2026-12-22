@@ -276,6 +276,13 @@ variables, constrained only by the bit-range facts the rewrite relied on. Those
 facts get their own lemmas. Abstracting values only makes a lemma stronger, so a
 lemma that checks `unsat` holds whatever DrDoom got wrong.
 
+Rewrites that change the width (`concat`, `zero_extend`, `extract`, shifts by a
+constant) are split into smaller lemmas, because solvers are slow to relate long sums
+at two different widths. A rule lemma states what the operator does, on fresh
+variables only. Link lemmas relate each operand's normal form to the same sum
+written at the result's width, and a last lemma is a linear identity at that one
+width. Together they give the rewrite's identity.
+
 If every lemma holds, induction over the formula shows that each term equals its
 normal form. So the normalised query is `unsat` only if the original query is.
 The induction itself is the one step done by hand rather than by a solver; it is

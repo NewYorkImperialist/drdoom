@@ -683,6 +683,126 @@ def _abstract(n: _Normaliser, leaves: list[z3.BitVecRef],
     return [z3.substitute(x, *pairs) for x in exprs], hyps
 
 
+def _pow2(k: int, w: int) -> z3.BitVecRef:
+    return z3.BitVecVal(1 << k, w)
+
+
+def _shifted_sum(terms: list[z3.BitVecRef], offs: list[int]) -> z3.BitVecRef:
+    """sum of terms[i] * 2**offs[i]"""
+    out = None
+    for t, o in zip(terms, offs):
+        t = t * _pow2(o, t.size()) if o else t
+        out = t if out is None else out + t
+    return out
+
+
+def _lift(n: _Normaliser, f: _Lin, w: int, signed: bool, val: _Lin) -> z3.BitVecRef:
+    """f's terms written at width w >= f.w, with coefficients taken unsigned, or signed as the normaliser's
+    widen does (where widen made N(f) itself a leaf, the one val uses, that leaf zero-extended). Either way
+    the result is congruent to N(f) modulo 2**f.w; signed and f exact, it is N(f)'s value."""
+    if not signed:
+        return n.build(_Lin(w, f.coef, f.const))
+    whole = n.build(f)
+    if whole.get_id() in val.coef:
+        return z3.ZeroExt(w - f.w, whole) if w > f.w else whole
+    return n.build(_Lin(w, {k: n._signed(c, f.w) for k, c in f.coef.items()}, f.const))
+
+
+_Split = tuple[list[z3.BoolRef], z3.BoolRef, list[tuple[str, z3.BoolRef]]]
+
+
+def _node_steps(n: _Normaliser, e: z3.BitVecRef, val: _Lin) -> _Split | None:
+    """A width-changing rewrite e = op(c1..ck) -> N(e) as three kinds of smaller lemmas, or None (no split).
+
+    Returns (rule hypotheses, rule conclusion, [(name, step)]):
+      * rule: P(x, y) -> op(x1..xk) == R(y1..), for fresh variables x_i (the children's values) and y_i;
+        no leaves at all, so it is a statement about the operator alone.
+      * links: P(N(c1).., L1..) for chosen terms L_i (the children's forms re-written at another width),
+        over the abstracted leaves.
+      * recombine: R(L1..) == N(e), over the abstracted leaves; a linear identity at a single width.
+    Instantiating the rule at x_i = N(c_i), y_i = L_i, the links discharge P and the recombination closes
+    op(N(c1)..N(ck)) == R(L..) == N(e): the node lemma follows. The split keeps each solver call small:
+    stating the node lemma whole asks the solver to relate long sums at two different widths, which is the
+    re-associated adder-tree problem the normaliser exists to avoid.
+    """
+    kind = e.decl().kind()
+    ch = e.children()
+    W = e.size()
+    fs = []
+    for c in ch:
+        hit = n.memo.get(c.get_id())
+        if hit is None or not z3.is_bv(c):
+            return None
+        fs.append(hit[1])
+    nfe = n.build(val)
+    steps: list[tuple[str, z3.BoolRef]] = []
+
+    def link(name: str, concl: z3.BoolRef):
+        steps.append((name, concl))
+
+    if kind == z3.Z3_OP_CONCAT:
+        # concat(x1..xk) = sum of y_i * 2**off_i (off_i: total width right of x_i), when x_i is y_i's low
+        # bits and, below the top, y_i < 2**|x_i| (the top part's higher bits are shifted out anyway).
+        offs = [sum(c.size() for c in ch[i + 1:]) for i in range(len(ch))]
+        xs = [z3.BitVec(f"x{i}", c.size()) for i, c in enumerate(ch)]
+        ys = [z3.BitVec(f"y{i}", W) for i in range(len(ch))]
+        hyps = [x == z3.Extract(x.size() - 1, 0, y) for x, y in zip(xs, ys)]
+        hyps += [z3.ULT(y, _pow2(x.size(), W)) for x, y in zip(xs[1:], ys[1:])]
+        rule = e.decl()(*xs) == _shifted_sum(ys, offs)
+        ls = [_lift(n, f, W, i > 0, val) for i, f in enumerate(fs)]
+        if any(not n.exact(f) and not L.eq(z3.ZeroExt(W - f.w, n.build(f))) for f, L in zip(fs[1:], ls[1:])):
+            return None             # the normaliser widened a run of children together (n-ary concat)
+        for i, (f, L) in enumerate(zip(fs, ls)):
+            link(f"link {i}", n.build(f) == z3.Extract(f.w - 1, 0, L))
+            if i > 0:
+                link(f"bound {i}", z3.ULT(L, _pow2(f.w, W)))
+        link("recombine", _shifted_sum(ls, offs) == nfe)
+        return hyps, rule, steps
+    if kind == z3.Z3_OP_ZERO_EXT:
+        f, = fs
+        x, y = z3.BitVec("x0", f.w), z3.BitVec("y0", W)
+        hyps, rule = [x == z3.Extract(f.w - 1, 0, y), z3.ULT(y, _pow2(f.w, W))], z3.ZeroExt(W - f.w, x) == y
+        L = _lift(n, f, W, True, val)
+        link("link 0", n.build(f) == z3.Extract(f.w - 1, 0, L))
+        link("bound 0", z3.ULT(L, _pow2(f.w, W)))
+        link("recombine", L == nfe)
+        return hyps, rule, steps
+    if kind in (z3.Z3_OP_EXTRACT, z3.Z3_OP_BLSHR):
+        f = fs[0]
+        if kind == z3.Z3_OP_EXTRACT:
+            h, l = e.params()
+        else:
+            if fs[1].coef or fs[1].const >= f.w:
+                return None
+            h, l = f.w - 1, fs[1].const
+        if l == 0:
+            return None
+        op = (lambda v: z3.Extract(h, l, v)) if kind == z3.Z3_OP_EXTRACT else (lambda v: z3.LShR(v, l))
+        x = z3.BitVec("x0", f.w)
+        if not val.coef and val.const == 0 and n.bounds(f)[1] < (1 << l):
+            # x < 2**l, so the bits from l up are 0
+            link("bound 0", z3.ULT(n.build(f), _pow2(l, f.w)))
+            return [z3.ULT(x, _pow2(l, f.w))], op(x) == 0, steps
+        sc = {k: n._signed(c, f.w) for k, c in f.coef.items()}
+        if any(c % (1 << l) for c in sc.values()) or f.const % (1 << l):
+            return None
+        r = _Lin(f.w, {k: c >> l for k, c in sc.items()}, f.const >> l)     # f = r * 2**l
+        y = z3.BitVec("y0", f.w)
+        hyps = [x == y * _pow2(l, f.w)]
+        if kind == z3.Z3_OP_EXTRACT:
+            rhs = z3.Extract(h - l, 0, y)
+        else:
+            hyps.append(z3.ULT(y, _pow2(f.w - l, f.w)))
+            rhs = y
+        link("link 0", n.build(f) == n.build(r) * _pow2(l, f.w))
+        if kind == z3.Z3_OP_BLSHR:
+            link("bound 0", z3.ULT(n.build(r), _pow2(f.w - l, f.w)))
+        rb = z3.Extract(h - l, 0, n.build(r)) if kind == z3.Z3_OP_EXTRACT else n.build(r)
+        link("recombine", rb == nfe)
+        return hyps, op(x) == rhs, steps
+    return None
+
+
 def lemmas(n: _Normaliser) -> list[Lemma]:
     """The normaliser's work as small stand-alone lemmas.
 
@@ -692,6 +812,12 @@ def lemmas(n: _Normaliser) -> list[Lemma]:
     * Node lemmas: for each rewritten node e = op(c1..ck), op(N(c1)..N(ck)) == N(e), where N is the normal
       form, with the leaves of the children's linear forms abstracted the same way (new leaves made at e
       stay written out in terms of those).
+      A width-changing rewrite (concat, zero_extend, extract and lshr by a constant) is not stated whole but
+      split (see _node_steps): a rule lemma P(x, y) -> op(x1..xk) == R(y) over fresh variables only, and
+      step lemmas over the same abstracted leaves as the node lemma would have: links P(N(c1)..N(ck), L)
+      and a recombination R(L) == N(e). Instantiating the rule at x_i = N(c_i), y = L gives the node lemma
+      for every value of the abstracted leaves. A rule lemma is written once; each node that uses it names
+      it ("node k (concat, rule j) link 0", ...).
     By induction over the term DAG, every node equals its normal form, so the normalised query has a model
     iff the original one does. Abstracting leaves only makes a lemma stronger, so a lemma that checks
     unsat is sound whatever drdoom got wrong.
@@ -703,6 +829,8 @@ def lemmas(n: _Normaliser) -> list[Lemma]:
             continue
         (tt,), hyps = _abstract(n, _maximal_leaves(n, t), [t])
         out.append(Lemma(f"mask of leaf {k}", hyps, tt & z3.BitVecVal(~m & ((1 << w) - 1), w) == 0))
+
+    rules: dict[str, int] = {}
 
     def nf(c: z3.ExprRef) -> z3.ExprRef:
         hit = n.memo.get(c.get_id())
@@ -724,10 +852,26 @@ def lemmas(n: _Normaliser) -> list[Lemma]:
         lhs = e.decl()(*[nf(c) for c in e.children()])
         if lhs.eq(rhs):
             continue
-        (lhs, rhs), hyps = _abstract(n, [t for c in e.children() for t in leaves_of(c)], [lhs, rhs])
-        if lhs.eq(rhs):
+        leaves = [t for c in e.children() for t in leaves_of(c)]
+        name = f"node {k} ({e.decl().name()})"
+        split = _node_steps(n, e, val) if z3.is_bv(e) else None
+        if split is None:
+            (lhs, rhs), hyps = _abstract(n, leaves, [lhs, rhs])
+            if not lhs.eq(rhs):
+                out.append(Lemma(name, hyps, lhs == rhs))
             continue
-        out.append(Lemma(f"node {k} ({e.decl().name()})", hyps, lhs == rhs))
+        rule_hyps, rule, steps = split
+        r = z3.Solver()                         # a rule lemma is written once, for every node of its shape
+        r.add(*rule_hyps, z3.Not(rule))
+        text = r.to_smt2()
+        j = rules.get(text)
+        if j is None:
+            j = rules[text] = len(rules)
+            out.append(Lemma(f"rule {j} ({e.decl().name()})", rule_hyps, rule))
+        for step, concl in steps:
+            (concl,), hyps = _abstract(n, leaves, [concl])
+            if not (z3.is_eq(concl) and concl.arg(0).eq(concl.arg(1))):
+                out.append(Lemma(f"node {k} ({e.decl().name()}, rule {j}) {step}", hyps, concl))
     return out
 
 
@@ -736,7 +880,8 @@ def lemma_certificate(n: _Normaliser, about: str) -> str:
     ls = lemmas(n)
     lines = [
         f"; drdoom normalisation lemmas for the certificate of {about}",
-        f"; {len(ls)} lemmas. Each block asks for a counterexample to one rewrite; every answer must be unsat.",
+        f"; {len(ls)} lemmas. Each block asks for a counterexample to one rewrite (or one step of a split one,",
+        "; see lemmas()); every answer must be unsat.",
         "; With these, the normalised query (<name>.smt2) is unsat only if the original query",
         "; (<name>.original.smt2) is: see lemmas() in drdoom/equiv.py for the induction.",
         "(set-logic ALL)",

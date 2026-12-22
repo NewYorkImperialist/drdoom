@@ -48,10 +48,9 @@ def test_correct_loop_is_bounded(orig, name):
     assert "; BOUNDED:" in r.smt2
     assert not fuzz_fail, fuzz_fail
     if r.lemmas_smt2:
-        # No lemma may be refuted. Unrolled loops make some linear lemmas big enough to time out here
-        # (they are re-associations of long sums); those count as undecided, not wrong.
+        # Every lemma checks, even on unrolled loops (whose width-changing rewrites are split, see lemmas()).
         n, bad = check_lemmas(r.lemmas_smt2, timeout_ms=2000)
-        assert not [b for b in bad if b.endswith("(sat)")], bad
+        assert n and not bad, bad
 
 
 @pytest.mark.parametrize("name", list(LOOP_CASES))
