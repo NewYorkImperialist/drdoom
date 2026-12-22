@@ -105,6 +105,11 @@ def setup(ctx: click.Context, ghidra_path: Path | None, yes: bool) -> None:
             saved_config = True
             found = _setup.GhidraFind(got[0], got[1], "download", [])
             checks = [_setup.check_ghidra(found) if c.name == "Ghidra" else c for c in checks]
+    elif found.source == "GHIDRA_INSTALL_DIR" and cfg.ghidra_dir != str(found.path):
+        # Save it: the plugin's MCP server is started by Claude Code and may not see this shell's env.
+        cfg.ghidra_dir = str(found.path)
+        _config.save(cfg)
+        saved_config = True
 
     for c in checks:
         _print_check(out, c)

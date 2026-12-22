@@ -238,7 +238,11 @@ def test_setup_detects_ghidra_from_env(tmp_path, monkeypatch, fast_checks, isola
     r = run(["setup"])
     assert r.exit_code == 0, r.output
     assert "11.4.2" in r.stdout and "GHIDRA_INSTALL_DIR" in r.stdout
-    assert not (isolated_home / "config.toml").exists()  # env detection saves nothing
+    # Saved, so the plugin's MCP server (started by Claude Code, maybe without this env) finds it.
+    assert config.load().ghidra_dir == str(g.resolve())
+    assert "Saved ghidra_dir" in r.stdout
+    monkeypatch.delenv("GHIDRA_INSTALL_DIR")
+    assert dsetup.find_ghidra(None, config.load()).version == "11.4.2"
 
 
 def test_setup_detection_order(tmp_path, monkeypatch):
