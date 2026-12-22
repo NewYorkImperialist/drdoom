@@ -104,3 +104,17 @@ def test_emulator_memory_fault_is_not_a_counterexample():
     fz = verify.FuzzReport(runs=1, failure=["x"], scenario=sc)
     text = pipeline.fuzz_feedback(pair, fz, equiv.Result(BOUNDED, bound=2))
     assert "values returned by callees" not in text
+
+
+def test_slower_plain_loop_is_not_a_counterexample():
+    """Found by the second headless plugin run: the vectorized original copies 60000 bytes well within
+    the step budget while the recompiled byte loop runs out of steps. That is speed, not behaviour: the
+    slow version gets a bigger budget before anything is reported."""
+    from drdoom import replay
+    orig = original(TARGET, "aarch64-macho")
+    sig, good, _ = LOOP_CASES["copy_bytes"]
+    pair = _pair(orig, "copy_bytes", H + good, sig, {}, [])
+    sc = replay.Scenario({"x0": 0x1000_0000_0000, "x1": 0x1000_1000_0000, "x2": 60000,
+                          "sp": 0x7000_0000_0000, "x30": 0x5000_0000_0000}, lambda a: a & 0xFF, [])
+    diffs, conclusive = pair.run(sc)
+    assert not diffs and conclusive, diffs

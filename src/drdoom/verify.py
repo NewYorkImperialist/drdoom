@@ -40,6 +40,9 @@ class FuzzReport:
         return {"runs": self.runs, "conclusive": self.conclusive, "failure": self.failure or None}
 
 
+RETRY_STEPS = 64 * 200_000      # steps for the slower version when only one returned in the normal budget
+
+
 class Pair:
     def __init__(self, original: binfmt.Image, entry: int, code: bytes, rec: build.Recompiled,
                  sig: Signature, callee_sigs: dict[int, Signature], name: str = ""):
@@ -74,6 +77,17 @@ class Pair:
         kw = dict(protect=self.code_ranges, fixed=self.fixed)
         ra = replay.execute(self.arch, self.segments, self.entry, sc, self.callee_sigs, self.callees, **kw)
         rb = replay.execute(self.arch, self.segments, self.rec.base, sc, self.callee_sigs, self.callees, **kw)
+        # One version returned and the other ran out of steps: often only a speed difference (a
+        # vectorized original against a plain loop). Give the slow one far more steps before calling it a
+        # difference; one that still doesn't return is reported (it may never terminate).
+        if ra.out_of_steps != rb.out_of_steps and (ra.error is None or rb.error is None):
+            budget = dict(kw, max_insns=RETRY_STEPS)
+            if ra.out_of_steps:
+                ra = replay.execute(self.arch, self.segments, self.entry, sc, self.callee_sigs, self.callees,
+                                    **budget)
+            else:
+                rb = replay.execute(self.arch, self.segments, self.rec.base, sc, self.callee_sigs,
+                                    self.callees, **budget)
         diffs = replay.compare(self.arch, self.sig, sc.regs[self.arch.sp], ra, rb,
                                replay._final_byte(ra, sc, self.segments, self.fixed),
                                replay._final_byte(rb, sc, self.segments, self.fixed))

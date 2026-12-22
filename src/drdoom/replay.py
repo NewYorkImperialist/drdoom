@@ -46,6 +46,7 @@ class Run:
     # Set when the run touched memory the emulator can't model faithfully (see X86_TOP_ALIAS). Such a
     # run says nothing about the code, so comparing it with another run is inconclusive.
     emulator_limit: str | None = None
+    out_of_steps: bool = False                # stopped by max_insns, neither returned nor faulted
 
 
 @dataclass
@@ -211,7 +212,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             run.emulator_limit = run.emulator_limit or f"a memory access raised a CPU exception ({e})"
     pc = mu.reg_read(ids["pc" if arch.name == "aarch64" else "RIP"])
     if run.error is None and pc != ret_target:
-        run.error = f"stopped at {pc:#x} (instruction limit?)"
+        run.error = f"did not return within {max_insns} instructions (stopped at {pc:#x})"
+        run.out_of_steps = True
     run.regs = {n: mu.reg_read(ids[n]) for n in set(arch.callee_saved) | {arch.ret_reg} if n in ids}
     return run
 

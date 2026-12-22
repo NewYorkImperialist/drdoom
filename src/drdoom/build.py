@@ -64,7 +64,8 @@ def _run(cmd: list[str], what: str) -> str:
 
 # Checked on the preprocessed source, so macros and token pasting can't hide them.
 _PROBE = re.compile(r"\b__has_(?:include|include_next|embed)\b")
-_PP_FORBIDDEN = re.compile(r"\b(?:__asm__|__asm|asm)\b|\b__builtin_(?!offsetof\b)\w+|\.incbin\b|\b__has_(?:include|embed)\b")
+# Builtins are left to the lint (a proof rule, not a security one): none of them can read files.
+_PP_FORBIDDEN = re.compile(r"\b(?:__asm__|__asm|asm)\b|\.incbin\b|\b__has_(?:include|embed)\b")
 
 
 def build_original(src: Path, arch: Arch, out: Path, fmt: str) -> Path:
@@ -126,7 +127,7 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
     m = _PP_FORBIDDEN.search(pre) or _PROBE.search(c_source.replace("\\\n", ""))
     if m:
         raise BuildError(f"after preprocessing, the C uses {m.group(0)!r}, which is not allowed "
-                         "(no inline assembly, compiler builtins or include probes)", "")
+                         "(no inline assembly or include probes)", "")
     _run([*cflags, "-c", "-o", str(obj), str(src)], "compile recovered C")
     cmd = [str(LLD), "--no-pie", "-static", f"--entry={func}", f"-Ttext={base:#x}",
            f"--image-base={base - 0x1000:#x}", "-o", str(exe), str(obj)]
