@@ -1,21 +1,10 @@
 <div align="center">
 
-# DrDoom: The Verified Agentic Decompiler
-
-<img src="./assets/logo.png" alt="DrDoom: the world's first formally verifying agentic reverse engineer" width="45%">
+<img src="./assets/banner.png" alt="DrDoom: The Verified Agentic Decompiler. The world's first formally verifying agentic reverse engineer." width="100%">
 
 **LLM-written C, mathematically proven to match the machine code.**
 
 </div>
-
-```
-██████╗ ██████╗ ██████╗  ██████╗  ██████╗ ███╗   ███╗
-██╔══██╗██╔══██╗██╔══██╗██╔═══██╗██╔═══██╗████╗ ████║
-██║  ██║██████╔╝██║  ██║██║   ██║██║   ██║██╔████╔██║
-██║  ██║██╔══██╗██║  ██║██║   ██║██║   ██║██║╚██╔╝██║
-██████╔╝██║  ██║██████╔╝╚██████╔╝╚██████╔╝██║ ╚═╝ ██║
-╚═════╝ ╚═╝  ╚═╝╚═════╝  ╚═════╝  ╚═════╝ ╚═╝     ╚═╝
-```
 
 > **Status: Phase 0, in progress.** The prover spike is under way. Nothing is
 > benchmarked yet, and the CLI shown below is planned and under construction.
@@ -94,6 +83,17 @@ know which parts of the output rest on a proof and which don't.
 ## In action
 
 <!-- demo GIF goes here once the CLI runs end to end -->
+
+The CLI opens with:
+
+```
+██████╗ ██████╗ ██████╗  ██████╗  ██████╗ ███╗   ███╗
+██╔══██╗██╔══██╗██╔══██╗██╔═══██╗██╔═══██╗████╗ ████║
+██║  ██║██████╔╝██║  ██║██║   ██║██║   ██║██╔████╔██║
+██║  ██║██╔══██╗██║  ██║██║   ██║██║   ██║██║╚██╔╝██║
+██████╔╝██║  ██║██████╔╝╚██████╔╝╚██████╔╝██║ ╚═╝ ██║
+╚═════╝ ╚═╝  ╚═╝╚═════╝  ╚═════╝  ╚═════╝ ╚═╝     ╚═╝
+```
 
 ## Features
 
