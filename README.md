@@ -1,10 +1,10 @@
 <div align="center">
 
-# DrDoom: The Formally Verifying Agentic Reverse Engineer
+# DrDoom: The Formal Agentic Decompiler
 
-<img src="./assets/logo.png" alt="DrDoom logo: a pixel-art stone letter D" width="45%">
+<img src="./assets/logo.png" alt="DrDoom: the world's first formally verifying agentic reverse engineer" width="45%">
 
-**The world's first formally verifying agentic reverse engineer.**
+**Decompiled C, mathematically proven to match the machine code.**
 
 </div>
 
