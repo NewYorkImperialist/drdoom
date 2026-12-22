@@ -4,7 +4,7 @@
 
 <img src="./assets/logo.png" alt="DrDoom: the world's first formally verifying agentic reverse engineer" width="45%">
 
-**Decompiled C, mathematically proven to match the machine code.**
+**LLM-written C, mathematically proven to match the machine code.**
 
 </div>
 
