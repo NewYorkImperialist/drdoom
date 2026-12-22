@@ -110,7 +110,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
 
     def on_write(mu_, access, address, size, value, user):
         for i in range(size):
-            writes[address + i] = (value >> (8 * i)) & 0xFF
+            writes[(address + i) & (2**64 - 1)] = (value >> (8 * i)) & 0xFF
 
     mu.hook_add(uc.UC_HOOK_MEM_WRITE, on_write)
 
@@ -119,6 +119,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
 
         def on_read(mu_, access, address, size, value, user):
             for b in range(address, address + size):
+                b &= 2**64 - 1                  # an access may wrap around the top of the address space
                 if b in seeded or b in writes:
                     continue
                 seeded.add(b)

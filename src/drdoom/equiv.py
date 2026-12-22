@@ -21,6 +21,7 @@ Assumptions (part of the trusted base, recorded in every certificate):
 
 from __future__ import annotations
 
+import sys
 import time
 from dataclasses import dataclass, field
 
@@ -151,12 +152,21 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
             disjuncts.append(z3.And(*pa.cond, *pb.cond, d))
             explain.append((pa, pb, parts))
 
+    query = [*assume, z3.Or(*disjuncts) if len(disjuncts) > 1 else disjuncts[0]]
+    normalised = normalise(query)
     s = z3.Solver()
     s.set("timeout", timeout_ms)
-    s.add(*assume)
-    s.add(z3.Or(*disjuncts) if len(disjuncts) > 1 else disjuncts[0])
-    smt2 = _certificate(s, arch, a, b)
+    s.add(*(normalised or query))
+    smt2 = _certificate(s, arch, a, b, normalised is not None)
     res = s.check()
+    if res == z3.sat and normalised is not None and not _satisfies(s.model(), query):
+        # Can't happen if the normaliser is right (its rewrites are identities); never trust it over the
+        # original query.
+        s = z3.Solver()
+        s.set("timeout", timeout_ms)
+        s.add(*query)
+        smt2 = _certificate(s, arch, a, b, False)
+        res = s.check()
     secs = time.monotonic() - t0
     paths = (len(paths_a), len(paths_b))
     if res == z3.unsat:
@@ -170,7 +180,7 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
             differs = [name for name, c in parts if z3.is_true(m.eval(c, model_completion=True))]
             break
     return Result(COUNTEREXAMPLE, ", ".join(differs), paths=paths, seconds=secs, smt2=smt2,
-                  counterexample=_extract(m, inputs, differs))
+                  counterexample=_extract(m, inputs, differs, query))
 
 
 def _assumption_text(arch: Arch) -> list[str]:
@@ -178,12 +188,20 @@ def _assumption_text(arch: Arch) -> list[str]:
     return [ln for ln in lines if arch.name == "x86_64" or "x86-64" not in ln]
 
 
-def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version) -> str:
+def _satisfies(m: z3.ModelRef, fs: list[z3.BoolRef]) -> bool:
+    return all(z3.is_true(m.eval(f, model_completion=True)) for f in fs)
+
+
+def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: bool) -> str:
     header = [
         f"; drdoom equivalence certificate ({arch.name})",
         f"; A = {a.label} @ {a.base:#x} ({len(a.code)} bytes), B = {b.label} @ {b.base:#x} ({len(b.code)} bytes)",
         "; The query asks for an entry state where A and B behave differently.",
         "; unsat = no such state exists = equivalent (under the assumptions in drdoom/equiv.py).",
+    ]
+    if normalised:
+        header.append("; Bit-vector arithmetic is in drdoom's linear normal form (equiv._Normaliser: identities only).")
+    header += [
         "(set-logic QF_ABV)",
     ]
     return "\n".join(header) + "\n" + s.to_smt2()
@@ -200,7 +218,23 @@ def _decode_array(expr) -> tuple[int, dict[int, int]]:
     return 0, entries
 
 
-def _extract(m: z3.ModelRef, inputs: Inputs, differs: list[str]) -> Counterexample:
+def _mem_reads(fs: list[z3.ExprRef], mem0: z3.ArrayRef) -> list[z3.ExprRef]:
+    """Every address the formulas read from initial memory."""
+    seen: set[int] = set()
+    out: list[z3.ExprRef] = []
+    todo = list(fs)
+    while todo:
+        e = todo.pop()
+        if e.get_id() in seen or not z3.is_app(e):
+            continue
+        seen.add(e.get_id())
+        if z3.is_select(e) and e.arg(0).eq(mem0):
+            out.append(e.arg(1))
+        todo.extend(e.children())
+    return out
+
+
+def _extract(m: z3.ModelRef, inputs: Inputs, differs: list[str], query: list[z3.BoolRef]) -> Counterexample:
     regs = {name: m.eval(bv, model_completion=True).as_long() for name, bv in inputs.named.items()}
     default, mem = 0, {}
     interp = m.eval(inputs.mem0_raw, model_completion=True)
@@ -208,5 +242,307 @@ def _extract(m: z3.ModelRef, inputs: Inputs, differs: list[str]) -> Counterexamp
         default, mem = _decode_array(interp)
     except Exception:
         pass
+    # List every byte the query reads explicitly, so the counterexample doesn't depend on a default value
+    # (which a concrete replay can't apply to bytes that are already mapped, such as the image's headers).
+    for addr in _mem_reads(query, inputs.mem0_raw):
+        a = m.eval(addr, model_completion=True).as_long()
+        mem.setdefault(a, m.eval(z3.Select(inputs.mem0_raw, a), model_completion=True).as_long())
     calls = {k: m.eval(v, model_completion=True).as_long() for k, v in inputs._call_results.items()}
     return Counterexample(regs, default, mem, calls, differs)
+
+
+# --------------------------------------------------------------------------- linear normalisation
+
+class _Lin:
+    """A bit-vector value as a linear form: const + sum(coef[k] * leaf_k), all modulo 2**w.
+
+    Leaves are opaque terms (loads, inputs, products of two unknowns, ...) zero-extended to width w.
+    """
+    __slots__ = ("w", "coef", "const")
+
+    def __init__(self, w: int, coef: dict[int, int], const: int):
+        m = (1 << w) - 1
+        self.w = w
+        self.coef = {k: c & m for k, c in coef.items() if c & m}
+        self.const = const & m
+
+
+class _Normaliser:
+    """Rewrites a formula into an equivalent one where bit-vector arithmetic is in a canonical linear form.
+
+    Every rewrite is an identity on bit-vectors (value-preserving for all inputs), so the result has exactly
+    the same models as the input. The point is that two adder trees computing the same sum (in a different
+    order, with x*3 written as x + (x << 1), with OR standing in for ADD on disjoint bits, ...) come out as
+    the same term, which bit-blasting solvers can't see on their own.
+
+    The identities used (n = width):
+      * add/sub/neg/not/mul-by-constant/shl-by-constant: ring operations modulo 2**n.
+      * extract(h, 0, x): reduce x's form modulo 2**(h+1) (a leaf wider than that becomes extract(h, 0, leaf)).
+      * concat(hi, lo) = hi * 2**|lo| + lo when lo's form is exact (see below); otherwise lo becomes a leaf.
+      * zero_extend(x) = x when x's form is exact.
+      * x | y = x ^ y = x + y when both are exact and the bits they can set are disjoint.
+      * x & c = x when c covers every bit x can set; x & y = 0 when their possible bits are disjoint.
+      * extract(h, l, x) / lshr(x, l): divide by 2**l when x is exact and divisible by 2**l; 0 when x < 2**l.
+    A form is *exact* when its integer value (coefficients taken in (-2**(n-1), 2**(n-1)], leaves at their
+    possible unsigned values) always lies in [0, 2**n), i.e. it never wraps: then it equals the natural number.
+    """
+
+    def __init__(self):
+        self.leaves: dict[int, tuple[z3.BitVecRef, int]] = {}      # id -> (term, mask of bits it can set)
+        self.memo: dict[int, tuple[z3.ExprRef, object]] = {}
+
+    # ---- leaves and forms
+    def leaf(self, t: z3.BitVecRef, mask: int | None = None) -> _Lin:
+        full = (1 << t.size()) - 1
+        k = t.get_id()
+        old = self.leaves.get(k)
+        mask = full if mask is None else mask & full
+        if old is not None:
+            mask &= old[1]
+        self.leaves[k] = (t, mask)
+        return _Lin(t.size(), {k: 1}, 0)
+
+    @staticmethod
+    def _signed(c: int, w: int) -> int:
+        return c - (1 << w) if c > (1 << (w - 1)) else c
+
+    def bounds(self, f: _Lin) -> tuple[int, int]:
+        lo = hi = f.const
+        for k, c in f.coef.items():
+            c = self._signed(c, f.w)
+            top = c * self.leaves[k][1]
+            if top < 0:
+                lo += top
+            else:
+                hi += top
+        return lo, hi
+
+    def exact(self, f: _Lin) -> bool:
+        lo, hi = self.bounds(f)
+        return lo >= 0 and hi < (1 << f.w)
+
+    def mask(self, f: _Lin) -> int:
+        """Bits the value can have set."""
+        full = (1 << f.w) - 1
+        if not f.coef:
+            return f.const
+        if len(f.coef) == 1 and f.const == 0:
+            (k, c), = f.coef.items()
+            if c == 1:
+                return self.leaves[k][1]
+        if not self.exact(f):
+            return full
+        _, hi = self.bounds(f)
+        tz = f.w
+        for k, c in f.coef.items():
+            lm = self.leaves[k][1]
+            ltz = (lm & -lm).bit_length() - 1 if lm else f.w
+            cc = abs(self._signed(c, f.w))
+            tz = min(tz, (cc & -cc).bit_length() - 1 + ltz)
+        if f.const:
+            tz = min(tz, (f.const & -f.const).bit_length() - 1)
+        return ((1 << hi.bit_length()) - 1) & ~((1 << tz) - 1) & full
+
+    def as_exact(self, f: _Lin) -> _Lin:
+        if self.exact(f):
+            return f
+        return self.leaf(self.build(f), self.mask(f))
+
+    def widen(self, f: _Lin, w: int) -> _Lin:
+        f = self.as_exact(f)
+        return _Lin(w, {k: self._signed(c, f.w) for k, c in f.coef.items()}, f.const)
+
+    def narrow(self, f: _Lin, w: int) -> _Lin:
+        coef: dict[int, int] = {}
+        for k, c in f.coef.items():
+            t, m = self.leaves[k]
+            if t.size() > w:
+                k = self.leaf(z3.Extract(w - 1, 0, t), m).coef.popitem()[0]
+            coef[k] = coef.get(k, 0) + c
+        return _Lin(w, coef, f.const)
+
+    def shift_down(self, f: _Lin, l: int) -> _Lin | None:
+        """f >> l (logical), when that is linear; None otherwise."""
+        if not self.exact(f):
+            return None
+        if self.bounds(f)[1] < (1 << l):
+            return _Lin(f.w, {}, 0)
+        sc = {k: self._signed(c, f.w) for k, c in f.coef.items()}
+        if all(c % (1 << l) == 0 for c in sc.values()) and f.const % (1 << l) == 0:
+            return _Lin(f.w, {k: c >> l for k, c in sc.items()}, f.const >> l)
+        return None
+
+    @staticmethod
+    def add(w: int, *fs: _Lin, scale: list[int] | None = None) -> _Lin:
+        coef: dict[int, int] = {}
+        const = 0
+        for i, f in enumerate(fs):
+            s = 1 if scale is None else scale[i]
+            for k, c in f.coef.items():
+                coef[k] = coef.get(k, 0) + s * c
+            const += s * f.const
+        return _Lin(w, coef, const)
+
+    def build(self, f: _Lin) -> z3.BitVecRef:
+        terms = []
+        for k in sorted(f.coef):
+            t = self.leaves[k][0]
+            if t.size() < f.w:
+                t = z3.ZeroExt(f.w - t.size(), t)
+            c = f.coef[k]
+            if c == 1:
+                terms.append(t)
+            elif c == (1 << f.w) - 1:
+                terms.append(-t)
+            else:
+                terms.append(z3.BitVecVal(c, f.w) * t)
+        if f.const or not terms:
+            terms.append(z3.BitVecVal(f.const, f.w))
+        out = terms[0]
+        for t in terms[1:]:
+            out = out + t
+        return out
+
+    # ---- traversal
+    def expr(self, e: z3.ExprRef) -> z3.ExprRef:
+        if z3.is_bv(e):
+            return self.build(self.lin(e))
+        k = e.get_id()
+        hit = self.memo.get(k)
+        if hit is not None:
+            return hit[1]
+        out = self._expr(e)
+        self.memo[k] = (e, out)
+        return out
+
+    def _expr(self, e: z3.ExprRef) -> z3.ExprRef:
+        if not z3.is_app(e) or e.num_args() == 0:
+            return e
+        kind = e.decl().kind()
+        if kind in (z3.Z3_OP_EQ, z3.Z3_OP_DISTINCT) and e.num_args() == 2 and z3.is_bv(e.arg(0)):
+            fa, fb = self.lin(e.arg(0)), self.lin(e.arg(1))
+            d = self.add(fa.w, fa, fb, scale=[1, -1])
+            if not d.coef:
+                return z3.BoolVal((d.const == 0) == (kind == z3.Z3_OP_EQ))
+            return e.decl()(self.build(fa), self.build(fb))
+        args = [self.expr(a) for a in e.children()]
+        if kind in (z3.Z3_OP_EQ, z3.Z3_OP_DISTINCT) and len(args) == 2 and args[0].eq(args[1]):
+            return z3.BoolVal(kind == z3.Z3_OP_EQ)
+        return e.decl()(*args)
+
+    def lin(self, e: z3.BitVecRef) -> _Lin:
+        k = e.get_id()
+        hit = self.memo.get(k)
+        if hit is not None:
+            return hit[1]
+        out = self._lin(e)
+        self.memo[k] = (e, out)
+        return out
+
+    def _lin(self, e: z3.BitVecRef) -> _Lin:
+        w = e.size()
+        if z3.is_bv_value(e):
+            return _Lin(w, {}, e.as_long())
+        if not z3.is_app(e) or e.num_args() == 0:
+            return self.leaf(e)
+        kind = e.decl().kind()
+        ch = e.children()
+        if kind == z3.Z3_OP_BADD:
+            return self.add(w, *[self.lin(a) for a in ch])
+        if kind == z3.Z3_OP_BSUB:
+            return self.add(w, self.lin(ch[0]), self.lin(ch[1]), scale=[1, -1])
+        if kind == z3.Z3_OP_BNEG:
+            return self.add(w, self.lin(ch[0]), scale=[-1])
+        if kind == z3.Z3_OP_BNOT:                        # ~x = -x - 1
+            f = self.lin(ch[0])
+            return self.add(w, f, _Lin(w, {}, 1), scale=[-1, -1])
+        if kind == z3.Z3_OP_BMUL:
+            fs = [self.lin(a) for a in ch]
+            var = [f for f in fs if f.coef]
+            c = 1
+            for f in fs:
+                if not f.coef:
+                    c *= f.const
+            if not var:
+                return _Lin(w, {}, c)
+            if len(var) == 1:
+                return self.add(w, var[0], scale=[c])
+            return self.leaf(e.decl()(*[self.build(f) for f in fs]))
+        if kind == z3.Z3_OP_BSHL:
+            fa, fb = self.lin(ch[0]), self.lin(ch[1])
+            if not fb.coef:
+                return _Lin(w, {}, 0) if fb.const >= w else self.add(w, fa, scale=[1 << fb.const])
+            return self.leaf(e.decl()(self.build(fa), self.build(fb)))
+        if kind == z3.Z3_OP_BLSHR:
+            fa, fb = self.lin(ch[0]), self.lin(ch[1])
+            if not fb.coef:
+                if fb.const >= w:
+                    return _Lin(w, {}, 0)
+                r = self.shift_down(fa, fb.const)
+                if r is not None:
+                    return r
+            m = self.mask(fa)
+            m = m >> fb.const if not fb.coef else (1 << m.bit_length()) - 1
+            return self.leaf(e.decl()(self.build(fa), self.build(fb)), m)
+        if kind == z3.Z3_OP_ZERO_EXT:
+            return self.widen(self.lin(ch[0]), w)
+        if kind == z3.Z3_OP_CONCAT:
+            acc = self.lin(ch[-1])
+            for a in reversed(ch[:-1]):
+                lo = self.widen(acc, acc.w + a.size())
+                hi = self.lin(a)
+                acc = self.add(lo.w, lo, _Lin(lo.w, hi.coef, hi.const), scale=[1, 1 << acc.w])
+            return acc
+        if kind == z3.Z3_OP_EXTRACT:
+            h, l = e.params()
+            f = self.lin(ch[0])
+            if l > 0:
+                r = self.shift_down(f, l)
+                if r is None:
+                    return self.leaf(z3.Extract(h, l, self.build(f)), self.mask(f) >> l)
+                f = r
+            return self.narrow(f, h - l + 1)
+        if kind in (z3.Z3_OP_BOR, z3.Z3_OP_BXOR, z3.Z3_OP_BAND):
+            fs = [self.lin(a) for a in ch]
+            masks = [self.mask(f) for f in fs]
+            if kind == z3.Z3_OP_BAND:
+                const = [f for f in fs if not f.coef]
+                var = [i for i, f in enumerate(fs) if f.coef]
+                cm = (1 << w) - 1
+                for f in const:
+                    cm &= f.const
+                if not var:
+                    return _Lin(w, {}, cm)
+                if len(var) == 1 and masks[var[0]] & ~cm == 0:
+                    return fs[var[0]]
+                both = (1 << w) - 1
+                for m in masks:
+                    both &= m
+                if both == 0:
+                    return _Lin(w, {}, 0)
+                return self.leaf(e.decl()(*[self.build(f) for f in fs]), both)
+            seen, disjoint, union = 0, True, 0
+            for m in masks:
+                disjoint = disjoint and not (seen & m)
+                seen |= m
+            if disjoint and all(self.exact(f) for f in fs):
+                return self.add(w, *fs)
+            return self.leaf(e.decl()(*[self.build(f) for f in fs]), seen)
+        args = [self.expr(a) for a in ch]
+        mask = None
+        if kind == z3.Z3_OP_ITE:
+            mask = self.mask(self.lin(ch[1])) | self.mask(self.lin(ch[2]))
+        return self.leaf(e.decl()(*args), mask)
+
+
+def normalise(fs: list[z3.BoolRef]) -> list[z3.BoolRef] | None:
+    """Value-preserving rewrite of a set of formulas (see _Normaliser); None if the terms are too deep."""
+    n = _Normaliser()
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(max(limit, 50000))
+    try:
+        return [n.expr(f) for f in fs]
+    except (RecursionError, z3.Z3Exception):
+        return None
+    finally:
+        sys.setrecursionlimit(limit)

@@ -112,3 +112,75 @@ def test_verdicts_hold_up_concretely(orig, name):
     res, diffs, _ = prove_and_replay(orig, name, "#include <stdint.h>\n" + bad, sig, callee_sigs, pins)
     assert res.verdict == COUNTEREXAMPLE
     assert diffs, f"counterexample did not reproduce concretely ({res.reason}; {res.counterexample})"
+
+
+def _random_bv(rng, w, depth, vs):
+    """A random bit-vector term of width w over a few variables (for testing the normaliser)."""
+    import z3
+    if depth == 0 or rng.random() < 0.15:
+        r = rng.random()
+        if r < 0.3:
+            return z3.BitVecVal(rng.choice([0, 1, 3, 255, (1 << w) - 1, rng.getrandbits(w)]), w)
+        if r < 0.65 and w > 8:
+            return z3.ZeroExt(w - 8, vs[(8, rng.randrange(3))])
+        return z3.Extract(w - 1, 0, vs[(64, rng.randrange(3))])
+    g = lambda ww=w: _random_bv(rng, ww, depth - 1, vs)  # noqa: E731
+    op = rng.randrange(17)
+    if op == 0:
+        return g() + g()
+    if op == 1:
+        return g() - g()
+    if op == 2:
+        return -g()
+    if op == 3:
+        return ~g()
+    if op == 4:
+        return z3.BitVecVal(rng.choice([3, 5, 7, 256, (1 << w) - 1, rng.getrandbits(w)]), w) * g()
+    if op == 5:
+        return g() * g()
+    if op == 6:
+        return g() << rng.randrange(w + 2)
+    if op == 7:
+        return z3.LShR(g(), rng.randrange(w + 2))
+    if op == 8:
+        return z3.LShR(g(), g())
+    if op == 9 and w > 1:
+        k = rng.randrange(1, w)
+        return z3.Concat(g(w - k), g(k))
+    if op == 10 and w > 1:
+        k = rng.randrange(1, w)
+        return z3.ZeroExt(w - k, g(k))
+    if op == 11:
+        ww = rng.choice([w, min(w + 8, 64), max(w, 32), 64])
+        lo = rng.randrange(ww - w + 1)
+        return z3.Extract(lo + w - 1, lo, g(ww))
+    if op == 12:
+        return g() | g()
+    if op == 13:
+        return g() ^ g()
+    if op == 14:
+        return g() & z3.BitVecVal(rng.choice([255, 0xFF00, rng.getrandbits(w)]) & ((1 << w) - 1), w)
+    if op == 15:
+        return g() & g()
+    return z3.If(z3.ULT(g(), g()), g(), g())
+
+
+def test_normaliser_preserves_meaning():
+    """The pre-solving normaliser (equiv.normalise) must be an identity: no formula may change meaning."""
+    import random
+
+    import z3
+
+    from drdoom.equiv import normalise
+    rng = random.Random(1)
+    vs = {(w, i): z3.BitVec(f"v{w}_{i}", w) for w in (8, 64) for i in range(3)}
+    for _ in range(150):
+        w = rng.choice([8, 16, 24, 32])
+        a = _random_bv(rng, w, 4, vs)
+        b = _random_bv(rng, w, 4, vs) if rng.random() < 0.5 else a + z3.BitVecVal(0, w)
+        for f in (a == b, a != b, z3.ULT(a, b)):
+            nf, = normalise([f])
+            s = z3.Solver()
+            s.set("timeout", 2000)
+            s.add(nf != f)
+            assert s.check() != z3.sat, (f, nf, s.model())
