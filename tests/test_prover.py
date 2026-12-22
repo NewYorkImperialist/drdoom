@@ -231,7 +231,7 @@ def test_lemmas_catch_a_broken_normaliser(monkeypatch):
     x, y = z3.BitVec("x", 32), z3.BitVec("y", 32)
     norm, out = equiv._normalise([~x + y == z3.BitVecVal(7, 32)])
     n, bad = check_lemmas(equiv.lemma_certificate(norm, "planted bug"))
-    assert any("bvnot" in b for b in bad), bad
+    assert any("bvnot" in b and b.endswith("(sat)") for b in bad), bad
 
 
 def test_lemma_file_checks_in_z3_cli(tmp_path):

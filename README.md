@@ -86,8 +86,8 @@ the original, under the [stated assumptions](#trusted-base-and-assumptions),
 for the recovered C as compiled with the recorded clang flags. If one can, you
 get that input, and so does Claude, which revises the C and tries again.
 
-Not every function ends in a full proof. Functions with loops will get bounded
-proofs (BOUNDED, planned), and code the prover can't handle falls back to
+Not every function ends in a full proof. Functions with loops get bounded
+proofs (BOUNDED), and code the prover can't handle falls back to
 differential testing (TESTED). Each function carries its verdict, so you always
 know which parts of the output rest on a proof and which don't.
 
@@ -100,7 +100,7 @@ know which parts of the output rest on a proof and which don't.
 - **Proofs against the machine code.** Equivalence is checked between the original
   binary's instructions and the recompiled output, both lifted through Ghidra's
   SLEIGH semantics. DrDoom never compares two of its own intermediate forms.
-- **A verdict per function.** Every function ends as PROVEN, BOUNDED (planned),
+- **A verdict per function.** Every function ends as PROVEN, BOUNDED,
   TESTED, or COUNTEREXAMPLE.
 - **Re-checkable certificates.** Each proof is exported as a standard SMT-LIB
   `.smt2` file. Re-run it with z3 or cvc5 without running DrDoom at all.
@@ -123,12 +123,27 @@ Every function ends with exactly one verdict:
 
 | Verdict | Meaning |
 |---|---|
-| **PROVEN** | Full SMT proof of equivalence, with a certificate. Covers loop-free code today. |
-| **BOUNDED** *(planned)* | Proven equivalent for up to N loop iterations. |
+| **PROVEN** | Full SMT proof of equivalence, with a certificate: loop-free code, or loops that always end within the bound. |
+| **BOUNDED** | Proven equivalent, with a certificate, for every input on which the loops run at most K times (default K = 8). The verdict states K. |
 | **TESTED** | No proof. The two versions agreed under differential testing on fuzzed inputs. |
 | **COUNTEREXAMPLE** | The two versions behave differently. Comes with a concrete input that shows the difference on both. |
 
 TESTED is weaker evidence than PROVEN, and DrDoom reports it as such.
+
+### How BOUNDED works
+
+Both versions are unrolled until some instruction would run more than K + 1
+times; paths that would go further are cut. The paths of a function split its
+inputs into disjoint sets, so asking the solver for a difference among the
+uncut paths is asking about exactly the inputs on which both versions stay
+within the bound. For a strlen-like loop with K = 8, that means every string of
+up to 8 characters. If unrolling makes too many paths (vectorized loops do), K
+is halved and the check retried, and the verdict reports the K that was used.
+A loop with a fixed trip count that always ends within the bound has no cut
+paths, and gets a full PROVEN.
+
+BOUNDED functions are also fuzzed. A difference there is on inputs past the
+bound, so it is a real counterexample and goes back to Claude for repair.
 
 ## Supported targets
 
@@ -288,7 +303,8 @@ A proof is only as good as what it rests on. DrDoom assumes:
 - Ghidra's SLEIGH instruction semantics are correct for the instructions involved.
 - The stack pointer is ABI-aligned on entry, and the stack frame does not overlap
   the binary's own memory.
-- Pointer arguments do not point into the callee's own stack frame.
+- Pointer arguments do not point into the callee's own stack frame, or (on x86-64)
+  at the return address its call pushed.
 - Callees are unknown functions of what they can observe: their results depend only
   on their arguments and the memory visible to them.
 
@@ -309,7 +325,8 @@ compiler exploits differently is outside what the proof covers.
 
 **Phase 0, in progress.** The first milestone is a prover spike:
 
-1. about 10 hand-written, loop-free C functions;
+1. about 10 hand-written, loop-free C functions, plus three loops (strlen-like,
+   checksum, memcpy-like) for BOUNDED;
 2. then zlib;
 3. then liblzma.
 
@@ -317,7 +334,6 @@ No benchmarks have been run and no results are claimed yet.
 
 ## Roadmap
 
-- Bounded loop proofs (the BOUNDED verdict).
 - Loop invariants proposed by Claude and checked by Z3, for full proofs of
   functions with loops.
 - Whole-binary runs, with functions processed in call-graph order.

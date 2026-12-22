@@ -205,7 +205,7 @@ def test_global_is_pinned(x86, tmp_path):
 
 def test_proven_but_fuzz_disagrees_is_a_prover_bug(x86, tmp_path, monkeypatch):
     monkeypatch.setattr(verify.Pair, "prove",
-                        lambda self, timeout_ms=0: equiv.Result(equiv.PROVEN, smt2="(fake)"))
+                        lambda self, timeout_ms=0, loop_bound=0: equiv.Result(equiv.PROVEN, smt2="(fake)"))
     report, _, text = run(x86, ["rotl32"], {"rotl32": [bad("rotl32")]}, tmp_path)
     (f,) = report.functions
     assert f.verdict == "PROVER_BUG" and f.verdict != "PROVEN"
@@ -216,13 +216,26 @@ def test_proven_but_fuzz_disagrees_is_a_prover_bug(x86, tmp_path, monkeypatch):
 
 def test_unknown_falls_back_to_differential_testing(x86, tmp_path, monkeypatch):
     monkeypatch.setattr(verify.Pair, "prove",
-                        lambda self, timeout_ms=0: equiv.Result(equiv.UNKNOWN, "timeout"))
+                        lambda self, timeout_ms=0, loop_bound=0: equiv.Result(equiv.UNKNOWN, "timeout"))
     # Wrong first (fuzzing catches it and it goes back as a counterexample), right second: TESTED.
     report, scribe, _ = run(x86, ["rotl32"], {"rotl32": [bad("rotl32"), good("rotl32")]}, tmp_path)
     (f,) = report.functions
     assert (f.verdict, f.repairs) == ("TESTED", 1)
     assert "prover UNKNOWN (timeout)" in f.detail and "30/30 random runs agree" in f.detail
     assert "COUNTEREXAMPLE from random testing" in scribe.feedback[0][1]
+
+
+def test_bounded_fuzz_difference_goes_back_for_repair(x86, tmp_path, monkeypatch):
+    """A BOUNDED proof says nothing past the bound, so a fuzz difference is a counterexample, not a
+    prover bug; the repaired version ends BOUNDED with its certificate."""
+    monkeypatch.setattr(verify.Pair, "prove", lambda self, timeout_ms=0, loop_bound=0: equiv.Result(
+        equiv.BOUNDED, equiv.bound_text(8), smt2="(fake)", bound=8))
+    report, scribe, _ = run(x86, ["rotl32"], {"rotl32": [bad("rotl32"), good("rotl32")]}, tmp_path)
+    (f,) = report.functions
+    assert (f.verdict, f.repairs) == ("BOUNDED", 1)
+    assert "loops unrolled 8 times" in f.detail
+    assert "only covers loops up to 8 iterations" in scribe.feedback[0][1]
+    assert (tmp_path / "out" / "rotl32.smt2").read_text() == "(fake)"
 
 
 def test_select_rejects_unknown_names(x86, tmp_path):

@@ -19,7 +19,7 @@ from drdoom.decompile import DecompiledFunction, call_graph_order
 LOCAL_GHIDRA = Path("/Users/jaydenlin/dev/re/turing-complete/tools/ghidra-12.1.4/ghidra_12.1.4_PUBLIC")
 TARGET_C = Path(__file__).parent.parent / "spike" / "target.c"
 NAMES = ["clamp", "abs_diff", "rotl32", "is_pow2", "sat16", "move_point", "header_sum", "next_state",
-         "scaled_clamp", "bump"]
+         "scaled_clamp", "bump", "str_len", "checksum", "copy_bytes"]
 TARGETS = {"aarch64-macho": (AARCH64, "macho", "target.dylib"), "x86_64-elf": (X86_64, "elf", "target.elf")}
 
 

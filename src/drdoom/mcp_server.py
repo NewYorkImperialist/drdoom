@@ -45,6 +45,7 @@ from drdoom import decompile as _decompile
 from drdoom import setup as _setup
 from drdoom.decompile import DecompiledFunction
 from drdoom.pipeline import (
+    BOUNDED,
     COUNTEREXAMPLE,
     FAILED,
     PROVEN,
@@ -62,8 +63,8 @@ log = logging.getLogger("drdoom.mcp")
 
 Analyzer = Callable[[Path], dict[int, DecompiledFunction]]
 
-FINAL = (PROVEN, TESTED, UNKNOWN)                  # verdicts a function can rest at
-_RANK = {PROVEN: 3, TESTED: 2, UNKNOWN: 1}         # a weaker result never replaces a stronger one
+FINAL = (PROVEN, BOUNDED, TESTED, UNKNOWN)         # verdicts a function can rest at
+_RANK = {PROVEN: 4, BOUNDED: 3, TESTED: 2, UNKNOWN: 1}   # a weaker result never replaces a stronger one
 _STATUS_OF_KIND = {"counterexample": "counterexample", "build error": "build_error", "lint": "rejected"}
 _LABEL_OF_KIND = {"counterexample": "COUNTEREXAMPLE", "build error": "BUILD ERROR", "lint": "REJECTED"}
 
@@ -540,7 +541,9 @@ def create_server(store: Store | None = None) -> MCPServer:
         original addresses), prove equivalence with an SMT solver, then replay a counterexample or fuzz.
 
         PROVEN: equal for every input; writes <name>.c and the <name>.smt2 certificate, and callers will see
-        `name` and `prototype`. TESTED: no proof (e.g. a loop) but random testing agrees; accepted.
+        `name` and `prototype`. BOUNDED: the same, for every input on which loops run at most K times
+        (K is in the detail); accepted, with a certificate. TESTED: no proof but random testing agrees;
+        accepted.
         COUNTEREXAMPLE / BUILD ERROR / REJECTED: the feedback says what differs (with the concrete inputs:
         argument values at your prototype's widths, bytes behind pointers, callee results) or what failed to
         build; fix the C and call again with the whole translation unit."""
@@ -591,6 +594,10 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
         if rep.verdict == PROVEN:
             body = (f"The compiled C equals the machine code for every input ({rep.detail}).\n"
                     f"Wrote {rep.c_file} and {rep.certificate}.\n"
+                    f"Callers now get: {rep.prototype}")
+        elif rep.verdict == BOUNDED:
+            body = (f"The compiled C equals the machine code for every input within the loop bound "
+                    f"({rep.detail}).\nWrote {rep.c_file} and {rep.certificate}.\n"
                     f"Callers now get: {rep.prototype}")
         elif rep.verdict == PROVER_BUG:
             body = (f"{rep.detail}\nThis is a drdoom bug, not a problem with your C: nothing was recorded as "

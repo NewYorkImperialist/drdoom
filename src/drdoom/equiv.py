@@ -14,7 +14,7 @@ Assumptions (part of the trusted base, recorded in every certificate):
   A2. The stack pointer at entry is ABI-aligned and lies in [STACK_LO, STACK_HI); the stack window
       [sp - stack_max, sp) does not overlap either binary image.
   A3. No integer argument register points into the stack window (callers don't pass pointers into a
-      callee's future frame).
+      callee's future frame), nor, on x86-64, at the return address the call pushed.
   A4. Callees behave as functions of what they can observe (same inputs -> same results).
   A5. (x86-64) The direction flag is clear at entry.
 """
@@ -35,8 +35,17 @@ STACK_LO = 0x7000_0000_0000
 STACK_HI = 0x7FFF_FFFF_0000
 RECOMPILED_BASE = 0x6000_0000_0000
 
-PROVEN, COUNTEREXAMPLE, UNKNOWN, UNSUPPORTED, LOOP = (
-    "PROVEN", "COUNTEREXAMPLE", "UNKNOWN", "UNSUPPORTED", "LOOP")
+PROVEN, BOUNDED, COUNTEREXAMPLE, UNKNOWN, UNSUPPORTED, LOOP = (
+    "PROVEN", "BOUNDED", "COUNTEREXAMPLE", "UNKNOWN", "UNSUPPORTED", "LOOP")
+
+DEFAULT_LOOP_BOUND = 8
+MAX_LOOP_PAIRS = 1024           # path pairs (A x B) allowed before a loop proof retries with a smaller bound
+
+
+def bound_text(k: int) -> str:
+    """What a BOUNDED(k) verdict covers."""
+    return (f"loops unrolled {k} time{'s' if k != 1 else ''}: equal on every input where neither version runs any instruction "
+            f"more than {k + 1} times")
 
 
 @dataclass
@@ -64,6 +73,7 @@ class Result:
     seconds: float = 0.0
     smt2: str | None = None
     counterexample: Counterexample | None = None
+    bound: int | None = None        # BOUNDED: the loop bound K the claim is limited to
     # PROVEN with the normaliser: the original (un-normalised) query, and one SMT-LIB lemma per rewrite.
     # Together with smt2 they make the proof checkable without trusting drdoom (see lemma_certificate).
     original_smt2: str | None = None
@@ -79,7 +89,10 @@ def assumptions(arch: Arch, inputs: Inputs) -> list[z3.BoolRef]:
         z3.ULT(sp0, STACK_HI),
     ]
     for name in arch.arg_regs:
-        a.append(z3.Not(inputs.in_stack_window(inputs.named[name])))
+        v = inputs.named[name]
+        a.append(z3.Not(inputs.in_stack_window(v)))
+        if arch.call_pushes_return:     # the return-address slot only exists once the call is made
+            a.append(z3.Not(z3.And(z3.UGE(v, sp0), z3.ULT(v, sp0 + arch.pointer_bytes))))
     if "DF" in inputs.named:
         a.append(inputs.named["DF"] == 0)
     a.extend(inputs.facts)              # initial memory holds both binaries' read-only data
@@ -136,17 +149,39 @@ class Differ:
 def check(arch: Arch, a: Version, b: Version, sig: Signature,
           callee_sigs: dict[int, Signature] | None = None,
           rodata: list[tuple[int, bytes]] | None = None,
-          timeout_ms: int = 60000) -> Result:
+          timeout_ms: int = 60000, loop_bound: int = DEFAULT_LOOP_BOUND) -> Result:
+    """PROVEN, BOUNDED (loops: proven for inputs within the loop bound), COUNTEREXAMPLE, UNKNOWN,
+    UNSUPPORTED, or LOOP (only with loop_bound=0).
+
+    With loops, each version is unrolled until some instruction would run more than K+1 times; paths that
+    go further are cut. Paths partition the inputs, so asking for a difference among the complete paths
+    only is asking about exactly the inputs on which both versions stay within the bound. If the path
+    count explodes (or the pairs pass MAX_LOOP_PAIRS), K is halved and the check retried (down to 1); the verdict names the K used."""
     t0 = time.monotonic()
     inputs = Inputs(arch, rodata or [])
     assume = assumptions(arch, inputs)
-    try:
-        paths_a = Executor(Program(arch, a.code, a.base), inputs, "A", callee_sigs, assume=assume).run()
-        paths_b = Executor(Program(arch, b.code, b.base), inputs, "B", callee_sigs, assume=assume).run()
-    except LoopFound as e:
-        return Result(LOOP, str(e), seconds=time.monotonic() - t0)
-    except Unsupported as e:
-        return Result(UNSUPPORTED, str(e), seconds=time.monotonic() - t0)
+    k = loop_bound
+    while True:
+        ex_a = Executor(Program(arch, a.code, a.base), inputs, "A", callee_sigs, assume=assume, loop_bound=k)
+        ex_b = Executor(Program(arch, b.code, b.base), inputs, "B", callee_sigs, assume=assume, loop_bound=k)
+        try:
+            paths_a = ex_a.run()
+            paths_b = ex_b.run()
+            if k > 1 and (ex_a.cuts or ex_b.cuts) and len(paths_a) * len(paths_b) > MAX_LOOP_PAIRS:
+                k //= 2                 # the query would be too big for the solver: unroll less
+                continue
+            break
+        except LoopFound as e:
+            return Result(LOOP, str(e), seconds=time.monotonic() - t0)
+        except Unsupported as e:
+            if k > 1 and (ex_a.looped or ex_b.looped) and ("paths" in str(e) or "step limit" in str(e)):
+                k //= 2
+                continue
+            return Result(UNSUPPORTED, str(e), seconds=time.monotonic() - t0)
+    cuts = ex_a.cuts + ex_b.cuts
+    if not paths_a or not paths_b:
+        return Result(UNKNOWN, f"every path of {'A' if not paths_a else 'B'} runs past the loop bound ({k})",
+                      seconds=time.monotonic() - t0)
 
     differ = Differ(inputs, arch, sig)
     disjuncts, explain = [], []
@@ -162,7 +197,8 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     s = z3.Solver()
     s.set("timeout", timeout_ms)
     s.add(*(normalised or query))
-    smt2 = _certificate(s, arch, a, b, normalised is not None)
+    note = k if cuts else None
+    smt2 = _certificate(s, arch, a, b, normalised is not None, note)
     res = s.check()
     used_norm = normalised is not None
     if res == z3.sat and normalised is not None and not _satisfies(s.model(), query):
@@ -171,23 +207,26 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
         s = z3.Solver()
         s.set("timeout", timeout_ms)
         s.add(*query)
-        smt2 = _certificate(s, arch, a, b, False)
+        smt2 = _certificate(s, arch, a, b, False, note)
         used_norm = False
         res = s.check()
     secs = time.monotonic() - t0
     paths = (len(paths_a), len(paths_b))
     if res == z3.unsat:
         extra = {}
+        verdict, reason, bound = PROVEN, "", None
+        if cuts and _feasible(assume, cuts, timeout_ms):
+            verdict, reason, bound = BOUNDED, bound_text(k), k
         if used_norm and norm is not None:
             o = z3.Solver()
             o.add(*query)
-            extra = dict(original_smt2=_certificate(o, arch, a, b, False),
+            extra = dict(original_smt2=_certificate(o, arch, a, b, False, note),
                          lemmas_smt2=lemma_certificate(norm, f"{a.label} vs {b.label} ({arch.name})"))
-        return Result(PROVEN, paths=paths, seconds=secs, smt2=smt2, assumptions=_assumption_text(arch),
-                      **extra)
+        return Result(verdict, reason, paths=paths, seconds=secs, smt2=smt2,
+                      assumptions=_assumption_text(arch), bound=bound, **extra)
     if res == z3.unknown:
         return Result(UNKNOWN, s.reason_unknown(), paths=paths, seconds=secs, smt2=smt2)
-    m = s.model()
+    m = _friendly_model(s, arch, inputs)
     differs = []
     for pa, pb, parts in explain:
         if z3.is_true(m.eval(z3.And(*pa.cond, *pb.cond), model_completion=True)):
@@ -202,17 +241,47 @@ def _assumption_text(arch: Arch) -> list[str]:
     return [ln for ln in lines if arch.name == "x86_64" or "x86-64" not in ln]
 
 
+def _friendly_model(s: z3.Solver, arch: Arch, inputs: Inputs) -> z3.ModelRef:
+    """A model of the (sat) query, preferring argument values below 2**47 if there is one. Same claim,
+    but a counterexample the emulator can replay: x86-64 Unicorn truncates non-canonical addresses."""
+    m = s.model()
+    named = {k.lower(): v for k, v in inputs.named.items()}
+    low = [z3.ULT(named[r.lower()], 1 << 47) for r in arch.arg_regs if r.lower() in named]
+    if not low:
+        return m
+    s.push()
+    s.add(*low)
+    try:
+        if s.check() == z3.sat:
+            m = s.model()
+    finally:
+        s.pop()
+    return m
+
+
+def _feasible(assume: list[z3.BoolRef], cuts: list[list[z3.BoolRef]], timeout_ms: int) -> bool:
+    """Can any input reach a cut path? (unknown counts as yes: the claim then stays BOUNDED)."""
+    s = z3.Solver()
+    s.set("timeout", min(timeout_ms, 20000))
+    s.add(*assume, z3.Or(*[z3.And(*c) for c in cuts]))
+    return s.check() != z3.unsat
+
+
 def _satisfies(m: z3.ModelRef, fs: list[z3.BoolRef]) -> bool:
     return all(z3.is_true(m.eval(f, model_completion=True)) for f in fs)
 
 
-def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: bool) -> str:
+def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: bool,
+                 bound: int | None = None) -> str:
     header = [
         f"; drdoom equivalence certificate ({arch.name})",
         f"; A = {a.label} @ {a.base:#x} ({len(a.code)} bytes), B = {b.label} @ {b.base:#x} ({len(b.code)} bytes)",
         "; The query asks for an entry state where A and B behave differently.",
         "; unsat = no such state exists = equivalent (under the assumptions in drdoom/equiv.py).",
     ]
+    if bound is not None:
+        header += [f"; BOUNDED: {bound_text(bound)}.",
+                   "; Paths past that bound are left out, so unsat covers exactly the inputs within it."]
     if normalised:
         header += ["; Bit-vector arithmetic is in drdoom's linear normal form (equiv._Normaliser: identities only).",
                    "; <name>.lemmas.smt2 proves each rewrite; <name>.original.smt2 is the query before them."]
@@ -681,13 +750,16 @@ def lemma_certificate(n: _Normaliser, about: str) -> str:
 
 
 def check_lemmas(text: str, timeout_ms: int = 10000) -> tuple[int, list[str]]:
-    """Re-check a lemma certificate block by block; returns (lemmas checked, names of those not unsat)."""
+    """Re-check a lemma certificate block by block; returns (lemmas checked, the ones not unsat, each named
+    with its answer: "... (sat)" is a refuted lemma, "... (unknown)" one the solver could not decide in
+    timeout_ms)."""
     blocks = re.findall(r"; lemma: (.*?)\n\(push 1\)\n(.*?)\n\(pop 1\)", text, re.S)
     bad = []
     for name, body in blocks:
         s = z3.Solver()
         s.set("timeout", timeout_ms)
         s.from_string(body)
-        if s.check() != z3.unsat:
-            bad.append(name)
+        r = s.check()
+        if r != z3.unsat:
+            bad.append(f"{name} ({r})")
     return len(blocks), bad

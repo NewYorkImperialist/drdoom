@@ -22,7 +22,7 @@
 
 ## Fixing a failed submission
 
-`drdoom_prove` answers with a verdict. PROVEN means the compiled C equals the machine code for every input; a `.c` file and an SMT-LIB certificate are written. TESTED means the prover could not decide (for example a loop or an unsupported instruction) but random testing found no difference; that is accepted. Anything else comes with feedback to fix:
+`drdoom_prove` answers with a verdict. PROVEN means the compiled C equals the machine code for every input; a `.c` file and an SMT-LIB certificate are written. BOUNDED means the same for every input on which the function's loops run at most K times (K is in the detail); it also writes a certificate and is accepted. TESTED means the prover could not decide (for example an unsupported instruction) but random testing found no difference; that is accepted. Anything else comes with feedback to fix:
 
 - COUNTEREXAMPLE: the prover found concrete inputs (argument registers at the widths of your prototype, the bytes behind pointer arguments, memory bytes, values returned by callees) on which the original machine code and your compiled C differ, and names the observable that differs (return value, a call's arguments, a memory write, ...). Trace those inputs through the disassembly to the instruction that produces that observable, and change the C so it does exactly what the machine code does there, even if the original behaviour looks like a bug.
 - BUILD ERROR: clang or the linker rejected the C. An undefined symbol usually means a call or global that is not in the lists you were given, or a global missing from `globals`.

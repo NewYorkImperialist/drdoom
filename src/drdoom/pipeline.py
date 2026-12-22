@@ -8,13 +8,14 @@ For each function, callees first (so callers see their callees' recovered names 
   4. `equiv.check` against the original bytes.
        COUNTEREXAMPLE: replay it concretely, send the replayed difference back -> repair.
        PROVEN: fuzz both versions; any difference is a prover bug, reported as PROVER_BUG (never PROVEN).
+       BOUNDED (loops, proven up to the loop bound): fuzz too; a difference is past the bound -> repair.
        UNKNOWN / UNSUPPORTED / LOOP: differential fuzzing -> TESTED (a difference -> repair).
   At most `Options.max_repairs` repair rounds per function.
 
-Verdicts: PROVEN, TESTED, UNKNOWN (no proof and fuzzing inconclusive), COUNTEREXAMPLE (gave up with a
+Verdicts: PROVEN, BOUNDED, TESTED, UNKNOWN (no proof and fuzzing inconclusive), COUNTEREXAMPLE (gave up with a
 known difference), FAILED (never built, or an API/schema error), REFUSED (Claude declined), PROVER_BUG.
 
-Outputs in `out_dir`: `<name>.c` per function, `<name>.smt2` certificate per PROVEN function, and
+Outputs in `out_dir`: `<name>.c` per function, `<name>.smt2` certificate per PROVEN or BOUNDED function, and
 `report.json`.
 """
 
@@ -37,9 +38,9 @@ from drdoom.scribe import (Callee, CallUsage, DataRef, ScribeError, ScribeRefusa
                            ScribeResult, StringRef)
 from drdoom.symex import Signature
 
-PROVEN, TESTED, UNKNOWN, COUNTEREXAMPLE, FAILED, REFUSED, PROVER_BUG = (
-    "PROVEN", "TESTED", "UNKNOWN", "COUNTEREXAMPLE", "FAILED", "REFUSED", "PROVER_BUG")
-VERDICTS = (PROVEN, TESTED, UNKNOWN, COUNTEREXAMPLE, FAILED, REFUSED, PROVER_BUG)
+PROVEN, BOUNDED, TESTED, UNKNOWN, COUNTEREXAMPLE, FAILED, REFUSED, PROVER_BUG = (
+    "PROVEN", "BOUNDED", "TESTED", "UNKNOWN", "COUNTEREXAMPLE", "FAILED", "REFUSED", "PROVER_BUG")
+VERDICTS = (PROVEN, BOUNDED, TESTED, UNKNOWN, COUNTEREXAMPLE, FAILED, REFUSED, PROVER_BUG)
 
 
 class PipelineError(Exception):
@@ -61,6 +62,7 @@ class Options:
     timeout_ms: int = 60000           # solver timeout per equivalence check
     fuzz_proven: int = 200            # random runs cross-checking a PROVEN verdict
     fuzz_tested: int = 500            # random runs of differential testing when there is no proof
+    loop_bound: int = equiv.DEFAULT_LOOP_BOUND   # K for BOUNDED proofs of loops (0: loop-free only)
 
 
 @dataclass
@@ -299,8 +301,11 @@ def counterexample_feedback(pair: verify.Pair, res: equiv.Result, diffs: list[st
 
 def fuzz_feedback(pair: verify.Pair, fz: verify.FuzzReport, prover: equiv.Result) -> str:
     sc = fz.scenario
-    lines = [f"COUNTEREXAMPLE from random testing (the prover gave no proof: {prover.verdict}"
-             f"{', ' + prover.reason if prover.reason else ''}): on these inputs the original machine "
+    if prover.verdict == equiv.BOUNDED:
+        why = (f"the proof only covers loops up to {prover.bound} iterations, and these inputs go further")
+    else:
+        why = f"the prover gave no proof: {prover.verdict}" + (f", {prover.reason}" if prover.reason else "")
+    lines = [f"COUNTEREXAMPLE from random testing ({why}): on these inputs the original machine "
              "code and your compiled C behave differently."]
     if sc is not None:
         lines += describe_inputs(pair.arch, pair.sig, sc.regs, sc.mem, sc.call_results)
@@ -310,8 +315,11 @@ def fuzz_feedback(pair: verify.Pair, fz: verify.FuzzReport, prover: equiv.Result
 
 
 def _prover_dict(res: equiv.Result) -> dict:
-    return {"verdict": res.verdict, "reason": res.reason, "paths": list(res.paths),
-            "seconds": round(res.seconds, 3)}
+    d = {"verdict": res.verdict, "reason": res.reason, "paths": list(res.paths),
+         "seconds": round(res.seconds, 3)}
+    if res.bound is not None:
+        d["bound"] = res.bound
+    return d
 
 
 # ------------------------------------------------------------------------- checking one candidate
@@ -396,7 +404,7 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
         return Check(False, "build error", f"BUILD ERROR: {e.msg}.\n{e.log}".strip(),
                      build_log=f"{e.msg}\n{e.log}".strip())
     pair = verify.Pair(ctx.image, rep.entry, code, rec, sig, callee_sigs, result.name)
-    res = pair.prove(ctx.options.timeout_ms)
+    res = pair.prove(ctx.options.timeout_ms, ctx.options.loop_bound)
     rep.prover = _prover_dict(res)
 
     if res.verdict == equiv.COUNTEREXAMPLE:
@@ -407,20 +415,28 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
         rep.rounds.append(Round(rnd, "prove", equiv.COUNTEREXAMPLE, res.reason))
         return Check(False, "counterexample", counterexample_feedback(pair, res, diffs))
 
-    if res.verdict == equiv.PROVEN:
+    if res.verdict in (equiv.PROVEN, equiv.BOUNDED):
         fz = pair.fuzz(ctx.options.fuzz_proven)
         rep.fuzz = fz.to_dict()
+        if not fz.ok and res.verdict == equiv.BOUNDED:
+            # Inputs past the loop bound are outside the proof, so a difference there is a real one.
+            event(Events.counterexample)
+            rep.counterexample = {"source": "fuzz", "differs": "; ".join(fz.failure), "replayed": True,
+                                  "replay": fz.failure}
+            rep.rounds.append(Round(rnd, "fuzz", COUNTEREXAMPLE, "; ".join(fz.failure)))
+            return Check(False, "counterexample", fuzz_feedback(pair, fz, res))
         if not fz.ok:
             rep.verdict = PROVER_BUG
             rep.detail = ("the prover said PROVEN but random testing found a difference: "
                           + "; ".join(fz.failure))
             rep.rounds.append(Round(rnd, "fuzz", PROVER_BUG, rep.detail))
             return Check(True)
-        rep.verdict, rep.counterexample = PROVEN, None
+        rep.verdict, rep.counterexample = res.verdict, None
         rep.certificate = res.smt2
         rep.certificate_extra = certificate_extra(res)
-        rep.detail = f"{fz.runs} random runs agree" + (f", {rnd} repair(s)" if rnd else "")
-        rep.rounds.append(Round(rnd, "prove", PROVEN))
+        rep.detail = (f"{res.reason}; " if res.verdict == equiv.BOUNDED else "") + \
+            f"{fz.runs} random runs agree" + (f", {rnd} repair(s)" if rnd else "")
+        rep.rounds.append(Round(rnd, "prove", res.verdict))
         return Check(True)
 
     # UNKNOWN (e.g. solver timeout), UNSUPPORTED, LOOP: no proof; fall back to differential testing.
@@ -506,6 +522,8 @@ class Pipeline:
     def _persona_for(self, rep: FunctionReport) -> None:
         if rep.verdict == PROVEN:
             self.out.persona(Events.proven)
+        elif rep.verdict == BOUNDED:
+            self.out.persona(Events.bounded)
         elif rep.verdict == TESTED:
             self.out.persona(Events.tested)
         elif rep.verdict == UNKNOWN and rep.prover and rep.prover["verdict"] in (equiv.UNSUPPORTED, equiv.LOOP):

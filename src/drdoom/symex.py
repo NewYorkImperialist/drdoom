@@ -194,13 +194,13 @@ class Memory:
         self.inputs = inputs
         self.base = inputs.mem0 if base is None else base
         self.prev = prev                     # pre-call memory when base is a call's memory effect
-        self.stores = stores                 # ((addr, byte), ...) newest last
+        self.stores = stores                 # ((addr, byte, split addr), ...) newest last
 
     def store(self, addr: z3.BitVecRef, value: z3.BitVecRef, nbytes: int) -> "Memory":
         new = list(self.stores)
         for i in range(nbytes):
             a = z3.simplify(addr + i)
-            new.append((a, z3.Extract(8 * i + 7, 8 * i, value) if nbytes > 1 else value))
+            new.append((a, z3.Extract(8 * i + 7, 8 * i, value) if nbytes > 1 else value, _split(a)))
         return Memory(self.inputs, self.base, self.prev, tuple(new))
 
     def after_call(self, k: int) -> "Memory":
@@ -209,12 +209,14 @@ class Memory:
     def byte(self, a: z3.BitVecRef) -> z3.BitVecRef:
         a = z3.simplify(a)
         concrete = a.as_long() if z3.is_bv_value(a) else None
-        # Store-chain lookup: nest Ifs oldest -> newest so the newest store is outermost.
+        base, off = _split(a)
+        # Store-chain lookup: nest Ifs oldest -> newest so the newest store is outermost. Two addresses
+        # with the same symbolic base (or both constant) are equal exactly when their offsets are.
         fallback = self._base_byte(a, concrete)
         expr = fallback
-        for sa, sv in self.stores:      # oldest first, so the newest ends up outermost
-            if concrete is not None and z3.is_bv_value(sa):
-                if sa.as_long() == concrete:
+        for sa, sv, (sbase, soff) in self.stores:     # oldest first, so the newest ends up outermost
+            if sbase == base:
+                if soff == off:
                     expr = sv
                 continue
             expr = z3.If(a == sa, sv, expr)
@@ -233,6 +235,19 @@ class Memory:
     def load(self, a: z3.BitVecRef, nbytes: int) -> z3.BitVecRef:
         parts = [self.byte(a + i) for i in range(nbytes)]
         return join_bytes(parts)
+
+
+def _split(a: z3.BitVecRef) -> tuple[int | None, int]:
+    """a as (id of a symbolic base term or None for a constant, constant offset mod 2**64)."""
+    if z3.is_bv_value(a):
+        return None, a.as_long()
+    if z3.is_app_of(a, z3.Z3_OP_BADD) and a.num_args() == 2:
+        x, y = a.arg(0), a.arg(1)
+        if z3.is_bv_value(x):
+            return y.get_id(), x.as_long()
+        if z3.is_bv_value(y):
+            return x.get_id(), y.as_long()
+    return a.get_id(), 0
 
 
 # --------------------------------------------------------------------------- state and results
@@ -266,11 +281,12 @@ class State:
     cond: list[z3.BoolRef]
     events: list[CallEvent]
     trace: list[int]
-    visited: frozenset
+    visited: dict[int, int]             # instruction address -> times entered on this path
+    cut: bool = False                   # went past the loop bound: this path is left out of the proof
 
     def fork(self) -> "State":
         return State(dict(self.regs), dict(self.uniq), self.mem, self.addr, self.idx,
-                     list(self.cond), list(self.events), list(self.trace), self.visited)
+                     list(self.cond), list(self.events), list(self.trace), dict(self.visited))
 
 
 @dataclass
@@ -285,8 +301,15 @@ class Executor:
     def __init__(self, program: Program, inputs: Inputs, tag: str,
                  callee_sigs: dict[int, Signature] | None = None,
                  max_paths: int = 256, max_steps: int = 20000,
-                 assume: list[z3.BoolRef] | None = None):
+                 assume: list[z3.BoolRef] | None = None, loop_bound: int = 0):
+        """loop_bound K: each path may enter an instruction at most K+1 times. A path that would go past
+        that is cut (its condition goes to `cuts`, and the proof leaves those inputs out). K = 0 means
+        loop-free only: the first back edge raises LoopFound."""
         self.p = program
+        self.loop_bound = loop_bound
+        self.cuts: list[list[z3.BoolRef]] = []
+        self.looped = False             # some path entered an instruction twice
+        self._solver: z3.Solver | None = None
         self.assume = assume or []
         self.arch = program.arch
         self.inputs = inputs
@@ -348,13 +371,18 @@ class Executor:
     def run(self) -> list[PathResult]:
         self._extra_exits: list[PathResult] = []
         entry = self.p.base
-        st0 = State({}, {}, Memory(self.inputs), entry, 0, [], [], [entry], frozenset([entry]))
+        st0 = State({}, {}, Memory(self.inputs), entry, 0, [], [], [entry], {entry: 1})
         work = [st0]
         done: list[PathResult] = []
         steps = 0
         while work:
             st = work.pop()
             while True:
+                if st.cut:
+                    self.cuts.append(list(st.cond))
+                    if len(done) + len(self.cuts) > self.max_paths:
+                        raise Unsupported(f"more than {self.max_paths} paths")
+                    break
                 steps += 1
                 if steps > self.max_steps:
                     raise Unsupported("step limit reached")
@@ -384,11 +412,17 @@ class Executor:
         return done
 
     def _goto(self, st: State, addr: int) -> None:
-        if addr in st.visited:
-            raise LoopFound(f"back edge to {addr:#x}")
+        n = st.visited.get(addr, 0)
+        if n:
+            self.looped = True
+            if not self.loop_bound:
+                raise LoopFound(f"back edge to {addr:#x}")
+            if n > self.loop_bound:
+                st.cut = True
+                return
         st.addr, st.idx = addr, 0
         st.uniq = {}
-        st.visited = st.visited | {addr}
+        st.visited[addr] = n + 1
         st.trace.append(addr)
 
     # ---- one P-code op
@@ -512,6 +546,13 @@ class Executor:
             return self._branch(st, insn, op, op.inputs[0])
         if z3.is_false(cond):
             return None
+        if self.looped and self.loop_bound:
+            # Inside loops, unrolling multiplies paths that can't happen (e.g. a vector loop entered for
+            # n < 4): drop a side the path condition rules out. Unknown keeps both sides.
+            if not self._feasible(st, cond):
+                return None
+            if not self._feasible(st, z3.Not(cond)):
+                return self._branch(st, insn, op, op.inputs[0])
         taken = st.fork()
         taken.cond.append(cond)
         st.cond.append(z3.Not(cond))
@@ -521,6 +562,18 @@ class Executor:
             self._extra_exits.append(res[1])
             return ("fork", [st])
         return ("fork", [taken, st])
+
+    def _feasible(self, st: State, extra: z3.BoolRef) -> bool:
+        if self._solver is None:
+            self._solver = z3.Solver()
+            self._solver.set("timeout", 2000)
+            self._solver.add(*self.assume)
+        s = self._solver
+        s.push()
+        s.add(*st.cond, extra)
+        r = s.check()
+        s.pop()
+        return r != z3.unsat
 
     def _indirect(self, st: State, insn: Insn, target: z3.BitVecRef, tail: bool):
         target = z3.simplify(self._addr64(target))

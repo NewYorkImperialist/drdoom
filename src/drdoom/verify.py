@@ -58,14 +58,14 @@ class Pair:
                       + [(s.addr, s.addr + len(s.data)) for im in images for s in im.segments if s.executable])
         self.code_ranges = [(entry, entry + len(code)), (rec.base, rec.base + len(rec.code))]
 
-    def prove(self, timeout_ms: int = 60000) -> equiv.Result:
+    def prove(self, timeout_ms: int = 60000, loop_bound: int = equiv.DEFAULT_LOOP_BOUND) -> equiv.Result:
         return equiv.check(
             self.arch,
             equiv.Version(self.code, self.entry, f"original {self.name}"),
             equiv.Version(self.rec.code, self.rec.base, f"recovered {self.name}"),
             self.sig, self.callee_sigs,
             rodata=binfmt.merged_rodata(self.original, self.rec.image),
-            timeout_ms=timeout_ms,
+            timeout_ms=timeout_ms, loop_bound=loop_bound,
         )
 
     def run(self, sc: replay.Scenario) -> tuple[list[str], bool]:
