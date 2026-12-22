@@ -200,15 +200,38 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         mu.emu_start(entry, ret_target, count=max_insns)
     except uc.UcError as e:
         run.error = str(e)
-        if e.errno == uc.UC_ERR_MAP:
-            # Our unmapped-memory hook mapped the page and reported success, yet the emulator still
-            # couldn't use it: a limit of the emulator, not a fault of the code.
+        if e.errno in _UNMAPPED_ERRORS:
+            # Every page is mapped on demand by on_unmapped, as the prover treats all memory as
+            # accessible. An unmapped-memory error means the emulator could not serve an access our hook
+            # mapped (e.g. a wide vector store across pages): a limit of the emulator, not a fault of the code.
             run.emulator_limit = run.emulator_limit or f"emulator could not use a page it mapped ({e})"
+        elif e.errno == uc.UC_ERR_EXCEPTION and _is_memory_access(arch, mu, ids):
+            # A load or store that raised a CPU exception (e.g. one wrapping past the top of the address
+            # space). The prover's memory has no faults, so this says nothing about the code.
+            run.emulator_limit = run.emulator_limit or f"a memory access raised a CPU exception ({e})"
     pc = mu.reg_read(ids["pc" if arch.name == "aarch64" else "RIP"])
     if run.error is None and pc != ret_target:
         run.error = f"stopped at {pc:#x} (instruction limit?)"
     run.regs = {n: mu.reg_read(ids[n]) for n in set(arch.callee_saved) | {arch.ret_reg} if n in ids}
     return run
+
+
+_UNMAPPED_ERRORS = {uc.UC_ERR_MAP, uc.UC_ERR_READ_UNMAPPED, uc.UC_ERR_WRITE_UNMAPPED,
+                    uc.UC_ERR_FETCH_UNMAPPED}
+
+
+def _is_memory_access(arch: Arch, mu, ids: dict[str, int]) -> bool:
+    """Whether the instruction at pc loads or stores memory (and is not a trap or system op)."""
+    import pypcode
+    pc = mu.reg_read(ids["pc" if arch.name == "aarch64" else "RIP"])
+    try:
+        code = bytes(mu.mem_read(pc, 16))
+        tx = pypcode.Context(arch.sleigh).translate(code, pc, max_instructions=1)
+    except Exception:  # noqa: BLE001 - unreadable or undecodable: not a plain memory access
+        return False
+    ops = {op.opcode for op in tx.ops}
+    return (bool(ops & {pypcode.OpCode.LOAD, pypcode.OpCode.STORE})
+            and pypcode.OpCode.CALLOTHER not in ops)
 
 
 def conclusive(a: Run, b: Run) -> bool:

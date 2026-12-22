@@ -86,3 +86,21 @@ def test_loop_with_fixed_trip_count_within_bound_is_proven():
     r = pair.prove()
     assert r.verdict == PROVEN and r.bound is None, (r.verdict, r.reason)
     assert pair.prove(loop_bound=0).verdict == LOOP     # loop-free mode still refuses loops
+
+
+def test_emulator_memory_fault_is_not_a_counterexample():
+    """Found by the first headless plugin run: Unicorn fails the original's wide vector stores with
+    UC_ERR_WRITE_UNMAPPED even though every page is mapped on demand, while the recompiled byte loop
+    finishes. The prover's memory has no faults, so that run is inconclusive, not a difference."""
+    from drdoom import pipeline, replay, verify
+    orig = original(TARGET, "aarch64-macho")
+    sig, good, _ = LOOP_CASES["copy_bytes"]
+    pair = _pair(orig, "copy_bytes", H + good, sig, {}, [])
+    sc = replay.Scenario({"x0": 0x1000_0008_D0BA, "x1": 0x2A, "x2": 0x5633, "sp": 0x7000_0000_0000,
+                          "x30": 0x5000_0000_0000}, lambda a: a & 0xFF, [1, 2, 3, 4])
+    diffs, conclusive = pair.run(sc)
+    assert not diffs and not conclusive, diffs
+    # Feedback for a function without callees doesn't list callee return values.
+    fz = verify.FuzzReport(runs=1, failure=["x"], scenario=sc)
+    text = pipeline.fuzz_feedback(pair, fz, equiv.Result(BOUNDED, bound=2))
+    assert "values returned by callees" not in text

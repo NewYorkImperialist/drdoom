@@ -308,7 +308,7 @@ def fuzz_feedback(pair: verify.Pair, fz: verify.FuzzReport, prover: equiv.Result
     lines = [f"COUNTEREXAMPLE from random testing ({why}): on these inputs the original machine "
              "code and your compiled C behave differently."]
     if sc is not None:
-        lines += describe_inputs(pair.arch, pair.sig, sc.regs, sc.mem, sc.call_results)
+        lines += describe_inputs(pair.arch, pair.sig, sc.regs, sc.mem, sc.call_results if pair.callees else [])
     lines.append("concrete difference (original = the binary, recovered = your C):")
     lines += [f"  {d}" for d in fz.failure]
     return "\n".join(lines)
