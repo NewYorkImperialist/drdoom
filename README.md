@@ -1,6 +1,8 @@
 <div align="center">
 
-<img src="./assets/logo.png" alt="drdoom logo: a pixel-art stone letter D" width="45%">
+# DrDoom: The Formally Verifying Agentic Reverse Engineer
+
+<img src="./assets/logo.png" alt="DrDoom logo: a pixel-art stone letter D" width="45%">
 
 **The world's first formally verifying agentic reverse engineer.**
 
@@ -18,13 +20,13 @@
 > **Status: Phase 0, in progress.** The prover spike is under way. Nothing is
 > benchmarked yet, and the CLI shown below is planned and under construction.
 
-## What is drdoom?
+## What is DrDoom?
 
 Right now, traditional decompilers (like Ghidra or IDA) produce readable approximations, and
 standard LLMs can make those approximations look even cleaner, but both get edge cases wrong,
 drop subtle pointer arithmetic, and misinterpret undefined behavior. By pairing an autonomous
 agent with formal verification (SMT solving over symbolic execution, a form of translation
-validation), drdoom gives you mathematically guaranteed semantic equivalence between the raw
+validation), DrDoom gives you mathematically guaranteed semantic equivalence between the raw
 machine code and the reconstructed source code, under its
 [stated assumptions](#trusted-base-and-assumptions).
 
@@ -36,7 +38,7 @@ an off-by-one, or a dropped side effect reads just as cleanly as correct code.
 The names are plausible, the structure is tidy, and your understanding of the
 binary is now wrong in a way you can't see by reading it.
 
-drdoom is an agentic reverse engineer that proves its output. It takes a
+DrDoom is an agentic reverse engineer that proves its output. It takes a
 stripped binary and has Claude recover readable, named C for each function. Then
 it recompiles that C and uses an SMT solver to prove, function by function, that
 it behaves the same as the original machine code, or to find an input where it
@@ -55,7 +57,7 @@ FUN_00402b10  ->  read_chunk_length
 *Illustrative output: the CLI is under construction.*
 
 A PROVEN function comes with an SMT-LIB certificate that anyone can re-check
-with an off-the-shelf solver, without running drdoom. A COUNTEREXAMPLE comes
+with an off-the-shelf solver, without running DrDoom. A COUNTEREXAMPLE comes
 with an input you can replay on both versions, and the agent uses that input to
 repair the C.
 
@@ -75,9 +77,9 @@ relied on does something the binary never did. Tests only cover the inputs
 someone thought to try, and reviewing every function by hand defeats the point
 of automating the work.
 
-drdoom splits the job: the LLM proposes, and the solver checks. Claude does what
+DrDoom splits the job: the LLM proposes, and the solver checks. Claude does what
 LLMs are good at, reading decompiler output and writing C a person can follow.
-drdoom then lifts the original machine code and the recompiled C through the
+DrDoom then lifts the original machine code and the recompiled C through the
 same instruction semantics and asks Z3 whether any input can make their
 observable behavior differ. If none can, the function is proven equivalent to
 the original, under the [stated assumptions](#trusted-base-and-assumptions),
@@ -97,12 +99,12 @@ know which parts of the output rest on a proof and which don't.
 
 - **Proofs against the machine code.** Equivalence is checked between the original
   binary's instructions and the recompiled output, both lifted through Ghidra's
-  SLEIGH semantics. drdoom never compares two of its own intermediate forms.
+  SLEIGH semantics. DrDoom never compares two of its own intermediate forms.
 - **A verdict per function.** Every function ends as PROVEN, BOUNDED (planned),
   TESTED, or COUNTEREXAMPLE.
 - **Re-checkable certificates.** Each proof is exported as a standard SMT-LIB
-  `.smt2` file. Re-run it with z3 or cvc5 without running drdoom at all.
-- **Concrete counterexamples.** When the versions differ, drdoom produces an input
+  `.smt2` file. Re-run it with z3 or cvc5 without running DrDoom at all.
+- **Concrete counterexamples.** When the versions differ, DrDoom produces an input
   that shows the difference and replays it on both the original and the recompiled
   function.
 - **Counterexample-guided repair.** The counterexample goes back to Claude with the
@@ -126,7 +128,7 @@ Every function ends with exactly one verdict:
 | **TESTED** | No proof. The two versions agreed under differential testing on fuzzed inputs. |
 | **COUNTEREXAMPLE** | The two versions behave differently. Comes with a concrete input that shows the difference on both. |
 
-TESTED is weaker evidence than PROVEN, and drdoom reports it as such.
+TESTED is weaker evidence than PROVEN, and DrDoom reports it as such.
 
 ## Supported targets
 
@@ -139,7 +141,7 @@ There are no confidence ratings here because nothing has been benchmarked yet.
 
 ## Architecture
 
-drdoom processes one function at a time through a lift, recover, prove, repair
+DrDoom processes one function at a time through a lift, recover, prove, repair
 loop:
 
 ```
@@ -194,7 +196,7 @@ loop:
 
 ### How it works
 
-**Lift.** drdoom lifts the function's machine code to Ghidra P-code with
+**Lift.** DrDoom lifts the function's machine code to Ghidra P-code with
 [pypcode](https://github.com/angr/pypcode), which gives it the semantics of every
 instruction in a form the prover can reason about. It also runs Ghidra's
 decompiler through
@@ -209,19 +211,19 @@ and global accesses are pinned to the original binary's addresses, so a call to
 `parse_header` in the new code goes to the same place as the original call did.
 The compiler flags are recorded, because the proof is about this exact build.
 
-**Prove.** drdoom lifts the recompiled function the same way as the original, and
+**Prove.** DrDoom lifts the recompiled function the same way as the original, and
 symbolically executes both. [Z3](https://github.com/Z3Prover/z3) then checks
 whether any input can make their observable behavior differ (see
 [What "equivalent" means](#what-equivalent-means)). If no such input exists, the
 function is PROVEN and the query is saved as a certificate.
 
-**Test.** If the solver can't decide in time, drdoom falls back to differential
+**Test.** If the solver can't decide in time, DrDoom falls back to differential
 testing: it runs the original and recompiled functions in the
 [Unicorn](https://www.unicorn-engine.org/) emulator on fuzzed inputs and compares
 their observables. If they always agree, the function is TESTED.
 
 **Counterexample.** If the solver or the fuzzer finds an input where the two
-versions differ, drdoom records that input and replays it on both versions to
+versions differ, DrDoom records that input and replays it on both versions to
 confirm the difference.
 
 **Repair.** The counterexample, the failing C, and the observed difference go back
@@ -232,7 +234,7 @@ verdict.
 ## Certificates
 
 Each proof is exported as a standard SMT-LIB certificate (`.smt2`). You don't have
-to trust drdoom's own solver run: re-check any certificate with an independent
+to trust DrDoom's own solver run: re-check any certificate with an independent
 solver such as [z3](https://github.com/Z3Prover/z3) or [cvc5](https://cvc5.github.io/).
 
 ## What "equivalent" means
@@ -252,7 +254,7 @@ instruction order, register allocation) is allowed to differ.
 
 ## Trusted base and assumptions
 
-A proof is only as good as what it rests on. drdoom assumes:
+A proof is only as good as what it rests on. DrDoom assumes:
 
 - Ghidra's SLEIGH instruction semantics are correct for the instructions involved.
 - The stack pointer is ABI-aligned on entry, and the stack frame does not overlap
@@ -272,7 +274,7 @@ compiler exploits differently is outside what the proof covers.
 | [Kong](https://github.com/amruth-sn/kong) | Yes | No | Names functions and recovers types with an LLM and Ghidra. No verification. |
 | [Fission](https://github.com/fission-systems/Fission) | No | Partly | Per-function differential testing and SMT checks, but its SMT proofs compare its own internal IRs, not the output against the machine code. |
 | SymDec, D-LiFT, DecIR and others | Varies | Partly | Academic research prototypes that check single functions. |
-| **drdoom** | Yes | Yes | SMT proof that the recompiled output matches the original machine code, with exportable certificates. |
+| **DrDoom** | Yes | Yes | SMT proof that the recompiled output matches the original machine code, with exportable certificates. |
 
 ## Status
 
@@ -334,6 +336,6 @@ License: TBD (private pre-release).
 ---
 
 <p align="center">
-  <img src="./assets/avatar.png" width="40" alt="drdoom"> <br />
-  <b>drdoom</b>: The world's first formally verifying agentic reverse engineer.
+  <img src="./assets/avatar.png" width="40" alt="DrDoom"> <br />
+  <b>DrDoom</b>: The world's first formally verifying agentic reverse engineer.
 </p>
