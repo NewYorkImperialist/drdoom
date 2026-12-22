@@ -445,6 +445,6 @@ Apache License 2.0. See [LICENSE](LICENSE).
 ---
 
 <p align="center">
-  <img src="./assets/avatar.png" width="40" alt="DrDoom"> <br />
+  <img src="./assets/logo.png" width="160" alt="DrDoom"> <br />
   <b>DrDoom</b>: The world's first formally verifying agentic reverse engineer.
 </p>
