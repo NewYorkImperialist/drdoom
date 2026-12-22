@@ -1,3 +1,11 @@
+<div align="center">
+
+<img src="./assets/logo.png" alt="drdoom logo: a pixel-art stone letter D" width="45%">
+
+**The world's first formally verifying agentic reverse engineer.**
+
+</div>
+
 ```
 ██████╗ ██████╗ ██████╗  ██████╗  ██████╗ ███╗   ███╗
 ██╔══██╗██╔══██╗██╔══██╗██╔═══██╗██╔═══██╗████╗ ████║
@@ -7,45 +15,177 @@
 ╚═════╝ ╚═╝  ╚═╝╚═════╝  ╚═════╝  ╚═════╝ ╚═╝     ╚═╝
 ```
 
-**The world's first agentic reverse engineer with formally verified output.**
+> **Status: Phase 0, in progress.** The prover spike is under way. Nothing is
+> benchmarked yet, and the CLI shown below is planned and under construction.
 
-drdoom takes a stripped binary and recovers readable C for each function. Then it
-proves, with an SMT solver, that the recovered C compiles back to machine code that
-behaves the same as the original. When it can't prove that, it says so, and tells
-you what it did instead.
+## What is drdoom?
 
-> **Status: Phase 0, in progress.** Nothing here is benchmarked yet. The CLI below
-> is planned and under construction.
+drdoom takes a stripped binary and recovers readable, named C for each function.
+Then it proves, with an SMT solver, that the recovered C compiles back to machine
+code that behaves the same as the original. When it can't finish a proof, it says
+so, tells you what it checked instead, and shows you any input on which the two
+versions differ.
 
-## How it works
+For every function you get readable C and a verdict. Every proof comes with an
+SMT-LIB certificate that anyone can re-check with an off-the-shelf solver.
 
-drdoom is a Python 3.12 command-line tool. It supports x86-64 ELF and ARM64 Mach-O
-binaries. For each function in the binary it:
+### Why this exists
 
-1. **Lifts** the machine code to Ghidra P-code (via [pypcode](https://github.com/angr/pypcode))
-   and gets Ghidra's decompiler output (via [PyGhidra](https://github.com/NationalSecurityAgency/ghidra/tree/master/Ghidra/Features/PyGhidra)).
-2. **Writes C.** Claude (Anthropic's model) reads the decompiler output and writes
-   clean C with meaningful names and types.
-3. **Recompiles and proves.** The C is compiled with clang, and the
-   [Z3](https://github.com/Z3Prover/z3) SMT solver checks that the recompiled machine
-   code is equivalent to the original machine code.
-4. **Falls back to testing.** If the proof can't finish, drdoom runs both versions
-   in the [Unicorn](https://www.unicorn-engine.org/) emulator on fuzzed inputs and
-   compares them (differential testing).
-5. **Repairs.** If the two versions differ, drdoom produces a concrete
-   counterexample input that replays on both, and gives it back to Claude to fix
-   the C. Then it goes back to step 3.
+LLM decompilers produce code that looks right. Looking right is a low bar: a study
+of LLM decompilers ("Decompile-Diverge", 2026) found that LLM-decompiled code can
+compile and pass its tests and still behave differently from the original binary
+on 4.9 to 13% of functions. Nothing flags those functions. You find out later,
+when the code you relied on does something the binary never did.
+
+Reviewing every function by hand defeats the point of automating the work. Tests
+help, but tests only cover the inputs someone thought to try.
+
+drdoom doesn't ask you to trust the model. Claude does the part LLMs are good at:
+reading decompiler output and writing C with sensible names, types, and structure.
+Then drdoom checks that C against the original machine code, function by function.
+Each function is either proven equivalent, or drdoom tells you exactly where and
+how it differs, with a concrete input you can replay on both versions.
+
+## In action
+
+<!-- demo GIF goes here once the CLI runs end to end -->
+
+## Features
+
+- **Proofs against the machine code.** Equivalence is checked between the original
+  binary's instructions and the recompiled output, both lifted through Ghidra's
+  SLEIGH semantics. drdoom never compares two of its own intermediate forms.
+- **A verdict per function.** Every function ends as PROVEN, BOUNDED (planned),
+  TESTED, or COUNTEREXAMPLE, so you know which parts of the output rest on a proof
+  and which don't.
+- **Re-checkable certificates.** Each proof is exported as a standard SMT-LIB
+  `.smt2` file. Re-run it with z3 or cvc5 without running drdoom at all.
+- **Concrete counterexamples.** When the versions differ, drdoom produces an input
+  that shows the difference and replays it on both the original and the recompiled
+  function.
+- **Counterexample-guided repair.** The counterexample goes back to Claude with the
+  failing C, for up to three repair rounds per function.
+- **Differential testing as a fallback.** When a proof can't finish, both versions
+  run side by side in the Unicorn emulator on fuzzed inputs.
+- **Address-pinned recompilation.** Recovered C is compiled with clang and linked
+  so that calls and global accesses resolve to the original binary's addresses,
+  which makes the two versions directly comparable.
+- **A stated trusted base.** The assumptions every proof depends on are written
+  down below, in plain terms.
 
 ## Verdicts
 
-Every function ends with one of these verdicts:
+Every function ends with exactly one verdict:
 
 | Verdict | Meaning |
 |---|---|
-| **PROVEN** | SMT proof of equivalence. Loop-free code. |
-| **BOUNDED** | Proven equivalent up to N loop iterations. *(planned)* |
-| **TESTED** | No proof; the two versions agreed under differential testing. |
-| **COUNTEREXAMPLE** | The two versions behave differently. Comes with an input that shows it on both. |
+| **PROVEN** | Full SMT proof of equivalence, with a certificate. Covers loop-free code today. |
+| **BOUNDED** *(planned)* | Proven equivalent for up to N loop iterations. |
+| **TESTED** | No proof. The two versions agreed under differential testing on fuzzed inputs. |
+| **COUNTEREXAMPLE** | The two versions behave differently. Comes with a concrete input that shows the difference on both. |
+
+TESTED is weaker evidence than PROVEN, and drdoom reports it as such.
+
+## Supported targets
+
+| Architecture | Binary format | Status |
+|---|---|---|
+| x86-64 | ELF | In development |
+| AArch64 | Mach-O (ELF too) | In development |
+
+There are no confidence ratings here because nothing has been benchmarked yet.
+
+## Architecture
+
+drdoom processes one function at a time through a lift, recover, prove, repair
+loop:
+
+```
+            ┌────────────────────────────┐
+            │            Lift            │
+            │   machine code -> P-code   │
+            │     (pypcode) + Ghidra     │
+            │   decompiler (PyGhidra)    │
+            └─────────────┬──────────────┘
+                          │
+                          ▼
+            ┌────────────────────────────┐
+            │          Recover           │
+            │   Claude writes named C    │
+            └─────────────┬──────────────┘
+                          │
+                          ▼
+            ┌────────────────────────────┐
+  ┌────────▶│         Recompile          │
+  │         │  clang; calls and globals  │
+  │         │  pinned to original addrs  │
+  │         └─────────────┬──────────────┘
+  │                       │
+  │                       ▼
+  │         ┌────────────────────────────┐
+  │         │           Prove            │
+  │         │ Z3 SMT equivalence against │
+  │         │ the original machine code  │
+  │         └──┬──────────┬───────────┬──┘
+  │     proven │          │ unknown   │ differs
+  │            │          ▼           │
+  │            │   ┌─────────────┐    │
+  │            │   │     Test    │    │
+  │            │   │ Unicorn diff│    │
+  │            │   │ emulation on│    │
+  │            │   │fuzzed inputs│    │
+  │            │   └──┬───────┬──┘    │
+  │            │ agree│       │differ │
+  │            ▼      ▼       ▼       ▼
+  │      ┌───────────────┐  ┌────────────────┐
+  │      │    Verdict    │  │ Counterexample │
+  │      │ PROVEN + .smt2│  │ one input that │
+  │      │   or TESTED   │  │replays on both │
+  │      └───────────────┘  └────────┬───────┘
+  │                                  │
+  │                                  ▼
+  │                         ┌────────────────┐
+  │                         │     Repair     │
+  └─────────────────────────│ back to Claude │
+     at most 3 rounds       └────────────────┘
+```
+
+### How it works
+
+**Lift.** drdoom lifts the function's machine code to Ghidra P-code with
+[pypcode](https://github.com/angr/pypcode), which gives it the semantics of every
+instruction in a form the prover can reason about. It also runs Ghidra's
+decompiler through
+[PyGhidra](https://github.com/NationalSecurityAgency/ghidra/tree/master/Ghidra/Features/PyGhidra)
+to get a first, unnamed C draft.
+
+**Recover.** Claude reads the decompiler output and writes clean C: meaningful
+function, variable, and parameter names, real types, and readable control flow.
+
+**Recompile.** The recovered C is compiled with clang and linked with lld. Calls
+and global accesses are pinned to the original binary's addresses, so a call to
+`parse_header` in the new code goes to the same place as the original call did.
+The compiler flags are recorded, because the proof is about this exact build.
+
+**Prove.** drdoom lifts the recompiled function the same way as the original, and
+symbolically executes both. [Z3](https://github.com/Z3Prover/z3) then checks
+whether any input can make their observable behavior differ (see
+[What "equivalent" means](#what-equivalent-means)). If no such input exists, the
+function is PROVEN and the query is saved as a certificate.
+
+**Test.** If the solver can't decide in time, drdoom falls back to differential
+testing: it runs the original and recompiled functions in the
+[Unicorn](https://www.unicorn-engine.org/) emulator on fuzzed inputs and compares
+their observables. If they always agree, the function is TESTED.
+
+**Counterexample.** If the solver or the fuzzer finds an input where the two
+versions differ, drdoom records that input and replays it on both versions to
+confirm the difference.
+
+**Repair.** The counterexample, the failing C, and the observed difference go back
+to Claude, which revises the C. The new version goes through Recompile and Prove
+again. After three rounds without success, the function keeps its COUNTEREXAMPLE
+verdict.
 
 ## Certificates
 
@@ -87,10 +227,10 @@ compiler exploits differently is outside what the proof covers.
 
 | Project | Uses an LLM | Verifies output | What it checks |
 |---|---|---|---|
-| [Kong](https://github.com/amruth-sn/kong) | Yes | No | Names functions with an LLM and Ghidra; no verification. |
+| [Kong](https://github.com/amruth-sn/kong) | Yes | No | Names functions and recovers types with an LLM and Ghidra. No verification. |
 | [Fission](https://github.com/fission-systems/Fission) | No | Partly | Per-function differential testing and SMT checks, but its SMT proofs compare its own internal IRs, not the output against the machine code. |
 | SymDec, D-LiFT, DecIR and others | Varies | Partly | Academic research prototypes that check single functions. |
-| drdoom | Yes | Yes | SMT proof that the recompiled output matches the original machine code, with exportable certificates. |
+| **drdoom** | Yes | Yes | SMT proof that the recompiled output matches the original machine code, with exportable certificates. |
 
 ## Status
 
@@ -105,20 +245,39 @@ No benchmarks have been run and no results are claimed yet.
 ## Roadmap
 
 - Bounded loop proofs (the BOUNDED verdict).
-- Loop invariants proposed by Claude and checked by Z3, for full proofs of functions
-  with loops.
+- Loop invariants proposed by Claude and checked by Z3, for full proofs of
+  functions with loops.
 - Whole-binary runs, with functions processed in call-graph order.
 - Benchmarks on zlib and liblzma.
 - Model comparison: Claude Fable 5.2 vs Claude Opus 5.6.
+
+## Stack
+
+- **Runtime**: Python 3.12, managed with [uv](https://docs.astral.sh/uv/)
+- **Lifting**: [pypcode](https://github.com/angr/pypcode) (Ghidra SLEIGH / P-code)
+- **Decompiler**: [Ghidra](https://ghidra-sre.org/) via [PyGhidra](https://github.com/NationalSecurityAgency/ghidra/tree/master/Ghidra/Features/PyGhidra)
+- **Solver**: [Z3](https://github.com/Z3Prover/z3)
+- **Emulation**: [Unicorn](https://www.unicorn-engine.org/)
+- **Binary parsing**: [LIEF](https://lief.re/)
+- **Toolchain**: [clang and lld](https://llvm.org/)
+- **LLM**: [Anthropic SDK](https://github.com/anthropics/anthropic-sdk-python) with Claude
 
 ## Install and run
 
 *Planned CLI, under construction. These commands don't all work yet.*
 
-Requirements: Python 3.12, [uv](https://docs.astral.sh/uv/), clang, Ghidra with
-JDK 21, and Claude API credentials.
+### Prerequisites
+
+- **Python 3.12** and **[uv](https://docs.astral.sh/uv/getting-started/installation/)**
+- **clang and lld**
+- **Ghidra with JDK 21.** `drdoom setup` offers to download Ghidra if it's missing.
+- **Claude API credentials**, through the `ant` CLI or `ANTHROPIC_API_KEY`
+
+### Quick start
 
 ```sh
+git clone https://github.com/NewYorkImperialist/drdoom.git
+cd drdoom
 uv sync
 ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
 uv run drdoom setup            # checks Python, clang, Ghidra + JDK 21, z3, credentials;
@@ -129,3 +288,10 @@ uv run drdoom prove <binary>
 ## License
 
 License: TBD (private pre-release).
+
+---
+
+<p align="center">
+  <img src="./assets/avatar.png" width="40" alt="drdoom"> <br />
+  <b>drdoom</b>: The world's first formally verifying agentic reverse engineer.
+</p>
