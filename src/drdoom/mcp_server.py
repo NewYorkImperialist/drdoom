@@ -196,7 +196,9 @@ class Session:
         prior_rounds = list(st.rep.rounds) if st.rep else []
         rep = FunctionReport(e, f.name, name=cand.name, prototype=cand.prototype, notes=cand.notes,
                              model="mcp", attempts=rnd + 1, repairs=rnd, rounds=prior_rounds)
-        ctx = pipeline.CheckContext(self.image, self.base, Path(self.work.name), self.options)
+        if getattr(self, "_ret_use", None) is None:
+            self._ret_use = pipeline.return_use_lookup(self.image, self.funcs)
+        ctx = pipeline.CheckContext(self.image, self.base, Path(self.work.name), self.options, self._ret_use)
         try:
             check = pipeline.check_candidate(ctx, rep, rnd, request, cand, code, callee_sigs)
         except Exception as err:  # noqa: BLE001 - report it to the agent; the server keeps going

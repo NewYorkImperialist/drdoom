@@ -142,6 +142,16 @@ def test_repair_after_lint_problem(x86, tmp_path):
     assert "string.h" in scribe.feedback[0][1]
 
 
+def test_void_prototype_rejected_when_callers_read_the_return_value(x86, tmp_path):
+    # scaled_clamp uses clamp's result, so a void clamp must go back for repair, not be "proven".
+    void = answer("clamp", "void clamp(int v, int a, int b) { (void)v; (void)a; (void)b; }")
+    report, scribe, _ = run(x86, ["clamp"], {"clamp": [void, good("clamp")]}, tmp_path)
+    (f,) = report.functions
+    assert (f.verdict, f.repairs) == ("PROVEN", 1)
+    assert f.rounds[0].stage == "lint" and "returns void" in scribe.feedback[0][1]
+    assert "4 byte(s)" in scribe.feedback[0][1]
+
+
 def test_gives_up_after_three_repairs(x86, tmp_path):
     report, scribe, _ = run(x86, ["clamp"], {"clamp": [bad("clamp")]}, tmp_path)
     (f,) = report.functions

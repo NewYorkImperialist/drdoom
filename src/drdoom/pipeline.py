@@ -28,7 +28,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
-from drdoom import binfmt, build, cproto, equiv, verify
+from drdoom import binfmt, build, cproto, equiv, retuse, verify
 from drdoom import decompile as _decompile
 from drdoom import scribe as _scribe
 from drdoom.decompile import DecompiledFunction
@@ -294,6 +294,29 @@ class CheckContext:
     base: int                         # build.recompile_base(image)
     work: Path                        # scratch directory for recompiles
     options: Options
+    # entry -> how many bytes of its return value callers read (retuse); None skips the void check
+    return_use: Callable[[int], retuse.ReturnUse] | None = None
+
+
+def return_use_lookup(image: binfmt.Image, funcs: dict) -> Callable[[int], retuse.ReturnUse]:
+    """A cached `entry -> ReturnUse` over the analysed functions (each function's contiguous range
+    holding its entry is scanned for call sites)."""
+    ranges: dict[int, retuse.CodeRange] = {}
+    for entry, f in funcs.items():
+        for lo, hi in getattr(f, "body", ()) or ():
+            if lo <= entry < hi:
+                try:
+                    ranges[entry] = retuse.CodeRange(lo, image.read(lo, hi - lo))
+                except Exception:  # noqa: BLE001 - a range the image can't read is just skipped
+                    pass
+                break
+    cache: dict[int, retuse.ReturnUse] = {}
+
+    def lookup(entry: int) -> retuse.ReturnUse:
+        if entry not in cache:
+            cache[entry] = retuse.return_use(image.arch, entry, ranges)
+        return cache[entry]
+    return lookup
 
 
 @dataclass
@@ -321,6 +344,19 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
                      lint=problems)
     sig = cproto.parse_prototype(result.prototype)
     rep.signature = {"ret_bytes": sig.ret_bytes, "arg_bytes": list(sig.arg_bytes)}
+    if sig.ret_bytes == 0 and ctx.return_use is not None:
+        # A `void` prototype means the return value is never compared, so a rewrite that drops the
+        # result could be proven. Reject it when callers in the original read the return register.
+        use = ctx.return_use(rep.entry)
+        if use.width:
+            sites = ", ".join(f"{a:#x}" for a in use.readers[:5])
+            text = (f"the prototype returns void, but callers in the original binary read {use.width} "
+                    f"byte(s) of the return register after calling this function (call sites: {sites}). "
+                    f"The function returns a value: declare a return type of that width "
+                    f"(4 bytes: int/uint32_t; 8 bytes: long/uint64_t/a pointer) and return it.")
+            rep.rounds.append(Round(rnd, "lint", "rejected", text))
+            return Check(False, "lint", "drdoom's checks rejected the result before compiling:\n- " + text,
+                         lint=[text])
     pinned = {c.name: c.address for c in request.callees}
     pinned.update(result.pinned(request))
     try:
@@ -521,7 +557,9 @@ class Pipeline:
     def _evaluate(self, rep: FunctionReport, rnd: int, request: ScribeRequest, result: ScribeResult,
                   code: bytes, callee_sigs: dict[int, Signature]) -> tuple[bool, str, str]:
         """(done, kind of problem, repair feedback) for one scribe answer; fills in `rep`."""
-        ctx = CheckContext(self.image, self.base, self.work, self.opt)
+        if getattr(self, "_ret_use", None) is None:
+            self._ret_use = return_use_lookup(self.image, self.funcs)
+        ctx = CheckContext(self.image, self.base, self.work, self.opt, self._ret_use)
         c = check_candidate(ctx, rep, rnd, request, result, code, callee_sigs, event=self.out.persona)
         return c.done, c.kind, c.feedback
 
