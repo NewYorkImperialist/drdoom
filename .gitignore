@@ -1,0 +1,22 @@
+# Python / uv
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Spike build output
+spike/build/
+spike/out/
+
+# drdoom run data
+.drdoom/
+
+# Third-party reference images (do not commit)
+reference/
+
+# macOS
+.DS_Store

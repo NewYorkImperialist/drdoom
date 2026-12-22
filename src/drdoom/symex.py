@@ -1,0 +1,598 @@
+"""Symbolic execution of P-code into Z3.
+
+One function is executed from its entry over every path to an exit (return or tail call). The result is
+a list of paths, each with a path condition and the observable effects the equivalence check compares.
+
+Soundness notes (the trusted base, see equiv.py for the assumptions):
+  * Instruction semantics are Ghidra's SLEIGH specifications, via pypcode.
+  * Memory is total: every address holds a byte; faults are not modelled.
+  * Callees are unknown: a call is an observable event, and what it returns is a fresh value shared by both
+    versions (sound because a call whose inputs differ already counts as a behavioural difference).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import pypcode
+import z3
+
+from drdoom.arch import Arch
+
+OP = pypcode.OpCode
+BV64 = z3.BitVecSort(64)
+MEM_SORT = z3.ArraySort(BV64, z3.BitVecSort(8))
+
+
+class Unsupported(Exception):
+    """The function uses something the prover does not model yet (the verdict drops to testing)."""
+
+
+class LoopFound(Exception):
+    """The function contains a loop (Phase 0 proves loop-free code only)."""
+
+
+# --------------------------------------------------------------------------- program (decoded code)
+
+@dataclass
+class Insn:
+    addr: int
+    length: int
+    ops: list
+
+
+class Program:
+    """Lazily lifted instructions of one function, keyed by address."""
+
+    def __init__(self, arch: Arch, code: bytes, base: int):
+        self.arch = arch
+        self.code = code
+        self.base = base
+        self.ctx = pypcode.Context(arch.sleigh)
+        self._cache: dict[int, Insn] = {}
+
+    def contains(self, addr: int) -> bool:
+        return self.base <= addr < self.base + len(self.code)
+
+    def insn(self, addr: int) -> Insn:
+        if addr not in self._cache:
+            if not self.contains(addr):
+                raise Unsupported(f"jump outside the function to {addr:#x}")
+            try:
+                tx = self.ctx.translate(self.code, self.base, offset=addr - self.base, max_instructions=1)
+            except (pypcode.BadDataError, pypcode.UnimplError) as e:
+                raise Unsupported(f"cannot lift instruction at {addr:#x}: {e}") from e
+            ops = list(tx.ops)
+            assert ops and ops[0].opcode == OP.IMARK
+            length = ops[0].inputs[0].size
+            self._cache[addr] = Insn(addr, length, ops[1:])
+        return self._cache[addr]
+
+    def disasm(self, addr: int) -> str:
+        d = self.ctx.disassemble(self.code, self.base, offset=addr - self.base, max_instructions=1)
+        ins = d.instructions[0]
+        return f"{ins.mnem} {ins.body}"
+
+
+# --------------------------------------------------------------------------- shared symbolic inputs
+
+class Inputs:
+    """Symbolic inputs shared by both versions: entry registers, initial memory, callee results."""
+
+    def __init__(self, arch: Arch, rodata: list[tuple[int, bytes]], stack_max: int = 0x10000):
+        self.arch = arch
+        ctx = pypcode.Context(arch.sleigh)
+        self.regs = ctx.registers
+        self.named: dict[str, z3.BitVecRef] = {}
+        self._byte_owner: dict[int, tuple[z3.BitVecRef, int]] = {}
+        for name in arch.seeded:
+            vn = self.regs[name]
+            bv = z3.BitVec(f"in_{name}", vn.size * 8)
+            self.named[name] = bv
+            for i in range(vn.size):
+                self._byte_owner[vn.offset + i] = (bv, i)
+        self._anon: dict[int, z3.BitVecRef] = {}
+        self.stack_max = stack_max
+        self.sp0 = self.named[arch.sp]
+        self.rodata = rodata
+        self.mem0_raw = z3.Array("mem0", BV64, z3.BitVecSort(8))
+        base = self.mem0_raw
+        for addr, data in rodata:
+            for i, byte in enumerate(data):
+                base = z3.Store(base, z3.BitVecVal(addr + i, 64), z3.BitVecVal(byte, 8))
+        self.mem0 = base
+        self._call_results: dict[int, z3.BitVecRef] = {}
+        self._call_mems: dict[int, z3.ArrayRef] = {}
+
+    def reg_byte(self, off: int) -> z3.BitVecRef:
+        if off in self._byte_owner:
+            bv, i = self._byte_owner[off]
+            return z3.Extract(8 * i + 7, 8 * i, bv)
+        if off not in self._anon:
+            self._anon[off] = z3.BitVec(f"in_regbyte_{off:x}", 8)
+        return self._anon[off]
+
+    def call_result(self, k: int) -> z3.BitVecRef:
+        if k not in self._call_results:
+            self._call_results[k] = z3.BitVec(f"call{k}_ret", 64)
+        return self._call_results[k]
+
+    def call_mem(self, k: int) -> z3.ArrayRef:
+        if k not in self._call_mems:
+            self._call_mems[k] = z3.Array(f"call{k}_mem", BV64, z3.BitVecSort(8))
+        return self._call_mems[k]
+
+    def in_stack_window(self, a: z3.BitVecRef) -> z3.BoolRef:
+        return z3.And(z3.ULE(self.sp0 - self.stack_max, a), z3.ULT(a, self.sp0))
+
+    def rodata_value(self, addr: int) -> int | None:
+        for a, data in self.rodata:
+            if a <= addr < a + len(data):
+                return data[addr - a]
+        return None
+
+
+# --------------------------------------------------------------------------- memory
+
+class Memory:
+    """Byte memory: a base (initial memory or the world after a call) plus the stores made since.
+
+    After a call, bytes in the caller's stack window keep their pre-call values; every other byte comes from
+    the callee's (unknown, shared) memory effect. Values are looked up lazily so no lambdas are needed.
+    """
+
+    def __init__(self, inputs: Inputs, base: z3.ArrayRef | None = None,
+                 prev: "Memory | None" = None, stores: tuple = ()):
+        self.inputs = inputs
+        self.base = inputs.mem0 if base is None else base
+        self.prev = prev                     # pre-call memory when base is a call's memory effect
+        self.stores = stores                 # ((addr, byte), ...) newest last
+
+    def store(self, addr: z3.BitVecRef, value: z3.BitVecRef, nbytes: int) -> "Memory":
+        new = list(self.stores)
+        for i in range(nbytes):
+            a = z3.simplify(addr + i)
+            new.append((a, z3.simplify(z3.Extract(8 * i + 7, 8 * i, value))))
+        return Memory(self.inputs, self.base, self.prev, tuple(new))
+
+    def after_call(self, k: int) -> "Memory":
+        return Memory(self.inputs, self.inputs.call_mem(k), self, ())
+
+    def byte(self, a: z3.BitVecRef) -> z3.BitVecRef:
+        a = z3.simplify(a)
+        concrete = a.as_long() if z3.is_bv_value(a) else None
+        # Store-chain lookup: nest Ifs oldest -> newest so the newest store is outermost.
+        fallback = self._base_byte(a, concrete)
+        expr = fallback
+        for sa, sv in self.stores:      # oldest first, so the newest ends up outermost
+            if concrete is not None and z3.is_bv_value(sa):
+                if sa.as_long() == concrete:
+                    expr = sv
+                continue
+            expr = z3.If(a == sa, sv, expr)
+        return expr
+
+    def _base_byte(self, a: z3.BitVecRef, concrete: int | None) -> z3.BitVecRef:
+        if self.prev is None:
+            if concrete is not None:
+                v = self.inputs.rodata_value(concrete)
+                if v is not None:
+                    return z3.BitVecVal(v, 8)
+            return z3.Select(self.base, a)
+        inside = self.inputs.in_stack_window(a)
+        return z3.If(inside, self.prev.byte(a), z3.Select(self.base, a))
+
+    def load(self, a: z3.BitVecRef, nbytes: int) -> z3.BitVecRef:
+        parts = [self.byte(a + i) for i in range(nbytes)]
+        return z3.simplify(z3.Concat(*reversed(parts))) if nbytes > 1 else z3.simplify(parts[0])
+
+
+# --------------------------------------------------------------------------- state and results
+
+@dataclass
+class CallEvent:
+    target: z3.BitVecRef            # concrete address for direct calls
+    args: list[z3.BitVecRef]
+    mem: Memory                     # memory the callee can see
+    tail: bool = False
+
+
+@dataclass
+class PathResult:
+    cond: list[z3.BoolRef]
+    kind: str                       # "return" | "tailcall"
+    regs: dict[str, z3.BitVecRef]  # final values of the registers the check compares
+    ret_target: z3.BitVecRef | None
+    mem: Memory
+    events: list[CallEvent]
+    trace: list[int]
+
+
+@dataclass
+class State:
+    regs: dict[int, z3.BitVecRef]
+    uniq: dict[int, z3.BitVecRef]
+    mem: Memory
+    addr: int
+    idx: int
+    cond: list[z3.BoolRef]
+    events: list[CallEvent]
+    trace: list[int]
+    visited: frozenset
+
+    def fork(self) -> "State":
+        return State(dict(self.regs), dict(self.uniq), self.mem, self.addr, self.idx,
+                     list(self.cond), list(self.events), list(self.trace), self.visited)
+
+
+@dataclass
+class Signature:
+    ret_bytes: int = 8                         # 0 = void
+    arg_bytes: list[int] = field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- executor
+
+class Executor:
+    def __init__(self, program: Program, inputs: Inputs, tag: str,
+                 callee_sigs: dict[int, Signature] | None = None,
+                 max_paths: int = 256, max_steps: int = 20000,
+                 assume: list[z3.BoolRef] | None = None):
+        self.p = program
+        self.assume = assume or []
+        self.arch = program.arch
+        self.inputs = inputs
+        self.tag = tag
+        self.regs = inputs.regs
+        self.callee_sigs = callee_sigs or {}
+        self.max_paths = max_paths
+        self.max_steps = max_steps
+
+    # ---- varnode access
+    def _space(self, vn) -> str:
+        return vn.space.name
+
+    def read(self, st: State, vn) -> z3.BitVecRef:
+        space = self._space(vn)
+        if space == "const":
+            return z3.BitVecVal(vn.offset, vn.size * 8)
+        if space == "register":
+            parts = [st.regs[o] if o in st.regs else self.inputs.reg_byte(o)
+                     for o in range(vn.offset, vn.offset + vn.size)]
+            return z3.simplify(z3.Concat(*reversed(parts))) if len(parts) > 1 else parts[0]
+        if space == "unique":
+            parts = []
+            for o in range(vn.offset, vn.offset + vn.size):
+                if o not in st.uniq:
+                    raise Unsupported(f"read of undefined temporary unique[{vn.offset:x}]")
+                parts.append(st.uniq[o])
+            return z3.simplify(z3.Concat(*reversed(parts))) if len(parts) > 1 else parts[0]
+        if space == "ram":
+            return st.mem.load(z3.BitVecVal(vn.offset, 64), vn.size)
+        raise Unsupported(f"varnode in space {space}")
+
+    def write(self, st: State, vn, value: z3.BitVecRef) -> None:
+        value = z3.simplify(value)
+        assert value.size() == vn.size * 8, (value.size(), vn.size)
+        space = self._space(vn)
+        if space == "register":
+            target = st.regs
+        elif space == "unique":
+            target = st.uniq
+        elif space == "ram":
+            st.mem = st.mem.store(z3.BitVecVal(vn.offset, 64), value, vn.size)
+            return
+        else:
+            raise Unsupported(f"write to space {space}")
+        for i in range(vn.size):
+            target[vn.offset + i] = z3.simplify(z3.Extract(8 * i + 7, 8 * i, value))
+
+    def reg(self, st: State, name: str) -> z3.BitVecRef:
+        return self.read(st, self.regs[name])
+
+    def set_reg(self, st: State, name: str, value: z3.BitVecRef) -> None:
+        self.write(st, self.regs[name], value)
+
+    # ---- driver
+    def run(self) -> list[PathResult]:
+        self._extra_exits: list[PathResult] = []
+        entry = self.p.base
+        st0 = State({}, {}, Memory(self.inputs), entry, 0, [], [], [entry], frozenset([entry]))
+        work = [st0]
+        done: list[PathResult] = []
+        steps = 0
+        while work:
+            st = work.pop()
+            while True:
+                steps += 1
+                if steps > self.max_steps:
+                    raise Unsupported("step limit reached")
+                insn = self.p.insn(st.addr)
+                if st.idx >= len(insn.ops):           # fall through to the next instruction
+                    self._goto(st, insn.addr + insn.length)
+                    continue
+                op = insn.ops[st.idx]
+                outcome = self.step(st, insn, op)
+                if outcome is None:
+                    st.idx += 1
+                    continue
+                kind, payload = outcome
+                if kind == "fork":
+                    work.extend(payload)
+                    break
+                if kind == "exit":
+                    done.append(payload)
+                    if len(done) > self.max_paths:
+                        raise Unsupported(f"more than {self.max_paths} paths")
+                    break
+                if kind == "goto":
+                    continue
+        done.extend(self._extra_exits)
+        if len(done) > self.max_paths:
+            raise Unsupported(f"more than {self.max_paths} paths")
+        return done
+
+    def _goto(self, st: State, addr: int) -> None:
+        if addr in st.visited:
+            raise LoopFound(f"back edge to {addr:#x}")
+        st.addr, st.idx = addr, 0
+        st.uniq = {}
+        st.visited = st.visited | {addr}
+        st.trace.append(addr)
+
+    # ---- one P-code op
+    def step(self, st: State, insn: Insn, op):
+        o = op.opcode
+        ins = op.inputs
+        out = op.output
+        r = lambda i: self.read(st, ins[i])  # noqa: E731
+
+        if o == OP.COPY:
+            self.write(st, out, r(0))
+        elif o == OP.LOAD:
+            addr = self._addr64(r(1))
+            self.write(st, out, st.mem.load(addr, out.size))
+        elif o == OP.STORE:
+            addr = self._addr64(r(1))
+            st.mem = st.mem.store(addr, r(2), ins[2].size)
+        elif o in _BINOPS:
+            self.write(st, out, _BINOPS[o](r(0), r(1)))
+        elif o in _CMPOPS:
+            self.write(st, out, _bool(_CMPOPS[o](r(0), r(1))))
+        elif o == OP.INT_ZEXT:
+            self.write(st, out, z3.ZeroExt(out.size * 8 - ins[0].size * 8, r(0)))
+        elif o == OP.INT_SEXT:
+            self.write(st, out, z3.SignExt(out.size * 8 - ins[0].size * 8, r(0)))
+        elif o == OP.INT_2COMP:
+            self.write(st, out, -r(0))
+        elif o == OP.INT_NEGATE:
+            self.write(st, out, ~r(0))
+        elif o in (OP.INT_LEFT, OP.INT_RIGHT, OP.INT_SRIGHT):
+            self.write(st, out, _shift(o, r(0), r(1)))
+        elif o == OP.INT_CARRY:
+            a, b = r(0), r(1)
+            n = a.size()
+            self.write(st, out, _bool(z3.Extract(n, n, z3.ZeroExt(1, a) + z3.ZeroExt(1, b)) == 1))
+        elif o == OP.INT_SCARRY:
+            a, b = r(0), r(1)
+            s = a + b
+            self.write(st, out, _bool(z3.And(_sign(a) == _sign(b), _sign(s) != _sign(a))))
+        elif o == OP.INT_SBORROW:
+            a, b = r(0), r(1)
+            s = a - b
+            self.write(st, out, _bool(z3.And(_sign(a) != _sign(b), _sign(s) != _sign(a))))
+        elif o == OP.BOOL_NEGATE:
+            self.write(st, out, _bool(r(0) == 0))
+        elif o == OP.BOOL_AND:
+            self.write(st, out, _bool(z3.And(r(0) != 0, r(1) != 0)))
+        elif o == OP.BOOL_OR:
+            self.write(st, out, _bool(z3.Or(r(0) != 0, r(1) != 0)))
+        elif o == OP.BOOL_XOR:
+            self.write(st, out, _bool(z3.Xor(r(0) != 0, r(1) != 0)))
+        elif o == OP.SUBPIECE:
+            v = r(0)
+            shift = ins[1].offset * 8
+            width = out.size * 8
+            if shift + width > v.size():
+                v = z3.ZeroExt(shift + width - v.size(), v)
+            self.write(st, out, z3.Extract(shift + width - 1, shift, v))
+        elif o == OP.PIECE:
+            self.write(st, out, z3.Concat(r(0), r(1)))
+        elif o == OP.POPCOUNT:
+            v = r(0)
+            bits = [z3.ZeroExt(out.size * 8 - 1, z3.Extract(i, i, v)) for i in range(v.size())]
+            self.write(st, out, z3.Sum(bits) if len(bits) > 1 else bits[0])
+        elif o == OP.LZCOUNT:
+            v = r(0)
+            n = v.size()
+            expr = z3.BitVecVal(n, out.size * 8)
+            for i in range(n):          # highest set bit wins: build from bit 0 upwards
+                expr = z3.If(z3.Extract(i, i, v) == 1, z3.BitVecVal(n - 1 - i, out.size * 8), expr)
+            self.write(st, out, expr)
+        elif o == OP.BRANCH:
+            return self._branch(st, insn, op, ins[0])
+        elif o == OP.CBRANCH:
+            return self._cbranch(st, insn, op)
+        elif o == OP.BRANCHIND:
+            return self._indirect(st, insn, r(0), tail=True)
+        elif o == OP.RETURN:
+            return ("exit", self._exit(st, "return", ret_target=r(0)))
+        elif o == OP.CALL:
+            if self._space(ins[0]) != "ram":
+                raise Unsupported("CALL to a non-ram target")
+            self._call(st, z3.BitVecVal(ins[0].offset, 64))
+        elif o == OP.CALLIND:
+            self._call(st, self._addr64(r(0)))
+        elif o == OP.CALLOTHER:
+            name = ins[0].getUserDefinedOpName() if hasattr(ins[0], "getUserDefinedOpName") else "?"
+            raise Unsupported(f"CALLOTHER {name} at {insn.addr:#x} ({self.p.disasm(insn.addr)})")
+        elif o.name.startswith("FLOAT_"):
+            raise Unsupported(f"floating point ({o.name}) at {insn.addr:#x}")
+        else:
+            raise Unsupported(f"P-code op {o.name} at {insn.addr:#x}")
+        return None
+
+    def _addr64(self, v: z3.BitVecRef) -> z3.BitVecRef:
+        return v if v.size() == 64 else z3.ZeroExt(64 - v.size(), v)
+
+    # ---- control flow
+    def _branch(self, st: State, insn: Insn, op, target_vn):
+        if self._space(target_vn) == "const":                  # P-code relative jump inside the instruction
+            rel = target_vn.offset
+            if rel >= 1 << 63:
+                rel -= 1 << 64
+            st.idx += rel
+            if st.idx < 0:
+                raise Unsupported("negative P-code relative branch")
+            return ("goto", None)
+        addr = target_vn.offset
+        if self.p.contains(addr):
+            self._goto(st, addr)
+            return ("goto", None)
+        return ("exit", self._tailcall(st, z3.BitVecVal(addr, 64)))
+
+    def _cbranch(self, st: State, insn: Insn, op):
+        cond = z3.simplify(self.read(st, op.inputs[1]) != 0)
+        if z3.is_true(cond):
+            return self._branch(st, insn, op, op.inputs[0])
+        if z3.is_false(cond):
+            return None
+        taken = st.fork()
+        taken.cond.append(cond)
+        st.cond.append(z3.Not(cond))
+        st.idx += 1
+        res = self._branch(taken, insn, op, op.inputs[0])
+        if res[0] == "exit":
+            self._extra_exits.append(res[1])
+            return ("fork", [st])
+        return ("fork", [taken, st])
+
+    def _indirect(self, st: State, insn: Insn, target: z3.BitVecRef, tail: bool):
+        target = z3.simplify(self._addr64(target))
+        if z3.is_bv_value(target):
+            addr = target.as_long()
+            if self.p.contains(addr):
+                self._goto(st, addr)
+                return ("goto", None)
+            return ("exit", self._tailcall(st, target))
+        # Jump table: enumerate the feasible targets under the path condition.
+        s = z3.Solver()
+        s.set("timeout", 10000)
+        s.add(*st.cond)
+        s.add(self._assumptions_for_enum())
+        targets = []
+        while len(targets) < 512 and s.check() == z3.sat:
+            v = s.model().eval(target, model_completion=True).as_long()
+            targets.append(v)
+            s.add(target != v)
+        if len(targets) >= 512:
+            raise Unsupported("unbounded indirect jump")
+        forks = []
+        for v in targets:
+            f = st.fork()
+            f.cond.append(target == v)
+            if self.p.contains(v):
+                self._goto(f, v)
+                forks.append(f)
+            else:
+                self._extra_exits.append(self._tailcall(f, z3.BitVecVal(v, 64)))
+        return ("fork", forks)
+
+    def _assumptions_for_enum(self):
+        return z3.And(*self.assume) if self.assume else z3.BoolVal(True)
+
+    # ---- calls and exits
+
+    def _call_args(self, st: State, target: z3.BitVecRef) -> list[z3.BitVecRef]:
+        sig = None
+        if z3.is_bv_value(z3.simplify(target)):
+            sig = self.callee_sigs.get(z3.simplify(target).as_long())
+        args = []
+        regs = self.arch.arg_regs
+        sizes = sig.arg_bytes if sig else [8] * len(regs)
+        for name, nbytes in zip(regs, sizes):
+            v = self.reg(st, name)
+            args.append(z3.Extract(nbytes * 8 - 1, 0, v) if nbytes < 8 else v)
+        return args
+
+    def _call(self, st: State, target: z3.BitVecRef) -> None:
+        k = len(st.events)
+        st.events.append(CallEvent(z3.simplify(target), self._call_args(st, target), st.mem))
+        st.mem = st.mem.after_call(k)
+        sp = self.arch.sp
+        if self.arch.call_pushes_return:          # the callee's `ret` pops what `call` pushed
+            self.set_reg(st, sp, self.reg(st, sp) + 8)
+        for name in self.arch.caller_saved:
+            vn = self.regs[name]
+            self.set_reg(st, name, z3.BitVec(f"{self.tag}_clobber{k}_{name}", vn.size * 8))
+        for name in self.arch.flags:
+            self.set_reg(st, name, z3.BitVec(f"{self.tag}_clobber{k}_{name}", 8))
+        sig = self.callee_sigs.get(z3.simplify(target).as_long()) if z3.is_bv_value(z3.simplify(target)) else None
+        ret = self.inputs.call_result(k)
+        if sig is not None and 0 < sig.ret_bytes < 8:
+            ret = z3.ZeroExt(64 - sig.ret_bytes * 8, z3.Extract(sig.ret_bytes * 8 - 1, 0, ret))
+        self.set_reg(st, self.arch.ret_reg, ret)
+
+    def _observed_regs(self, st: State) -> dict[str, z3.BitVecRef]:
+        names = set(self.arch.callee_saved) | {self.arch.ret_reg}
+        return {n: self.reg(st, n) for n in sorted(names)}
+
+    def _exit(self, st: State, kind: str, ret_target: z3.BitVecRef | None) -> PathResult:
+        return PathResult(list(st.cond), kind, self._observed_regs(st),
+                          None if ret_target is None else z3.simplify(self._addr64(ret_target)),
+                          st.mem, list(st.events), list(st.trace))
+
+    def _tailcall(self, st: State, target: z3.BitVecRef) -> PathResult:
+        st.events.append(CallEvent(z3.simplify(target), self._call_args(st, target), st.mem, tail=True))
+        return self._exit(st, "tailcall", None)
+
+
+# --------------------------------------------------------------------------- op tables
+
+def _bool(c: z3.BoolRef) -> z3.BitVecRef:
+    return z3.If(c, z3.BitVecVal(1, 8), z3.BitVecVal(0, 8))
+
+
+def _sign(v: z3.BitVecRef) -> z3.BitVecRef:
+    n = v.size()
+    return z3.Extract(n - 1, n - 1, v)
+
+
+def _shift(o, v: z3.BitVecRef, amt: z3.BitVecRef) -> z3.BitVecRef:
+    n, m = v.size(), amt.size()
+    w = max(n, m)
+    if o == OP.INT_SRIGHT:
+        vv = z3.SignExt(w - n, v) if w > n else v
+    else:
+        vv = z3.ZeroExt(w - n, v) if w > n else v
+    aa = z3.ZeroExt(w - m, amt) if w > m else amt
+    if o == OP.INT_LEFT:
+        res = vv << aa
+    elif o == OP.INT_RIGHT:
+        res = z3.LShR(vv, aa)
+    else:
+        res = vv >> aa
+    return z3.Extract(n - 1, 0, res)
+
+
+_BINOPS = {
+    OP.INT_ADD: lambda a, b: a + b,
+    OP.INT_SUB: lambda a, b: a - b,
+    OP.INT_MULT: lambda a, b: a * b,
+    OP.INT_DIV: lambda a, b: z3.UDiv(a, b),
+    OP.INT_SDIV: lambda a, b: a / b,
+    OP.INT_REM: lambda a, b: z3.URem(a, b),
+    OP.INT_SREM: lambda a, b: z3.SRem(a, b),
+    OP.INT_AND: lambda a, b: a & b,
+    OP.INT_OR: lambda a, b: a | b,
+    OP.INT_XOR: lambda a, b: a ^ b,
+}
+
+_CMPOPS = {
+    OP.INT_EQUAL: lambda a, b: a == b,
+    OP.INT_NOTEQUAL: lambda a, b: a != b,
+    OP.INT_LESS: lambda a, b: z3.ULT(a, b),
+    OP.INT_LESSEQUAL: lambda a, b: z3.ULE(a, b),
+    OP.INT_SLESS: lambda a, b: a < b,
+    OP.INT_SLESSEQUAL: lambda a, b: a <= b,
+}

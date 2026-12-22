@@ -1,0 +1,74 @@
+"""Per-architecture facts the prover needs: calling convention, stack rules, SLEIGH language id."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class Arch:
+    name: str
+    sleigh: str                      # pypcode language id
+    arg_regs: tuple[str, ...]        # integer argument registers, in order
+    ret_reg: str
+    sp: str
+    pc: str
+    link_reg: str | None             # register holding the return address at entry (None: on the stack)
+    callee_saved: tuple[str, ...]    # must hold their entry values at exit
+    caller_saved: tuple[str, ...]    # clobbered by any call
+    flags: tuple[str, ...]           # 1-byte flag registers (clobbered by calls)
+    seeded: tuple[str, ...]          # registers given named symbolic inputs
+    call_pushes_return: bool         # x86 `call` pushes the return address
+    stack_align: int
+    sp_mod_at_entry: int             # sp % stack_align at function entry
+    pointer_bytes: int = 8
+    clang_target_elf: str = ""
+    extra_cflags: tuple[str, ...] = field(default_factory=tuple)
+
+
+_X = tuple(f"x{i}" for i in range(31))
+
+AARCH64 = Arch(
+    name="aarch64",
+    sleigh="AARCH64:LE:64:v8A",
+    arg_regs=_X[:8],
+    ret_reg="x0",
+    sp="sp",
+    pc="pc",
+    link_reg="x30",
+    # x29 (frame pointer) is callee-saved; x18 is the platform register on Apple targets.
+    callee_saved=tuple(f"x{i}" for i in range(19, 30)) + ("sp",),
+    caller_saved=tuple(f"x{i}" for i in range(0, 18)),
+    flags=("NG", "ZR", "CY", "OV"),
+    seeded=_X + ("sp", "NG", "ZR", "CY", "OV"),
+    call_pushes_return=False,
+    stack_align=16,
+    sp_mod_at_entry=0,
+    clang_target_elf="aarch64-linux-gnu",
+    # Match Apple's arm64 ABI where it differs from Linux AAPCS64.
+    extra_cflags=("-fsigned-char", "-ffixed-x18"),
+)
+
+_X86_GPR = ("RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "RSP",
+            "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15")
+
+X86_64 = Arch(
+    name="x86_64",
+    sleigh="x86:LE:64:default",
+    arg_regs=("RDI", "RSI", "RDX", "RCX", "R8", "R9"),
+    ret_reg="RAX",
+    sp="RSP",
+    pc="RIP",
+    link_reg=None,
+    callee_saved=("RBX", "RBP", "R12", "R13", "R14", "R15", "RSP"),
+    caller_saved=("RAX", "RCX", "RDX", "RSI", "RDI", "R8", "R9", "R10", "R11"),
+    flags=("CF", "PF", "AF", "ZF", "SF", "OF"),
+    seeded=_X86_GPR + ("CF", "PF", "AF", "ZF", "SF", "OF", "DF"),
+    call_pushes_return=True,
+    stack_align=16,
+    sp_mod_at_entry=8,               # the call pushed 8 bytes onto a 16-aligned stack
+    clang_target_elf="x86_64-linux-gnu",
+    extra_cflags=(),
+)
+
+ARCHES = {a.name: a for a in (AARCH64, X86_64)}
