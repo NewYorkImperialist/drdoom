@@ -25,6 +25,45 @@ def config_path() -> Path:
     return home() / "config.toml"
 
 
+def _ghidra_ok(p: Path) -> bool:
+    """Ghidra refuses a project path with any element starting with '.' (e.g. ~/.drdoom)."""
+    return not any(part.startswith(".") for part in p.parts)
+
+
+def ghidra_project_root() -> Path:
+    """Where Ghidra's cached analysis projects go: a path Ghidra accepts.
+
+    ``$DRDOOM_GHIDRA_PROJECTS`` if set, else ``<home>/ghidra-projects`` when that has no dot element,
+    else the platform cache directory, else a private per-user directory under the temp dir.
+    """
+    import sys
+    import tempfile
+    env = os.environ.get("DRDOOM_GHIDRA_PROJECTS")
+    candidates = [Path(env).expanduser()] if env else []
+    candidates.append(home() / "ghidra-projects")
+    if sys.platform == "darwin":
+        candidates.append(Path.home() / "Library" / "Caches" / "drdoom" / "ghidra-projects")
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    if xdg:
+        candidates.append(Path(xdg).expanduser() / "drdoom" / "ghidra-projects")
+    for c in candidates:
+        c = c.absolute()
+        if _ghidra_ok(c):
+            return c
+    if env:
+        raise ValueError(f"DRDOOM_GHIDRA_PROJECTS={env} has a path element starting with '.', "
+                         "which Ghidra refuses")
+    base = Path(tempfile.gettempdir()).resolve() / f"drdoom-{os.getuid()}"
+    base.mkdir(mode=0o700, exist_ok=True)
+    st = base.stat()
+    if st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise RuntimeError(f"{base} is not a private directory owned by you; set DRDOOM_GHIDRA_PROJECTS")
+    root = base / "ghidra-projects"
+    if not _ghidra_ok(root):
+        raise RuntimeError("no Ghidra-compatible project directory found; set DRDOOM_GHIDRA_PROJECTS")
+    return root
+
+
 @dataclass
 class Config:
     ghidra_dir: str | None = None

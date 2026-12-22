@@ -370,8 +370,14 @@ class Store:
                             "Ghidra), or set GHIDRA_INSTALL_DIR for the MCP server.")
         if not _decompile.pyghidra_available():
             raise ToolError("pyghidra is not installed in drdoom's environment: run `uv sync --extra ghidra`.")
-        return self.main_thread.call(_decompile.analyze, binary, ghidra_dir=found.path,
-                                     project_dir=_config.home() / "ghidra-projects")
+        try:
+            return self.main_thread.call(_decompile.analyze, binary, ghidra_dir=found.path,
+                                         project_dir=_config.ghidra_project_root())
+        except ToolError:
+            raise
+        except Exception as e:  # noqa: BLE001 - JVM and pyghidra errors; the MCP layer would hide the message
+            log.exception("Ghidra analysis of %s failed", binary)
+            raise ToolError(f"Ghidra analysis of {binary.name} failed: {type(e).__name__}: {e}") from None
 
     def open(self, binary: str, out_dir: str | None = None) -> Session:
         path = Path(binary).expanduser()

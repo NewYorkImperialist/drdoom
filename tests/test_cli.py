@@ -405,3 +405,14 @@ def test_safe_extract_rejects_traversal(tmp_path):
     with pytest.raises(dsetup.SetupError):
         dsetup._safe_extract(zpath, dest)
     assert not (tmp_path / "escape.txt").exists()
+
+
+def test_ghidra_project_root_has_no_dot_elements(tmp_path, monkeypatch):
+    # Ghidra refuses project paths with an element starting with '.', such as the default ~/.drdoom.
+    from drdoom import config
+    monkeypatch.setenv("DRDOOM_HOME", str(tmp_path / ".drdoom"))
+    monkeypatch.delenv("DRDOOM_GHIDRA_PROJECTS", raising=False)
+    root = config.ghidra_project_root()
+    assert not any(p.startswith(".") for p in root.parts), root
+    monkeypatch.setenv("DRDOOM_GHIDRA_PROJECTS", str(tmp_path / "proj"))
+    assert config.ghidra_project_root() == (tmp_path / "proj").absolute()

@@ -122,7 +122,8 @@ def sha256_file(path: Path) -> str:
 
 
 def default_project_dir() -> Path:
-    return Path.cwd() / ".drdoom" / "ghidra-projects"
+    from drdoom import config
+    return config.ghidra_project_root()
 
 
 def _settings_tag(find_unreferenced: bool, param_id: bool) -> str:

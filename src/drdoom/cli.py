@@ -165,7 +165,7 @@ def _make_analyzer(cfg: _config.Config, out: Output):
     if not decompile.pyghidra_available():
         raise _Abort("pyghidra is not installed: run `uv sync --extra ghidra`")
     return partial(decompile.analyze, ghidra_dir=found.path,
-                   project_dir=_config.home() / "ghidra-projects")
+                   project_dir=_config.ghidra_project_root())
 
 
 def _check_credentials(out: Output) -> None:
