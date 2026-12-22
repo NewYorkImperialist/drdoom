@@ -1,6 +1,6 @@
 <div align="center">
 
-# DrDoom: The Formal Agentic Decompiler
+# DrDoom: The Verified Agentic Decompiler
 
 <img src="./assets/logo.png" alt="DrDoom: the world's first formally verifying agentic reverse engineer" width="45%">
 
