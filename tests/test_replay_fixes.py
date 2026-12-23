@@ -247,3 +247,80 @@ def test_float_value_left_uncompared_is_unknown_not_tested():
     assert "function pointer passes floating-point arguments" in rep.detail, rep.detail
     assert pipeline.verdict_text(rep) == "UNKNOWN (floating-point values not compared)"
 
+
+# ---------------------------------------------------------------------------------------------------- X2
+
+def _obj(frame: int, off: int, b: int, tail: str = "  xor eax, eax\n") -> str:
+    """struct { int a, b; } s = {1, b} at rsp+off in a frame of `frame` bytes; h(&s); then `tail`."""
+    return (f"  sub rsp, {frame}\n  mov dword ptr [rsp+{off}], 1\n  mov dword ptr [rsp+{off + 4}], {b}\n"
+            f"  lea rdi, [rsp+{off}]\n{CALL_H}{tail}  add rsp, {frame}\n  ret\n")
+
+
+HS = {H: Signature(0, [8])}
+
+
+def test_whole_object_is_compared_when_the_frames_differ():
+    """X2: same offset from the entry sp (frames of 24 and 40 bytes): only 4 bytes were compared, so a wrong
+    s.b passed."""
+    fz = pair(_obj(24, 0, 2), _obj(40, 16, 3), Signature(4, []), HS).fuzz(50)
+    assert not fz.ok and "call 0" in fz.failure[0] and "calls:" not in fz.failure[0], fz
+
+
+def test_object_at_another_offset_is_compared_by_place():
+    """X2: the struct at sp0-24 in one version and sp0-40 in the other. A wrong s.b is a difference in the
+    object, not in the raw frame address passed to h; the correct pair agrees."""
+    fz = pair(_obj(24, 0, 2), _obj(40, 0, 3), Signature(4, []), HS).fuzz(50)
+    assert not fz.ok and "call 0" in fz.failure[0] and "calls:" not in fz.failure[0], fz
+    ok = pair(_obj(24, 0, 2), _obj(40, 0, 2), Signature(4, []), HS).fuzz(100)
+    assert ok.ok and ok.enough, ok
+
+
+def test_callee_writes_follow_the_object_not_the_frame_offset():
+    """Reading s.b back after h(&s): the callee's bytes must land on s.b in both versions, wherever s is."""
+    tail = "  mov eax, dword ptr [rsp+{}]\n"
+    fz = pair(_obj(24, 0, 2, tail.format(4)), _obj(40, 8, 2, tail.format(12)), Signature(4, []), HS).fuzz(100)
+    assert fz.ok and fz.enough, fz
+    wrong = pair(_obj(24, 0, 2, tail.format(4)), _obj(40, 8, 2, "  mov eax, 2\n"), Signature(4, []), HS).fuzz(50)
+    assert not wrong.ok and "return value" in wrong.failure[0], wrong
+
+
+def test_correct_c_with_another_frame_layout_agrees():
+    """X2 through the real C build: an extra volatile local moves the struct passed to h."""
+    from tests.helpers import _pair, original
+    orig = original("struct S { int a, b; };\n"
+                    "__attribute__((noinline)) void h(struct S *p) { __asm__ volatile(\"\" :: \"r\"(p) : \"memory\"); }\n"
+                    "int f(int x) { struct S s = {x, 2}; h(&s); return s.a; }\n", "x86_64-elf")
+    rec = ("struct S { int a, b; };\nvoid h(struct S *);\n"
+           "int f(int x) { volatile int pad = 0; struct S s = {x, 2}; h(&s); return s.a + pad; }\n")
+    p = _pair(orig, "f", rec, Signature(4, [4]), {orig.symbols["h"]: Signature(0, [8])}, ["h"])
+    fz = p.fuzz(100)
+    assert fz.ok and fz.enough, fz
+
+
+# ---------------------------------------------------------------------------------------------------- X3
+
+STRAY = """
+  sub rsp, 24
+  lea rsi, [rsp+8]
+  mov dword ptr [rsi], 5
+  mov edi, 1
+{call}  mov eax, dword ptr [rsp+8]
+  add rsp, 24
+  ret
+"""
+NO_STRAY = STRAY.replace("  lea rsi, [rsp+8]\n  mov dword ptr [rsi], 5\n", "  mov dword ptr [rsp+8], 5\n")
+
+
+def test_frame_address_in_an_undeclared_register_of_one_version_only():
+    """X3: h(int) can't see rsi; only the original leaves a frame address there. Not a difference."""
+    fz = pair(STRAY.format(call=CALL_H), NO_STRAY.format(call=CALL_H), Signature(4, []),
+              {H: Signature(0, [4])}).fuzz(100)
+    assert fz.ok and fz.enough, fz
+
+
+def test_frame_address_in_an_undeclared_register_of_both_versions_is_still_written():
+    """When both versions leave the address there, the callee may still use it (review R8): returning the
+    value stored before the call is wrong."""
+    b = STRAY.replace("  mov eax, dword ptr [rsp+8]\n", "  mov eax, 5\n")
+    fz = pair(STRAY.format(call=CALL_H), b.format(call=CALL_H), Signature(4, []), {H: Signature(0, [4])}).fuzz(50)
+    assert not fz.ok and "return value" in fz.failure[0], fz

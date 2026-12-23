@@ -16,6 +16,7 @@ executable segments) keep the files' bytes, and every other byte the code reads 
 
 from __future__ import annotations
 
+import dataclasses
 import random
 from dataclasses import dataclass, field
 
@@ -176,6 +177,30 @@ class Pair:
 
     def _run(self, sc: replay.Scenario, count_visits: bool = False
              ) -> tuple[list[str], replay.Run, replay.Run]:
+        ra, rb = self._execute(sc, count_visits)
+        if sc.frame_seed is not None:
+            # Fuzzing: when the callees reach frame objects that differ between the versions (another layout,
+            # an object only one version passes), run both again with the callee writing only what both can
+            # take (replay.frame_plan), so a correct pair gets the same bytes in both (review X2, X3).
+            applied: dict = {}
+            for _ in range(3):
+                plan = replay.frame_plan(ra, rb)
+                if replay.plan_covers(applied, plan):
+                    break
+                for k, caps in plan.items():
+                    applied.setdefault(k, {}).update(caps)
+                ra, rb = self._execute(dataclasses.replace(sc, frame_plan=applied), count_visits)
+            else:
+                if not replay.plan_covers(applied, replay.frame_plan(ra, rb)):
+                    why = "the callees' views of the two frames kept changing between reruns"
+                    for r in (ra, rb):
+                        r.emulator_limit, r.limit_kind = why, replay.LIMIT_FRAME
+        diffs = replay.compare(self.arch, self.sig, sc.regs[self.arch.sp], ra, rb,
+                               replay._final_byte(ra, sc, self.segments, self.fixed),
+                               replay._final_byte(rb, sc, self.segments, self.fixed), self.floats)
+        return diffs, ra, rb
+
+    def _execute(self, sc: replay.Scenario, count_visits: bool = False) -> tuple[replay.Run, replay.Run]:
         kw = dict(protect=self.code_ranges, fixed=self.fixed, readonly=self.readonly, count_visits=count_visits,
                   floats=self.floats)
         ra = replay.execute(self.arch, self.segments, self.entry, sc, self.callee_sigs, self.callees, **kw)
@@ -191,10 +216,7 @@ class Pair:
             else:
                 rb = replay.execute(self.arch, self.segments, self.rec.base, sc, self.callee_sigs,
                                     self.callees, **budget)
-        diffs = replay.compare(self.arch, self.sig, sc.regs[self.arch.sp], ra, rb,
-                               replay._final_byte(ra, sc, self.segments, self.fixed),
-                               replay._final_byte(rb, sc, self.segments, self.fixed), self.floats)
-        return diffs, ra, rb
+        return ra, rb
 
     def replay(self, cx: equiv.Counterexample) -> list[str]:
         """The concrete difference on the solver's counterexample (empty: it did not reproduce)."""
