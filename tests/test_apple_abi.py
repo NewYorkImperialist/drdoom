@@ -40,7 +40,7 @@ target triple = "arm64-apple-macosx13.0.0"
 @.str = private unnamed_addr constant [4 x i8] c"abc\\00", align 1
 @def = global i32 3, align 4
 
-define i32 @f(i32 noundef %0) #0 {
+define signext i8 @f(i32 noundef %0, i8 noundef zeroext %1, i16 signext %2) #0 {
   %2 = trunc i32 %0 to i8
   %3 = call i32 @g(i8 noundef signext %2) #2
   ret i32 %3
@@ -53,7 +53,7 @@ define internal i32 @helper(i32 noundef %0) #0 {
 declare i32 @g(i8 noundef signext) #1
 declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly captures(none), ptr noalias readonly captures(none), i64, i1 immarg) #3
 
-attributes #0 = { nounwind "frame-pointer"="non-leaf" "target-cpu"="apple-m1" "target-features"="+aes,+v8a" }
+attributes #0 = { nounwind "frame-pointer"="non-leaf" "target-cpu"="apple-m1" "target-features"="+aes,+v8a" "tune-cpu"="apple-m5" }
 attributes #1 = { "target-cpu"="apple-m1" "target-features"="+reserve-x18,+v8a" }
 
 !llvm.module.flags = !{!0, !1, !2}
@@ -64,23 +64,34 @@ attributes #1 = { "target-cpu"="apple-m1" "target-features"="+reserve-x18,+v8a" 
 """
 
 
+ELF = build.ElfTarget("LINUX-DL", "generic", "+neon,+v8a")
+
+
 def test_retarget_ir_rewrite():
-    out = build.retarget_ir(APPLE_IR, "LINUX-DL")
+    out = build.retarget_ir(APPLE_IR, ELF)
     assert 'target triple = "aarch64-unknown-linux-gnu"' in out
     assert 'target datalayout = "LINUX-DL"' in out
-    assert "apple" not in out.split("attributes")[0]          # (target-cpu apple-m1 may stay)
+    assert "apple" not in out
     assert "PIC Level" not in out and "PIE Level" not in out
     assert "!llvm.module.flags = !{!1}" in out
     assert "@gv = external dso_local global i32" in out
     assert "@def = dso_local global i32 3" in out
     assert "@st = internal global" in out and "@.str = private unnamed_addr" in out
-    assert "define dso_local i32 @f(" in out
+    assert "define dso_local signext i8 @f(i32 noundef %0, i8 noundef %1, i16 %2) #0 {" in out
+    assert "call i32 @g(i8 noundef signext %2)" in out            # call sites keep Apple's extension
     assert "define internal i32 @helper(" in out
     assert "declare dso_local i32 @g(" in out
     assert "declare void @llvm.memcpy" in out
-    assert '"target-features"="+reserve-x18,+aes,+v8a"' in out
-    assert out.count("+reserve-x18") == 2                       # not added twice
-    assert build.retarget_ir(out, "LINUX-DL") == out            # idempotent
+    assert out.count('"target-cpu"="generic" "target-features"="+reserve-x18,+neon,+v8a"') == 2
+    assert "tune-cpu" not in out
+    assert build.retarget_ir(out, ELF) == out                   # idempotent
+
+
+def test_elf_target_matches_the_elf_build():
+    elf = build.elf_target(AARCH64)
+    assert elf.cpu == "generic" and "+reserve-x18" in elf.features.split(",")
+    assert "-outline-atomics" in elf.features.split(",")
+    assert elf.datalayout.startswith("e-m:e-")
 
 
 # -- the guard --------------------------------------------------------------------------------
@@ -137,13 +148,20 @@ def test_retargeted_build_keeps_x18_reserved():
 
 
 def test_retargeted_build_extends_like_apple():
-    # Apple callees extend small return values and rely on callers extending small arguments.
-    src = "#include <stdint.h>\nuint8_t k(int8_t a, uint16_t b) { return a + b; }\n"
-    linux = build.recompile(src, "k", AARCH64, {})
+    # Apple callers extend small arguments; Apple callees extend small return values.
+    src = "#include <stdint.h>\nint g(int8_t c);\nint f(int x) { return g(x) + 1; }\n"
+    linux = build.recompile(src, "f", AARCH64, {"g": 0x1000}, base=0x10_0000)
+    apple = build.recompile(src, "f", AARCH64, {"g": 0x1000}, base=0x10_0000, abi=APPLE)
+    sxtb = bytes.fromhex("001c0013")                            # sxtb w0, w0
+    assert sxtb in apple.code and sxtb not in linux.code
+    src = "#include <stdint.h>\nint8_t h(long x) { return (int8_t)(x * 3); }\n"
+    apple = build.recompile(src, "h", AARCH64, {}, abi=APPLE)
+    assert apple.code[-8:-4] == bytes.fromhex("001d0013")       # sxtb w0, w8 before the ret
+    # ... but the recovered function does not rely on its own caller having extended its arguments
+    # (the prover can't assume that yet): `b` is masked to 16 bits.
+    src = "#include <stdint.h>\nuint32_t k(uint32_t a, uint16_t b) { return a + b; }\n"
     apple = build.recompile(src, "k", AARCH64, {}, abi=APPLE)
-    assert apple.code != linux.code
-    # add w8, w0, w1; and w0, w8, #0xff; ret
-    assert apple.code == bytes.fromhex("0800010b001d0012c0035fd6")
+    assert apple.code == build.recompile(src, "k", AARCH64, {}).code
 
 
 def test_retargeted_build_still_hardened():

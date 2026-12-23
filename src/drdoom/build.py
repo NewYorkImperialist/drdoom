@@ -61,11 +61,12 @@ def _limits() -> None:                # runs in the child before exec
     resource.setrlimit(resource.RLIMIT_CPU, (TOOL_TIMEOUT_S, TOOL_TIMEOUT_S))
 
 
-def _run(cmd: list[str], what: str) -> str:
+def _run(cmd: list[str], what: str, stdin: str | None = None) -> str:
     # stdin from /dev/null: `#include "/dev/stdin"` must not read the MCP server's protocol pipe.
+    # (`stdin` text is only for drdoom's own probes.)
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                           timeout=TOOL_TIMEOUT_S, preexec_fn=_limits)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=TOOL_TIMEOUT_S, preexec_fn=_limits,
+                           **({"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}))
     except subprocess.TimeoutExpired:
         raise BuildError(f"{what} failed: took longer than {TOOL_TIMEOUT_S} s", "") from None
     if p.returncode != 0:
@@ -202,22 +203,33 @@ def _compile_apple_arm64(src: Path, obj: Path, work: Path, arch: Arch) -> str | 
         raise BuildError("the compiled C contains inline assembly, which is not allowed", "")
     problem = apple_abi_problem(ir)
     ll = work / f"{src.stem}.ll"
-    ll.write_text(retarget_ir(ir, linux_datalayout()))
+    ll.write_text(retarget_ir(ir, elf_target(arch)))
     _run([clang(), f"--target={arch.clang_target_elf}", *COMMON_CFLAGS, *RECOMPILE_CFLAGS, "-ffixed-x18",
           "-mno-outline-atomics", "-Wno-unused-command-line-argument", "-fno-color-diagnostics",
           "-c", "-o", str(obj), str(ll)], "compile recovered C (retargeted IR)")
     return problem
 
 
+@dataclass(frozen=True)
+class ElfTarget:
+    """What clang's ELF build of recovered arm64 C puts in its IR, for `retarget_ir` to copy."""
+    datalayout: str
+    cpu: str
+    features: str
+
+
 @functools.lru_cache(maxsize=None)
-def linux_datalayout() -> str:
-    """The data layout clang uses for RETARGET_TRIPLE (asked, not hard-coded: it changes between LLVMs)."""
-    out = _run([clang(), f"--target={RETARGET_TRIPLE}", "-S", "-emit-llvm", "-o", "-", "-x", "c", "/dev/null"],
-               "query the ELF data layout")
-    m = re.search(r'^target datalayout = "([^"]*)"', out, re.M)
-    if not m:
-        raise BuildError("could not read clang's ELF data layout", out[-2000:])
-    return m.group(1)
+def elf_target(arch: Arch) -> ElfTarget:
+    """Asked from clang (not hard-coded: these change between LLVM versions) with the ELF build's flags."""
+    out = _run([clang(), f"--target={RETARGET_TRIPLE}", *COMMON_CFLAGS, *RECOMPILE_CFLAGS, *arch.extra_cflags,
+                "-mno-outline-atomics", "-S", "-emit-llvm", "-o", "-", "-x", "c", "-"],
+               "query the ELF target", stdin="void f(void) {}\n")
+    dl = re.search(r'^target datalayout = "([^"\n]*)"', out, re.M)
+    cpu = re.search(r'"target-cpu"="([^"\n]*)"', out)
+    feats = re.search(r'"target-features"="([^"\n]*)"', out)
+    if not (dl and cpu and feats):
+        raise BuildError("could not read clang's ELF target settings", out[-2000:])
+    return ElfTarget(dl.group(1), cpu.group(1), feats.group(1))
 
 
 _LINKAGE = (r"(?:private|internal|available_externally|linkonce_odr|linkonce|weak_odr|weak|common|appending|"
@@ -230,18 +242,26 @@ _GLOBAL_HEAD = re.compile(rf"^(@(?:\"[^\"\n]*\"|[-\w.$]+)\s*=)(\s+{_LINKAGE}(?=\
 _LOCAL = re.compile(r"\s+(?:private|internal)$")
 
 
-def retarget_ir(ir: str, datalayout: str) -> str:
+def retarget_ir(ir: str, elf: ElfTarget) -> str:
     """Make Apple-target IR compile as ELF code that addresses memory the way the original does.
 
     - triple and data layout -> Linux (the layout differs in symbol mangling, Mach-O's leading `_`);
+    - each function's CPU and features -> the ELF build's (generic arm64, x18 reserved, no outline
+      atomics; no Apple tuning), so code generation matches the ELF build apart from the ABI and uses
+      no instructions beyond the base architecture the lifter models;
     - drop the `PIC Level` / `PIE Level` module flags (Darwin code is always PIC; ours links static);
     - mark every non-local function and global `dso_local`, else references to externs go through the
       GOT, unlike the original's direct `adrp`;
-    - add `+reserve-x18` to each function's target features (a function's own feature list replaces the
-      command line's, so `-ffixed-x18` alone does not reach it).
+      (a function's own feature list replaces the command line's, so `-ffixed-x18` alone would not
+      reach it: `+reserve-x18` is added if the ELF list lacks it);
+    - drop `signext`/`zeroext` from the parameters of definitions, so recovered functions extend their
+      own small arguments instead of relying on Apple callers having done it. The prover leaves an
+      argument's upper bits free (it has no "callers extend" assumption yet), so code that relies on it
+      would be rejected; not relying on it is correct under either ABI. Call sites (the arguments this
+      code passes) and return values keep Apple's extension.
     """
     ir = re.sub(r'^target triple = "[^"\n]*"', f'target triple = "{RETARGET_TRIPLE}"', ir, flags=re.M)
-    ir = re.sub(r'^target datalayout = "[^"\n]*"', f'target datalayout = "{datalayout}"', ir, flags=re.M)
+    ir = re.sub(r'^target datalayout = "[^"\n]*"', f'target datalayout = "{elf.datalayout}"', ir, flags=re.M)
     dropped = set(re.findall(r'^(![0-9]+) = !\{i32 [0-9]+, !"(?:PIC|PIE) Level", [^\n]*\}\n', ir, re.M))
     if dropped:
         ir = re.sub(r'^(![0-9]+) = !\{i32 [0-9]+, !"(?:PIC|PIE) Level", [^\n]*\}\n', "", ir, flags=re.M)
@@ -257,10 +277,18 @@ def retarget_ir(ir: str, datalayout: str) -> str:
     ir = _FUNC_HEAD.sub(mark, ir)
     ir = _GLOBAL_HEAD.sub(mark, ir)
 
-    def x18(m: re.Match) -> str:
-        feats = m.group(1)
-        return m.group(0) if "+reserve-x18" in feats.split(",") else f'"target-features"="+reserve-x18,{feats}"'
-    return re.sub(r'"target-features"="([^"\n]*)"', x18, ir)
+    out, pos = [], 0
+    for m in _DEFINE.finditer(ir):
+        i = m.end() - 1
+        j = _balanced(ir, i)
+        out += [ir[pos:i], re.sub(r"\s+(?:signext|zeroext)\b", "", ir[i:j])]
+        pos = j
+    ir = "".join(out) + ir[pos:]
+
+    feats = elf.features if "+reserve-x18" in elf.features.split(",") else f"+reserve-x18,{elf.features}"
+    ir = re.sub(r'"target-features"="[^"\n]*"', lambda _m: f'"target-features"="{feats}"', ir)
+    ir = re.sub(r'"target-cpu"="[^"\n]*"', lambda _m: f'"target-cpu"="{elf.cpu}"', ir)
+    return re.sub(r' "tune-cpu"="[^"\n]*"', "", ir)
 
 
 APPLE_STACK_ARGS = ("Apple arm64 passes these arguments on the stack differently from the build drdoom can "
