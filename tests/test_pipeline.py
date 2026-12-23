@@ -6,6 +6,7 @@ Ghidra is faked from the unstripped binary's symbols (one optional test uses the
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -135,6 +136,16 @@ def test_repair_after_build_error(x86, tmp_path):
     assert "error:" in feedback
 
 
+def test_report_json_keeps_a_short_build_summary_not_the_log(x86, tmp_path):
+    broken = answer("clamp", "int clamp(int v, int a, int b) { return v + ; }")
+    report, scribe, _ = run(x86, ["clamp"], {"clamp": [broken, good("clamp")]}, tmp_path)
+    (_, feedback), = scribe.feedback
+    assert "return v + ;" in feedback                          # the repair text has the quoted line
+    rnd = json.loads((tmp_path / "out" / "report.json").read_text())["functions"][0]["rounds"][0]
+    assert rnd["stage"] == "build" and "error: expected expression" in rnd["detail"]
+    assert "return v + ;" not in rnd["detail"] and "/" not in rnd["detail"]
+
+
 def test_repair_after_lint_problem(x86, tmp_path):
     noisy = answer("clamp", "#include <string.h>\n" + CASES["clamp"][1])
     report, scribe, _ = run(x86, ["clamp"], {"clamp": [noisy, good("clamp")]}, tmp_path)
@@ -162,7 +173,9 @@ def test_gives_up_after_three_repairs(x86, tmp_path):
     assert f.counterexample["replayed"] and f.counterexample["differs"] == "return value"
     assert "gave up after 3 repairs" in f.detail
     assert f.certificate is None and not (tmp_path / "out" / "clamp.smt2").exists()
-    assert "COUNTEREXAMPLE" in (tmp_path / "out" / "clamp.c").read_text().splitlines()[0]
+    # Only accepted results are written as <name>.c; this attempt is kept under attempts/.
+    assert not (tmp_path / "out" / "clamp.c").exists()
+    assert "COUNTEREXAMPLE" in (tmp_path / "out" / "attempts" / "clamp.c").read_text().splitlines()[0]
 
 
 def test_build_that_never_works_is_failed(x86, tmp_path):
@@ -238,6 +251,25 @@ def test_bounded_fuzz_difference_goes_back_for_repair(x86, tmp_path, monkeypatch
     assert (tmp_path / "out" / "rotl32.smt2").read_text() == "(fake)"
 
 
+def test_too_many_functions_stops_before_any_api_call(x86, tmp_path):
+    import dataclasses
+    opts = dataclasses.replace(FAST, max_functions=2)
+    with pytest.raises(pipeline.PipelineError, match="--max-functions") as ei:
+        run(x86, [], {}, tmp_path, options=opts)
+    assert "--function" in str(ei.value) and "5 functions" in str(ei.value)
+    report, scribe, _ = run(x86, ["clamp", "abs_diff"], {"clamp": [good("clamp")], "abs_diff": [good("abs_diff")]},
+                            tmp_path, options=opts)
+    assert len(report.functions) == 2
+
+
+def test_cli_max_functions_flag(x86, tmp_path, monkeypatch):
+    _patch_cli(monkeypatch, x86, {})
+    import dataclasses
+    monkeypatch.setattr(pipeline, "Options", lambda: dataclasses.replace(FAST))   # the flag must not change FAST
+    r = CliRunner().invoke(cli.main, ["prove", str(x86.path), "--out", str(tmp_path / "o"), "--max-functions", "3"])
+    assert r.exit_code == 1 and "--max-functions 5" in r.output
+
+
 def test_select_rejects_unknown_names(x86, tmp_path):
     with pytest.raises(pipeline.PipelineError, match="no function named 'nope'"):
         run(x86, ["nope"], {}, tmp_path)
@@ -275,6 +307,19 @@ def test_cli_normal_output_shows_verdicts_and_cost(x86, tmp_path, monkeypatch):
     assert "Run configuration" in r.stdout
     assert "[1/1] clamp" in r.stdout and "PROVEN" in r.stdout and "so far" in r.stdout
     assert "PROVEN 1" in r.stdout
+
+
+def test_cli_refuses_a_planted_symlink_in_the_default_output_path(x86, tmp_path, monkeypatch):
+    _patch_cli(monkeypatch, x86, {"clamp": [good("clamp")]})
+    victim = tmp_path / "project"
+    victim.mkdir()
+    cwd = tmp_path / "ctf"
+    cwd.mkdir()
+    os.symlink(victim, cwd / "drdoom-out")
+    monkeypatch.chdir(cwd)
+    r = CliRunner().invoke(cli.main, ["prove", str(x86.path), "-f", "clamp"])
+    assert r.exit_code == 1 and "symbolic link" in r.output
+    assert list(victim.iterdir()) == []
 
 
 def test_cli_without_credentials_points_at_ant_login(x86, tmp_path, monkeypatch):

@@ -141,8 +141,9 @@ def setup(ctx: click.Context, ghidra_path: Path | None, yes: bool) -> None:
 # -- prove / conquer ---------------------------------------------------------------
 
 
-def _default_out_dir(binary: Path) -> Path:
-    return Path("drdoom-out") / binary.name
+def _default_out_dir(binary: Path):
+    from drdoom.outdir import OutDir
+    return OutDir.default(binary.name)
 
 
 class _Abort(Exception):
@@ -192,9 +193,13 @@ def _check_credentials(out: Output) -> None:
 @click.option("--loop-bound", "loop_bound", type=click.IntRange(min=0), metavar="K",
               help="Prove functions with loops for up to K iterations of each loop (BOUNDED). "
                    "Default 8; 0 = no loop proofs (loops are only tested).")
+@click.option("--max-functions", "max_functions", type=click.IntRange(min=0), metavar="N",
+              help="Refuse to start when more than N functions would be proved (default 200; 0 = no "
+                   "limit). Each function can take up to 4 API calls.")
 @click.pass_context
 def prove(ctx: click.Context, binary: Path, functions: tuple[str, ...],
-          out_dir: Path | None, model: str | None, loop_bound: int | None) -> None:
+          out_dir: Path | None, model: str | None, loop_bound: int | None,
+          max_functions: int | None) -> None:
     """Recover C for BINARY and prove each function equivalent."""
     from drdoom import binfmt, pipeline
 
@@ -204,7 +209,10 @@ def prove(ctx: click.Context, binary: Path, functions: tuple[str, ...],
     options = pipeline.Options()
     if loop_bound is not None:
         options.loop_bound = loop_bound
-    out_dir = out_dir or _default_out_dir(binary)
+    if max_functions is not None:
+        options.max_functions = max_functions
+    from drdoom.outdir import OutDir, OutputError
+    out_dir = OutDir.trusted(out_dir) if out_dir else _default_out_dir(binary)
     out.run_header(str(binary), str(out_dir), model)
     doc: dict = {"command": "prove", "binary": str(binary), "functions": list(functions),
                  "out": str(out_dir), "model": model}
@@ -224,7 +232,7 @@ def prove(ctx: click.Context, binary: Path, functions: tuple[str, ...],
             "counts": report.counts, "cost_usd": report.cost_usd, "tokens": report.tokens})
         if any(f.verdict == pipeline.PROVER_BUG for f in report.functions):
             code = 1
-    except (_Abort, pipeline.PipelineError) as e:
+    except (_Abort, pipeline.PipelineError, OutputError) as e:
         out.error(str(e))
         doc["status"] = "error"
         code = 1
@@ -251,13 +259,17 @@ def conquer(ctx: click.Context, binary: Path) -> None:
 @main.command("mcp")
 @click.option("--ghidra", "ghidra_path", type=click.Path(file_okay=False, path_type=Path),
               help="Ghidra install to use (default: GHIDRA_INSTALL_DIR, then the config).")
-def mcp_command(ghidra_path: Path | None) -> None:
+@click.option("--out-root", "out_root", type=click.Path(file_okay=False, path_type=Path),
+              help="Directory all outputs go under (default: ./drdoom-out). Tool calls can only pick a "
+                   "folder inside it.")
+def mcp_command(ghidra_path: Path | None, out_root: Path | None) -> None:
     """Serve drdoom's tools over MCP (stdio) for Claude Code, Codex, Cursor or any MCP client.
 
     The client's agent writes the C; drdoom analyzes, checks and proves it. No API key needed.
     Logs go to stderr; stdout carries only the MCP protocol."""
     from drdoom import mcp_server
-    mcp_server.main(ghidra_dir=str(ghidra_path) if ghidra_path else None)
+    mcp_server.main(ghidra_dir=str(ghidra_path) if ghidra_path else None,
+                    out_root=str(out_root) if out_root else None)
 
 
 @main.command()

@@ -114,3 +114,10 @@ def test_call_graph_order_breaks_cycles_deterministically():
     assert pos[2] < pos[1] and pos[3] < pos[1] and pos[4] < pos[1]
     assert abs(pos[2] - pos[3]) == 1          # the cycle stays together, lower address first
     assert pos[2] < pos[3]
+
+
+@needs_ghidra
+def test_decompiling_stops_at_the_time_limit(target, project_dir):
+    _, stripped, _ = target
+    with pytest.raises(dc.AnalysisTimeout, match="DRDOOM_ANALYSIS_MAX_SECONDS"):
+        dc.analyze(stripped, GHIDRA, project_dir=project_dir, max_seconds=0)

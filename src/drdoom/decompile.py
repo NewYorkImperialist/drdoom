@@ -18,11 +18,30 @@ import logging
 import os
 import shutil
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Iterator
 
 log = logging.getLogger(__name__)
+
+
+class AnalysisTimeout(RuntimeError):
+    """Ghidra's analysis or decompilation of a binary ran past its time limit."""
+
+
+def analysis_max_seconds() -> float:
+    """Wall-clock limit for Ghidra's auto-analysis, and separately for decompiling every function:
+    $DRDOOM_ANALYSIS_MAX_SECONDS, default one hour each (security review F5)."""
+    try:
+        return max(0.0, float(os.environ.get("DRDOOM_ANALYSIS_MAX_SECONDS", "3600")))
+    except ValueError:
+        return 3600.0
+
+
+def _timeout_message(what: str, limit: float) -> str:
+    return (f"{what} took longer than {limit:,.0f} s, the limit. Set DRDOOM_ANALYSIS_MAX_SECONDS (in the "
+            "environment of drdoom or its MCP server) to allow longer.")
 
 # Bump when the analysis recipe changes in a way that makes old cached projects wrong.
 ANALYSIS_VERSION = 1
@@ -324,7 +343,8 @@ def _run_analysis(program, find_unreferenced: bool, param_id: bool, done_tag: st
     from ghidra.app.script import GhidraScriptUtil
     from ghidra.program.util import GhidraProgramUtilities
 
-    monitor = pyghidra.task_monitor()
+    limit = analysis_max_seconds()
+    monitor = pyghidra.task_monitor(max(1, int(limit)))
     with pyghidra.transaction(program, "drdoom analysis"):
         GhidraScriptUtil.acquireBundleHostReference()
         try:
@@ -337,6 +357,10 @@ def _run_analysis(program, find_unreferenced: bool, param_id: bool, done_tag: st
                 n = _fill_gaps(program, monitor, mgr)
                 if n:
                     log.info("created %d functions nothing references", n)
+            if monitor.isCancelled():
+                # Raising rolls the transaction back and skips the save: the analysis is not marked done,
+                # so a partial result is never cached as complete.
+                raise AnalysisTimeout(_timeout_message("Ghidra's auto-analysis", limit))
             GhidraProgramUtilities.markProgramAnalyzed(program)
             pyghidra.program_info(program).setString(_DONE_OPTION, done_tag)
         finally:
@@ -624,7 +648,7 @@ def _decompiler(program):
 def analyze(binary: Path, ghidra_dir: Path | None = None, project_dir: Path | None = None,
             only: Iterable[int] | None = None, timeout_per_function: int = 60, *,
             include_thunks: bool = True, find_unreferenced: bool = True,
-            param_id: bool = True) -> dict[int, DecompiledFunction]:
+            param_id: bool = True, max_seconds: float | None = None) -> dict[int, DecompiledFunction]:
     """Analyze `binary` with Ghidra (cached per SHA-256) and decompile its functions, keyed by entry address.
 
     Addresses are Ghidra's, which for the ELF and Mach-O images drdoom builds are the link-time virtual
@@ -636,6 +660,8 @@ def analyze(binary: Path, ghidra_dir: Path | None = None, project_dir: Path | No
     find_unreferenced: also make functions from executable bytes nothing reaches (needed for stripped
         binaries without an entry point; part of the cache key).
     param_id: run Ghidra's Decompiler Parameter ID so callers see callee prototypes (part of the cache key).
+    max_seconds: wall-clock limit for decompiling all the functions (default `analysis_max_seconds()`);
+        past it, AnalysisTimeout. Auto-analysis has its own limit of the same default.
     """
     import pyghidra
 
@@ -652,10 +678,15 @@ def analyze(binary: Path, ghidra_dir: Path | None = None, project_dir: Path | No
             funcs = [f for f in (fm.getFunctionAt(_addr(program, a)) for a in wanted) if f is not None]
         ifc = _decompiler(program)
         monitor = pyghidra.task_monitor()
+        limit = analysis_max_seconds() if max_seconds is None else max_seconds
+        deadline = time.monotonic() + limit
         try:
-            for f in funcs:
+            for i, f in enumerate(funcs):
                 if f.isExternal() or (f.isThunk() and not include_thunks):
                     continue
+                if time.monotonic() >= deadline:
+                    raise AnalysisTimeout(_timeout_message(
+                        f"Decompiling {Path(binary).name} ({i} of {len(funcs)} functions done)", limit))
                 info = _function_info(program, ifc, f, timeout_per_function, monitor)
                 out[info.entry] = info
         finally:

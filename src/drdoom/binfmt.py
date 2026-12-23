@@ -9,6 +9,31 @@ import lief
 
 from drdoom.arch import AARCH64, X86_64, Arch
 
+# Limits on what a (possibly hostile) binary can make drdoom allocate (security review F5). Segments are
+# held as bytes, so zero fill (.bss, p_memsz > p_filesz) is materialized: a 1 KB file could ask for TiB.
+MAX_FILE_BYTES = 512 << 20            # the binary file itself
+MAX_ZERO_FILL = 256 << 20             # memory a segment declares beyond the bytes it has in the file
+MAX_MAPPED = 1 << 30                  # all loaded segments together
+
+
+def _mib(n: int) -> str:
+    return f"{n / (1 << 20):,.0f} MiB"
+
+
+def _segment_bytes(path: Path, addr: int, content, virtual_size: int, total: list[int]) -> bytes:
+    """A segment's bytes, zero-filled to its memory size, after checking the size limits."""
+    filesz = len(content)
+    size = max(virtual_size, filesz)
+    if size - filesz > MAX_ZERO_FILL:
+        raise ValueError(f"{path.name}: the segment at {addr:#x} declares {_mib(size)} of memory but only "
+                         f"{_mib(filesz)} is in the file; drdoom zero-fills at most {_mib(MAX_ZERO_FILL)} per "
+                         "segment. The file is corrupt or built to exhaust memory.")
+    total[0] += size
+    if total[0] > MAX_MAPPED:
+        raise ValueError(f"{path.name}: its segments need more than {_mib(MAX_MAPPED)} of memory together, "
+                         "more than drdoom loads.")
+    return bytes(content).ljust(size, b"\0")
+
 
 @dataclass
 class Segment:
@@ -73,6 +98,9 @@ def _arch_of(binary: lief.Binary) -> Arch:
 
 def load(path: str | Path) -> Image:
     path = Path(path)
+    size = path.stat().st_size
+    if size > MAX_FILE_BYTES:
+        raise ValueError(f"{path.name} is {_mib(size)}, larger than the {_mib(MAX_FILE_BYTES)} drdoom loads")
     binary = lief.parse(str(path))
     if binary is None:
         raise ValueError(f"not an ELF or Mach-O binary: {path}")
@@ -85,11 +113,11 @@ def load(path: str | Path) -> Image:
 
 
 def _load_elf(path: Path, b: lief.ELF.Binary, arch: Arch) -> Image:
-    segs = []
+    segs, total = [], [0]
     for s in b.segments:
         if s.type != lief.ELF.Segment.TYPE.LOAD:
             continue
-        data = bytes(s.content).ljust(s.virtual_size, b"\0")
+        data = _segment_bytes(path, s.virtual_address, s.content, s.virtual_size, total)
         segs.append(Segment(s.virtual_address, data,
                             bool(s.flags & lief.ELF.Segment.FLAGS.W),
                             bool(s.flags & lief.ELF.Segment.FLAGS.X)))
@@ -111,12 +139,12 @@ def _load_elf(path: Path, b: lief.ELF.Binary, arch: Arch) -> Image:
 
 
 def _load_macho(path: Path, b: lief.MachO.Binary, arch: Arch) -> Image:
-    segs, rodata = [], []
+    segs, rodata, total = [], [], [0]
     text_sections = []
     for seg in b.segments:
         if seg.name == "__PAGEZERO" or seg.virtual_size == 0:
             continue
-        data = bytes(seg.content).ljust(seg.virtual_size, b"\0")
+        data = _segment_bytes(path, seg.virtual_address, seg.content, seg.virtual_size, total)
         prot = seg.init_protection
         segs.append(Segment(seg.virtual_address, data, bool(prot & 2), bool(prot & 4)))
         for sec in seg.sections:
@@ -146,18 +174,19 @@ def _load_macho(path: Path, b: lief.MachO.Binary, arch: Arch) -> Image:
 
 
 def merged_rodata(*images: Image) -> list[tuple[int, bytes]]:
-    """All images' read-only data as sorted, non-overlapping runs (overlapping copies must agree)."""
-    byte_at: dict[int, int] = {}
-    for im in images:
-        for addr, data in im.rodata:
-            for i, v in enumerate(data):
-                old = byte_at.setdefault(addr + i, v)
-                if old != v:
-                    raise ValueError(f"conflicting read-only data at {addr + i:#x}")
+    """All images' read-only data as sorted, non-overlapping runs (overlapping copies must agree).
+
+    Works on whole intervals (one entry per byte cost ~120 MiB of RAM per MiB of rodata)."""
     runs: list[tuple[int, bytearray]] = []
-    for a in sorted(byte_at):
-        if runs and runs[-1][0] + len(runs[-1][1]) == a:
-            runs[-1][1].append(byte_at[a])
+    for addr, data in sorted(((a, d) for im in images for a, d in im.rodata if d), key=lambda r: r[0]):
+        if runs and addr <= runs[-1][0] + len(runs[-1][1]):
+            start, buf = runs[-1]
+            off = addr - start
+            n = min(len(buf) - off, len(data))
+            if buf[off:off + n] != data[:n]:
+                i = next(k for k in range(n) if buf[off + k] != data[k])
+                raise ValueError(f"conflicting read-only data at {addr + i:#x}")
+            buf.extend(data[n:])
         else:
-            runs.append((a, bytearray([byte_at[a]])))
+            runs.append((addr, bytearray(data)))
     return [(a, bytes(d)) for a, d in runs]

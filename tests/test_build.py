@@ -35,3 +35,73 @@ def test_offsetof_is_allowed():
     # stddef.h's offsetof expands to __builtin_offsetof.
     src = "#include <stddef.h>\nstruct s { int a; int b; };\nint f(int a) { return a + (int)offsetof(struct s, b); }\n"
     assert build.recompile(src, "f", AARCH64, {}).code
+
+
+# -- what the compiler says goes back to the agent and into report.json: filtered and capped ----------
+
+
+def test_diagnostics_from_other_files_are_dropped(tmp_path):
+    # The lint blocks this include; build.recompile is the second line of defence. The compiler reports
+    # errors *inside* the included file, quoting its lines: none of that may come back.
+    secret = tmp_path / "secret.txt"
+    secret.write_text("DUMMY_SECRET_LINE_1 aws_key=AKIAFAKEFAKEFAKE;\n")
+    work = tmp_path / "work"
+    src = f'#include "{secret}"\n' + OK
+    with pytest.raises(build.BuildError) as ei:
+        build.recompile(src, "f", AARCH64, {}, workdir=work)
+    log = ei.value.log
+    assert "DUMMY_SECRET" not in log and "AKIAFAKE" not in log
+    assert str(tmp_path) not in log and str(work) not in log     # no host paths
+    assert "omitted" in log                                      # says something was dropped
+
+
+def test_own_diagnostics_are_kept_without_the_work_directory(tmp_path):
+    work = tmp_path / "work"
+    with pytest.raises(build.BuildError) as ei:
+        build.recompile("int f(int a) { return a + ; }\n", "f", AARCH64, {}, workdir=work)
+    log = ei.value.log
+    assert "f.c:1:" in log and "error:" in log and "return a + ;" in log
+    assert str(work) not in log and str(tmp_path) not in log
+
+
+def test_filter_log_escapes_controls_and_caps_length():
+    own = "/w/f.c"
+    raw = (f"{own}:1:2: error: bad \x1b]0;pwned\x07 thing\u202e\n"
+           "  1 | int x\x1b[2J;\n"
+           f"/elsewhere/a.h:3:1: error: SECRET_IN_HEADER\n    3 | SECRET_IN_HEADER\n      | ^\n"
+           f"In file included from {own}:1:\n"
+           f"ld.lld: error: undefined symbol: g\n>>> referenced by f.c\n>>>    /w/f.o:(f)\n"
+           + f"{own}:9:1: error: {'x' * 10_000}\n")
+    log = build.filter_log(raw, own)
+    assert "\x1b" not in log and "\x07" not in log and "\u202e" not in log
+    assert "SECRET_IN_HEADER" not in log and "/elsewhere" not in log and "/w/" not in log
+    assert "f.c:1:2: error: bad" in log and "undefined symbol: g" in log and "f.o:(f)" in log
+    assert len(log) <= build.MAX_LOG + 100
+
+
+def test_summary_is_short_error_lines_only():
+    log = "f.c:1:2: error: first\n  1 | code\n    | ^\nf.c:2:1: warning: w\n" + "".join(
+        f"f.c:{i}:1: error: e{i}\n" for i in range(3, 20))
+    s = build.summarize_log(log)
+    assert s.startswith("f.c:1:2: error: first") and "code" not in s and "warning" not in s
+    assert s.count("\n") < 8 and "more" in s
+
+
+def test_child_limits_include_address_space(monkeypatch):
+    import resource
+    calls = {}
+    monkeypatch.setattr(resource, "setrlimit", lambda what, lim: calls.__setitem__(what, lim))
+    build._limits()
+    assert calls[resource.RLIMIT_FSIZE][0] == build.TOOL_MAX_FILE
+    assert calls[resource.RLIMIT_CPU][0] == build.TOOL_TIMEOUT_S
+    assert calls[resource.RLIMIT_AS][0] == build.TOOL_MAX_MEM
+
+
+def test_child_limits_survive_a_refused_address_space_limit(monkeypatch):
+    import resource
+
+    def setrlimit(what, lim):
+        if what == resource.RLIMIT_AS:
+            raise ValueError("not allowed")
+    monkeypatch.setattr(resource, "setrlimit", setrlimit)
+    build._limits()                  # must not raise: an exception here would fail every build
