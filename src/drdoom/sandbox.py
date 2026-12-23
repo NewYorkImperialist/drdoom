@@ -472,11 +472,11 @@ def landlock_ruleset(ro: list[str], rw: list[str]) -> int:
     """Build a Landlock ruleset and return its file descriptor (not enforced yet: `landlock_enforce` does
     that in the child). Handles all FS rights the kernel's ABI knows; ABI >= 4 also handles TCP bind/connect,
     so the tool cannot open TCP sockets. Run in the parent: the caller closes the descriptor."""
-    libc = _libc()
-    nr_create, nr_add, _ = _NR[os.uname().machine]
-    abi = landlock_abi()
+    abi = landlock_abi()                # 0 off Linux or on an unknown machine: checked before _NR is indexed
     if not abi:
         raise OSError("landlock unavailable")
+    libc = _libc()
+    nr_create, nr_add, _ = _NR[os.uname().machine]
     fs_all, ro_rights, rw_rights = landlock_rights(abi)
     net_all = (_NET_BIND | _NET_CONNECT) if abi >= 4 else 0
     scoped = 3 if abi >= 6 else 0           # abstract unix sockets + signals outside the domain
