@@ -52,8 +52,9 @@ clang's own headers on the machine that built the examples.
   so two more files sit next to the certificate:
   - `z3 examples/header_sum/header_sum.lemmas.smt2 | sort | uniq -c` prints `157 unsat` and
     nothing else. Each block proves one rewrite step, so you don't have to trust the rewriting.
-  - `header_sum.original.smt2` is the same question before the rewrite. It is also `unsat`, but
-    z3 can take many minutes on it: this is why the rewriting exists.
+  - `header_sum.original.smt2` is the same question before the rewrite. The lemmas make it
+    `unsat` too, but z3 struggles with it directly: when these files were made, `z3 -T:3000` gave
+    up with `timeout` after 50 minutes. This is why the rewriting exists.
 - **str_len.** A strlen-like loop. BOUNDED with K = 8 means: equal on every input on which each
   loop runs at most 8 iterations (no instruction runs more than 9 times), here every string of up
   to 8 characters. Paths that go past the
