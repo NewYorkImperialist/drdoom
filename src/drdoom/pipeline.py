@@ -137,14 +137,16 @@ class FunctionReport:
 CERT_SUFFIXES = (".smt2", ".original.smt2", ".lemmas.smt2", ".pairs.smt2")
 
 
-def certificate_extra(res: equiv.Result) -> dict[str, str]:
+def certificate_extra(res: equiv.Result, header: list[str] = ()) -> dict[str, str]:
+    """The certificate's companions. `header`: the proof's `; ASSUMES` lines, for the ones that state the
+    same claim as the main certificate (the original's run, the per-pair split)."""
     out = {}
     if res.original_smt2:
-        out[".original.smt2"] = res.original_smt2
+        out[".original.smt2"] = _with_header(res.original_smt2, list(header))
     if res.lemmas_smt2:
         out[".lemmas.smt2"] = res.lemmas_smt2
     if res.pairs_smt2:                # proven one path pair at a time (equiv.check_pairs re-checks it)
-        out[".pairs.smt2"] = res.pairs_smt2
+        out[".pairs.smt2"] = _with_header(res.pairs_smt2, list(header))
     return out
 
 
@@ -570,13 +572,23 @@ def callee_signature(rep: FunctionReport) -> Signature | None:
 
 
 def caller_signature(rep: FunctionReport) -> Signature | None:
-    """The signature callers compare their calls to this function at: only when its own proof (PROVEN or
-    BOUNDED, labelled or not) bounds what the original reads (review M2), and then marked trusted. Otherwise
-    None, and callers keep Ghidra's prototype."""
+    """The signature callers compare their calls to this function at, once its own proof (PROVEN or BOUNDED,
+    labelled or not) shows its C behaves like the original (review M2); None otherwise, and callers keep
+    Ghidra's prototype.
+
+    Marked trusted (callers then compare only the declared argument registers and stack slots) only when the
+    proof also bounds what the original reads: PROVEN, not variadic, and the C makes no call (review H1). A C
+    that calls something passes every argument register it leaves untouched on to that callee, exactly as the
+    original does, so both versions can read a register the C never names, and the proof doesn't show the
+    original ignores it. A BOUNDED proof says nothing past the loop bound."""
     if rep.verdict not in CERTIFIED:
         return None
     sig = callee_signature(rep)
-    return None if sig is None else dataclasses.replace(sig, trusted=True)
+    if sig is None:
+        return None
+    calls = rep.abi.get("calls") if isinstance(rep.abi, dict) else None
+    leaf = isinstance(calls, list) and not calls
+    return dataclasses.replace(sig, trusted=rep.verdict in (PROVEN, PROVEN_ASSUMING) and leaf and not sig.variadic)
 
 
 @dataclass
@@ -712,8 +724,8 @@ def _assumptions(plan: Plan, relaxed: set[str], arch) -> tuple[list[str], list[s
                              f"{arch.ret_reg2} are zero after the call")
                 continue
             abi = max(c.ret_abi, c.ret_bytes)
-            ext = (f", bits {8 * c.ret_bytes}..{8 * abi - 1} its {'sign' if c.ret_ext == 'sext' else 'zero'} "
-                   "extension" if abi > c.ret_bytes else "")
+            how = {"sext": "its sign extension", "zext": "its zero extension"}.get(c.ret_ext, "as the callee sets them")
+            ext = f", bits {8 * c.ret_bytes}..{8 * abi - 1} {how}" if abi > c.ret_bytes else ""
             lines.append(f"{name(a)} returns {c.ret_bytes} byte(s){ext}: bits {8 * abi}..63 of {arch.ret_reg} "
                          "are zero after the call")
     return labels, [f"; ASSUMES (not checked): {ln}" for ln in lines]
@@ -902,6 +914,9 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
         if refuted:
             return _reject(rep, rnd, [refuted], "accepting the proof")
     res, pair = proof.res, proof.pair
+    if res.relaxed:                   # what equiv itself left out on a declaration's word: labelled like U3's
+        proof.assumes = proof.assumes + [a for a in res.relaxed if a not in proof.assumes]
+        proof.header = proof.header + [f"; ASSUMES (not checked): {ln}" for ln in res.relaxed_detail]
     rep.prover = _prover_dict(res)
     if proof.full is not None:
         rep.prover["full_width"] = {"verdict": proof.full.verdict, "reason": proof.full.reason}
@@ -946,10 +961,7 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
         rep.assumes = list(proof.assumes)
         rep.label = contract.label(verdict, proof.assumes) if proof.assumes else ""
         rep.certificate = _with_header(res.smt2, proof.header)
-        rep.certificate_extra = certificate_extra(res)
-        if ".original.smt2" in rep.certificate_extra:
-            rep.certificate_extra[".original.smt2"] = _with_header(rep.certificate_extra[".original.smt2"],
-                                                                   proof.header)
+        rep.certificate_extra = certificate_extra(res, proof.header)
         rep.detail = (f"assumes {'; '.join(proof.assumes)}; " if proof.assumes else "") + \
             (f"{contract.bounded_text(res.bound)}; " if res.verdict == equiv.BOUNDED else "") + \
             f"{fz.conclusive} of {fz.runs} random runs ran to completion and agree" + \
@@ -1142,12 +1154,23 @@ class Pipeline:
         return out
 
     def _callee_sig(self, c: Callee) -> Signature:
+        """What calls to callee c are compared at: the signature of its proven C (self.sigs), else Ghidra's
+        prototype. A recovered prototype whose C was not proven is not used (review H5): c carries it for the
+        scribe only. It can still make the call more conservative: a floating-point value in it counts."""
         if c.address in self.sigs:
             return self.sigs[c.address]
+        ghidra = callee_info(c.address, self.funcs, {}, c.name).prototype
         try:
-            return cproto.parse_prototype(c.prototype)
+            sig = cproto.parse_prototype(ghidra)
         except cproto.PrototypeError:
-            return Signature(8, [8] * len(self.image.arch.arg_regs))
+            sig = Signature(8, [8] * len(self.image.arch.arg_regs))
+        if c.prototype != ghidra and not sig.has_float:
+            try:
+                if cproto.parse_prototype(c.prototype).has_float:
+                    sig = dataclasses.replace(sig, has_float=True)
+            except cproto.PrototypeError:
+                pass
+        return sig
 
     def _evaluate(self, rep: FunctionReport, rnd: int, request: ScribeRequest, result: ScribeResult,
                   code: bytes, callee_sigs: dict[int, Signature]) -> tuple[bool, str, str]:
