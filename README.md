@@ -133,6 +133,16 @@ Every finished function has exactly one verdict:
 | **PROVER_BUG** | The prover said PROVEN, or BOUNDED and the input stayed within the bound, but testing found a difference. A DrDoom bug: nothing is recorded as proven. |
 
 TESTED is weaker evidence than PROVEN, and DrDoom reports it as such; UNKNOWN is no evidence at all.
+
+Random testing leaves out what the prover leaves out, and a little more: at a call through a function
+pointer, argument registers that hold only what an earlier call left there or, past the function's declared
+parameters, what they held at entry; a floating-point argument the original never set; and which NaN a
+floating-point result is (any two NaNs count as equal). When a value left out this way differed between the
+two versions in at least one completed run, the verdict says what it rests on, with the prover's wording where
+the prover has a label for it, e.g. TESTED (no proof; 500/500 random runs completed and agree; assumes callees
+with no known signature read no argument register the original leaves untouched past this function's 1
+declared parameter(s)). The same label is in `report.json` (`label`, `assumes`, and `fuzz.skipped`) and in the
+plugin's result. No label means nothing left out ever differed.
 In the plugin, a function also shows `build_error`, `rejected` or `failed` while it isn't done, and a
 setup problem (no compiler sandbox, no clang, Ghidra or Java missing) comes back as SETUP_ERROR, which
 is never counted against the C.

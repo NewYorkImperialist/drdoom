@@ -29,6 +29,16 @@ from drdoom.symex import Signature
 # UNKNOWN with the count. One constant so the threshold is chosen in one place.
 MIN_CONCLUSIVE = 50
 
+# Label texts for what random testing leaves out that the prover has no label for (replay.SKIP_UNSET,
+# SKIP_NAN); left-out argument registers ("clobber", "ret2", "entry") use the prover's own texts
+# (Pair.skip_labels).
+SKIP_LABELS = {
+    replay.SKIP_UNSET: ("callees read no floating-point argument register the original leaves unset (random "
+                        "testing passed a value there in the recovered C only)"),
+    replay.SKIP_NAN: ("callers don't depend on the sign or payload bits of a NaN result (random testing saw "
+                      "the two versions return NaNs with different bits)"),
+}
+
 
 @dataclass
 class FuzzReport:
@@ -45,6 +55,11 @@ class FuzzReport:
     # A floating-point value the runs didn't compare (no float layout, an x87 value...): then no TESTED, however
     # many runs agree (review X1).
     float_blind: str = ""
+    # What the comparison left out that differed between the versions in at least one conclusive run with no
+    # difference (replay.skips_that_mattered: replay.SKIP_* keys, in replay.SKIP_ORDER), and the label text of
+    # each: what a TESTED verdict then rests on.
+    skipped: list[str] = field(default_factory=list)
+    assumes: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -67,6 +82,8 @@ class FuzzReport:
             d["max_visits"] = list(self.max_visits)
         if self.float_blind:
             d["float_blind"] = self.float_blind
+        if self.skipped:
+            d["skipped"], d["assumes"] = list(self.skipped), list(self.assumes)
         return d
 
 
@@ -240,9 +257,16 @@ class Pair:
             return "floating-point values are not compared (no float layout)"
         return ""
 
+    def skip_labels(self) -> dict[str, str]:
+        """{replay.SKIP_* key: label text}: the prover's texts for left-out argument registers, SKIP_LABELS for
+        the rest."""
+        text = equiv._relaxation_labels(self.arch, self.sig)
+        return {**{k: text[k] for k in (replay.SKIP_CLOBBER, replay.SKIP_RET2, replay.SKIP_ENTRY)}, **SKIP_LABELS}
+
     def fuzz(self, runs: int = 200, seed: str | None = None) -> FuzzReport:
         rng = random.Random(seed or f"{self.arch.name}:{self.entry:#x}")
         rep = FuzzReport(float_blind=self.float_blind)
+        skipped: set[str] = set()
         for i in range(runs):
             sc = replay.random_scenario(self.arch, rng)
             diffs, ra, rb = self._run(sc)
@@ -250,6 +274,8 @@ class Pair:
             rep.runs += 1
             if why is None:
                 rep.conclusive += 1
+                if not diffs:
+                    skipped |= replay.skips_that_mattered(self.arch, self.sig, ra, rb, self.floats)
             else:
                 rep.inconclusive[why[0]] = rep.inconclusive.get(why[0], 0) + 1
             if diffs:
@@ -263,4 +289,7 @@ class Pair:
                 if ca.max_visits is not None and cb.max_visits is not None:
                     rep.max_visits = (ca.max_visits, cb.max_visits)
                 break
+        labels = self.skip_labels()
+        rep.skipped = [k for k in replay.SKIP_ORDER if k in skipped]
+        rep.assumes = [labels[k] for k in rep.skipped]
         return rep

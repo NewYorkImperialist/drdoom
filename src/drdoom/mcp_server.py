@@ -1259,7 +1259,9 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
         else:   # TESTED
             body = (f"No proof: {rep.detail}. Accepted as TESTED (random testing found no difference). {wrote}\n"
                     f"Callers now get: {rep.prototype}")
-            step = f"Done, as TESTED: not a proof; never call it proven or verified. {nxt_text}"
+            step = (f"Done, as TESTED: not a proof; never call it proven or verified"
+                    + (f". Random testing left out values that differed between the versions, so always show it "
+                       f"as {shown}" if rep.assumes else "") + f". {nxt_text}")
         if st.rep is not rep:
             body += f"\n(The earlier {pipeline.verdict_text(st.rep)} result for this function stands.)"
         data["next_step"] = step
