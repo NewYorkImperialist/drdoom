@@ -511,6 +511,8 @@ def signature_dict(sig: Signature) -> dict:
         d["variadic"] = True
     if sig.has_float:
         d["has_float"] = True
+    if sig.ret_ext:
+        d["ret_ext"] = sig.ret_ext
     return d
 
 
@@ -522,7 +524,9 @@ def signature_from_dict(d: Any) -> Signature | None:
     if (not isinstance(ret, int) or isinstance(ret, bool) or not 0 <= ret <= 16 or not isinstance(args, list)
             or len(args) > 64 or not all(isinstance(a, int) and not isinstance(a, bool) and 0 < a <= 8 for a in args)):
         return None
-    return Signature(ret, list(args), variadic=d.get("variadic") is True, has_float=d.get("has_float") is True)
+    ext = d.get("ret_ext") if d.get("ret_ext") in ("sext", "zext") else ""
+    return Signature(ret, list(args), variadic=d.get("variadic") is True, has_float=d.get("has_float") is True,
+                     ret_ext=ext)
 
 
 def callee_signature(rep: FunctionReport) -> Signature | None:
@@ -543,11 +547,16 @@ class Plan:
     sig: Signature                    # the declared widths (rep.signature; the U3 fallback for the return)
     strict_sig: Signature             # the same, with the whole return register compared (U3: tried first)
     callees: dict[int, Signature]     # each callee at its declared argument widths (the U3 fallback)
-    strict_callees: dict[int, Signature]   # every register argument at 8 bytes (tried first)
-    narrow: dict[int, list[int]]      # callee -> register arguments whose declared width is below 8 bytes
+    # Tried first: every argument at 8 bytes (all argument registers, unless the callee's own proof bounds
+    # what it reads), and a narrow result's unused bits as separate unknowns per version.
+    strict_callees: dict[int, Signature]
+    narrow: dict[int, list[int]]      # callee -> arguments (registers, then stack slots) declared below 8 bytes
     names: dict[int, str]             # callee address -> name in the C
     ret_type: str                     # the declared return type, as C text (for the label)
     reasons: list[str]                # why the prover can't compare this exactly (any reason: not PROVEN)
+    nargs: dict[int, int] = field(default_factory=dict)       # callee -> argument registers it declares, when
+                                                              # the strict pass compares all of them (H3)
+    narrow_ret: list[int] = field(default_factory=list)       # callees whose declared result leaves bits unused
 
 
 def _ret_type_text(prototype: str) -> str:
@@ -585,19 +594,33 @@ def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[st
         except cproto.PrototypeError:
             pass
     names = {a: n for n, a in pinned.items()}
-    callees, strict, narrow = {}, {}, {}
+    callees, strict, narrow, nargs, narrow_ret = {}, {}, {}, {}, []
     for addr in sorted(set(known) | set(sites)):
         m = abi_facts.merge(([known[addr]] if addr in known else []) + sites.get(addr, []))
-        typed = [contract.arg_bytes(w, abi) if i < nregs else w for i, w in enumerate(m.arg_bytes)]
-        callees[addr] = dataclasses.replace(m, arg_bytes=typed)
-        strict[addr] = dataclasses.replace(m, arg_bytes=[8 if i < nregs else w for i, w in enumerate(typed)])
-        low = [i for i, w in enumerate(typed) if i < nregs and w < 8]
+        trusted = addr in known and known[addr].trusted
+        # The ABI's widening of char/short (contract.arg_bytes) holds for stack slots as for registers (M1).
+        typed = [contract.arg_bytes(w, abi) for w in m.arg_bytes]
+        # The result: the bytes the ABI makes the callee define (Apple arm64 extends char/short to 4).
+        ret_abi = contract.ret_bytes(m.ret_bytes, abi) if 0 < m.ret_bytes < 8 else 0
+        callees[addr] = dataclasses.replace(m, arg_bytes=typed, ret_abi=ret_abi, ret_junk=False)
+        # Strict pass (U3, review H3/M1): every argument at 8 bytes, stack slots included, and every argument
+        # register unless the callee's own proof bounds what it reads (a prototype from Ghidra or from an
+        # unproven C may miss parameters).
+        full = [8] * len(typed)
+        nreg = min(len(typed), nregs)
+        if not trusted and not m.variadic and nreg < nregs and len(typed) <= nregs:
+            full = [8] * nregs
+            nargs[addr] = nreg
+        strict[addr] = dataclasses.replace(m, arg_bytes=full, ret_abi=ret_abi, ret_junk=True)
+        low = [i for i, w in enumerate(typed) if w < 8]
         if low:
             narrow[addr] = low
+        if 0 < m.ret_bytes < 8 and max(ret_abi, m.ret_bytes) < 8 or 8 < m.ret_bytes < 16:
+            narrow_ret.append(addr)
     sig = dataclasses.replace(own, ret_bytes=contract.ret_bytes(own.ret_bytes, abi))
     strict_sig = dataclasses.replace(own, ret_bytes=contract.strict_ret_bytes(own.ret_bytes))
     return Plan(sig, strict_sig, callees, strict, narrow, names, _ret_type_text(prototype),
-                list(dict.fromkeys(reasons)))
+                list(dict.fromkeys(reasons)), nargs, narrow_ret)
 
 
 # Parts of a counterexample a declared type can excuse: the return value, and arguments of calls.
@@ -622,18 +645,39 @@ def _relaxable(reason: str) -> set[str] | None:
 def _assumptions(plan: Plan, relaxed: set[str], arch) -> tuple[list[str], list[str]]:
     """(label texts, certificate header lines) for the relaxations a proof used."""
     labels, lines = [], []
+    nregs = len(arch.arg_regs)
+
+    def name(a: int) -> str:
+        return build._printable(plan.names.get(a, f"{a:#x}"))[:60]
+
     if "ret" in relaxed:
         labels.append(f"return type {plan.ret_type}")
         lines.append(f"callers use only {contract.bits_text(plan.sig.ret_bytes, (arch.ret_reg, arch.ret_reg2))} "
                      f"(return type {plan.ret_type})")
     if "args" in relaxed:
-        who = sorted(build._printable(plan.names.get(a, f"{a:#x}"))[:60] for a in plan.narrow)
+        who = sorted(name(a) for a in set(plan.narrow) | set(plan.nargs))
         labels.append("argument types of " + ", ".join(who))
-        for a, idx in sorted(plan.narrow.items()):
-            n = build._printable(plan.names.get(a, f"{a:#x}"))[:60]
-            for i in idx:
+        for a in sorted(set(plan.narrow) | set(plan.nargs)):
+            if a in plan.nargs:
+                lines.append(f"{name(a)} reads no argument register past its {plan.nargs[a]} declared "
+                             f"({', '.join(arch.arg_regs[plan.nargs[a]:])})")
+            for i in plan.narrow.get(a, []):
                 w = plan.callees[a].arg_bytes[i]
-                lines.append(f"{n} uses only bits 0..{8 * w - 1} of argument {i} ({arch.arg_regs[i]})")
+                where = arch.arg_regs[i] if i < nregs else f"stack slot {i - nregs}"
+                lines.append(f"{name(a)} uses only bits 0..{8 * w - 1} of argument {i} ({where})")
+    if "cret" in relaxed:
+        labels.append("result types of " + ", ".join(sorted(name(a) for a in plan.narrow_ret)))
+        for a in plan.narrow_ret:
+            c = plan.callees[a]
+            if c.ret_bytes > 8:
+                lines.append(f"{name(a)} returns {c.ret_bytes} bytes: bits {8 * (c.ret_bytes - 8)}..63 of "
+                             f"{arch.ret_reg2} are zero after the call")
+                continue
+            abi = max(c.ret_abi, c.ret_bytes)
+            ext = (f", bits {8 * c.ret_bytes}..{8 * abi - 1} its {'sign' if c.ret_ext == 'sext' else 'zero'} "
+                   "extension" if abi > c.ret_bytes else "")
+            lines.append(f"{name(a)} returns {c.ret_bytes} byte(s){ext}: bits {8 * abi}..63 of {arch.ret_reg} "
+                         "are zero after the call")
     return labels, [f"; ASSUMES (not checked): {ln}" for ln in lines]
 
 
@@ -652,19 +696,30 @@ class Proof:
     assumes: list[str] = field(default_factory=list)
     header: list[str] = field(default_factory=list)
     full: equiv.Result | None = None  # the full-width attempt, when a declared width was tried after it
+    relaxed: set = field(default_factory=set)   # what the proof relies on: "ret", "args", "cret"
 
 
 def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Recompiled, plan: Plan,
              name: str) -> Proof:
-    """Policy U3 (spike/RETURN-WIDTH-PLAN.md), at the pipeline level: prove with the whole return register and
-    every register argument of a direct call at 8 bytes. If that gives a counterexample that differs only in a
-    return value or call arguments, and the declared types say those bits may differ, prove again at the
-    declared widths. A proof then holds only under those types, and says so."""
+    """Policy U3 (spike/RETURN-WIDTH-PLAN.md), at the pipeline level: prove with the whole return register, every
+    argument of a direct call at 8 bytes (every argument register for a callee whose own proof doesn't bound
+    what it reads), and the unused bits of a callee's narrow result as separate unknowns per version
+    (RETURN-WIDTH.md 5(d)). If that gives a counterexample, and the declared types say the differing bits may
+    differ (a return value, call arguments, or failing those, callee results), prove again trusting those
+    types. A proof then holds only under them, and says so."""
     opt = ctx.options
 
-    def pair(ret: bool, args: bool) -> verify.Pair:
+    def callees(args: bool, cret: bool) -> dict[int, Signature]:
+        base = plan.callees if args else plan.strict_callees
+        return {a: (dataclasses.replace(s, ret_junk=not cret) if s.ret_junk == cret else s) for a, s in base.items()}
+
+    def pair(ret: bool, args: bool, cret: bool | None = None) -> verify.Pair:
         return verify.Pair(ctx.image, rep.entry, code, rec, plan.sig if ret else plan.strict_sig,
-                           plan.callees if args else plan.strict_callees, name)
+                           callees(args, args if cret is None else cret), name)
+
+    def attempt(relaxed: set) -> tuple[verify.Pair, equiv.Result]:
+        p = pair("ret" in relaxed, "args" in relaxed, "cret" in relaxed)
+        return p, p.prove(opt.timeout_ms, opt.loop_bound)
 
     p1 = pair(False, False)
     r1 = p1.prove(opt.timeout_ms, opt.loop_bound)
@@ -673,21 +728,37 @@ def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Rec
             return Proof(r1, p1)
     else:                             # no proof: test at the declared widths, as before U3
         return Proof(r1, pair(True, True))
-    can = {"ret": plan.sig.ret_bytes != plan.strict_sig.ret_bytes, "args": bool(plan.narrow)}
-    cats = _relaxable(r1.reason)
-    if not cats or not all(can[c] for c in cats):
+    can = {"ret": plan.sig.ret_bytes != plan.strict_sig.ret_bytes, "args": bool(plan.narrow or plan.nargs),
+           "cret": bool(plan.narrow_ret)}
+
+    def grow(reason: str, relaxed: set) -> set | None:
+        # The parts named first; callee results (which show up wherever the result flows) only after.
+        more = _relaxable(reason)
+        if more and not more <= relaxed and all(can[c] for c in more):
+            return relaxed | more
+        if can["cret"] and "cret" not in relaxed:
+            return relaxed | {"cret"}
+        return None
+
+    relaxed = grow(r1.reason, set())
+    if relaxed is None:
         return Proof(r1, p1)
-    relaxed = set(cats)
     while True:
-        p = pair("ret" in relaxed, "args" in relaxed)
-        r = p.prove(opt.timeout_ms, opt.loop_bound)
+        p, r = attempt(relaxed)
         if r.verdict in (equiv.PROVEN, equiv.BOUNDED):
+            # Drop what the proof turns out not to need, so the label names only real assumptions.
+            for c in sorted(relaxed):
+                if len(relaxed) == 1:
+                    break
+                p2, r2 = attempt(relaxed - {c})
+                if r2.verdict == r.verdict:
+                    relaxed, p, r = relaxed - {c}, p2, r2
             labels, header = _assumptions(plan, relaxed, ctx.image.arch)
-            return Proof(r, p, labels, header, r1)
+            return Proof(r, p, labels, header, r1, set(relaxed))
         if r.verdict == equiv.COUNTEREXAMPLE:
-            more = _relaxable(r.reason)
-            if more and not more <= relaxed and all(can[c] for c in more):
-                relaxed |= more
+            bigger = grow(r.reason, relaxed)
+            if bigger is not None:
+                relaxed = bigger
                 continue
             return Proof(r, p, full=r1)   # differs even where the declared types count
         return Proof(r, pair(True, True), full=r1)

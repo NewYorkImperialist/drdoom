@@ -500,6 +500,37 @@ class Signature:
     # A float, double or vector parameter or return value. Their values live in vector registers, which the
     # prover does not compare yet, so a function (or callee) with one is not proven (tested instead).
     has_float: bool = False
+    # As a callee's signature: how its result register is modelled when ret_bytes leaves part of it unused
+    # (0 < ret_bytes < 8, or 8 < ret_bytes < 16 for the second register; policy U3, review H1/H2).
+    #   ret_abi: bytes of the result register the ABI makes the callee define (Apple arm64: 4 for a char or
+    #     short result, which the callee extends); 0 = ret_bytes.
+    #   ret_ext: "sext" / "zext": how the callee extends the low ret_bytes up to ret_abi (the IR's signext /
+    #     zeroext); "" = not known.
+    #   ret_junk: the strict model. The low ret_abi bytes are one unknown shared by both versions (not trusted
+    #     to be the declared extension), and the bits above are separate unknowns in each version. False: the
+    #     declared model, which trusts the prototype: the low ret_bytes extended to ret_abi as ret_ext says
+    #     (zero when not known), zero above. A proof that needs it says so in its label.
+    #   trusted: the signature of a recovered callee whose own proof (PROVEN or BOUNDED, labelled or not)
+    #     bounds what the original reads to these arguments.
+    ret_abi: int = field(default=0, compare=False)
+    ret_ext: str = field(default="", compare=False)
+    ret_junk: bool = field(default=False, compare=False)
+    trusted: bool = field(default=False, compare=False)
+
+
+def callee_result(v: z3.BitVecRef, nbytes: int, sig: Signature, junk: z3.BitVecRef | None,
+                  abi: int = 0) -> z3.BitVecRef:
+    """A callee's 64-bit result register from the shared unknown v, for a result of `nbytes` (< 8) bytes:
+    the strict model (sig.ret_junk; `junk` is this version's unknown for the bits above `abi` bytes) or the
+    declared one (see Signature)."""
+    abi = max(abi, nbytes)
+    if sig.ret_junk:
+        defined = z3.Extract(8 * abi - 1, 0, v)
+        return defined if abi >= 8 else z3.Concat(z3.Extract(63 - 8 * abi, 0, junk), defined)
+    low = z3.Extract(8 * nbytes - 1, 0, v)
+    if abi > nbytes:
+        low = (z3.SignExt if sig.ret_ext == "sext" else z3.ZeroExt)(8 * (abi - nbytes), low)
+    return z3.ZeroExt(64 - 8 * abi, low) if abi < 8 else low
 
 
 # --------------------------------------------------------------------------- executor
@@ -1154,11 +1185,13 @@ class Executor:
         sig = self.callee_sigs.get(simplify(target).as_long()) if z3.is_bv_value(simplify(target)) else None
         ret = self.inputs.call_result(k)
         if sig is not None and 0 < sig.ret_bytes < 8:
-            ret = z3.ZeroExt(64 - sig.ret_bytes * 8, z3.Extract(sig.ret_bytes * 8 - 1, 0, ret))
+            ret = callee_result(ret, sig.ret_bytes, sig, z3.BitVec(f"{self.tag}_call{k}_ret_junk", 64), sig.ret_abi)
         self.set_reg(st, self.arch.ret_reg, ret)
         if sig is not None and sig.ret_bytes > 8 and self.arch.ret_reg2:
             hi, n = self.inputs.call_result_hi(k), sig.ret_bytes - 8
-            self.set_reg(st, self.arch.ret_reg2, z3.ZeroExt(64 - n * 8, z3.Extract(n * 8 - 1, 0, hi)) if n < 8 else hi)
+            if n < 8:
+                hi = callee_result(hi, n, sig, z3.BitVec(f"{self.tag}_call{k}_ret_hi_junk", 64))
+            self.set_reg(st, self.arch.ret_reg2, hi)
 
     def _check_call(self, st: State, t: z3.BitVecRef, k: int, args: list[z3.BitVecRef],
                     tail: bool = False) -> None:

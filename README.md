@@ -310,7 +310,17 @@ match:
   e.g. PROVEN (assumes return type int);
 - the sequence of calls: each call's target and arguments, and the memory visible
   to the callee at the time of the call (including the function's own stack frame,
-  once a callee has been handed a pointer into it);
+  once a callee may reach it). Arguments are compared whole: every argument
+  register (only the declared ones when the callee's own recovered C was proven,
+  which bounds what it reads) and every stack argument, at 8 bytes. If the two
+  differ only where the callee's prototype says it doesn't look, the proof is
+  repeated with the declared arguments and labelled, e.g. PROVEN (assumes argument
+  types of g);
+- what a callee returns is the same in both versions only in the bits its ABI makes
+  it define (the declared width; Apple arm64: 32 bits for char and short). The bits
+  above are unknown and may differ between the versions. If a proof needs them to
+  be zero, as the prototype says, it is labelled, e.g. PROVEN (assumes result types
+  of g);
 - callee-saved registers and the stack pointer on return;
 - the return target;
 - all memory outside the function's own stack frame.
@@ -339,7 +349,12 @@ A proof is only as good as what it rests on. DrDoom assumes:
   function a pointer into a stack frame that does not exist yet.) The one exception
   is below.
 - Callees are unknown functions of what they can observe: their results depend only
-  on their arguments and the memory visible to them.
+  on their arguments and the memory visible to them. A plain PROVEN takes nothing
+  from a callee's prototype beyond where its arguments and result sit and how wide
+  its result is at most: not how many argument registers it reads (unless the
+  callee's own recovered C was proven), not their widths, and not that the unused
+  bits of its result are zero. Prototypes of callees whose recovered C
+  was not proven are not used for comparison at all (Ghidra's prototype is).
 - Out-parameters and local buffers (`int v; get(&v);`): a callee may reach the
   caller's stack frame when a pointer into it is in an argument register, in a
   declared stack argument, or stored anywhere in the live frame (an undeclared or

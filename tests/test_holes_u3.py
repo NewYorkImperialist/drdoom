@@ -49,7 +49,7 @@ H1_ORIG = ("__attribute__((noinline)) int g(int a) { return a * 300; }\n"
 H1_REC = "unsigned char g(int a);\nint f(int a) { return g(a) + 1; }\n"
 
 
-@pytest.mark.parametrize("target", TARGETS + ["aarch64-macho"])
+@pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize("proto", ["unsigned char g(int a)", "undefined1 g(int a)"])
 def test_h1_callee_result_width_trusted_not_proven(target, proto):
     """The caller's C (unsigned char g(int); f = g(a) + 1) matches the original f only if g returns < 256."""
@@ -57,6 +57,19 @@ def test_h1_callee_result_width_trusted_not_proven(target, proto):
     p = cproto.ghidra_to_c(proto) if "undefined" in proto else proto
     rep, _ = check(target, H1_ORIG, H1_REC, "int f(int a)", {"g": p})
     assert_not_plain_proven(rep)
+
+
+@pytest.mark.parametrize("proto", ["unsigned char g(int a)", "undefined1 g(int a)"])
+def test_h1_apple_caller_relying_on_callee_extension_is_proven(proto):
+    """Changed from the review's expectation (aarch64-macho was in the test above). Apple arm64 callers rely on
+    the callee to extend a char result to 32 bits and use w0 as it is, so the recovered f is `add w0, w0, #1`,
+    like the original, whatever g really returns (the review notes the pair agrees on hardware). Both versions
+    call the same g, and the strict model shares bits 0..31 of its result (the ABI makes the callee define
+    them) without trusting the prototype's extension: a plain PROVEN that relies on no prototype."""
+    from drdoom import cproto
+    p = cproto.ghidra_to_c(proto) if "undefined" in proto else proto
+    rep, _ = check("aarch64-macho", H1_ORIG, H1_REC, "int f(int a)", {"g": p})
+    assert_plain_proven(rep)
 
 
 @pytest.mark.parametrize("target", TARGETS)
