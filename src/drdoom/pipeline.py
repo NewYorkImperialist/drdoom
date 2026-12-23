@@ -23,8 +23,9 @@ inconclusive), COUNTEREXAMPLE (gave up with a known difference), FAILED (never b
 REFUSED (Claude declined), PROVER_BUG.
 
 Outputs in `out_dir` (an `outdir.OutDir`: no writes through symlinks, atomic replace): `<name>.c` per
-accepted function (PROVEN, BOUNDED, their _ASSUMING forms, TESTED, UNKNOWN), `attempts/<name>.c` for the rest, a
-`<name>.smt2` certificate per proven function (with `; ASSUMES` lines for a labelled one), and `report.json`.
+accepted function (PROVEN, BOUNDED, their _ASSUMING forms, TESTED), `attempts/<name>.c` for the rest (UNKNOWN
+included: nothing about it was checked), a `<name>.smt2` certificate per proven function (with `; ASSUMES` lines
+for a labelled one), and `report.json` (with the compiler and flags the proofs are about: `build_record`).
 """
 
 from __future__ import annotations
@@ -56,7 +57,9 @@ PROVEN_ASSUMING, BOUNDED_ASSUMING = contract.PROVEN_ASSUMING, contract.BOUNDED_A
 VERDICTS = (PROVEN, PROVEN_ASSUMING, BOUNDED, BOUNDED_ASSUMING, TESTED, UNKNOWN, COUNTEREXAMPLE, FAILED,
             REFUSED, PROVER_BUG)
 MAX_C_SOURCE = 256 << 10        # characters of C for one function's translation unit
-ACCEPTED = (PROVEN, PROVEN_ASSUMING, BOUNDED, BOUNDED_ASSUMING, TESTED, UNKNOWN)   # <name>.c; else attempts/
+# <name>.c; anything else goes to attempts/. UNKNOWN (no proof, no conclusive test) is not accepted: nothing about
+# it was checked, so it must not sit next to the proven files.
+ACCEPTED = (PROVEN, PROVEN_ASSUMING, BOUNDED, BOUNDED_ASSUMING, TESTED)
 CERTIFIED = (PROVEN, PROVEN_ASSUMING, BOUNDED, BOUNDED_ASSUMING)                  # come with a certificate
 ATTEMPTS = "attempts"
 
@@ -138,25 +141,116 @@ def certificate_extra(res: equiv.Result) -> dict[str, str]:
     return out
 
 
-def write_certificate(rep: FunctionReport, out: OutDir, stem: str) -> Path:
-    """Write rep's certificate to <stem>.smt2 in `out` and its companions next to it; keep the paths in rep."""
-    cert = out.write_text(f"{stem}.smt2", rep.certificate)
+def build_record(arch=None, abi: str = "") -> dict[str, Any]:
+    """What a proof is about besides the C: drdoom's version, the clang that compiled it (its version line) and
+    the exact front-end flags, the loop bound, and the compiler sandbox. Goes into report.json and the
+    certificates (README: "The compiler flags are recorded, because the proof is about this exact build")."""
+    from drdoom import __version__, sandbox
+    rec: dict[str, Any] = {"drdoom_version": __version__, "clang": _clang_version()}
+    if arch is not None:
+        try:
+            rec["cflags"] = build.frontend_flags(arch, abi)[1:]
+        except ValueError:
+            pass
+    rec["sandbox"] = sandbox.describe()
+    return rec
+
+
+_CLANG_VERSION: dict[str, str] = {}
+
+
+def _clang_version() -> str:
+    import subprocess
+    cc = build.clang()
+    if cc not in _CLANG_VERSION:
+        try:   # `--version` reads no input: no sandbox needed
+            p = subprocess.run([cc, "--version"], capture_output=True, text=True, timeout=20,
+                               stdin=subprocess.DEVNULL, check=False)
+            line = p.stdout.splitlines()[0].strip() if p.returncode == 0 and p.stdout else ""
+        except (OSError, subprocess.SubprocessError):
+            line = ""
+        _CLANG_VERSION[cc] = build._printable(line)[:200] or f"{cc} (version unknown)"
+    return _CLANG_VERSION[cc]
+
+
+def _with_build_lines(smt2: str, record: dict[str, Any] | None) -> str:
+    """The certificate with `; recompiled with: ...` and `; drdoom <version>` after its comment header."""
+    if not record or not smt2:
+        return smt2
+    lines = smt2.split("\n")
+    i = next((k for k, ln in enumerate(lines) if not ln.startswith(";")), len(lines))
+    flags = " ".join(record.get("cflags") or [])
+    add = [f"; recompiled with: {record.get('clang', '?')}" + (f", flags: {flags}" if flags else ""),
+           f"; drdoom {record.get('drdoom_version', '?')}, compiler sandbox: {record.get('sandbox', '?')}"]
+    return "\n".join(lines[:i] + add + lines[i:])
+
+
+def write_certificate(rep: FunctionReport, out: OutDir, stem: str, record: dict[str, Any] | None = None) -> Path:
+    """Write rep's certificate to <stem>.smt2 in `out` and its companions next to it; keep the paths in rep.
+    `record` (`build_record`): the build the proof is about, written into each file's header."""
+    cert = out.write_text(f"{stem}.smt2", _with_build_lines(rep.certificate, record))
     rep.certificate = str(cert)
     for suffix in CERT_SUFFIXES[1:]:
         text = rep.certificate_extra.get(suffix)
         if text is None:
             out.unlink(stem + suffix)
         else:
-            rep.certificate_extra[suffix] = str(out.write_text(stem + suffix, text))
+            rep.certificate_extra[suffix] = str(out.write_text(stem + suffix, _with_build_lines(text, record)))
     return cert
 
 
-def c_header(verdict: str, name: str, orig_name: str, entry: int) -> str:
-    """The first line of a saved .c file. Names come from the agent and the binary: nothing in them may end
-    the comment early or break the line."""
-    def safe(s: str) -> str:
-        return build._printable(s).replace("\n", " ").replace("*/", "* /")[:200]
-    return f"/* drdoom: {verdict}. {safe(name)} recovered from {safe(orig_name)} @ {entry:#x} */\n"
+def verdict_text(rep: FunctionReport) -> str:
+    """The verdict as people are shown it, with what it depends on: "PROVEN", "BOUNDED (K=8)",
+    "PROVEN (assumes return type int)", "BOUNDED (K=8, assumes ...)", "TESTED (no proof; 130/500 random runs
+    completed and agree)", "UNKNOWN (not checked)"."""
+    v, k = rep.verdict, (rep.prover or {}).get("bound")
+    assumes = "; ".join(rep.assumes)
+    if v in (BOUNDED, BOUNDED_ASSUMING):
+        inner = ", ".join(p for p in (f"K={k}" if k is not None else "",
+                                      f"assumes {assumes}" if assumes else "") if p)
+        return f"BOUNDED ({inner})" if inner else BOUNDED
+    if v == PROVEN_ASSUMING:
+        return f"PROVEN (assumes {assumes})" if assumes else (rep.label or v)
+    if v == TESTED:
+        fz = rep.fuzz or {}
+        if isinstance(fz.get("runs"), int) and isinstance(fz.get("conclusive"), int):
+            return f"TESTED (no proof; {fz['conclusive']}/{fz['runs']} random runs completed and agree)"
+        return "TESTED (no proof)"
+    if v == UNKNOWN:
+        return "UNKNOWN (not checked)"
+    return v
+
+
+_ASSUMED = "and only if callers and callees use values as the named declared types say"
+_HEADER_MEANING = {
+    PROVEN: "equal to the machine code on every input, under drdoom's stated assumptions",
+    PROVEN_ASSUMING: "equal to the machine code on every input, " + _ASSUMED,
+    TESTED: "no proof; random testing found no difference",
+    UNKNOWN: "not checked: no proof, and no random test run completed",
+    PROVER_BUG: "a drdoom bug: the prover said PROVEN but testing found a difference; nothing is proven",
+    COUNTEREXAMPLE: "an attempt, not a result: it differs from the machine code",
+}
+
+
+def c_header(verdict: str, name: str, orig_name: str, entry: int, rep: FunctionReport | None = None,
+             stem: str | None = None) -> str:
+    """The first line of a saved .c file: the verdict with its loop bound or assumption and what it means.
+    Names come from the agent and the binary: nothing in them may end the comment early or break the line."""
+    def safe(s: str, n: int = 200) -> str:
+        return build._printable(s).replace("\n", " ").replace("*/", "* /")[:n]
+    shown = verdict_text(rep) if rep is not None else verdict
+    if verdict in (BOUNDED, BOUNDED_ASSUMING):
+        k = (rep.prover or {}).get("bound") if rep is not None else None
+        meaning = (contract.bounded_text(k) if isinstance(k, int) else
+                   "proven only for inputs whose loops stay within the loop bound")
+        if verdict == BOUNDED_ASSUMING:
+            meaning += ", " + _ASSUMED
+    else:
+        meaning = _HEADER_MEANING.get(verdict, "an attempt, not a result: it did not pass drdoom's checks")
+    if stem and verdict in CERTIFIED:
+        meaning += f"; certificate {stem}.smt2"
+    return (f"/* drdoom: {safe(shown, 300)}: {meaning}. {safe(name)} recovered from {safe(orig_name)} "
+            f"@ {entry:#x}. */\n")
 
 
 @dataclass
@@ -188,10 +282,12 @@ class RunReport:
                 t[k] = t.get(k, 0) + v
         return t
 
+    build: dict[str, Any] = field(default_factory=dict)   # build_record(): compiler, flags, sandbox, loop bound
+
     def to_dict(self) -> dict[str, Any]:
         return {"binary": self.binary, "arch": self.arch, "model": self.model, "effort": self.effort,
                 "out_dir": self.out_dir, "seconds": round(self.seconds, 2), "counts": self.counts,
-                "cost_usd": self.cost_usd, "tokens": self.tokens,
+                "cost_usd": self.cost_usd, "tokens": self.tokens, **self.build,
                 "functions": [f.to_dict() for f in self.functions]}
 
 
@@ -333,7 +429,8 @@ def counterexample_feedback(pair: verify.Pair, res: equiv.Result, diffs: list[st
 def fuzz_feedback(pair: verify.Pair, fz: verify.FuzzReport, prover: equiv.Result) -> str:
     sc = fz.scenario
     if prover.verdict == equiv.BOUNDED:
-        why = (f"the proof only covers loops up to {prover.bound} iterations, and these inputs go further")
+        why = (f"the proof covers only inputs on which each loop runs at most {prover.bound} iterations, "
+               "and these inputs go further")
     else:
         why = f"the prover gave no proof: {prover.verdict}" + (f", {prover.reason}" if prover.reason else "")
     lines = [f"COUNTEREXAMPLE from random testing ({why}): on these inputs the original machine "
@@ -704,8 +801,9 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
             rep.certificate_extra[".original.smt2"] = _with_header(rep.certificate_extra[".original.smt2"],
                                                                    proof.header)
         rep.detail = (f"assumes {'; '.join(proof.assumes)}; " if proof.assumes else "") + \
-            (f"{res.reason}; " if res.verdict == equiv.BOUNDED else "") + \
-            f"{fz.runs} random runs agree" + (f", {rnd} repair(s)" if rnd else "")
+            (f"{contract.bounded_text(res.bound)}; " if res.verdict == equiv.BOUNDED else "") + \
+            f"{fz.conclusive} of {fz.runs} random runs ran to completion and agree" + \
+            (f", {rnd} repair(s)" if rnd else "")
         rep.rounds.append(Round(rnd, "prove", verdict))
         return Check(True)
 
@@ -724,9 +822,10 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
     why = f"prover {res.verdict}" + (f" ({res.reason})" if res.reason else "")
     rep.counterexample = None
     if fz.conclusive:
-        rep.verdict, rep.detail = TESTED, f"{why}; {fz.conclusive}/{fz.runs} random runs agree"
+        rep.verdict, rep.detail = TESTED, f"{why}; {fz.conclusive} of {fz.runs} random runs ran to completion and agree"
     else:
-        rep.verdict, rep.detail = UNKNOWN, f"{why}; every random run faulted, nothing tested"
+        rep.verdict, rep.detail = UNKNOWN, (f"{why}; no random run ran to completion (each one faulted or ran out "
+                                            "of steps), so nothing was checked")
     return Check(True)
 
 
@@ -775,6 +874,8 @@ class Pipeline:
                 "(0 = no limit).")
         report = RunReport(str(self.binary), image.arch.name, getattr(self.scribe, "model", ""),
                            getattr(self.scribe, "effort", None), str(self.out_dir))
+        self.record = build_record(image.arch, contract.abi_of(image))
+        report.build = {**self.record, "loop_bound": self.opt.loop_bound}
         with tempfile.TemporaryDirectory(prefix="drdoom-work-") as work:
             self.work = Path(work)
             for i, entry in enumerate(order, 1):
@@ -900,11 +1001,11 @@ class Pipeline:
 
     def _save(self, rep: FunctionReport, f: DecompiledFunction, result: ScribeResult) -> None:
         stem = self._file_stem(result.name or f.name, f.entry)
-        header = c_header(rep.verdict, result.name, f.name, f.entry)
+        header = c_header(rep.verdict, result.name, f.name, f.entry, rep, stem)
         sub = None if rep.verdict in ACCEPTED else ATTEMPTS
         rep.c_file = str(self.outdir.write_text(f"{stem}.c", header + result.c_source.rstrip() + "\n", sub=sub))
         if rep.certificate:
-            cert = write_certificate(rep, self.outdir, stem)
+            cert = write_certificate(rep, self.outdir, stem, getattr(self, "record", None))
             rep.detail = f"certificate {cert.name}; {rep.detail}"
         # Callers get this function's recovered name and prototype, even when it isn't proven, and compare
         # their calls to it at the signature its C compiled to.
