@@ -29,23 +29,31 @@ def _plain_byte(mem: symex.Memory, a: z3.BitVecRef) -> z3.BitVecRef:
     return expr
 
 
-def _memory(rng: random.Random):
+def _memory(rng: random.Random, frame: bool):
+    """Stores at symbolic, constant and entry-sp-relative addresses, across a call (with or without the
+    callee seeing the frame, F2), so byte() goes through every branch of _base_byte."""
     inputs = symex.Inputs(X86_64, [(0x1000, bytes(range(16)))])
-    p, q = z3.BitVec("p", 64), z3.BitVec("q", 64)
+    p, q, sp0 = z3.BitVec("p", 64), z3.BitVec("q", 64), inputs.sp0
     mem = symex.Memory(inputs)
-    addrs = [p, q, p + 3, q - 2, z3.BitVecVal(0x1004, 64), z3.BitVecVal(0x5000, 64), p + q]
+    addrs = [p, q, p + 3, q - 2, z3.BitVecVal(0x1004, 64), z3.BitVecVal(0x5000, 64), p + q,
+             sp0 - 8, sp0 - 24, sp0 - 40, sp0 + 8]
     for i in range(12):
         n = rng.choice([1, 2, 4])
         mem = mem.store(rng.choice(addrs) + rng.randrange(4), z3.BitVec(f"v{i}", 8 * n), n)
         if i == 6:
-            mem = mem.after_call(0).store(p, z3.BitVec("w", 8), 1)
+            sp_call = rng.choice([sp0 - 32, p])          # constant offset from sp0, or not
+            if frame:
+                mem = mem.after_call(0, sp_call, "A", -32, frozenset({-8, -7}))
+            else:
+                mem = mem.after_call(0, sp_call, "A")
+            mem = mem.store(p, z3.BitVec("w", 8), 1)
     return mem, addrs
 
 
 def test_memory_byte_builds_the_same_terms():
     rng = random.Random(7)
-    for _ in range(5):
-        mem, addrs = _memory(rng)
+    for i in range(8):
+        mem, addrs = _memory(rng, frame=i % 2 == 1)
         for a in addrs:
             for d in range(6):
                 fast = mem.byte(a + d)

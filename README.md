@@ -267,7 +267,7 @@ files sit next to it, and nothing about the rewriting has to be taken on trust:
 
 ```bash
 z3 clamp.smt2                         # unsat
-z3 clamp.lemmas.smt2 | sort | uniq -c # e.g. "28 unsat", and nothing else
+z3 clamp.lemmas.smt2 | sort | uniq -c # "46 unsat", and nothing else
 ```
 
 [`examples/`](examples/) has real certificate sets to try this on.
@@ -298,7 +298,8 @@ match:
 
 - the return value, at its declared width;
 - the sequence of calls: each call's target and arguments, and the memory visible
-  to the callee at the time of the call;
+  to the callee at the time of the call (including the function's own stack frame,
+  once a callee has been handed a pointer into it);
 - callee-saved registers and the stack pointer on return;
 - the return target;
 - all memory outside the function's own stack frame.
@@ -324,9 +325,20 @@ A proof is only as good as what it rests on. DrDoom assumes:
   at the return address its call pushed. The same holds for every address the
   function did not compute from its own stack pointer: pointers loaded from memory
   or returned by callees, plus any offset from them. (No real caller can hand a
-  function a pointer into a stack frame that does not exist yet.)
+  function a pointer into a stack frame that does not exist yet.) The one exception
+  is below.
 - Callees are unknown functions of what they can observe: their results depend only
   on their arguments and the memory visible to them.
+- Out-parameters and local buffers (`int v; get(&v);`): a callee reaches the
+  caller's stack frame only through pointers into it that it was given, and doesn't
+  depend on where the frame sits in memory (C's own rule). DrDoom lets such a callee
+  read and write the caller's whole live frame, except the slots holding saved
+  registers and the return address. It compares every byte the callee can see there,
+  and the callee changes the frame the same way in both versions. Addresses such a
+  callee hands back (its result, or pointers it left in memory) may point into that
+  frame. If the two versions lay out their frames differently where the callee can
+  look, the prover gives up and the function falls back to differential testing
+  (TESTED at best).
 
 The proof is about the recovered C **as compiled by clang with the recorded
 flags**. A different compiler, different flags, or undefined behavior that another
@@ -338,8 +350,9 @@ a function proven equal can still be badly named.
 > **Known gaps, being fixed (December 2026).** An internal audit found cases where the
 > prover says PROVEN but the two versions differ: floating-point and vector values,
 > stack-passed and variadic arguments, results written back through pointers to the
-> caller's locals, struct returns, crashes, some x86 bit-scan instructions, and a few
-> SLEIGH instruction descriptions that disagree with real CPUs. Details and fixes:
+> caller's locals (now modelled, see above), struct returns, crashes, some x86
+> bit-scan instructions, and a few SLEIGH instruction descriptions that disagree with
+> real CPUs. Details and fixes:
 > `spike/SOUNDNESS-AUDIT.md` and `spike/SEMANTICS-VALIDATION.md`.
 
 ## Security
@@ -354,16 +367,27 @@ DrDoom reads untrusted binaries and compiles C written by a language model, so:
   decompilation are passed to the model that writes the C. They are marked as data,
   but a hostile binary can still try to steer the agent. In Claude Code, keep the
   default permission prompts on for tools other than DrDoom's while it runs.
-- **What the compiler may do.** Only `<stdint.h>`, `<stddef.h>` and `<stdbool.h>` may be
-  included, every preprocessor line is checked, and inline assembly, `.incbin`
-  and include probes are rejected after preprocessing. DrDoom also asks clang which
-  files it actually opened and refuses the C if that is anything but the C itself and
-  clang's own headers, however the `#include` or `#embed` was spelled. Token pasting in
-  macros and stray carriage returns are refused. clang and lld run with no stdin,
-  a time limit and file-size limits. Compiler messages about any file other than the
-  C itself are dropped before they reach the agent, and `report.json` keeps only the
-  error lines. These are checks, not a sandbox: clang still runs as you, so run
-  DrDoom on a machine and account you would use to open the binary in a disassembler.
+- **What the compiler may do.** The C that your agent writes is untrusted, so clang and lld
+  run in an OS sandbox where they can see only the compiler, the system libraries it loads and
+  one work folder, with no network, a clean environment (no API keys, no `HOME`) and no access
+  to your home directory. On macOS this is `sandbox-exec` with a deny-by-default profile, and a
+  file outside it looks like a missing file, so `__has_include` can't tell whether it exists.
+  On Linux it is bubblewrap, or Landlock where user namespaces are unavailable (Landlock hides
+  what files contain but not whether they exist). The macOS sandbox is what the test suite
+  attacks (`tests/test_sandbox.py`: reads outside the work folder however the `#include` or
+  `#embed` is spelled, existence probes, `/dev/stdin`, a FIFO, devices and home-directory
+  files all fail with the text checks switched off); the Linux backends come from a prototype
+  tested on Linux and have not yet run in this test suite. The tools also run with no stdin,
+  a time limit and file-size limits. As a second layer, DrDoom checks the C: only
+  `<stdint.h>`, `<stddef.h>` and `<stdbool.h>` may be included, inline assembly, `.incbin`,
+  include probes, token pasting in macros and stray carriage returns are refused, and clang's
+  list of the files it opened must name nothing but the C and clang's own headers. These
+  checks give the model useful feedback; the sandbox is the boundary. If no sandbox works,
+  DrDoom refuses to compile unless you pass `--no-sandbox` (`drdoom --no-sandbox prove ...`,
+  `drdoom mcp --no-sandbox`, or `DRDOOM_NO_SANDBOX=1`); then a hostile binary may be able to
+  make the compiler read files you own, so use it only on machines and binaries you trust.
+  Compiler messages about any file other than the C itself are dropped before they reach the
+  agent, and `report.json` keeps only the error lines.
 - **Where output goes.** `./drdoom-out/<binary>/` (C, certificates, `report.json`);
   attempts that weren't accepted go to its `attempts/` folder. The agent can only
   pick a folder inside `./drdoom-out` (start the server with `drdoom mcp --out-root DIR`
@@ -430,6 +454,9 @@ No benchmarks have been run and no results are claimed yet.
 [`examples/`](examples/) holds four real results: two PROVEN functions, a BOUNDED loop and a
 COUNTEREXAMPLE, each with its recovered C and certificate files. Checking them needs only z3:
 
+You need [uv](https://docs.astral.sh/uv/getting-started/installation/) and git. On Linux and macOS,
+uv installs with `curl -LsSf https://astral.sh/uv/install.sh | sh` (restart your shell afterwards).
+
 ```sh
 git clone https://github.com/NewYorkImperialist/drdoom.git
 cd drdoom
@@ -469,8 +496,12 @@ It still needs the prerequisites below, except the Claude credentials.
 ### Prerequisites
 
 - **Python 3.12** and **[uv](https://docs.astral.sh/uv/getting-started/installation/)**
-- **clang and lld**
-- **Ghidra with JDK 21.** `drdoom setup` offers to download Ghidra if it's missing.
+  (uv fetches Python 3.12 itself if your system Python is a different version)
+- **clang and lld.** macOS: `brew install llvm lld`. Debian/Ubuntu: `sudo apt-get install -y clang lld`.
+  Fedora: `sudo dnf install -y clang lld`.
+- **Ghidra with JDK 21.** `drdoom setup` offers to download Ghidra if it's missing. JDK 21:
+  macOS `brew install --cask temurin@21`; Debian/Ubuntu `sudo apt-get install -y openjdk-21-jdk`;
+  Fedora `sudo dnf install -y java-21-openjdk-devel`.
 - **Claude API credentials**, through the `ant` CLI or `ANTHROPIC_API_KEY` (only for `drdoom prove`)
 
 ### Quick start
@@ -485,6 +516,11 @@ uv run drdoom setup            # checks Python, clang, Ghidra + JDK 21, z3, cred
                                # offers to download Ghidra if it's missing
 uv run drdoom prove <binary>
 ```
+
+`drdoom setup` prints the exact install command for your system (Homebrew, apt or dnf) for
+anything it finds missing. If it can't reach github.com to download Ghidra, download the
+`ghidra_*_PUBLIC_*.zip` from the [releases page](https://github.com/NationalSecurityAgency/ghidra/releases),
+unzip it, and run `uv run drdoom setup --ghidra /path/to/ghidra`.
 
 ## License
 

@@ -147,9 +147,12 @@ def _count_pruning_checks(monkeypatch):
 
     def check(s, *a):
         import sys
-        f = sys._getframe(1)
-        if f.f_code.co_name == "_feasible" and f.f_back.f_code.co_name == "_cbranch":
-            calls.append(f.f_locals["self"].tag)
+        names, f = [], sys._getframe(1)
+        while f is not None and len(names) < 3:
+            names.append(f.f_code.co_name)
+            f = f.f_back
+        if "_feasible" in names and "_cbranch" in names:
+            calls.append(names)
         return real(s, *a)
     monkeypatch.setattr(z3.Solver, "check", check)
     return calls

@@ -2,10 +2,17 @@
 
 import pytest
 
-from drdoom import build
+from drdoom import build, sandbox
 from drdoom.arch import AARCH64
 
 OK = "#include <stdint.h>\nint32_t f(int32_t a) { return a + 1; }\n"
+
+
+@pytest.fixture
+def text_checks_only(monkeypatch):
+    """No OS sandbox, so these tests see the text checks (the second layer) on their own. The sandbox
+    hides the files first when it runs; tests/test_sandbox.py attacks it with the text checks off."""
+    monkeypatch.setattr(sandbox, "current", lambda: sandbox.NONE)
 
 
 def test_plain_c_builds():
@@ -21,7 +28,7 @@ def test_hidden_asm_and_probes_are_rejected(src):
         build.recompile(src, "f", AARCH64, {})
 
 
-def test_stdin_is_not_the_parents():
+def test_stdin_is_not_the_parents(text_checks_only):
     # In the MCP server stdin is the protocol pipe; the compiler must see /dev/null (empty), not hang. The
     # include itself is then refused: /dev/stdin is not one of the compiler's own headers.
     src = '#include "/dev/stdin"\n' + OK
@@ -48,7 +55,7 @@ def outside(tmp_path):
     lambda p: f'#define P "{p}"\n#include P\n' + OK,                             # include through a macro
     lambda p: f'static const unsigned char b[] = {{\n#embed "{p}"\n}};\n' + OK,   # #embed (C23)
 ], ids=["absolute", "comment_in_string", "macro", "embed"])
-def test_including_a_file_outside_is_refused(outside, tmp_path, make):
+def test_including_a_file_outside_is_refused(outside, tmp_path, make, text_checks_only):
     with pytest.raises(build.BuildError, match="opened a file") as e:
         build.recompile(make(outside), "f", AARCH64, {}, workdir=tmp_path / "work")
     assert "secret" not in str(e.value) and "42" not in e.value.log
@@ -91,9 +98,14 @@ def test_offsetof_is_allowed():
 # -- what the compiler says goes back to the agent and into report.json: filtered and capped ----------
 
 
-def test_diagnostics_from_other_files_are_dropped(tmp_path):
+@pytest.mark.parametrize("sandboxed", [False, True], ids=["text-checks-only", "sandbox"])
+def test_diagnostics_from_other_files_are_dropped(tmp_path, monkeypatch, sandboxed):
     # The lint blocks this include; build.recompile is the second line of defence. The compiler reports
     # errors *inside* the included file, quoting its lines: none of that may come back.
+    if not sandboxed:
+        monkeypatch.setattr(sandbox, "current", lambda: sandbox.NONE)
+    elif sandbox.pick() == sandbox.NONE:
+        pytest.skip("no OS sandbox on this machine")
     secret = tmp_path / "secret.txt"
     secret.write_text("DUMMY_SECRET_LINE_1 aws_key=AKIAFAKEFAKEFAKE;\n")
     work = tmp_path / "work"
@@ -103,8 +115,9 @@ def test_diagnostics_from_other_files_are_dropped(tmp_path):
     log = ei.value.log
     assert "DUMMY_SECRET" not in log and "AKIAFAKE" not in log
     assert str(tmp_path) not in log and str(work) not in log     # no host paths
-    # Refused before compiling (the file is not one of clang's headers), or its diagnostics dropped.
-    assert "opened a file" in str(ei.value) or "omitted" in log
+    # Refused before compiling (the file is not one of clang's headers), or its diagnostics dropped, or
+    # (in the sandbox) the file is not there at all.
+    assert "opened a file" in str(ei.value) or "omitted" in log or (sandboxed and "file not found" in log)
 
 
 def test_own_diagnostics_are_kept_without_the_work_directory(tmp_path):

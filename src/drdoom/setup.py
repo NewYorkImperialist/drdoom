@@ -278,7 +278,9 @@ def check_ghidra(found: GhidraFind) -> Check:
     detail = "; ".join(found.rejected) if found.rejected else "not found"
     return Check("Ghidra", False, detail,
                  "drdoom setup --yes   # downloads the latest Ghidra release\n"
-                 "drdoom setup --ghidra /path/to/ghidra   # or use one you already have")
+                 "drdoom setup --ghidra /path/to/ghidra   # or use one you already have\n"
+                 "# no network access to github.com? download the ghidra_*_PUBLIC_*.zip from\n"
+                 "# https://github.com/NationalSecurityAgency/ghidra/releases, unzip it, and use --ghidra")
 
 
 # -- credentials -------------------------------------------------------------------
