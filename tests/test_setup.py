@@ -238,7 +238,10 @@ def test_bubblewrap_blocked_by_apparmor_names_the_sysctl(linux, monkeypatch):
     monkeypatch.setattr(dsetup, "_userns_blocked_by_apparmor", lambda: True)
     [c] = dsetup.sandbox_checks()
     assert not c.ok and "AppArmor" in c.detail
-    assert "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0" in c.hint
+    first, second = c.hint.splitlines()
+    assert "AppArmor profile" in first and "/usr/bin/bwrap" in first and "README, Sandbox" in first
+    assert second.endswith("sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0")
+    assert "system-wide" in second and "every program" in second
     assert "install -y bubblewrap" not in c.hint
 
 

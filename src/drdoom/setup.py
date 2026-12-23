@@ -456,7 +456,8 @@ def check_sandbox() -> Check:
     if _userns_blocked_by_apparmor():
         return Check(name, False, "bubblewrap is installed, but AppArmor blocks the unprivileged user namespaces it "
                      f"needs, as on Ubuntu 23.10+ (tried: {tried})",
-                     f"{APPARMOR_FIX}\n# or give /usr/bin/bwrap an AppArmor profile with userns (README, Sandbox)",
+                     "# give /usr/bin/bwrap an AppArmor profile that allows userns (README, Sandbox)\n"
+                     f"# or, system-wide (turns this Ubuntu protection off for every program): {APPARMOR_FIX}",
                      note=NO_SANDBOX_EFFECT)
     return Check(name, False, f"none works here: bubblewrap is installed but failed (tried: {tried})", "",
                  note="unprivileged user namespaces are probably disabled (README, Sandbox); " + NO_SANDBOX_EFFECT)

@@ -28,6 +28,7 @@ import logging
 import os
 import queue
 import re
+import secrets
 import shlex
 import shutil
 import sys
@@ -1019,25 +1020,44 @@ PartArg = Annotated[int, Field(description="Which part to return, for a function
                                            "result (the first part says how many there are). Default 1.")]
 
 
-def split_parts(body: str, limit: int = FUNCTION_PART_CHARS) -> list[str]:
-    """`body` cut at line ends into pieces of at most `limit` characters (a longer line is cut inside)."""
+def split_parts(body: str, limit: int = FUNCTION_PART_CHARS, fence: tuple[str, str] | None = None) -> list[str]:
+    """`body` cut at line ends into pieces of at most `limit` characters (a line longer than a piece is cut
+    inside and goes on at the start of the next piece).
+
+    `fence` is the (BEGIN, END) marker pair around the binary's text (render_request). When a cut falls inside
+    a marked block, the piece is closed with END and the next one reopened with BEGIN, so the binary's text
+    is never shown unmarked; the added markers count towards `limit`."""
+    begin, end = fence or ("", "")
+    room = limit - (len(begin) + len(end) + 2 if fence else 0)
+    if room <= 0:
+        raise ValueError("limit too small for the markers")
     parts: list[str] = []
     cur: list[str] = []
     size = 0
-    for line in body.split("\n"):
-        while len(line) > limit:
-            if cur:
-                parts.append("\n".join(cur))
-                cur, size = [], 0
-            parts.append(line[:limit])
-            line = line[limit:]
-        if cur and size + len(line) + 1 > limit:
-            parts.append("\n".join(cur))
-            cur, size = [], 0
+    inside = False
+
+    def cut() -> None:
+        nonlocal cur, size
+        parts.append("\n".join(cur + ([end] if fence and inside else [])))
+        cur, size = ([begin] if fence and inside else []), 0
+
+    def add(line: str) -> None:
+        nonlocal size, inside
+        if size and size + len(line) + 1 > room:
+            cut()
         cur.append(line)
         size += len(line) + 1
-    if cur or not parts:
-        parts.append("\n".join(cur))
+        if fence and line == begin:
+            inside = True
+        elif fence and line == end:
+            inside = False
+
+    for line in body.split("\n"):
+        while len(line) > room:
+            add(line[:room])
+            line = line[room:]
+        add(line)
+    parts.append("\n".join(cur))
     return parts
 
 
@@ -1107,7 +1127,8 @@ def create_server(store: Store | None = None) -> MCPServer:
             e = s.entry(function)
             st = s.states[e]
             request, _ = s.request(e)
-            body = render_request(request).rstrip()
+            nonce = secrets.token_hex(6)
+            body = render_request(request, nonce=nonce).rstrip()
             last = body.rsplit("\n", 1)
             if last[-1].startswith("Recover this function as C"):
                 body = last[0].rstrip()
@@ -1121,7 +1142,7 @@ def create_server(store: Store | None = None) -> MCPServer:
             elif st.feedback:
                 first = st.feedback.splitlines()[0]
                 head.append(f"Last attempt ({st.rep.name if st.rep else '?'}): {first}")
-            pieces = split_parts(body)
+            pieces = split_parts(body, fence=(f"BEGIN-BINARY-DATA-{nonce}", f"END-BINARY-DATA-{nonce}"))
             n = len(pieces)
             if not 1 <= part <= n:
                 raise ToolError(f"function {e:#x} has {n} part{'s' if n > 1 else ''}; part must be 1 to {n}.")
