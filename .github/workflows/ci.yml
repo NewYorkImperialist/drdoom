@@ -44,6 +44,12 @@ jobs:
           ld.lld --version
           z3 --version
 
+      # Ubuntu 24.04 sets kernel.apparmor_restrict_unprivileged_userns=1, which stops bubblewrap (an
+      # unprivileged user namespace). Landlock is the fallback; this step makes bubblewrap work too.
+      - name: Allow unprivileged user namespaces (Linux)
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
       - name: Install Python 3.12 and the locked dependencies
         run: |
           uv python install 3.12
@@ -51,6 +57,15 @@ jobs:
 
       - name: Show the compiler sandbox drdoom will use
         run: uv run python -c "from drdoom import sandbox; print(sandbox.pick())"
+
+      - name: Attack the Linux compiler sandbox, each backend on its own
+        if: runner.os == 'Linux'
+        run: |
+          for b in bwrap landlock; do
+            echo "== $b"
+            DRDOOM_SANDBOX=$b uv run python -c "from drdoom import sandbox; assert sandbox.pick() == '$b', sandbox.pick()"
+            DRDOOM_SANDBOX=$b uv run pytest -q -p no:cacheprovider tests/test_sandbox.py
+          done
 
       # Tests that need Ghidra skip without it; Mach-O builds skip off macOS (tests/conftest.py).
       - name: Run the tests
