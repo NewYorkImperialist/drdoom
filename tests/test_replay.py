@@ -67,3 +67,24 @@ def test_access_wrapping_past_the_top_of_memory():
                          protect=[(CODE, CODE + 8)], fixed=[(CODE, CODE + 8)])
     assert run.error is None, run.error
     assert run.regs["x0"] == 0x44332211
+
+
+def test_x86_pinned_bytes_above_52_bits_make_the_run_inconclusive():
+    """Unicorn's x86-64 CPU cuts addresses to 52 bits, so pinned counterexample bytes written at a higher
+    address are never read back: the run must say it can't be trusted rather than report wrong values as
+    conclusive (mutation test, spike/mutation/replay_high_addr.py)."""
+    from drdoom.arch import X86_64
+    code, load, value = 0x400000, bytes.fromhex("488b07c3"), 0x1122334455667788   # mov rax, [rdi]; ret
+    sp, ret = 0x7800_0000_FD00, (0x5000_0000_0000).to_bytes(8, "little")
+    for addr, trusted in ((replay.HEAP + 0x100, True), (0x000F_0000_0000_0100, True),
+                          (0xFFFF_FFFF_FFFF_8100, False), (0x0010_0000_0000_0100, False)):
+        regs = {r: 0 for r in X86_64.seeded}
+        regs.update(RSP=sp, RDI=addr)
+        pinned = {addr + i: b for i, b in enumerate(value.to_bytes(8, "little"))}
+        mem = lambda a, _p=pinned: ret[a - sp] if sp <= a < sp + 8 else _p.get(a, 0)  # noqa: E731
+        sc = replay.Scenario(regs, mem, [], overrides=pinned)
+        run = replay.execute(X86_64, [(code, load)], code, sc, {}, set(), fixed=[(code, code + len(load))])
+        if trusted:
+            assert run.emulator_limit is None and run.regs["RAX"] == value
+        else:
+            assert run.emulator_limit is not None, hex(addr)

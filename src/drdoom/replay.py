@@ -141,6 +141,13 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     writes: dict[int, int] = {}
     run = Run({}, writes)
     seeded: set[int] = set()                    # bytes that already have their initial value (see on_read)
+    if arch.name != "aarch64":
+        # The CPU reads the 52-bit cut of an address, never the full address these bytes were written at, so
+        # the run would read other values and still look conclusive (mutation test, replay_high_addr.py).
+        high = next((a for a in sc.overrides if a >= 1 << 52), None)
+        if high is not None:
+            run.emulator_limit = (f"the scenario pins memory at {high:#x}, above the 52-bit addresses the "
+                                  "x86-64 emulator can reach")
 
     def on_unmapped(mu_, access, address, size, value, user):
         # An access may wrap around the top of the address space: its last byte is then on page 0.
