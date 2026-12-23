@@ -303,6 +303,9 @@ class Signature:
     # A callee declared with `...`: every argument register past the named ones may carry a value, so all
     # are compared at 8 bytes (plus AL, the vector-register count, on x86-64).
     variadic: bool = False
+    # A float, double or vector parameter or return value. Their values live in vector registers, which the
+    # prover does not compare yet, so a function (or callee) with one is not proven (tested instead).
+    has_float: bool = False
 
 
 # --------------------------------------------------------------------------- executor
@@ -692,6 +695,11 @@ class Executor:
 
     def _call(self, st: State, target: z3.BitVecRef) -> None:
         k = len(st.events)
+        t = z3.simplify(target)
+        callee = self.callee_sigs.get(t.as_long()) if z3.is_bv_value(t) else None
+        if callee is not None and callee.has_float:
+            raise Unsupported(f"call to {t.as_long():#x} passes or returns floating-point values, "
+                              "which the prover does not compare yet")
         st.events.append(CallEvent(z3.simplify(target), self._call_args(st, target), st.mem))
         st.mem = st.mem.after_call(k)
         sp = self.arch.sp
@@ -702,6 +710,9 @@ class Executor:
             self.set_reg(st, name, z3.BitVec(f"{self.tag}_clobber{k}_{name}", vn.size * 8))
         for name in self.arch.flags:
             self.set_reg(st, name, z3.BitVec(f"{self.tag}_clobber{k}_{name}", 8))
+        for name in self.arch.vector_caller_saved:
+            vn = self.regs[name]
+            self.set_reg(st, name, z3.BitVec(f"{self.tag}_clobber{k}_{name}", vn.size * 8))
         sig = self.callee_sigs.get(z3.simplify(target).as_long()) if z3.is_bv_value(z3.simplify(target)) else None
         ret = self.inputs.call_result(k)
         if sig is not None and 0 < sig.ret_bytes < 8:

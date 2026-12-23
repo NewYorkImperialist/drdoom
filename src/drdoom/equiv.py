@@ -158,6 +158,9 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     only is asking about exactly the inputs on which both versions stay within the bound. If the path
     count explodes (or the pairs pass MAX_LOOP_PAIRS), K is halved and the check retried (down to 1); the verdict names the K used."""
     t0 = time.monotonic()
+    if sig.has_float:
+        return Result(UNSUPPORTED, "the prototype has floating-point or vector values, which the prover "
+                      "does not compare yet", seconds=0.0)
     inputs = Inputs(arch, rodata or [])
     assume = assumptions(arch, inputs)
     k = loop_bound

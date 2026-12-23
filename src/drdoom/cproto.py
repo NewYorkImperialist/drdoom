@@ -135,13 +135,23 @@ def parse_prototype(proto: str) -> Signature:
     # Floating-point parameters travel in vector registers, so they take no integer argument slot.
     ints = [p for p in params if not _is_float(p)]
     return Signature(type_bytes(ret, is_return=True) if ret else 4,   # implicit int
-                     [type_bytes(p) for p in ints], variadic=is_variadic(proto))
+                     [type_bytes(p) for p in ints], variadic=is_variadic(proto),
+                     has_float=any(_is_float(t) or _is_vector(t) for t in [ret, *params]))
 
 
 def is_variadic(proto: str) -> bool:
     """Whether the prototype's parameter list ends in `...`."""
     s, _, _, open_at = _locate(proto)
     return s[open_at + 1:-1].replace(" ", "").endswith("...")
+
+
+_VECTOR = re.compile(r"^(__m\d+[a-z]*|u?int\d+x\d+(x\d+)?_t|float\d+x\d+(x\d+)?_t|poly\d+x\d+_t)$")
+
+
+def _is_vector(param: str) -> bool:
+    t = _ATTRIBUTE.sub(" ", param)
+    return not any(c in t for c in "*[(") and (any(_VECTOR.match(w) for w in _IDENT.findall(t))
+                                               or "vector_size" in param or "_Complex" in t)
 
 
 def _is_float(param: str) -> bool:

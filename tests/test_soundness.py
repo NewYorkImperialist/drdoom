@@ -78,3 +78,33 @@ def test_f4_variadic_arguments_are_compared(target):
     r, _, fuzz_fail = prove_and_replay(orig, "f", good, S(8, [8, 8]), callee, ["g"], fuzz=100)
     assert r.verdict == PROVEN and not fuzz_fail, (r.verdict, r.reason, fuzz_fail)
 
+
+F5_CASES = {
+    # E4: float argument to a callee (the integer argument registers are equal on both sides).
+    "float_arg": ("__attribute__((noinline)) long g(double d) { return (long)d; }\n"
+                  "long f(double a, double b) { return g(a) + 1; }\n",
+                  "long g(double d);\nlong f(double a, double b) { return g(b) + 1; }\n",
+                  "long f(double a, double b)", {"g": "long g(double d)"}),
+    # E5: double return value (test; fcsel / movaps: no float arithmetic).
+    "float_ret": ("double f(double a, double b, int c) { return c ? a : b; }\n",
+                  "double f(double a, double b, int c) { return c ? b : a; }\n",
+                  "double f(double a, double b, int c)", {}),
+    # E6: a callee's float result, read through a union.
+    "float_result": ("__attribute__((noinline)) double g(void) { return 2.5; }\n"
+                     "long f(double x) { union { double d; long l; } u; u.d = g(); return u.l; }\n",
+                     "double g(void);\n"
+                     "long f(double x) { g(); union { double d; long l; } u; u.d = x; return u.l; }\n",
+                     "long f(double x)", {"g": "double g(void)"}),
+}
+
+
+@pytest.mark.parametrize("target", ["aarch64-macho", "x86_64-elf"])
+@pytest.mark.parametrize("case", list(F5_CASES))
+def test_f5_float_values_are_not_proven(case, target):
+    """F5: float/vector values (arguments, return values, callee results) were invisible to the prover."""
+    orig_c, bad, proto, callees = F5_CASES[case]
+    orig = original(orig_c, target)
+    callee_sigs = {orig.symbols[n]: cproto.parse_prototype(p) for n, p in callees.items()}
+    r = prove(orig, "f", bad, cproto.parse_prototype(proto), callee_sigs, list(callees))
+    assert r.verdict != PROVEN, (r.verdict, r.reason)
+
