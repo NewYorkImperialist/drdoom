@@ -220,13 +220,16 @@ NINE_T = "long (*g)(long,long,long,long,long,long,long,long,long)"
 
 
 @pytest.mark.parametrize("target", BOTH)
-def test_indirect_call_with_a_float_argument_is_unsupported(target):
+def test_indirect_call_with_a_float_argument_is_compared(target):
+    """The double the call-site type gives is compared in XMM0 / v0 (it was UNSUPPORTED before floats were
+    modelled). arm64's proof carries the "stack" label (the original leaves x7 unset)."""
     orig = U + "long f(long (*g)(double), long x, long y) { union U u; u.l = x; return g(u.d) + y; }\n"
     wrong, _ = check(target, orig, U + "long f(long (*g)(double), long x, long y) "
                      "{ union U u; u.l = y; return g(u.d) + y; }\n", "long f(long (*g)(double), long x, long y)")
-    assert_not_proven(wrong)
+    assert wrong.verdict == pipeline.COUNTEREXAMPLE, (wrong.verdict, wrong.prover)
     twin, _ = check(target, orig, orig, "long f(long (*g)(double), long x, long y)")
-    assert_tested_not_proven(twin, "function pointer", unknown_ok=True)
+    assert twin.verdict in (pipeline.PROVEN, pipeline.PROVEN_ASSUMING), (twin.verdict, twin.prover, twin.detail)
+    assert all(a.startswith("callees read no stack argument") for a in twin.assumes), twin.assumes
     assert [c["indirect"] for c in twin.abi["calls"]] == [True]
 
 

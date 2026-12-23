@@ -165,12 +165,18 @@ def test_float_certificate_reparses_and_rechecks(mul2_proof):
     r = mul2_proof
     assert r.verdict == PROVEN and not r.relaxed, (r.verdict, r.reason, r.relaxed)
     assert "(set-logic QF_ABVFP)" in r.smt2 and "A12" in r.smt2
-    for text in (r.smt2, r.original_smt2, r.pairs_smt2):
+    for text in (r.smt2, r.original_smt2):
         if not text:
             continue
-        s = z3.Solver()
-        s.from_string(text)
-        assert s.check() == z3.unsat
+        assert "(set-logic QF_ABVFP)" in text
+        # As the prover asks it: the FP tactic, then (on unknown) z3's solver for the certificate's logic.
+        answers = []
+        for s in (equiv.fp_tactic_solver(), z3.SolverFor("QF_ABVFP")):
+            s.from_string(text)
+            answers.append((s.check(), s.reason_unknown()))
+            if answers[-1][0] != z3.unknown:
+                break
+        assert answers[-1][0] == z3.unsat, answers
     if r.pairs_smt2:
         n, bad = equiv.check_pairs(r.pairs_smt2)
         assert n and not bad
