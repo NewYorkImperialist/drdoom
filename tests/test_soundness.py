@@ -7,7 +7,7 @@ not say PROVEN.
 import pytest
 import z3
 
-from drdoom import cproto, symex
+from drdoom import build, cproto, symex
 from drdoom.equiv import COUNTEREXAMPLE, PROVEN
 from drdoom.symex import Signature as S
 from tests.helpers import original, prove, prove_and_replay
@@ -144,14 +144,21 @@ NINE_DECL = "long g(long a, long b, long c, long d, long e, long f, long h, long
 
 @pytest.mark.parametrize("target", ["aarch64-macho", "x86_64-elf"])
 def test_f3_stack_passed_arguments_are_compared(target):
-    """F3: arguments past the argument registers travel on the stack and were never compared."""
+    """F3: arguments past the argument registers travel on the stack and were never compared.
+
+    On arm64 Mach-O the default (Apple ABI) build refuses calls with stack arguments (build.Unsupported);
+    the prover is checked here with the Linux layout, which is the same as Apple's for 8-byte arguments."""
     orig = original(NINE + "long f(long x) { return g(x, x, x, x, x, x, x, x, x) + 1; }\n", target)
     callee = {orig.symbols["g"]: S(8, [8] * 9)}
-    bad = NINE_DECL + "long f(long x) { return g(x, x, x, x, x, x, x, x, x + 1) + 1; }\n"
-    r, diffs, _ = prove_and_replay(orig, "f", bad, S(8, [8]), callee, ["g"], fuzz=0)
-    assert r.verdict == COUNTEREXAMPLE, (r.verdict, r.reason)
+    abi = "aapcs64" if target == "aarch64-macho" else None
     good = NINE_DECL + "long f(long x) { return g(x, x, x, x, x, x, x, x, x) + 1; }\n"
-    r, _, fuzz_fail = prove_and_replay(orig, "f", good, S(8, [8]), callee, ["g"], fuzz=100)
+    if abi:
+        with pytest.raises(build.Unsupported):
+            prove(orig, "f", good, S(8, [8]), callee, ["g"])
+    bad = NINE_DECL + "long f(long x) { return g(x, x, x, x, x, x, x, x, x + 1) + 1; }\n"
+    r, diffs, _ = prove_and_replay(orig, "f", bad, S(8, [8]), callee, ["g"], fuzz=0, abi=abi)
+    assert r.verdict == COUNTEREXAMPLE, (r.verdict, r.reason)
+    r, _, fuzz_fail = prove_and_replay(orig, "f", good, S(8, [8]), callee, ["g"], fuzz=100, abi=abi)
     assert r.verdict == PROVEN and not fuzz_fail, (r.verdict, r.reason, fuzz_fail)
 
 

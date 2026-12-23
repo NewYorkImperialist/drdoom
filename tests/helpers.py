@@ -8,11 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from drdoom import binfmt, build, equiv, verify
+from drdoom import binfmt, build, contract, equiv, verify
 from drdoom.arch import AARCH64, X86_64, Arch
 from drdoom.symex import Signature
 
-TARGETS = {"aarch64-macho": (AARCH64, "macho"), "x86_64-elf": (X86_64, "elf")}
+TARGETS = {"aarch64-macho": (AARCH64, "macho"), "x86_64-elf": (X86_64, "elf"),
+           "aarch64-elf": (AARCH64, "elf")}
 
 
 def original(c_source: str, target: str) -> binfmt.Image:
@@ -28,27 +29,30 @@ def original(c_source: str, target: str) -> binfmt.Image:
 
 
 def _pair(orig: binfmt.Image, func: str, recovered_c: str, sig: Signature | None,
-          callee_sigs: dict[int, Signature] | None, pinned_names) -> verify.Pair:
+          callee_sigs: dict[int, Signature] | None, pinned_names, abi: str | None = None) -> verify.Pair:
+    """abi: as `build.recompile`; None = the original's own (`contract.abi_of`), as the pipeline does."""
     pinned = {n: orig.symbols[n] for n in pinned_names}
-    rec = build.recompile(recovered_c, func, orig.arch, pinned, base=build.recompile_base(orig))
+    rec = build.recompile(recovered_c, func, orig.arch, pinned, base=build.recompile_base(orig),
+                          abi=contract.abi_of(orig) if abi is None else abi)
     a_addr, a_code = orig.function_bytes(func)
     return verify.Pair(orig, a_addr, a_code, rec, sig or Signature(), callee_sigs or {}, func)
 
 
 def prove(orig: binfmt.Image, func: str, recovered_c: str, sig: Signature | None = None,
           callee_sigs: dict[int, Signature] | None = None, pinned_names: list[str] = (),
-          timeout_ms: int = 60000) -> equiv.Result:
-    return _pair(orig, func, recovered_c, sig, callee_sigs, pinned_names).prove(timeout_ms)
+          timeout_ms: int = 60000, abi: str | None = None) -> equiv.Result:
+    return _pair(orig, func, recovered_c, sig, callee_sigs, pinned_names, abi).prove(timeout_ms)
 
 
 def prove_and_replay(orig: binfmt.Image, func: str, recovered_c: str, sig: Signature,
-                     callee_sigs: dict[int, Signature], pinned_names: list[str], fuzz: int = 200):
+                     callee_sigs: dict[int, Signature], pinned_names: list[str], fuzz: int = 200,
+                     abi: str | None = None):
     """Prove, then check the verdict concretely: counterexamples must replay, PROVEN must survive fuzzing.
 
     Returns (result, replay_diffs, fuzz_failures), with the same concrete setup the pipeline uses
     (verify.Pair).
     """
-    pair = _pair(orig, func, recovered_c, sig, callee_sigs, pinned_names)
+    pair = _pair(orig, func, recovered_c, sig, callee_sigs, pinned_names, abi)
     res = pair.prove()
     replay_diffs = pair.replay(res.counterexample) if res.counterexample is not None else []
     fuzz_fail = []

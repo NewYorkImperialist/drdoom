@@ -42,7 +42,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import BaseModel, Field
 
-from drdoom import __version__, binfmt, build, cproto, outdir, pipeline
+from drdoom import __version__, binfmt, build, contract, cproto, outdir, pipeline
 from drdoom import config as _config
 from drdoom import decompile as _decompile
 from drdoom import setup as _setup
@@ -241,7 +241,8 @@ class Session:
                              model="mcp", attempts=rnd + 1, repairs=rnd, rounds=prior_rounds)
         if getattr(self, "_ret_use", None) is None:
             self._ret_use = pipeline.return_use_lookup(self.image, self.funcs)
-        ctx = pipeline.CheckContext(self.image, self.base, Path(self.work.name), self.options, self._ret_use)
+        ctx = pipeline.CheckContext(self.image, self.base, Path(self.work.name), self.options, self._ret_use,
+                                    contract.abi_of(self.image))
         try:
             check = pipeline.check_candidate(ctx, rep, rnd, request, cand, code, callee_sigs)
         except Exception as err:  # noqa: BLE001 - report it to the agent; the server keeps going
