@@ -45,7 +45,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import BaseModel, Field
 
-from drdoom import __version__, binfmt, build, contract, cproto, outdir, pipeline, sandbox
+from drdoom import __version__, binfmt, build, contract, cproto, gaps, outdir, pipeline, sandbox
 from drdoom import config as _config
 from drdoom import decompile as _decompile
 from drdoom import setup as _setup
@@ -91,6 +91,7 @@ MAX_PAGE = 1000
 # drdoom_function splits longer material into parts: Claude Code warns about results over about 10,000 tokens
 # and moves very long ones to a file instead of showing them.
 FUNCTION_PART_CHARS = 40_000
+MAX_GAP_ROWS = 200        # gaps between functions listed in a result's `gaps` (the text names at most 20)
 
 
 def _check_sizes(**fields: Any) -> None:
@@ -285,6 +286,27 @@ class Session:
                 "bound": (rep.prover or {}).get("bound") if rep and st.status.startswith("bounded") else None,
                 "attempts": st.attempts, "name": rec[0] if rec else None,
                 "prototype": rec[1] if rec else None, "restored": st.restored}
+
+    def coverage(self) -> tuple[str, list[dict[str, Any]]]:
+        """What of the code sections the listed functions don't hold: a sentence for the agent, and each gap
+        (padding or unlisted code). ("", []) when the file's section table can't be read."""
+        cached = getattr(self, "_coverage", None)
+        if cached is None:
+            try:
+                sections = gaps.exec_sections(self.binary)
+            except Exception:  # noqa: BLE001 - lief raises many kinds; no section table, no gap report
+                log.exception("could not read the sections of %s", self.binary)
+                sections = []
+            if not sections:
+                cached = ("", [])
+            else:
+                bodies = [r for f in self.funcs.values() for r in f.body]
+                found = gaps.find_gaps(self.image.read, self.image.arch.name, sections, bodies)
+                thunks = sum(1 for f in self.funcs.values() if (f.is_thunk or f.is_external) and f.body
+                             and any(lo <= f.entry < hi for lo, hi in sections))
+                cached = (gaps.summary(found, thunks), [g.to_dict() for g in found])
+            self._coverage = cached
+        return cached
 
     def build(self) -> dict[str, Any]:
         """The build the proofs are about (`pipeline.build_record`), plus the loop bound."""
@@ -1042,7 +1064,8 @@ def create_server(store: Store | None = None) -> MCPServer:
         _assuming ones are proven only if callers and callees use values as the declared types say. A
         SETUP ERROR (Ghidra, Java) is not a problem with the binary: show the user the command it names.
         Long lists come in pages (`offset`, `limit`, `next_offset`); file paths in other results are relative
-        to `out_dir`."""
+        to `out_dir`. `gaps` lists the code-section bytes outside every listed function: padding (nop, int3,
+        zero fill), or unlisted code that no result covers; the notes say which."""
         _check_sizes(binary=binary, out_dir=out_dir)
         limit = _page_limit(offset, limit)
         with store.lock:
@@ -1056,6 +1079,8 @@ def create_server(store: Store | None = None) -> MCPServer:
                 notes.append(f"{restored} result(s) marked restored were read back from report.json (signed by "
                              "drdoom on this machine); they were not re-checked in this session. Resubmit a "
                              "function to check it again.")
+            covered, gap_rows = s.coverage()
+            notes.append(covered)
             notes = [n for n in notes if n]
             note = "".join(f"{n}\n" for n in notes)
             head = (f"{s.binary} ({s.image.arch.name}): {len(s.order)} functions, callees first. "
@@ -1064,6 +1089,7 @@ def create_server(store: Store | None = None) -> MCPServer:
             return _result(f"{head}\n{_table(s, page.offset, page.stop)}\n\n{nxt_text}",
                            {"binary": str(s.binary), "arch": s.image.arch.name,
                             "out_dir": str(s.out_dir), "counts": counts, "notes": notes,
+                            "gaps": gap_rows[:MAX_GAP_ROWS],
                             "next": f"{nxt:#x}" if nxt is not None else None, "next_step": nxt_text,
                             **page.fields(s)},
                            message=f"{head}{nxt_text}")
@@ -1201,7 +1227,8 @@ def create_server(store: Store | None = None) -> MCPServer:
     def drdoom_status(binary: BinaryArg, offset: OffsetArg = 0, limit: LimitArg = None) -> CallToolResult:
         """Progress for a binary: every function in call-graph order with its status, `verdict_text` (the
         verdict as it must be shown, with its loop bound K or assumption) and recovered name, totals, the
-        output directory, and `caveat` (say it with the results). Writes report.json and SUMMARY.md there
+        output directory, `coverage` (whether code outside the listed functions is only padding) and `caveat`
+        (say it with the results). Writes report.json and SUMMARY.md there
         (always for every function; the list in this result comes in pages: `offset`, `limit`,
         `next_offset`)."""
         _check_sizes(binary=binary)
@@ -1215,13 +1242,15 @@ def create_server(store: Store | None = None) -> MCPServer:
             except OutputError as err:
                 raise ToolError(f"could not write the report: {err}") from None
             counts = _counts(s)
+            covered, gap_rows = s.coverage()
             head = (f"{s.binary}: {len(s.order)} functions; {_counts_line(counts)}\n"
                     f"Output: {s.out_dir} (report: {path.name}, summary: {summary.name})\n"
-                    f"{page.note('drdoom_status')}")
+                    + (f"{covered}\n" if covered else "") + f"{page.note('drdoom_status')}")
             return _result(*_with_notes(
                 f"{head}\n{_table(s, page.offset, page.stop)}\n\n{CAVEAT}",
                 {"binary": str(s.binary), "out_dir": str(s.out_dir), "report": s.rel(path),
-                 "summary": s.rel(summary), "counts": counts, "caveat": CAVEAT, **page.fields(s)},
+                 "summary": s.rel(summary), "counts": counts, "coverage": covered or None,
+                 "gaps": gap_rows[:MAX_GAP_ROWS], "caveat": CAVEAT, **page.fields(s)},
                 f"{head}{CAVEAT}", []))
 
     return server
