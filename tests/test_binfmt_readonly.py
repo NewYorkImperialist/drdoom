@@ -38,7 +38,9 @@ def _macho(extra: str):
 
 
 def _elf_so(extra: str, arch_name: str) -> binfmt.Image:
-    """A shared library, linked as ld.so would load it (lld's default -z relro)."""
+    """A shared library, linked as ld.so would load it (lld's default -z relro). For aarch64, RELRO is padded
+    to 64 KiB pages: lld pads it to 4 KiB by default, and on a 16/64 KiB-page kernel that tail stays
+    writable, so binfmt treats it as writable (tests/test_binfmt_elf.py)."""
     from drdoom.arch import AARCH64, X86_64
     arch = {"x86_64": X86_64, "aarch64": AARCH64}[arch_name]
     work = Path(tempfile.mkdtemp(prefix="drdoom-so-"))
@@ -46,7 +48,9 @@ def _elf_so(extra: str, arch_name: str) -> binfmt.Image:
     build._run([build.clang(), f"--target={arch.clang_target_elf}", *build.COMMON_CFLAGS, "-fPIC",
                 "-fvisibility=hidden", *arch.extra_cflags, "-c", "-o", str(work / "lib.o"), str(work / "lib.c")],
                "compile", workdir=work.resolve())
-    build._run([build.tool("ld.lld"), "-shared", "-o", str(work / "lib.so"), str(work / "lib.o")], "link", workdir=work.resolve())
+    pages = ["-z", "common-page-size=65536", "-z", "max-page-size=65536"] if arch_name == "aarch64" else []
+    build._run([build.tool("ld.lld"), "-shared", *pages, "-o", str(work / "lib.so"), str(work / "lib.o")], "link",
+               workdir=work.resolve())
     return binfmt.load(work / "lib.so")
 
 
