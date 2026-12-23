@@ -137,7 +137,7 @@ import z3
 
 from drdoom import contract
 from drdoom.arch import Arch
-from drdoom.symex import (BACKSTOP_MS, CLOBBER, CLOBBER2, ENTRY, RESULT2, SET, SRET_PTR, STACK_FLOOR, STATIC_CHAIN,
+from drdoom.symex import (BACKSTOP_MS, CLOBBER, CLOBBER2, ENTRY, FRESULT, RESULT2, SET, SRET_PTR, STACK_FLOOR, STATIC_CHAIN,
                           STATIC_CHAIN_REG, Executor, Inputs, LoopFound, PathResult, Program, Signature, Unsupported,
                           _work, args_by_signature, budget, clear_caches, float_refused, hit_backstop,
                           site_register_count)
@@ -611,6 +611,22 @@ class Differ:
                             differs if al is None else z3.And(z3.UGT(al, i), differs)))
                 continue
             o = ea.vorigin[i]
+            if o == FRESULT:
+                # What an earlier call's floating-point result left: its low 8 bytes are that result (the same
+                # in both versions), compared as an argument (with a signature that doesn't declare it: only
+                # with the label "fargs"); the rest is what that call left, junk under A10 as below.
+                lo = _width(xa, 8) != _width(xb, 8)
+                if not ea.fsig:
+                    out.append((f"call {k} vector register {name} (low 8 bytes: an earlier call's result)", lo))
+                elif not _width(xa, 8).eq(_width(xb, 8)):
+                    self.twins.append(Twin("fargs", f"call {k}: the low 8 bytes of {name} are not compared (the "
+                                           "callee's signature declares no floating-point argument there)", lo))
+                hi_a, hi_b = z3.Extract(127, 64, xa), z3.Extract(127, 64, xb)
+                if not hi_a.eq(hi_b):
+                    by_b = eb.vby.get(i) if eb.vorigin[i] in (CLOBBER, FRESULT) else None
+                    for key, detail, cond in self._kept(k, name, ea.vby.get(i), by_b, xb):
+                        self.twins.append(Twin(key, detail, cond))
+                continue
             if o == CLOBBER:
                 by_b = eb.vby.get(i) if eb.vorigin[i] == CLOBBER else None
                 for key, detail, cond in self._kept(k, name, ea.vby.get(i), by_b, xb):
@@ -642,7 +658,8 @@ class Differ:
             if decl or self.sig.ret_bytes or self.sig.sret or xa.eq(xb):
                 continue
             oa, ob = pa.vorigin.get(name), pb.vorigin.get(name)
-            if oa is not None and ob is not None and oa[0] == ob[0] == CLOBBER and oa[1] == ob[1]:
+            if oa is not None and ob is not None and oa[0] == ob[0] and oa[0] in (CLOBBER, FRESULT) \
+                    and oa[1] == ob[1]:
                 continue                # both return what the same call left there: junk to any caller
             self.twins.append(Twin("fret", f"{name} is not compared at the return (the function is declared void)",
                                    xa != xb))

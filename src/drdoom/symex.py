@@ -532,6 +532,9 @@ class CallEvent:
 
 
 ENTRY, CLOBBER, CLOBBER2, RESULT2, SET = "entry", "clobber", "clobber2", "result2", "set"
+# A vector register untouched since a call's floating-point result went into its low bytes (the rest is what
+# that call left: junk, as for CLOBBER).
+FRESULT = "fresult"
 MAX_STACK_RUN = 128                 # most undeclared stack-argument slots compared at one call (more: refused)
 STACK_RUN_GAP = 3                   # most empty slots in a row in that run (padding for a 32-byte alignment)
 SRET_PTR = -1                       # CallEvent.frame_ptrs key of x8 (the arm64 struct-return pointer)
@@ -1532,6 +1535,7 @@ class Executor:
             cur = self.reg(st, name)
             res = z3.Extract(8 * w - 1, 0, self.inputs.call_fresult(k, i))
             self.set_reg(st, name, z3.Concat(z3.Extract(cur.size() - 1, 8 * w, cur), res))
+            st.clobbers[name] = (self.reg(st, name), FRESULT, k, t, chains[name])
         if sig is not None and sig.sret:
             # x86-64 hands the pointer back in RAX (a function of the compared RDI: shared); arm64 leaves x0
             # undefined (it keeps this version's clobber value). Nothing in the second result register.
