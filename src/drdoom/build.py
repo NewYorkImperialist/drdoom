@@ -530,7 +530,6 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
 SPLICE_WITH_SPACE = re.compile(r"\\[ \t\v\f]+(?:\r\n|\n|\r)")
 SPLICE_WITH_SPACE_MSG = ("the C has a backslash followed by spaces or tabs at the end of a line, which is not "
                          "allowed; to continue a line, end it with the backslash, else remove the backslash")
-_PASTE_IN_DEFINE = re.compile(r"^[ \t]*#[ \t]*define\b[^\n]*##", re.M)
 _PRAGMA = re.compile(r"\b(?:pragma|_Pragma|__pragma)\b")
 
 
@@ -547,10 +546,12 @@ def _clean_source(c_source: str) -> str:
     if SPLICE_WITH_SPACE.search(c_source):
         raise BuildError(SPLICE_WITH_SPACE_MSG, "")
     # Token pasting in a macro can build `__has_include` out of pieces, a file-existence probe that leaves no
-    # trace in the dependency list or the preprocessed text. Recovered C has no use for it.
+    # trace in the preprocessed text. Recovered C has no use for it. Refused anywhere, comments and strings
+    # included, like pragmas: a #define can be spelled `%:define`, `#/**/define`, ..., and `%:%:` is `##`.
     joined = c_source.replace("\\\n", "")
-    if _PASTE_IN_DEFINE.search(joined):
-        raise BuildError("the C uses ## (token pasting) in a #define, which is not allowed", "")
+    if "##" in joined or "%:%:" in joined:
+        raise BuildError("the C uses ## (token pasting), which is not allowed; recovered C needs no token "
+                         "pasting (remove ## from comments and strings too)", "")
     # Pragmas run inside clang, some while preprocessing (before the checks on the preprocessed text): the
     # `comment(lib, "<path>")` pragma makes lld open a file and quote it, `GCC dependency` probes whether a
     # file exists, `clang __debug` crashes or spins clang. Refused by name anywhere, comments included, so

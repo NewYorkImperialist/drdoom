@@ -351,3 +351,20 @@ def test_text_checks_take_linear_time(body):
     except build.BuildError:
         pass
     assert time.perf_counter() - t < 1.0
+
+
+# -- token pasting in every spelling: the ## check read only `#define` written plainly ---------------------
+
+@pytest.mark.parametrize("define", ["#define CAT(a, b) a%:%:b\n", "%:define CAT(a, b) a##b\n",
+                                    "#/**/define CAT(a, b) a##b\n", "#\vdefine CAT(a, b) a##b\n",
+                                    "# /*\n*/ define CAT(a, b) a##b\n"],
+                         ids=["digraph-paste", "digraph-define", "comment", "vtab", "comment-newline"])
+def test_token_pasting_is_refused_however_spelled(define, outside, tmp_path, text_checks_only):
+    errors = []
+    for i, p in enumerate((outside, outside.with_name("missing.h"))):
+        src = (define + f'#if CAT(__has_incl, ude)("{p}")\nint f(int a) {{ return 1; }}\n'
+               "#else\nint f(int a) { return 0; }\n#endif\n")
+        with pytest.raises(build.BuildError, match="token pasting") as e:
+            build.recompile(src, "f", AARCH64, {}, workdir=tmp_path / f"w{i}")
+        errors.append(str(e.value))
+    assert errors[0] == errors[1]
