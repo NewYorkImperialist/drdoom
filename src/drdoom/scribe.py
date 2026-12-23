@@ -925,8 +925,14 @@ def check(request: ScribeRequest, result: ScribeOutput) -> list[str]:
         if g.addr not in known:
             problems.append(f"global {g.name!r} at {g.address} is not a listed data or string address")
     code = _code_text(result.c_source)
-    for word, pattern in (("volatile", r"\bvolatile\b"), ("inline assembly", r"\b(?:__asm__|asm)\b"),
-                          ("compiler builtins", r"\b__builtin_\w+")):
+    # Every spelling clang accepts: `__volatile__`/`__volatile` and `__asm` are its GNU alternates, and the
+    # atomic builtins (`__sync_*`, `__atomic_*`, `__c11_atomic_*`, `__scoped_atomic_*`, ...) have no
+    # `__builtin_` prefix.
+    for word, pattern in (("volatile", r"\b(?:volatile|__volatile__|__volatile)\b"),
+                          ("inline assembly", r"\b(?:__asm__|__asm|asm)\b"),
+                          ("compiler builtins", r"\b__builtin_\w+"),
+                          ("atomic builtins", r"\b(?:__sync|__atomic|__c11_atomic|__scoped_atomic|__opencl_atomic|"
+                                              r"__hip_atomic)_\w+")):
         if re.search(pattern, code):
             problems.append(f"c_source uses {word}, which is not allowed")
     return problems + _literal_problems(result.c_source) + _attribute_problems(code) + _layout_problems(code)
