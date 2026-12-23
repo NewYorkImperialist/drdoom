@@ -5,7 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import shlex
 import stat
+import subprocess
 import zipfile
 from pathlib import Path
 
@@ -161,13 +164,25 @@ def test_quiet_suppresses_persona_and_banner():
     assert "PROVEN" in text and "parse_header" in text
 
 
-def test_normal_shows_persona_and_formats_fields():
+def test_placeholder_persona_lines_are_never_printed():
+    # The lines aren't approved yet: normal output shows none of them.
     out, c = recording_output("normal")
-    out.persona(Events.repair_round, round=3)
-    out.persona(Events.function_start)  # missing field stays literal
-    text = c.export_text()
-    assert "[placeholder] repair round 3" in text
-    assert "{name}" in text
+    for event in Events:
+        out.persona(event, round=3, name="f", target="t")
+    assert c.export_text() == ""
+
+
+def test_approved_persona_lines_print_in_normal_mode_only(monkeypatch):
+    # The mechanism stays: a line that is no longer a placeholder is shown, formatted, in normal mode.
+    monkeypatch.setitem(LINES, Events.repair_round, ["round {round} for {name}"])
+    out, c = recording_output("normal")
+    out.persona(Events.repair_round, round=3)   # missing field stays literal
+    assert "round 3 for {name}" in c.export_text()
+    for mode in ("quiet", "json"):
+        out, c = recording_output(mode)
+        out.persona(Events.repair_round, round=3)
+        assert c.export_text() == ""
+    assert persona.format_line(Events.function_start, name="g") == "[placeholder] starting function g"
 
 
 def test_verdict_running_cost_and_summary():
@@ -315,7 +330,7 @@ def test_setup_lists_what_is_missing_with_one_fix_each(tmp_path, monkeypatch, fa
     fixes, optional = tail.split("Optional:")
     assert [ln.split()[0] for ln in fixes.strip().splitlines()] == ["clang", "JDK"]
     assert "brew install llvm" in fixes and "brew install --cask temurin@21" in fixes
-    assert "brew install z3" in optional and "Then run drdoom setup again." in optional
+    assert "brew install z3" in optional and f"Then run {dsetup.drdoom_command('setup')} again." in optional
     assert "(Ghidra needs it)" in r.stdout
 
     doc = json.loads(run(["--json", "setup"]).stdout)
@@ -501,3 +516,166 @@ def test_sandbox_check_names_bubblewrap(monkeypatch, platform_name, pm, hint):
     assert not c.ok and not c.optional and c.hint == hint and "user namespaces" in c.note
     monkeypatch.setattr(sandbox, "pick", lambda: "bwrap")
     assert dsetup.check_sandbox().ok
+
+
+# -- fresh-install fixes (spike/launch/FRESH-INSTALL.md) -------------------------------------------------
+
+CHECKOUT = Path(dsetup.__file__).resolve().parents[2]
+
+
+def _no_plugin(monkeypatch):
+    for var in ("DRDOOM_PLUGIN_ROOT", "CLAUDE_PLUGIN_ROOT", "UV_PROJECT_ENVIRONMENT"):
+        monkeypatch.delenv(var, raising=False)
+
+
+def test_prove_without_credentials_prints_no_placeholder(tmp_path, monkeypatch):
+    from drdoom import binfmt, cli
+    binary = tmp_path / "t.bin"
+    binary.write_bytes(b"\x7fELF")
+    monkeypatch.setattr(binfmt, "load", lambda path: None)
+    monkeypatch.setattr(cli, "_check_sandbox", lambda: "test")
+    monkeypatch.setattr(dsetup, "check_credentials",
+                        lambda: dsetup.Check("Claude credentials", False, "no ANTHROPIC_API_KEY and no ant CLI"))
+    r = run(["prove", str(binary)])
+    assert r.exit_code == 1
+    assert "no Claude credentials" in r.stderr
+    assert "[placeholder]" not in r.output
+
+
+def test_commands_name_how_to_run_drdoom(monkeypatch):
+    _no_plugin(monkeypatch)
+    assert dsetup.checkout_root() == CHECKOUT                       # the tests run from a checkout
+    project = shlex.quote(str(CHECKOUT))
+    assert dsetup.drdoom_command("setup") == f"uv run --project {project} --extra ghidra drdoom setup"
+    assert dsetup.sync_command() == f"uv sync --project {project} --extra ghidra"
+    monkeypatch.setattr(dsetup, "checkout_root", lambda: None)      # installed as a tool: on PATH
+    assert dsetup.drdoom_command("setup", "--yes") == "drdoom setup --yes"
+    assert "--extra ghidra" in dsetup.sync_command()
+    monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", "/p dir")
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "/v")
+    assert dsetup.drdoom_command("setup") == ("UV_PROJECT_ENVIRONMENT=/v uv run --frozen --project '/p dir' "
+                                              "--extra ghidra drdoom setup")
+    assert dsetup.sync_command() == "UV_PROJECT_ENVIRONMENT=/v uv sync --frozen --project '/p dir' --extra ghidra"
+
+
+def test_setup_fix_list_prints_commands_that_run(tmp_path, monkeypatch, fast_checks):
+    _no_plugin(monkeypatch)
+    monkeypatch.setattr(dsetup, "latest_release_asset", lambda: (_ for _ in ()).throw(OSError("offline")))
+    r = run(["--quiet", "setup"], input="n\n")
+    assert r.exit_code == 1
+    setup_cmd = dsetup.drdoom_command("setup")
+    assert setup_cmd.startswith("uv run --project ")
+    assert f"{setup_cmd} --yes" in r.stdout and f"{setup_cmd} --ghidra /path/to/ghidra" in r.stdout
+    assert f"Then run {setup_cmd} again." in r.stdout
+    assert not any(ln.strip().startswith("drdoom setup") for ln in r.stdout.splitlines())
+    assert "  Ghidra" in r.stdout
+
+
+def test_uv_sync_hints_keep_the_ghidra_extra(monkeypatch):
+    _no_plugin(monkeypatch)
+    real_import = dsetup.importlib.import_module
+
+    def failing(name, *a, **k):
+        if name == "lief":
+            raise ImportError("No module named 'lief'")
+        return real_import(name, *a, **k)
+    monkeypatch.setattr(dsetup.importlib, "import_module", failing)
+    lief = next(c for c in dsetup.check_modules() if c.name == "python module lief")
+    assert not lief.ok and lief.hint == dsetup.sync_command() and "--extra ghidra" in lief.hint
+
+    class OldPython(tuple):
+        major, minor, micro = 3, 11, 9
+    monkeypatch.setattr(dsetup.sys, "version_info", OldPython((3, 11, 9)))
+    py = dsetup.check_python()
+    monkeypatch.undo()
+    assert not py.ok and py.hint.endswith("--extra ghidra") and "uv python install 3.12" in py.hint
+
+
+@pytest.mark.parametrize("doc", ["README.md", "examples/README.md"])
+def test_docs_never_say_plain_uv_sync(doc):
+    # uv sync is exact: without --extra ghidra it uninstalls pyghidra and jpype1.
+    text = (CHECKOUT / doc).read_text()
+    plain = [m.group(0) for m in re.finditer(r"uv sync[^\n`]*", text) if "--extra ghidra" not in m.group(0)]
+    assert plain == []
+
+
+def test_setup_shows_the_checks_before_offering_the_download(tmp_path, monkeypatch, fast_checks):
+    zpath = fake_release_zip(tmp_path)
+    calls: list = []
+    mock_release(monkeypatch, zpath, f"SHA-256: {sha(zpath)}", calls)
+    r = run(["setup"], input="n\n")
+    assert r.exit_code == 1 and calls == []
+    assert r.output.index("JDK 21+") < r.output.index("Download ghidra_12.9_PUBLIC_20261201.zip")
+    assert r.output.index("Download ghidra_") < r.output.index("Missing 1 thing")
+    # After a download, the Ghidra line is shown again with the result.
+    r = run(["setup"], input="y\n")
+    assert r.exit_code == 0 and len(calls) == 1
+    tail = r.output.split("Download ghidra_")[1]
+    assert "12.9" in tail and "All checks passed." in tail
+
+
+@pytest.mark.parametrize("make, says", [
+    (lambda p: p / "no such dir", "does not exist"),
+    (lambda p: (p / "not-ghidra").mkdir() or p / "not-ghidra", "is not a Ghidra folder")])
+def test_wrong_ghidra_install_dir_is_reported_and_not_downloaded_over(tmp_path, monkeypatch, fast_checks,
+                                                                      make, says):
+    looked_up: list = []
+    monkeypatch.setattr(dsetup, "latest_release_asset", lambda: looked_up.append(1))
+    bad = make(tmp_path)
+    monkeypatch.setenv("GHIDRA_INSTALL_DIR", str(bad))
+    for args in (["setup"], ["setup", "--yes"]):
+        r = run(args, input="y\n")
+        assert r.exit_code == 1
+        assert looked_up == [] and "Download" not in r.output
+        assert f"GHIDRA_INSTALL_DIR={bad} ({says}" in r.output
+        assert "GHIDRA_INSTALL_DIR" in r.output.split("To fix:")[1]
+    assert config.load().ghidra_dir is None
+
+
+def test_ghidra_rejections_tell_missing_from_not_ghidra(tmp_path):
+    (tmp_path / "plain").mkdir()
+    (tmp_path / "file").write_text("x")
+    for path, says in (("missing", "does not exist"), ("plain", "is not a Ghidra folder"),
+                       ("file", "is a file, not a folder")):
+        f = dsetup.find_ghidra(str(tmp_path / path), config.Config())
+        assert f.path is None and f.rejected == [f"--ghidra={tmp_path / path} ({says}" + (
+            ": no Ghidra/application.properties)" if says.startswith("is not") else ")")]
+
+
+def test_sandbox_check_says_what_the_sandbox_does(monkeypatch):
+    from drdoom import sandbox
+    monkeypatch.delenv(sandbox.OPT_OUT_ENV, raising=False)
+    monkeypatch.setattr(sandbox, "pick", lambda: sandbox.SANDBOX_EXEC)
+    c = dsetup.check_sandbox()
+    assert c.ok and c.detail.startswith("sandbox-exec:") and "clang and lld run inside it" in c.detail
+    assert "\n" not in c.detail
+
+
+def test_sandbox_hint_on_macos_says_failed_when_sandbox_exec_is_there(monkeypatch, tmp_path):
+    from drdoom import sandbox
+    monkeypatch.delenv(sandbox.OPT_OUT_ENV, raising=False)
+    monkeypatch.setattr(sandbox, "pick", lambda: sandbox.NONE)
+    monkeypatch.setattr(dsetup.sys, "platform", "darwin")
+    present = tmp_path / "sandbox-exec"
+    present.write_text("")
+    monkeypatch.setattr(dsetup, "SANDBOX_EXEC_PATH", str(present))
+    monkeypatch.setattr(dsetup, "sandbox_exec_failure", lambda: "sandbox_apply: Operation not permitted")
+    c = dsetup.check_sandbox()
+    assert not c.ok and "missing" not in c.hint
+    assert c.hint == f"{present} is there but failed: sandbox_apply: Operation not permitted"
+    monkeypatch.setattr(dsetup, "SANDBOX_EXEC_PATH", str(tmp_path / "gone"))
+    assert "is missing: it ships with macOS" in dsetup.check_sandbox().hint
+
+
+def test_jdk_check_names_apples_java_stub(monkeypatch):
+    monkeypatch.delenv("JAVA_HOME", raising=False)
+    monkeypatch.setattr(dsetup.sys, "platform", "darwin")
+    monkeypatch.setattr(dsetup.os, "access", lambda p, mode: p == "/usr/libexec/java_home")
+    monkeypatch.setattr(dsetup.shutil, "which", lambda name: "/usr/bin/java" if name == "java" else None)
+    fail = subprocess.CompletedProcess([], 1, "", "Unable to locate a Java Runtime.")
+    monkeypatch.setattr(dsetup, "_run", lambda cmd, timeout=15: fail)
+    c = dsetup.check_java()
+    assert not c.ok and "unusable" not in c.detail
+    assert c.detail == "no JDK is installed (/usr/bin/java is Apple's stub, not a JDK)"
+    monkeypatch.setenv("JAVA_HOME", "/nowhere")
+    assert "JAVA_HOME: /nowhere/bin/java did not run" in dsetup.check_java().detail

@@ -131,6 +131,11 @@ class OutDir:
                                   "directory.")
         return d
 
+    def check(self) -> None:
+        """Check the components that already exist (no link, nothing but directories) without creating any:
+        refuse a planted link before work whose output may never be written."""
+        self._dir(create=False)
+
     def ensure(self) -> Path:
         """Create the directory (checking every component) and return its path."""
         d = self._dir()
