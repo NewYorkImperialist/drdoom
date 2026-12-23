@@ -449,7 +449,8 @@ DrDoom reads untrusted binaries and compiles C written by a language model, so:
   pick a folder inside `./drdoom-out` (start the server with `drdoom mcp --out-root DIR`
   to move it). DrDoom refuses to write through a symbolic link there, so an archive
   can't redirect output into your files. Ghidra's analysis cache goes to a per-user
-  cache directory.
+  cache directory, and Ghidra's settings and log to `~/.drdoom/ghidra-settings`, so DrDoom
+  doesn't change your own Ghidra settings (recent projects, last opened project).
 - **Saved progress.** The plugin's `report.json` is signed with a key in `~/.drdoom`
   and is only picked up again if the signature matches, so a `report.json` that came
   with a download can't mark functions as proven. Picked-up results are labelled
@@ -590,24 +591,37 @@ uvx --from z3-solver z3 examples/clamp-counterexample/clamp.query.smt2  # sat: t
 
 ### Quick start
 
-*The standalone CLI (`drdoom prove`) is under construction; `drdoom setup` and the plugin work.*
+**Claude Code plugin** (no API key, no `ant`). Run the two `claude plugin` commands
+[above](#install-as-a-claude-code-plugin--mcp-server), then ask Claude to decompile a binary. If
+Ghidra or anything else is missing, the first `drdoom_open` prints the `drdoom setup` command to
+paste into a terminal.
+
+**MCP server from a checkout** (Codex, Cursor or any MCP client; no API key, no `ant`):
 
 ```sh
 git clone https://github.com/NewYorkImperialist/drdoom.git
 cd drdoom
-uv sync --extra ghidra
-ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
-uv run drdoom setup            # checks Python, clang, Ghidra + JDK 21, the compiler sandbox,
-                               # z3 and (optional) credentials, and
-                               # prints the command that fixes each missing one;
+uv sync --extra ghidra         # keep --extra ghidra: a plain uv sync removes pyghidra
+uv run drdoom setup            # checks Python, clang, Ghidra + JDK 21, the compiler sandbox and z3,
+                               # prints the command that fixes each missing one, then
                                # offers to download Ghidra if it's missing
-uv run drdoom prove <binary>
 ```
+
+Then add the server to your client with the `claude mcp add` or `codex mcp add` line above.
 
 `drdoom setup` prints the exact install command for your system (Homebrew, apt or dnf) for
 anything it finds missing. If it can't reach github.com to download Ghidra, download the
 `ghidra_*_PUBLIC_*.zip` from the [releases page](https://github.com/NationalSecurityAgency/ghidra/releases),
-unzip it, and run `uv run drdoom setup --ghidra /path/to/ghidra`.
+unzip it, and run `uv run drdoom setup --ghidra /path/to/ghidra`. Run the `uv run` commands in
+the checkout folder, or add `--project /path/to/drdoom` after `uv run`.
+
+**Standalone CLI** (`drdoom prove`). This one is still under construction. It calls the Claude
+API itself, so after the checkout steps above it also needs credentials:
+
+```sh
+ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+uv run drdoom prove <binary>
+```
 
 ## License
 
