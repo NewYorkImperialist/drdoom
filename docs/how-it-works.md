@@ -12,29 +12,29 @@ The code is in `src/drdoom/pipeline.py` (the CLI loop) and `src/drdoom/mcp_serve
 
 **1. Decompile.** Ghidra runs once per binary, through PyGhidra (`src/drdoom/decompile.py`). For every function it records Ghidra's C, the disassembly, the callees and callers, the data and strings it uses, and whether it is a thunk or import stub. Thunks and import stubs are not proven. drdoom orders the functions so callees come before their callers. That way, when the model writes a caller, it is told the names and prototypes already recovered for the callees.
 
-**2. Write C.** The model gets the Ghidra output and the rules in `src/drdoom/prompts/`. In the CLI, drdoom calls the Claude API. In the plugin, your own agent calls `drdoom_function` and then `drdoom_prove`. Either way the model returns: a name, a one-line prototype, one C translation unit, a list of the global data it declared with their original addresses, the callees it used, and notes. The prototype matters: the proof compares the return value and the arguments at the widths the prototype declares.
+**2. Write C.** The model gets the Ghidra output and the rules in `src/drdoom/prompts/`. In the CLI, drdoom calls the Claude API. In the plugin, your own agent calls `drdoom_function` and then `drdoom_prove`. Either way the model returns: a name, a one-line prototype, one C translation unit, a list of the global data it declared with their original addresses, the callees it used, and notes. The prototype must match the C: drdoom reads the real signature from clang's compilation of the C and rejects a prototype that says something else. The proof first compares the whole return register and every argument register and stack slot at 8 bytes. If the two versions differ only in bits the declared types leave unused, it proves again at the declared widths and labels the verdict, for example `PROVEN (assumes return type int)`.
 
-**3. Lint, then compile.** drdoom first checks the C without compiling it (`scribe.check` and `pipeline.lint`): only `<stdint.h>`, `<stddef.h>` and `<stdbool.h>` may be included; no `volatile`, inline assembly or `__builtin_` calls; every callee and global must be one that was listed for this function; the prototype must parse and match the name; a `void` prototype is rejected if callers of the original read the return register. Then `build.recompile` runs clang and lld:
+**3. Lint, then compile.** drdoom first checks the C without compiling it (`scribe.check` and `pipeline.lint`): only `<stdint.h>`, `<stddef.h>` and `<stdbool.h>` may be included; no `volatile`, inline assembly, `__builtin_` calls or pragmas (the words `pragma`, `_Pragma` and `__pragma` are refused anywhere in the text, comments included); every callee and global must be one that was listed for this function; the prototype must parse and match the name; a `void` prototype is rejected if callers of the original read the return register. Then `build.recompile` runs clang and lld:
 
-- clang flags: `-O2 -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -fno-pic -fno-builtin -fno-inline-functions -fno-vectorize -fno-slp-vectorize`, plus `--target=x86_64-linux-gnu` or `--target=aarch64-linux-gnu` (and `-fsigned-char -ffixed-x18` on arm64);
-- lld links a static ELF just above the original binary's address range, and `--defsym` pins every callee and global to its address in the original. So a call to `parse_header` in the new code goes where the original call went;
+- clang runs in the compiler sandbox (sandbox-exec on macOS, bubblewrap or Landlock on Linux; see [security.md](security.md)), with flags `-nostdinc -isystem <clang's own include folder> -O2 -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -fno-pic -fno-builtin -fno-inline-functions -fno-vectorize -fno-slp-vectorize`, plus `--target=x86_64-linux-gnu` or `--target=aarch64-linux-gnu` (and `-fsigned-char -ffixed-x18` on arm64). `report.json` and every certificate record the exact flags, the clang version line and the sandbox;
+- lld (`--no-pie -static --no-dependent-libraries`) links a static ELF just above the original binary's address range, and `--defsym` pins every callee and global to its address in the original. So a call to `parse_header` in the new code goes where the original call went;
 - for an arm64 Mach-O original, the C is compiled with Apple's calling rules and then retargeted to ELF (`build._compile_apple_arm64`).
 
 A compile error goes back to the model with the filtered compiler log.
 
-**4. Prove.** `equiv.check` lifts the original function's bytes and the recompiled function's bytes into Ghidra P-code with pypcode, executes both symbolically from the entry (every path to a return), and builds one formula that says "some entry state makes the two versions differ" (see [verdicts.md](verdicts.md) for what "differ" means). Z3 gets that formula with a timeout of 60 s. `unsat` means no such state exists. The formula is normalised first (details in [certificates.md](certificates.md)) and saved as the certificate. Outcomes: `PROVEN`, `BOUNDED` (loops, up to K iterations, default 8), `COUNTEREXAMPLE`, `UNKNOWN` (solver gave up), `UNSUPPORTED` (the prover cannot model something in the code).
+**4. Prove.** `equiv.check` lifts the original function's bytes and the recompiled function's bytes into Ghidra P-code with pypcode, executes both symbolically from the entry (every path to a return), and builds one formula that says "some entry state makes the two versions differ" (see [verdicts.md](verdicts.md) for what "differ" means). Z3 gets that formula with a fixed work budget (1,000 million z3 "rlimit" units for the final query, about 200 CPU seconds on an M1), so the verdict is the same on a loaded or idle machine. A 30-minute wall clock is only a backstop, and a verdict it decides says so. If the whole query runs out of budget, drdoom tries one pair of paths at a time; that proof writes an extra `<name>.pairs.smt2`. `unsat` means no such state exists. The formula is normalised first (details in [certificates.md](certificates.md)) and saved as the certificate. Outcomes: `PROVEN`, `BOUNDED` (loops, up to K iterations, default 8), `COUNTEREXAMPLE`, `UNKNOWN` (the solver ran out of its work budget), `UNSUPPORTED` (the prover cannot model something in the code).
 
 **5. Fuzz.** `verify.Pair` runs both versions in the Unicorn emulator (`src/drdoom/replay.py`):
 
 - on a **counterexample**: replays the solver's input on both versions and records the concrete difference, which goes back to the model;
-- after **PROVEN** or **BOUNDED**: 200 random runs. A difference after PROVEN means the prover has a bug. The verdict becomes `PROVER_BUG`, never `PROVEN`. A difference after BOUNDED is on inputs past the loop bound, so it is a real counterexample and goes back for repair;
-- when there is **no proof** (UNKNOWN, UNSUPPORTED, loops with `--loop-bound 0`): 500 random runs. If they all agree, the verdict is `TESTED`. A difference is a counterexample.
+- after **PROVEN** or **BOUNDED**: 200 random runs. A difference after PROVEN means the prover has a bug. The verdict becomes `PROVER_BUG`, never `PROVEN`. A difference after BOUNDED on an input that goes past the loop bound is a real counterexample and goes back for repair. A difference on an input that stays within the bound is a prover bug (`PROVER_BUG`), because the proof covers it. If drdoom can't count the run's loop iterations, the difference is treated as past the bound;
+- when there is **no proof** (UNKNOWN, UNSUPPORTED, loops with `--loop-bound 0`): 500 random runs. If none differs and at least 50 ran to completion, the verdict is `TESTED`; with fewer, `UNKNOWN`. A difference is a counterexample.
 
-The fuzzer's callee model is the prover's: callees are not executed, they return random values. So fuzzing cross-checks the prover on the prover's own terms. It cannot catch a wrong callee model. See [trusted-base.md](trusted-base.md).
+In fuzzing, callees are not executed: they return random values and change memory outside the stack, the same way in both versions, and what each callee can see is compared at every call. A callee given a pointer into the frame may also change the frame. So fuzzing checks the prover's verdict under the same callee model; it cannot catch a wrong callee model. See [trusted-base.md](trusted-base.md).
 
 **6. Repair.** On a counterexample, a build error or a lint failure, the model gets the failing C and the feedback (the inputs at the widths of its prototype, bytes behind pointers, callee results, the concrete difference), and returns a full new translation unit. The CLI allows 3 repairs per function (`Options.max_repairs`), so at most 4 model answers. If the last problem is a counterexample, the verdict is `COUNTEREXAMPLE`. If it is a build error or lint failure, the verdict is `FAILED`.
 
-In the plugin, the server counts attempts but does not stop the agent. The skill and the server's instructions tell the agent to allow at most 3 fixes. After the fourth attempt the server's reply tells the agent to move on unless it sees the fix.
+In the plugin, the server counts attempts but does not stop the agent. The skill and the server's instructions tell the agent to allow at most 3 fixes. After the fourth attempt the server's reply tells the agent to move on unless it sees the fix, and the `next` field stops pointing at the function.
 
 ## Worked example: `abs_diff`
 
@@ -66,7 +66,7 @@ unsigned abs_diff(unsigned a, unsigned b) {
 }
 ```
 
-Prototype: `unsigned abs_diff(unsigned a, unsigned b)`, so the proof compares a 4-byte return value and two 4-byte arguments. clang compiles this to different instructions from the original:
+Prototype: `unsigned abs_diff(unsigned a, unsigned b)`. The proof compares the whole of RAX first; here both versions write a 32-bit register, which zeroes the upper half, so the full comparison already holds and the verdict is plain `PROVEN` (I re-ran this snippet on current main to check). clang compiles this to different instructions from the original:
 
 ```
 mov    eax,edi
@@ -119,7 +119,6 @@ What I did and did not run for this example:
 
 - Ran: the build, prove, fuzz and replay steps, with a script that uses `tests/helpers.py`. Real output above. On the same machine, `clamp` from the same file gives `PROVEN` (the recompiled bytes are identical to the original) and a planted `<=` bug gives a counterexample.
 - Did not run: Ghidra, the model, the lint step, `report.json` writing. The C above was written by hand. In a real run it comes from the model, and Ghidra's output is part of what the model sees.
-- Platform note: on this Linux machine, `#include <stdint.h>` in the recovered C is refused by the build step ([install.md](install.md#known-problem-on-ubuntu-clang-18)). This example does not include it.
 - The numbers (solver time, the counterexample's input) will differ on another machine or Z3 version. The verdicts should not.
 
 To reproduce:

@@ -1,6 +1,6 @@
 # drdoom
 
-> **Draft.** Written against the code at commit `82dd86d`. Where a page says "I could not run this", it means it. Differences between the README and the code are listed in [MISMATCHES.md](MISMATCHES.md).
+> **Draft.** First written against the code at commit `82dd86d` and updated against `main` on 2026-12-23. Where a page says "I could not run this", it means it. Differences between the README and the code that are still open are listed in [MISMATCHES.md](MISMATCHES.md).
 
 ## What it is
 
@@ -12,16 +12,16 @@ You give it a stripped binary. For each function, a language model writes C. drd
 
 If the solver says no, the function gets the verdict `PROVEN` and a certificate file you can re-check with another solver. If it says yes, you get that input. The model sees it and tries again, up to three times.
 
-When no proof is possible (loops that are too long, instructions the prover does not model), drdoom runs both versions on random inputs and reports `TESTED`. That is weaker evidence, and the verdict says so.
+When no proof is possible (loops that are too long, instructions the prover does not model), drdoom runs both versions on random inputs and reports `TESTED`. That is weaker evidence, and the verdict says so. TESTED needs at least 50 random runs that ran to completion; with fewer, the verdict is `UNKNOWN`.
 
 ## What it is not
 
 - **Not a source-code recovery tool.** It proves that the C you get behaves like the machine code. It does not recover the original source, comments, types or names. Names and comments are the model's guesses and are not part of any proof.
 - **Not a proof about the C language.** The proof is about the machine code that clang produces from the C, with the flags drdoom records. Another compiler or other flags can give different behavior.
 - **Not unconditional.** Every proof rests on assumptions: that Ghidra's instruction semantics are right, that callers follow the calling convention, and more. See [trusted-base.md](trusted-base.md).
-- **Not finished.** The README calls this Phase 0. The prover is small-function software today: in a survey of zlib (using zlib's own source as the "recovered" C) it proved or bounded 35 and 38 of 78 functions, which is 10% and 12% of the code by size, and almost all of them short. See [limits.md](limits.md).
-- **Not a sandbox.** It parses hostile binaries and compiles model-written C on your machine. See [security.md](security.md).
-- **Not a floating-point tool.** Functions that take, return or call something with `float`, `double` or vector values are not proven. They fall back to testing.
+- **Not finished.** The README calls this early preview. The prover handles small functions best. With the true source as the "recovered" C (no model), it proved or bounded about half of the functions of zlib and of a sample of liblzma, but only about a tenth of their code by size, almost all of it in short functions. These numbers were measured before the December 23 prover changes and have not been re-measured. See [limits.md](limits.md).
+- **Not a full sandbox.** It parses hostile binaries in its own process. clang and lld run in an OS sandbox (sandbox-exec on macOS, bubblewrap or Landlock on Linux), but the binary parsers, Ghidra and the emulator do not. See [security.md](security.md).
+- **Not a floating-point tool.** Functions that take, return or pass `float`, `double` or vector values (as clang compiles the C, not as the prototype is spelled) are not proven. They fall back to testing.
 
 ## Who it is for
 
@@ -71,4 +71,4 @@ A full example with real output is in [how-it-works.md](how-it-works.md).
 | [security.md](security.md) | Threat model and what is not protected |
 | [limits.md](limits.md) | Targets, loops, floats, measured coverage |
 | [outputs.md](outputs.md), [terminal-ui.md](terminal-ui.md) | Stubs: waiting on the owner's decision |
-| [MISMATCHES.md](MISMATCHES.md) | Where README, prompts, skills or docstrings disagree with the code |
+| [MISMATCHES.md](MISMATCHES.md) | Where README, prompts, skills or docstrings disagreed with the code at `82dd86d`, with each entry's status on current main |

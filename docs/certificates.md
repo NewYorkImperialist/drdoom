@@ -2,7 +2,7 @@
 
 A certificate is a text file that holds the question the solver answered. You can give it to a different solver and get the answer yourself, without running drdoom.
 
-Certificates are written for `PROVEN` and `BOUNDED` functions only. They are in the function's output folder next to `<name>.c`.
+Certificates are written for `PROVEN` and `BOUNDED` functions only (including their labelled forms). They are in the function's output folder next to `<name>.c`.
 
 ## The files
 
@@ -11,6 +11,7 @@ Certificates are written for `PROVEN` and `BOUNDED` functions only. They are in 
 | `<name>.smt2` | The query: "is there an entry state where the original and the recompiled code differ?" Bit-vector arithmetic is rewritten into a canonical form first (the "normalised" query). | `unsat` |
 | `<name>.original.smt2` | The same query before the rewrite. | `unsat`. May be slow. That is why the rewrite exists. |
 | `<name>.lemmas.smt2` | One small lemma per rewrite step. Each is in its own `(push)`/`(pop)` block. | `unsat` for every block |
+| `<name>.pairs.smt2` | Only when the whole query ran out of its work budget and was then proven one path pair at a time: the shared assumptions once, then one `(push)`/`(pop)` block per pair of paths. | `unsat` for every block |
 
 `.original.smt2` and `.lemmas.smt2` exist only when the rewrite was used. If the rewrite could not handle the formula (terms too deep), or if it produced a model that the original query rejects, drdoom writes only `<name>.smt2`, un-normalised, and its header does not mention lemmas. In that case, `unsat` for that one file is the whole claim.
 
@@ -18,13 +19,16 @@ Certificates are written for `PROVEN` and `BOUNDED` functions only. They are in 
 
 ## What is inside `<name>.smt2`
 
-Look at a real one: `examples/clamp/clamp.smt2`, or run `drdoom` and open one. The structure (from `equiv._certificate`):
+Look at a real one: `examples/clamp/clamp.smt2`, or run `drdoom` and open one. The shipped examples were generated before the work budget and build lines were added, so their headers lack the `Asked of z3 ...`, `; recompiled with: ...` and `; drdoom ..., compiler sandbox: ...` lines described below; they still check `unsat`. The structure (from `equiv._certificate`):
 
 1. **Comment header.**
    - `A = original <name> @ <address> (<n> bytes), B = recovered <name> @ <address> (<n> bytes)`: the two versions and the sizes of their code.
-   - What `unsat` means.
-   - For `BOUNDED`: `BOUNDED: loops unrolled K times: equal on every input where neither version runs any instruction more than K+1 times.` and `Paths past that bound are left out, so unsat covers exactly the inputs within it.`
+   - What `unsat` means, "under the assumptions in drdoom/equiv.py" (A1-A8, see [trusted-base.md](trusted-base.md)).
+   - `Asked of z3 <version> with a work budget of 1,000,000,000 rlimit units`.
+   - For `BOUNDED`: `BOUNDED: ` followed by the bound text (`proven for every input on which each loop runs at most K iterations ...`) and `Paths past that bound are left out, so unsat covers exactly the inputs within it.`
    - A note that the arithmetic is normalised, and where the lemmas are.
+   - `; recompiled with: <clang version line>, flags: <exact flags>` and `; drdoom <version>, compiler sandbox: <sandbox-exec | bwrap | landlock | none (opted out)>`.
+   - For a labelled verdict, one `; ASSUMES (not checked): ...` line per assumption.
 2. `(set-logic QF_ABV)`: quantifier-free bit-vectors and arrays.
 3. **Declarations.** One 64-bit constant per register at function entry (`in_RSP`, `in_RDI`, ...; on arm64 `in_x0`, ...) and for the flags. An array `mem0` from 64-bit addresses to bytes: the initial memory. `probe_mem` (and `probe_call<k>_mem`): a free address, used to say "memory differs at *some* address". Per call, a fresh result value.
 4. **Assumptions** as `(assert ...)` lines. See below.
@@ -74,7 +78,7 @@ So the files are readable by a second solver and it agrees. The command-line for
 
 **It proves** that the formula in the file is unsatisfiable. If you trust a solver, you no longer have to trust drdoom's solver run.
 
-**It does not prove** that the formula says what drdoom claims. The formula is built by drdoom's symbolic executor (`src/drdoom/symex.py`) from Ghidra's description of each instruction. A mistake in either one gives a certificate that checks and is still wrong. That is assumption A1 and the executor itself in [trusted-base.md](trusted-base.md). The certificate also does not contain the C file, the compiler flags, or the bytes of the code. It names the two code sizes and addresses in the header. To tie it to real bytes you have to disassemble them yourself and read the formula. drdoom has no tool for that.
+**It does not prove** that the formula says what drdoom claims. The formula is built by drdoom's symbolic executor (`src/drdoom/symex.py`) from Ghidra's description of each instruction. A mistake in either one gives a certificate that checks and is still wrong. That is assumption A1 and the executor itself in [trusted-base.md](trusted-base.md). The certificate does not contain the C file or the bytes of the code. It names the clang version and flags, and the two code sizes and addresses. To tie it to real bytes you have to disassemble them yourself and read the formula. drdoom has no tool for that.
 
 **The lemma file** closes one specific gap: the rewrite. Each lemma states that a rewrite step is an identity, with opaque values (memory loads, inputs, products of two unknowns) replaced by fresh variables. A lemma that is `unsat` holds whatever drdoom got wrong. If all lemmas hold, then every term equals its normal form by induction over the formula, so the normalised query is `unsat` only if the original is. The induction is the one step done by hand, not by a solver. It is written out in the docstring of `lemmas()` in `src/drdoom/equiv.py`. Rewrites that change the width (`concat`, `zero_extend`, `extract`, shifts by a constant) are split into a rule lemma plus link lemmas, because solvers are slow on long sums at two widths.
 
@@ -90,10 +94,15 @@ Some assumptions are written as `(assert ...)` lines near the top. You can recog
 | `in_DF = 0` | x86 direction flag is clear |
 | `(select mem0 <address>) = <byte>` | Read-only data holds what the files say |
 
-Other assumptions are **not** visible as separate lines. The callee model (each call's result and memory effect are fresh values shared by both versions, keyed by the call's index) is in the structure of the formula. The assumption that pointers loaded from memory do not point into the function's own frame is added to the path conditions inside the big assertion.
+Not visible as separate lines: the callee model (A4: each call's result and memory effect are fresh values shared by both versions, keyed by the call's index), A6 (pointers not computed from the stack pointer don't point into the frame, added to the path conditions inside the big assertion), A7 (what a callee that can reach the frame may change) and A8 (callees may overwrite their declared stack-argument slots). They are in the structure of the formula.
 
 ### `ASSUMES` lines
 
-**The current code writes no `ASSUMES` lines.** The header only says `unsat = no such state exists = equivalent (under the assumptions in drdoom/equiv.py)`, and the code's own list of assumptions (`A1`-`A5`) is copied into `verdict.json` in `examples/` and into `Result.assumptions`. It is not copied into the `.smt2` file.
+A labelled proof (`PROVEN (assumes ...)`, `BOUNDED (K=..., assumes ...)`) has one header line per assumption, for example:
 
-A plan, `spike/RETURN-WIDTH-PLAN.md` (section 2, step 7), describes `; ASSUMES (not checked): ...` header lines, for example `callers use only bits 0..31 of x0 (return type int)`. They would go with new verdicts `PROVEN_ASSUMING` and `BOUNDED_ASSUMING`. The text would mean: the proof ignored differences in these bits, because the declared type says callers do not read them, and the certificate does not check that claim. None of this is implemented. If a future certificate has such a line, read it as: "this proof is conditional on a fact about callers that the solver was not asked to prove."
+```
+; ASSUMES (not checked): callers use only bits 0..7 of x0 (return type uint8_t)
+; ASSUMES (not checked): g returns 1 byte(s): bits 8..63 of RAX are zero after the call
+```
+
+Read each as: this proof is conditional on a fact about callers or callees that the solver was not asked to prove. The formula in the file is the proof at the declared widths; the full-width query, which failed, is not included.

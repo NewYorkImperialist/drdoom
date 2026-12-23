@@ -14,7 +14,7 @@ What drdoom can and cannot do today. Facts come from the code unless a measureme
 
 The README marks x86-64 ELF and AArch64 Mach-O as "in development". Fat Mach-O files: only the first slice is read (`binfmt.load`). Operating systems for running drdoom: macOS and Linux ([install.md](install.md)).
 
-One consequence of the build step: recovered code is always built as a Linux ELF object, linked just above the original image. For an Apple arm64 original, drdoom compiles with Apple's rules and then retargets the IR. C that needs Apple's stack-argument rules (a variadic call, or a call or definition with more arguments than registers) is not proven: it falls back to `TESTED` with the reason `Apple arm64 passes these arguments on the stack differently from the build drdoom can make; not proven yet`.
+One consequence of the build step: recovered code is always built as a Linux ELF object, linked just above the original image. For an Apple arm64 original, drdoom compiles with Apple's rules and then retargets the IR. C that needs Apple's stack-argument rules (a variadic call, or a call or definition with more arguments than registers) is not proven: it falls back to `TESTED` with the reason `Apple arm64 passes these arguments on the stack differently from the build drdoom can make; not proven yet`. Calls through function pointers with float or stack arguments, structs returned through a hidden pointer and big structs passed by value are also not proven yet.
 
 ## Loops
 
@@ -32,37 +32,41 @@ drdoom does not prove loops. It proves them **up to a bound**.
 
 A function whose prototype has `float`, `double` or a vector type is not proven. `equiv.check` returns `UNSUPPORTED` before looking at the code. The same happens if it calls a function whose prototype has one, or if the lifted code contains a floating-point P-code operation (`symex.py`: `floating point (FLOAT_...)`). Integer SIMD code is modelled only for the eight user operations listed in [trusted-base.md](trusted-base.md). Any other one is `UNSUPPORTED`.
 
-The check is on the **prototype text** the model wrote, not on the C. A `typedef double real`, a struct holding doubles, or a wrong `void` prototype for a function that returns a double can get past it (`spike/review/PROVER-REVIEW.md`, I did not re-test this).
+The check reads clang's compilation of the C (`abi_facts.py`), so a `typedef double real` or a struct holding doubles is caught, and a prototype that disagrees with the C (for example `void` for a function that returns a `double`) is sent back for repair. Floating-point support is planned; the arm64 fused multiply-add must be fixed in Ghidra's description first (`spike/floats/PLAN.md`).
 
 ## What falls back to TESTED
 
-When there is no proof, drdoom runs 500 random inputs on both versions. If they agree, the verdict is `TESTED`. These cases lead there:
+When there is no proof, drdoom runs 500 random inputs on both versions. If none differs and at least 50 ran to completion, the verdict is `TESTED`. If fewer than 50 completed, nothing much was tested, and the function ends as `UNKNOWN`. These cases lead there:
 
 | Cause | Prover answer | Example text in the detail |
 |---|---|---|
-| Solver timeout (60 s) | `UNKNOWN` | `prover UNKNOWN (` + Z3's reason + `)` |
+| Solver ran out of its work budget | `UNKNOWN` | `prover UNKNOWN (...)` |
 | Every path of one version runs past the loop bound | `UNKNOWN` | |
 | Float, double or vector in the prototype, or in a callee's | `UNSUPPORTED` | `the prototype has floating-point or vector values` |
 | An instruction that cannot be lifted, or a user operation drdoom has no model for | `UNSUPPORTED` | `CALLOTHER ...`, `cannot lift instruction at ...` |
 | More than 256 paths, or more than 20 000 steps | `UNSUPPORTED` | `more than 256 paths`, `step limit reached` |
-| A pointer into the function's own frame passed to a callee (an out-parameter, a local buffer), or stored where a callee can read it | `UNSUPPORTED` | `call 0 passes argument 0, a pointer into this function's own stack frame ...` |
+| The two versions lay out the frame differently where a callee can look (passed pointers, frame size, saved registers at different places) | `UNSUPPORTED` | `frame layout ...` |
 | An indirect jump the solver cannot bound, or a jump table it cannot enumerate | `UNSUPPORTED` | `unbounded indirect jump` |
 | The executor reaches an address that is not in the function's own bytes | `UNSUPPORTED` | `jump outside the function to ...` |
 | Apple arm64 stack arguments | `UNSUPPORTED` | see above |
 | `--loop-bound 0` and a loop | `LOOP` | `back edge to ...` |
 
-The out-parameter case is common. `int v; if (get(&v)) return v;` is not proven today.
+Out-parameters and local buffers (`int v; if (get(&v)) return v;`) are proven when both versions lay out the frame alike where the callee can look (assumption A7, [trusted-base.md](trusted-base.md)).
 
-If every random run faults, nothing was tested, and the function ends as `UNKNOWN`.
+If fewer than 50 random runs complete (for example, every run faults), the function ends as `UNKNOWN`.
 
 ## Other limits
 
 - **Frame size.** The stack window is 64 KiB. A bigger frame is not modelled.
-- **Prototype widths.** Return values and arguments are compared at the widths the model declared. See [verdicts.md](verdicts.md), PROVEN.
-- **Indirect calls.** A call through a function pointer has no recovered prototype. drdoom compares all six (x86-64) or eight (arm64) argument registers, and the unused ones can differ between the two versions. The zlib survey saw this give counterexamples that did not replay. I did not re-check it on this commit.
+- **Declared types.** A plain `PROVEN` compares whole registers. A verdict that needs the declared widths is labelled. See [verdicts.md](verdicts.md#labelled-verdicts).
+- **Indirect calls.** A call through a function pointer has no recovered prototype. drdoom compares all six (x86-64) or eight (arm64) argument registers, and the unused ones can differ between the two versions. This still gives false counterexamples, for example zlib's `inflateEnd` through `strm->zfree`; a per-call-site fix is in progress.
 - **Hard queries.** Functions with long store chains (struct copies, many `s->field` updates) can time out in Z3, with symbolic execution finished.
 - **Size limits** (hostile or just large input): files over 512 MiB, zero-fill over 256 MiB per segment, segments over 1 GiB, C over 256 KiB, Ghidra over an hour, and `drdoom prove` over 200 functions. See [security.md](security.md).
 - **Whole programs.** `drdoom conquer` is not wired. `drdoom prove` handles each function by itself, callees first.
+- **Pragmas.** Recovered C can't use any pragma, including `#pragma clang loop` and `#pragma pack`; the word is refused even in comments.
+- **Recursion.** A function that calls itself gets a false counterexample today (seen on the fresh corpus, `spike/rd11-survey/SURVEY.md`).
+- **-O0 binaries** prove much less often than -O2 (fresh corpus: 28% proven or bounded at -O0, 50% at -O2).
+- **Memory faults.** A load or store through a bad pointer is not a crash in the model; only x86 divide errors and stores into read-only memory are.
 
 ## Measured coverage
 
@@ -88,10 +92,18 @@ All 21 counterexamples had a cause on the prover's side, not a wrong recompilati
 
 **These numbers are old.** The survey was written on 2026-12-22 against an earlier version of the prover, and the code has changed since in both directions: some counterexamples are gone, and later soundness fixes turn some earlier proofs into `UNSUPPORTED` (the independent review measured 3 lost proofs out of 38 on x86-64 for one such check, and expected larger losses on ordinary code). I did not re-run the survey here: it downloads zlib's source and takes minutes to hours. The survey was also done on the maintainer's machines (arm64 Mach-O needs macOS).
 
-### liblzma
+### liblzma (`spike/lzma/SURVEY.md`)
 
-**There is no measurement.** The README's roadmap lists "Benchmarks on zlib and liblzma", and `spike/EVALUATION-PLAN.md` plans them, but the file `spike/lzma/SURVEY.md` does not exist in the repository, and no liblzma numbers are anywhere in `spike/`. Do not quote any.
+A 30% sample (85 of 295 functions), true source, both targets: x86-64 about 48% of functions and 12% of bytes proven or bounded, arm64 about 40% and 9%. Fuzzing found no difference on any proven function (3,400 runs). All 15 counterexamples were gaps in the prover, harness or build, not liblzma bugs. Like the zlib numbers, these were measured before the December 23 prover changes.
+
+### Fresh code (`spike/rd11-survey/SURVEY.md`)
+
+58 functions written after the model's training cutoff, true source, x86-64 -O2: 15 PROVEN, 14 BOUNDED, 5 solver ran out, 12 unsupported (7 floats), 10 timed out, 2 false counterexamples.
+
+### Deliberately broken code (`spike/mutation/MUTATION.md`, `spike/eval/EVAL.md`)
+
+623 broken copies of zlib functions: none `PROVEN`. 55 more in the evaluation harness: none `PROVEN`, `BOUNDED` or `TESTED`.
 
 ### Model quality
 
-Nothing here measures how often a model gets a function right in a few rounds. The zlib survey did not use a model, and `spike/rd11/CORPUS.md` only prepares test material ("No LLM or prover was run"). The README says no benchmarks have been run.
+Nothing here measures how often a model gets a function right in a few rounds. The zlib survey did not use a model, and `spike/rd11/CORPUS.md` only prepares test material ("No LLM or prover was run"). The README says no benchmarks have been run. `spike/launch/READINESS.md` records three headless plugin runs on the 13-function test binary (arm64 and x86-64); there is no model run on zlib, liblzma or the fresh corpus yet.
