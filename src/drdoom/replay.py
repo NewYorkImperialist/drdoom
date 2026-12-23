@@ -27,6 +27,7 @@ stack window that differs at the call, and the live frame when the callee can se
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import random
 from dataclasses import dataclass, field
@@ -334,29 +335,52 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
 
     mu.hook_add(uc.UC_HOOK_MEM_UNMAPPED, on_unmapped)
 
-    def check_high(mu_, address: int, what: str) -> None:
-        """x86: the hooks see only the 52-bit cut of an address. Work out the full addresses of the access
-        instruction from its registers: one at or above 2^52 aliases another address in the emulator, while
-        the prover keeps them apart (review F12). Stack accesses are skipped (they go through the stack
-        pointer, which is always low)."""
-        if run.emulator_limit is not None or win_lo <= address < sp0 + PAGE:
-            return
+    # x86: the hooks see only the 52-bit cut of an address (Unicorn's CPU runs without paging). A full address
+    # at or above 2^52 is fine on its own: the cut is then its stand-in, used consistently by this run. It
+    # aliases (the prover keeps the two apart, the emulator doesn't; review F12, X8) only when the cut page is
+    # also reached through another full address, or lands on bytes the run gives meaning by address: an
+    # image, the stack window, a pinned byte, a fixed, read-only or code range.
+    alias_pages: dict[int, int] = {}            # cut page -> the full page it stands for
+    special = _merge([(addr, addr + len(d)) for addr, d in segments] + list(fixed or ()) + list(readonly)
+                     + list(protect) + [(win_lo, sp0 + PAGE)])
+
+    def full_address(mu_, address: int, size: int, what: str) -> int:
+        """The full address of an x86 access the hook sees at `address` (its 52-bit cut), worked out from the
+        instruction's registers; marks the run when the access aliases (see alias_pages)."""
         pc = mu_.reg_read(X86.UC_X86_REG_RIP)
-        for full in _x86_access_addresses(mu_, pc):
-            if full >> 52:
-                limit(LIMIT_HIGH, f"a {what} at {full:#x} (seen by the emulator at {address:#x}) is above the "
+        fulls = _x86_access_addresses(mu_, pc)
+        full = next((f for f in fulls if f & MASK52 == address), None)
+        if full is None:
+            # Not worked out (an op the address program doesn't handle): the access is taken as it is seen,
+            # unless the instruction computes an address above 2^52 somewhere (as F12 did).
+            high = next((f for f in fulls if f >> 52), None)
+            if high is not None:
+                limit(LIMIT_HIGH, f"a {what} at {high:#x} (seen by the emulator at {address:#x}) is above the "
                                   "52-bit addresses the x86-64 emulator can reach")
-                return
+            return address
+        if run.emulator_limit is not None:
+            return full
+        last = address + size - 1
+        for cut, fp in ((address >> 12, full >> 12), (last >> 12, ((full + size - 1) & MASK64) >> 12)):
+            if alias_pages.setdefault(cut, fp) != fp:
+                other = alias_pages[cut]
+                limit(LIMIT_HIGH, f"a {what} at {full:#x} and an access at page {other << 12:#x} are one page "
+                                  "to the x86-64 emulator, which cuts addresses to 52 bits")
+                return full
+        if full != address and (any(lo <= last and address < hi for lo, hi in special)
+                                or any(b in sc.overrides for b in range(address, address + size))):
+            limit(LIMIT_HIGH, f"a {what} at {full:#x} lands, cut to the emulator's 52-bit addresses, on "
+                              f"{address:#x}, which this run uses for something else")
+        return full
 
     def on_write(mu_, access, address, size, value, user):
-        if readonly and run.error is None and any((address - lo + size - 1) % 2**64 < hi - lo + size - 1
+        full = full_address(mu_, address, size, "store") if x86 else address
+        if readonly and run.error is None and any((full - lo + size - 1) % 2**64 < hi - lo + size - 1
                                                   for lo, hi in readonly):     # as symex._readonly_store
-            run.error = f"store to read-only memory at {address:#x} (a crash on hardware)"
+            run.error = f"store to read-only memory at {full:#x} (a crash on hardware)"
             run.fault_kind = FAULT_RO
             mu_.emu_stop()
             return
-        if x86:
-            check_high(mu_, address, "store")
         if win_lo <= address < sp0:
             saved_bytes.difference_update(range(address, address + size))
             if size == 8 and value in entry_saved.values():
@@ -377,7 +401,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     if effects:
         def on_read(mu_, access, address, size, value, user):
             if x86:
-                check_high(mu_, address, "load")
+                full_address(mu_, address, size, "load")
             g = k[0]
             for b in range(address, address + size):
                 b &= MASK64                     # an access may wrap around the top of the address space
@@ -403,6 +427,9 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                     mu_.mem_write(b, bytes([sc.mem(b) & 0xFF]))
 
         mu.hook_add(uc.UC_HOOK_MEM_READ, on_read)
+    elif x86:
+        mu.hook_add(uc.UC_HOOK_MEM_READ, lambda mu_, access, address, size, value, user:
+                    full_address(mu_, address, size, "load") and None)
 
     frame_seen = [False]                        # a callee was given a pointer into the frame (prover: F2)
     entry_saved: dict[str, int] = {}            # entry values of callee-saved registers and the link register
@@ -1012,7 +1039,27 @@ def _frame_byte(seed: int, k: int, x: int) -> int:
 
 
 def _hash_byte(seed: int, addr: int) -> int:
-    return hashlib.blake2b(f"{seed}:{addr >> 6}".encode(), digest_size=64).digest()[addr & 63]
+    return _mem_block(seed, addr >> 6)[addr & 63]
+
+
+@functools.lru_cache(maxsize=1 << 14)
+def _mem_block(seed: int, block: int) -> bytes:
+    """64 generated bytes of memory nobody wrote, as eight 8-byte words. Most words look like what code loads
+    pointers from: a heap address both versions share (HEAP) or another canonical user-space address below
+    2^47, so code that follows a loaded pointer reaches ordinary memory (a random 64-bit value is almost
+    always above the x86 emulator's 52-bit addresses, review X5). The rest are random bytes."""
+    d = bytearray(hashlib.blake2b(f"{seed}:{block}".encode(), digest_size=64).digest())
+    kind = hashlib.blake2b(f"{seed}:kind:{block}".encode(), digest_size=8).digest()
+    for w in range(8):
+        c, raw = kind[w], int.from_bytes(d[8 * w:8 * w + 8], "little")
+        if c < 90:                              # 35%: a heap pointer, 8-byte aligned
+            v = HEAP + (raw & ((1 << 20) - 8))
+        elif c < 154:                           # 25%: some other canonical user-space address
+            v = raw & ((1 << 47) - 1)
+        else:                                   # 40%: random bytes
+            continue
+        d[8 * w:8 * w + 8] = v.to_bytes(8, "little")
+    return bytes(d)
 
 
 def _hash_mem(seed: int) -> Callable[[int], int]:
