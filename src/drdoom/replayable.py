@@ -20,8 +20,8 @@ NULL_END = 0x10000          # no pointers into the first 64 KiB (null and near-n
 MAX_APART = 24              # symbolic address bases compared pairwise for overlap (quadratic)
 APART = 0x1000              # how far two different bases are kept from each other
 SMALL = 1 << 16             # "small integer" argument values: -SMALL < v < SMALL
-TOTAL_RLIMIT = 200_000_000  # all of prefer()'s solver calls together (z3 units; a used-up budget keeps the best)
-CHECK_RLIMIT = 50_000_000   # one call
+TOTAL_RLIMIT = 60_000_000   # all of prefer()'s solver calls together (z3 units; a used-up budget keeps the best)
+CHECK_RLIMIT = 20_000_000   # one call (smaller loses replays, larger only waits longer on hard queries: REPORT.md)
 ROUNDS = 12                 # unsat cores dropped per tier before the tier is given up
 
 
