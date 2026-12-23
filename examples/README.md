@@ -60,5 +60,5 @@ confirmed it.
 ## Rebuilding
 
 `uv run python examples/generate.py` rebuilds every folder from `spike/target.c` with DrDoom's
-own build and prover code (needs clang and ld.lld, and macOS for the arm64 Mach-O example).
+own build and prover code (needs clang and ld.lld, and macOS with Xcode's `xcrun` for the arm64 Mach-O example: on Linux the script stops with `FileNotFoundError: 'xcrun'`, and the checked-in folders are what you get).
 `tests/test_examples.py` re-checks every certificate with z3 on each test run.
