@@ -389,10 +389,31 @@ class Pair:
     def float_blind(self) -> str:
         """What float value fuzzing leaves uncompared ("" when none)."""
         if self.floats is not None:
-            return self.floats.blind
+            blind = [self.floats.blind] if self.floats.blind else []
+            for addr, views in sorted(self.floats.call_sites.items()):
+                known = self.callee_sigs.get(addr)
+                if known is not None and known.has_float and not any(v.has_float for v in views):
+                    # Its known prototype has a float the C's calls don't: which register, the Signature
+                    # doesn't say (review E3).
+                    name = build._printable(self.floats.call_names.get(addr) or f"{addr:#x}")[:60]
+                    blind.append(f"the known prototype of {name} has floating-point values that the C's calls to "
+                                 "it don't, which are not compared")
+            return "; ".join(blind)
         if self.sig.has_float or any(s.has_float for s in self.callee_sigs.values()):
             return "floating-point values are not compared (no float layout)"
         return ""
+
+    @property
+    def float_aware(self) -> bool:
+        """Whether floats are part of this function (in the C, or a known callee prototype): then a vector
+        register the comparison can't see that differs between the versions makes it blind
+        (replay.uncompared_vectors). Code with no float anywhere uses them only as scratch (vectorized loops)."""
+        f = self.floats
+        if f is None:
+            return False
+        return bool(self.sig.has_float or f.ret or f.args or f.callee_args
+                    or any(v.has_float for vs in f.call_sites.values() for v in vs)
+                    or any(s.has_float for s in self.callee_sigs.values()))
 
     def skip_labels(self) -> dict[str, str]:
         """{replay.SKIP_* key: label text}: the prover's texts for left-out argument registers, SKIP_LABELS for
@@ -414,6 +435,8 @@ class Pair:
                 rep.conclusive += 1
                 if not diffs:
                     relaxed |= used
+                    if self.float_aware and not rep.float_blind:
+                        rep.float_blind = replay.uncompared_vectors(self.arch, ra, rb)
                     skipped |= replay.skips_that_mattered(self.arch, self.sig, ra, rb, self.floats)
             else:
                 rep.inconclusive[why[0]] = rep.inconclusive.get(why[0], 0) + 1

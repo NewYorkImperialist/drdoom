@@ -144,3 +144,40 @@ def test_e2_callee_result_used_whole_stays_plain_tested(target, tmp_path):
     f = check(target, GR + "long f(double d) { return g() + (d > 0.5); }\n",
               "long g(void);\nlong f(double d) { return g() + (d > 0.5); }\n", ["g"], tmp_path)
     assert f.verdict == pipeline.TESTED and plain(f), (f.verdict, f.label, f.detail)
+
+
+# -- E3: a float argument of a callee the C drops --------------------------------------------------------------
+
+GF = W + "long g(long a, double d) { __asm__ volatile(\"\" ::: \"memory\"); return a + (long)d; }\n"
+E3_ORIG = GF + "long f(double d, long x) { return g(x, d * 2); }\n"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_e3_dropped_float_argument_is_not_tested(target, tmp_path):
+    f = check(target, E3_ORIG, "long g(long);\nlong f(double d, long x) { return g(x); }\n", ["g"], tmp_path)
+    assert f.verdict == pipeline.UNKNOWN, (f.verdict, f.detail)
+    assert "passes no floating-point argument" in f.detail, f.detail
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_e3_float_argument_passed_stays_tested(target, tmp_path):
+    f = check(target, E3_ORIG, "long g(long, double);\nlong f(double d, long x) { return g(x, d * 2); }\n",
+              ["g"], tmp_path)
+    assert f.verdict == pipeline.TESTED and plain(f), (f.verdict, f.label, f.detail)
+
+
+def test_e3_known_float_prototype_the_c_drops_is_blind():
+    from drdoom import verify
+    from drdoom.replay import FloatLayout
+    from drdoom.symex import Signature
+
+    class P(verify.Pair):
+        def __init__(self, floats, known):
+            self.floats, self.callee_sigs, self.sig = floats, known, Signature(8, [8])
+    sites = {0x1000: (Signature(8, [8]),)}
+    p = P(FloatLayout(call_sites=sites, call_names={0x1000: "h"}), {0x1000: Signature(8, [8], has_float=True)})
+    assert p.float_blind == ("the known prototype of h has floating-point values that the C's calls to it "
+                             "don't, which are not compared")
+    p = P(FloatLayout(call_sites={0x1000: (Signature(8, [8], has_float=True),)}),
+          {0x1000: Signature(8, [8], has_float=True)})
+    assert p.float_blind == ""

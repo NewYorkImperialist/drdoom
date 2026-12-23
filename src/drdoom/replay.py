@@ -127,6 +127,10 @@ class Run:
     ncalls: int = 0
     max_visits: int | None = None             # most times any one instruction ran (count_visits=True)
     vregs: dict[int, int] = field(default_factory=dict)   # vector registers at exit (number: 128-bit value)
+    # {call index: {vector argument register: (value, set)}} for the vector argument registers a call's float
+    # arguments (FloatLayout.callee_args) don't cover, at VEC_SEEN bytes; set: the function put the value
+    # there (or it is one of its own float arguments), not the emulator (uncompared_vectors).
+    vec_args: dict[int, dict[int, tuple[int, bool]]] = field(default_factory=dict)
     # The last call was a tail call (made with the entry stack pointer and the function's own return address):
     # the callee returned straight to the caller, and the run's result is its result.
     tail: bool = False
@@ -217,6 +221,12 @@ class FloatLayout:
 
 # A float argument of a call that the function never set (FloatLayout.callee_args, execute).
 UNSET = ("unset",)
+
+# Vector argument registers (xmm0-7, v0-7), and the bytes of one that uncompared_vectors looks at where the C
+# declares no float: the low 8 on x86-64 (scalar SSE ops keep the upper lanes, which no scalar argument uses),
+# all 16 on arm64 (a scalar write clears the rest).
+VEC_ARGS = 8
+VEC_SEEN = {"x86_64": 8, "aarch64": 16}
 
 
 # x86 MXCSR at every run's start: all exceptions masked, round to nearest (the float plan's assumption A8;
@@ -693,6 +703,15 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 word = int.from_bytes(mu_.mem_read(base + 8 * i, 8), "little")
                 args += (word & ((1 << (8 * n)) - 1),)
                 full.append(word if n == 8 else 0)
+        covered = {r for r, _ in floats.callee_args.get(address, ())} if floats is not None else set()
+        seen_mask = (1 << (8 * VEC_SEEN[arch.name])) - 1
+        vec_seen = {}
+        for r in range(VEC_ARGS):
+            if r not in covered:
+                v = mu_.reg_read(_vector_id(arch, r)) & seen_mask
+                last, meaningful = vset.get(r, (None, True))
+                vec_seen[r] = (v, meaningful or last is None or v != last & seen_mask)
+        run.vec_args[k[0]] = vec_seen
         if floats is not None and address in floats.callee_args:
             for r, n in floats.callee_args[address]:
                 m = (1 << (8 * n)) - 1
@@ -906,6 +925,26 @@ def relax_args(arch: Arch, run: Run, strict: dict[int, Signature], declared: dic
         rest += [args[ns + al + j] & ((1 << (8 * n)) - 1) for j, n in enumerate(stack)]
         events.append((t, tuple(regs + rest) + tuple(args[ns + al + len(stack):])))
     return dataclasses.replace(run, events=events)
+
+
+def uncompared_vectors(arch: Arch, a: Run, b: Run) -> str:
+    """What compare() can't see in two runs that agree there: a vector argument register (Run.vec_args) the
+    original set at a call, which the C's call passes no float in, holding another value in the rewrite (review
+    E3). A callee may read it (the C may have dropped a float argument), or not (a leftover): either way the
+    comparison says nothing about it, so the verdict can't be TESTED. "" when there is none. `a` is the
+    original."""
+    if not conclusive(a, b) or len(a.events) != len(b.events):
+        return ""
+    for k, ((ta, _), (tb, _)) in enumerate(zip(a.events, b.events)):
+        va, vb = a.vec_args.get(k, {}), b.vec_args.get(k, {})
+        if ta != tb:
+            continue
+        for r, (x, was_set) in sorted(va.items()):
+            if was_set and r in vb and vb[r][0] != x:
+                return (f"call {k} (to {ta:#x}): the original passes a value in {_vector_name(arch, r)} where the C "
+                        f"passes no floating-point argument, and the rewrite's value there differs (a dropped "
+                        f"floating-point argument is not compared)")
+    return ""
 
 
 def frame_objects(lo: int, ptrs: dict[int, int], stored: dict[int, int],
