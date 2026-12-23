@@ -36,6 +36,7 @@ Assumptions (part of the trusted base, recorded in every certificate):
   A8. A callee may overwrite the stack-argument slots its signature declares (the ABI gives them to it);
       the caller doesn't read back undeclared outgoing stack-argument slots after a call (compiled code
       never reads its outgoing argument area back).
+  A9. Memory is total: no load or store faults, except a store into read-only data or code (symex.py).
 """
 
 from __future__ import annotations
