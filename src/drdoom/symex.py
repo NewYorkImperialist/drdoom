@@ -84,6 +84,41 @@ class Program:
             self._cache[addr] = Insn(addr, length, body)
         return self._cache[addr]
 
+    def all_reached_directly(self) -> bool:
+        """Whether every instruction of the function, padding aside, is reached from the entry by fall-through
+        and direct branches alone. A switch's cases and a computed goto's labels normally are not: only an
+        indirect jump leads to them. Anything that can't be decoded or followed counts as "no"."""
+        seen: set[int] = set()
+        covered: set[int] = set()
+        todo = [self.base]
+        try:
+            while todo:
+                addr = todo.pop()
+                if addr in seen or not self.contains(addr):
+                    continue
+                seen.add(addr)
+                insn = self.insn(addr)
+                covered.update(range(addr, addr + insn.length))
+                for op in insn.ops:
+                    if op.opcode in (OP.BRANCH, OP.CBRANCH) and op.inputs[0].space.name == "ram":
+                        todo.append(op.inputs[0].offset)
+                last = insn.ops[-1] if insn.ops else None
+                ends = last is not None and (last.opcode in (OP.BRANCHIND, OP.RETURN) or (
+                    last.opcode == OP.BRANCH and last.inputs[0].space.name == "ram"))
+                if not ends:
+                    todo.append(addr + insn.length)
+            addr = self.base
+            while addr < self.base + len(self.code):
+                if addr in covered:
+                    addr += 1
+                    continue
+                if self.disasm(addr).split()[0].lower() not in ("nop", "int3"):
+                    return False
+                addr += self.insn(addr).length
+        except (Unsupported, IndexError):
+            return False
+        return True
+
     def disasm(self, addr: int) -> str:
         d = self.ctx.disassemble(self.code, addr, offset=addr - self.base, max_instructions=1)
         ins = d.instructions[0]
@@ -914,6 +949,7 @@ class Executor:
         self._carry_cache: dict[int, tuple[z3.ExprRef, bool]] = {}
         self._leaf_cache: dict[int, tuple[z3.ExprRef, frozenset | None]] = {}
         self._enum_assume: z3.BoolRef | None = None
+        self._all_direct: bool | None = None
         self._saved_ids: set[int] | None = None
         self._q_bases: set[int] | None = None
         self._sp_base = self.inputs.sp0.get_id()
@@ -1237,6 +1273,10 @@ class Executor:
                 self._goto(st, addr)
                 return ("goto", None)
             return ("exit", self._tailcall(st, target))
+        if self._is_pointer_tail_call(st, target):
+            # One tail call to the symbolic address, as CALLIND is one call to it: the versions must then
+            # agree on the address expression (assumption A12: it is not inside this function's own body).
+            return ("exit", self._tailcall(st, target))
         # Jump table: enumerate the feasible targets under the path condition.
         #
         # The read-only facts are not given to the solver up front (32,660 of them made every model take a
@@ -1304,6 +1344,64 @@ class Executor:
                 given.add(a)
                 out.append(self.inputs.rodata_fact(a, want))
         return out
+
+    # ---- tail calls through a pointer
+    def _is_pointer_tail_call(self, st: State, target: z3.BitVecRef) -> bool:
+        """Whether this jump through a register is a tail call through a function pointer rather than a switch
+        or a computed goto. All of these must hold; otherwise the targets are enumerated:
+          * the stack is as at entry, and so is every callee-saved register and the link register;
+          * the target is a value moved unchanged from memory, an input or a callee's result
+            (_is_plain_pointer): no arithmetic (relative jump tables), no constant (a label's address), no
+            indexed or read-only table;
+          * no code is left that only an indirect jump could reach (a switch's cases, a goto's labels)."""
+        if not simplify(self.reg(st, self.arch.sp)).eq(self.inputs.sp0):
+            return False
+        keep = [*self.arch.callee_saved, self.arch.link_reg]
+        for name in keep:
+            entry = self.inputs.named.get(name)
+            if entry is not None and not simplify(self.reg(st, name)).eq(entry):
+                return False
+        if not self._is_plain_pointer(target):
+            return False
+        if self._all_direct is None:
+            self._all_direct = self.p.all_reached_directly()
+        return self._all_direct
+
+    def _is_plain_pointer(self, e: z3.ExprRef, limit: int = 2000) -> bool:
+        """Whether e is a value moved around but never computed with: bytes of memory, inputs or callee
+        results, put together by Concat / Extract, chosen between by If (store chains). No number may appear
+        as a value. Every memory read in it must be at such a pointer, at one plus a small constant (a struct
+        field), or at a fixed address that is not read-only data (a writable global). Anything indexed is
+        refused: a table lookup need not show its base as one constant (z3 rewrites base + i*8 into a
+        Concat). False when e is too big to look through."""
+        seen: set[int] = set()
+        todo = [e]
+        while todo:
+            x = todo.pop()
+            if x.get_id() in seen:
+                continue
+            seen.add(x.get_id())
+            if len(seen) > limit:
+                return False
+            if z3.is_select(x):
+                at = x.arg(1)
+                if z3.is_bv_value(at):
+                    if self.inputs.rodata_value(at.as_long()) is not None:
+                        return False
+                    continue
+                if z3.is_app_of(at, z3.Z3_OP_BADD) and at.num_args() == 2:
+                    for c, other in ((at.arg(0), at.arg(1)), (at.arg(1), at.arg(0))):
+                        if z3.is_bv_value(c) and (c.as_long() + 0x10000) % 2**64 < 0x20000:
+                            at = other
+                            break
+                todo.append(at)         # the address must be such a pointer too
+            elif z3.is_app_of(x, z3.Z3_OP_ITE):
+                todo.extend((x.arg(1), x.arg(2)))
+            elif z3.is_app_of(x, z3.Z3_OP_CONCAT) or z3.is_app_of(x, z3.Z3_OP_EXTRACT):
+                todo.extend(x.children())
+            elif not (z3.is_const(x) and x.decl().kind() == z3.Z3_OP_UNINTERPRETED):
+                return False
+        return True
 
     # ---- calls and exits
 

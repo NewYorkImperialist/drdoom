@@ -70,6 +70,12 @@ Assumptions (part of the trusted base, recorded in every certificate):
       first undeclared one, below the entry stack pointer, with at most three empty slots in a row (alignment
       padding, up to a 32-byte alignment). Those bytes are compared (compiled code stores every stack
       argument it passes, right above the stack pointer). A run longer than 128 slots is refused.
+  A12. A code address a function takes from memory, a register or a callee and calls or tail-jumps to is not
+      inside that function's own body, its entry aside (C has no such function pointer). A jump through a
+      register is taken to be such a tail call only when the stack and saved registers are as at entry, the
+      target was moved there unchanged, it was not read from an indexed or read-only table, and no
+      code is left that only an indirect jump could reach (symex._is_pointer_tail_call); every other one has
+      its targets enumerated.
 Relaxations (only with a label: Result.relaxed names them, the certificate header lists each place):
   "entry": at a call whose callee has no signature, an argument register the original never writes, past
       the function's own declared parameters, is the caller's junk and is not compared (trusts the declared

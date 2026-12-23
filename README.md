@@ -481,10 +481,13 @@ A proof is only as good as what it rests on. DrDoom assumes:
   emulator maps memory wherever the function looks. Labelling such proofs "assumes valid
   pointers", or turning them into counterexamples, is planned (`spike/rd-memfault/DESIGN.md`).
 - On x86-64, the direction flag is clear at entry (the ABI requires it).
+- A function pointer doesn't point into the middle of the function that calls it. The
+  prover treats a call, or a jump at the end of a function, through a pointer as a call to
+  whatever the pointer holds; both versions must then use the same pointer.
 - No other thread, signal handler or device changes memory while the function runs.
 
 Certificates refer to "the assumptions in drdoom/equiv.py": that file's docstring lists
-them, numbered A1-A11, in the prover's own terms.
+them, numbered A1-A12, in the prover's own terms.
 
 The proof is about the recovered C **as compiled by clang with the recorded
 flags**. A different compiler, different flags, or undefined behavior that another
