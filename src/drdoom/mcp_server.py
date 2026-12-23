@@ -39,7 +39,8 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Annotated, Any, Callable
 
-from mcp.server.mcpserver import MCPServer
+import anyio.from_thread
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import BaseModel, Field
@@ -70,6 +71,13 @@ from drdoom.scribe import SYSTEM_PROMPT, GlobalRef, ScribeResult, render_request
 log = logging.getLogger("drdoom.mcp")
 
 Analyzer = Callable[[Path], dict[int, DecompiledFunction]]
+ProgressFn = Callable[[str], None]
+HEARTBEAT_S = 30.0        # progress while waiting on a long Ghidra analysis (Claude Code's stdio idle limit: 30 min)
+SCRATCH_CAP_ENV = "DRDOOM_MCP_SCRATCH_MB"   # cap on one session's scratch folders (one per attempt), in MB
+DEFAULT_SCRATCH_MB = 1024
+UNSANDBOXED = ("Unsandboxed: the compiler sandbox is turned off for this server, so clang compiles the C without "
+               "one. Tell the user when you report results.")
+PHASE_TEXT = {"compile": "compiling", "prove": "proving", "fuzz": "random testing"}
 
 # Limits on tool arguments (security review F5): an oversized call is refused before any work.
 MAX_C_SOURCE = pipeline.MAX_C_SOURCE
@@ -78,6 +86,8 @@ MAX_PROTOTYPE = 2000
 MAX_NOTES = 8000
 MAX_LIST = 512            # entries in globals / callees_used
 MAX_PATH = 4096           # binary, out_dir
+PAGE_SIZE = 50            # function rows per drdoom_open / drdoom_status result unless `limit` says otherwise
+MAX_PAGE = 1000
 
 
 def _check_sizes(**fields: Any) -> None:
@@ -173,6 +183,7 @@ class FunctionState:
     feedback: str = ""                     # the last attempt's repair feedback ("" if it passed)
     stem: str | None = None                # file stem of <stem>.c / <stem>.smt2 in out_dir
     restored: bool = False                 # rep came from report.json, not checked in this session
+    accepted_round: int | None = None      # the attempt behind the standing accepted result (its scratch is kept)
 
 
 @dataclass
@@ -185,10 +196,12 @@ class Session:
     funcs: dict[int, DecompiledFunction]
     order: list[int]                        # provable functions, callees first
     options: Options
+    scratch_cap: int = DEFAULT_SCRATCH_MB << 20      # bytes of scratch (work/<entry>-<round>/) before trimming
     work: tempfile.TemporaryDirectory = field(
         default_factory=lambda: tempfile.TemporaryDirectory(prefix="drdoom-mcp-"))
     states: dict[int, FunctionState] = field(default_factory=dict)
     started: float = field(default_factory=time.monotonic)
+    rounds_made: dict[tuple[int, int], None] = field(default_factory=dict)   # (entry, round) scratch, oldest first
 
     def __post_init__(self) -> None:
         self.base = build.recompile_base(self.image)
@@ -201,6 +214,16 @@ class Session:
     @property
     def out_dir(self) -> Path:
         return self.out.path
+
+    def rel(self, path: str | Path | None) -> str | None:
+        """`path` as tool results give it: relative to out_dir (out_dir itself is given once, by drdoom_open
+        and drdoom_status)."""
+        if not path:
+            return None
+        try:
+            return str(Path(path).relative_to(self.out_dir))
+        except ValueError:
+            return str(path)
 
     # -- lookups ---------------------------------------------------------------------------
 
@@ -272,7 +295,8 @@ class Session:
         callees = self.pipe._callees(f)
         return pipeline.build_request(self.image.arch.name, f, callees), callees
 
-    def prove(self, e: int, cand: ScribeResult) -> tuple[FunctionReport, pipeline.Check, FunctionState]:
+    def prove(self, e: int, cand: ScribeResult,
+              progress: ProgressFn | None = None) -> tuple[FunctionReport, pipeline.Check, FunctionState]:
         f, st = self.funcs[e], self.states[e]
         request, callees = self.request(e)
         callee_sigs = {c.address: self.pipe._callee_sig(c) for c in callees}
@@ -285,9 +309,12 @@ class Session:
             self._ret_use = pipeline.return_use_lookup(self.image, self.funcs)
         ctx = pipeline.CheckContext(self.image, self.base, Path(self.work.name), self.options, self._ret_use,
                                     contract.abi_of(self.image))
+        def phase(p: str) -> None:
+            if progress is not None:
+                progress(f"{PHASE_TEXT.get(p, p)}: {cand.name} for {f.name} @ {e:#x} (attempt {rnd + 1})")
         try:
             check = pipeline.check_candidate(ctx, rep, rnd, request, cand, code, callee_sigs,
-                                             original_prototype=f.signature or "")
+                                             original_prototype=f.signature or "", phase=phase)
         except Exception as err:  # noqa: BLE001 - report it to the agent; the server keeps going
             log.exception("check_candidate crashed on %#x", e)
             rep.verdict, rep.detail = FAILED, f"internal error: {type(err).__name__}: {err}"
@@ -312,11 +339,45 @@ class Session:
             old.rounds = rep.rounds          # the history still records the attempt
         else:
             st.rep, st.restored = rep, False
+            st.accepted_round = rnd if check.done and rep.verdict in pipeline.ACCEPTED else None
             st.status = (rep.verdict.lower() if check.done
                          else _STATUS_OF_KIND.get(check.kind, "failed"))
             self._save(e, rep, cand)
         self.write_report()
+        if (Path(self.work.name) / f"{e:x}-{rnd}").is_dir():
+            self.rounds_made[(e, rnd)] = None
+        self.scratch_note = self.trim_scratch()
         return rep, check, st
+
+    def trim_scratch(self) -> str:
+        """Keep the scratch folders under `scratch_cap`: delete the oldest attempts' folders that are not behind
+        an accepted result. Returns a note saying what was deleted ("" if nothing was)."""
+        work = Path(self.work.name)
+        total = _tree_size(work)
+        if total <= self.scratch_cap:
+            return ""
+        deleted = freed = 0
+        for e, rnd in list(self.rounds_made):
+            if total <= self.scratch_cap:
+                break
+            if self.states[e].accepted_round == rnd:
+                continue
+            folder = work / f"{e:x}-{rnd}"
+            del self.rounds_made[(e, rnd)]
+            if not folder.is_dir():
+                continue
+            size = _tree_size(folder)
+            shutil.rmtree(folder, ignore_errors=True)
+            total, freed, deleted = total - size, freed + size, deleted + 1
+        mb = lambda n: f"{n / (1 << 20):.1f} MB"  # noqa: E731
+        note = (f"This session's scratch folders passed the {mb(self.scratch_cap)} cap, so drdoom deleted the "
+                f"scratch of the {deleted} oldest attempt(s) that were not accepted ({mb(freed)}). Results, .c files "
+                "and certificates in the output folder are not affected.") if deleted else ""
+        if total > self.scratch_cap:
+            note += ((" " if note else "") + f"Scratch is still {mb(total)}, over the {mb(self.scratch_cap)} cap: "
+                     "what is left belongs to accepted results.")
+        log.info("scratch trim: %s", note)
+        return note
 
     def _save(self, e: int, rep: FunctionReport, cand: ScribeResult) -> None:
         """Write <stem>.c for an accepted verdict, else attempts/<stem>.c (and <stem>.smt2 when PROVEN or
@@ -457,6 +518,28 @@ class Session:
         return n
 
 
+def _tree_size(root: Path) -> int:
+    """Bytes in the files under `root` (symlinks not followed)."""
+    total = 0
+    for dirpath, _dirs, names in os.walk(root):
+        for n in names:
+            try:
+                total += os.lstat(os.path.join(dirpath, n)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def scratch_cap_bytes() -> int:
+    """The per-session scratch cap: $DRDOOM_MCP_SCRATCH_MB (in MB) or DEFAULT_SCRATCH_MB."""
+    raw = os.environ.get(SCRATCH_CAP_ENV, "").strip()
+    try:
+        mb = float(raw) if raw else DEFAULT_SCRATCH_MB
+    except ValueError:
+        mb = DEFAULT_SCRATCH_MB
+    return max(0, int(mb * (1 << 20)))
+
+
 # -------------------------------------------------------------------------- report.json signing
 
 _NAME_OK = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
@@ -583,9 +666,8 @@ def compile_setup_problem() -> str | None:
         else:
             fix = "On macOS, /usr/bin/sandbox-exec must be present."
         return (f"drdoom cannot compile on this machine: no compiler sandbox works here (tried: {tried}). This is "
-                f"a setup problem, not a problem with your C. Stop and tell the user. {fix} Only on a machine and "
-                "binaries you trust, compiling without a sandbox is possible: quit Claude Code and start it again "
-                f"with {sandbox.OPT_OUT_ENV}=1 set in its environment.")
+                "a setup problem, not a problem with your C. Stop and tell the user: the compiler sandbox is "
+                f"unavailable (see README 'Sandbox'). {fix}")
     return None
 
 
@@ -633,12 +715,18 @@ class MainThread:
         self.jobs: queue.Queue = queue.Queue()
         self.serving = False
 
-    def call(self, fn: Callable[..., Any], *args: Any, **kw: Any) -> Any:
+    def call(self, fn: Callable[..., Any], *args: Any, heartbeat: Callable[[], None] | None = None,
+             **kw: Any) -> Any:
+        """`heartbeat` is called every HEARTBEAT_S seconds while the job waits or runs on the main thread."""
         if not self.serving or threading.current_thread() is threading.main_thread():
             return fn(*args, **kw)
         fut: concurrent.futures.Future = concurrent.futures.Future()
         self.jobs.put((fut, fn, args, kw))
-        return fut.result()
+        while True:
+            try:
+                return fut.result(timeout=HEARTBEAT_S if heartbeat else None)
+            except concurrent.futures.TimeoutError:
+                heartbeat()
 
     def serve_until(self, worker: threading.Thread) -> None:
         self.serving = True
@@ -661,8 +749,9 @@ class Store:
     """Sessions by binary path; Ghidra analyses by file hash (analyze once per server per binary)."""
 
     def __init__(self, analyze: Analyzer | None = None, options: Options | None = None,
-                 ghidra_dir: str | None = None, out_root: Path | str | None = None):
+                 ghidra_dir: str | None = None, out_root: Path | str | None = None, work_cap: int | None = None):
         self._analyze = analyze
+        self.work_cap = scratch_cap_bytes() if work_cap is None else work_cap   # bytes of scratch per session
         self.options = options or Options()
         self.ghidra_dir = ghidra_dir
         # Outputs go under out_root (the user's choice, `drdoom mcp --out-root`), else ./drdoom-out. A tool
@@ -673,7 +762,9 @@ class Store:
         self.analyses: dict[str, dict[int, DecompiledFunction]] = {}
         self.lock = threading.RLock()      # one heavy operation at a time (Ghidra, z3, unicorn)
 
-    def analyze(self, binary: Path) -> dict[int, DecompiledFunction]:
+    def analyze(self, binary: Path, progress: ProgressFn | None = None) -> dict[int, DecompiledFunction]:
+        if progress is not None:
+            progress(f"analyzing {binary.name} with Ghidra")
         if self._analyze is not None:
             return self._analyze(binary)
         found = _setup.find_ghidra(self.ghidra_dir, _config.load())
@@ -683,8 +774,13 @@ class Store:
             raise ToolError("SETUP ERROR: drdoom's Python environment is missing pyghidra. This is a setup problem: "
                             f"ask the user to run this in a terminal, then restart Claude Code:\n  {sync_command()}")
         try:
+            started = time.monotonic()
+
+            def heartbeat() -> None:
+                if progress is not None:
+                    progress(f"analyzing {binary.name} with Ghidra ({time.monotonic() - started:.0f} s so far)")
             return self.main_thread.call(_decompile.analyze, binary, ghidra_dir=found.path,
-                                         project_dir=_config.ghidra_project_root())
+                                         project_dir=_config.ghidra_project_root(), heartbeat=heartbeat)
         except ToolError:
             raise
         except Exception as e:  # noqa: BLE001 - JVM and pyghidra errors; the MCP layer would hide the message
@@ -709,7 +805,7 @@ class Store:
         except OutputError as e:
             raise ToolError(str(e)) from None
 
-    def open(self, binary: str, out_dir: str | None = None) -> Session:
+    def open(self, binary: str, out_dir: str | None = None, progress: ProgressFn | None = None) -> Session:
         path = Path(binary).expanduser()
         if not path.is_absolute():
             path = Path.cwd() / path
@@ -741,11 +837,11 @@ class Store:
             raise ToolError(f"could not read {path}: {e}") from None
         if sha not in self.analyses:
             log.info("analyzing %s with Ghidra", path)
-            self.analyses[sha] = self.analyze(path)
+            self.analyses[sha] = self.analyze(path, progress)
         funcs = self.analyses[sha]
         provable = set(pipeline.select(funcs, image, ()))
         order = [e for e in _decompile.call_graph_order(funcs) if e in provable]
-        s = Session(path, out, image, sha, funcs, order, self.options)
+        s = Session(path, out, image, sha, funcs, order, self.options, scratch_cap=self.work_cap)
         s.out_note = out_note
         restored = s.restore()
         if restored:
@@ -753,9 +849,26 @@ class Store:
         self.sessions[path] = s
         return s
 
-    def get(self, binary: str) -> Session:
+    def get(self, binary: str, progress: ProgressFn | None = None) -> Session:
         """The session for `binary`, opening it (with the default output directory) if needed."""
-        return self.open(binary)
+        return self.open(binary, progress=progress)
+
+
+def progress_reporter(ctx: Context | None) -> ProgressFn | None:
+    """MCP progress notifications for the current tool call, sent from the tool's worker thread (a no-op when
+    the client asked for none). A failed notification never fails the call."""
+    if ctx is None:
+        return None
+    count = 0
+
+    def report(message: str) -> None:
+        nonlocal count
+        count += 1
+        try:
+            anyio.from_thread.run(ctx.report_progress, count, None, message)
+        except Exception:  # noqa: BLE001 - no event loop to send on, client gone, ...
+            log.debug("progress notification not sent: %s", message, exc_info=True)
+    return report
 
 
 # --------------------------------------------------------------------------------------- formatting
@@ -766,6 +879,22 @@ def _result(text: str, data: dict[str, Any], message: str | None = None, is_erro
     data = {"message": text if message is None else message, **data}
     return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=data,
                           is_error=is_error)
+
+
+def _with_notes(text: str, data: dict[str, Any], message: str | None,
+                notes: list[str]) -> tuple[str, dict[str, Any], str | None]:
+    """`notes` (a list in the data) and, when the compiler sandbox is off, the plain unsandboxed warning (and
+    `sandbox: "unsandboxed"`), added to the end of a result's text, data and message."""
+    lines = [n for n in notes if n]
+    if lines:
+        data["notes"] = lines
+    if sandbox.opted_out():
+        data["sandbox"] = "unsandboxed"
+        lines = [*lines, UNSANDBOXED]
+    if not lines:
+        return text, data, message
+    tail = "\n\n" + "\n".join(lines)
+    return text + tail, data, (None if message is None else message + tail)
 
 
 _STATUS_TEXT = {"todo": "todo", "counterexample": "COUNTEREXAMPLE", "build_error": "BUILD ERROR",
@@ -783,15 +912,55 @@ def _md(text: str) -> str:
     return build._printable(text).replace("|", "\\|").replace("\n", " ")[:300]
 
 
-def _table(s: Session) -> str:
+def _table(s: Session, start: int = 0, stop: int | None = None) -> str:
     lines = [f"{'#':>3}  {'entry':<12} {'ghidra name':<22} {'size':>5}  {'status':<16} recovered as"]
-    for i, e in enumerate(s.order, 1):
+    for i, e in enumerate(s.order[start:stop], start + 1):
         r = s.function_row(e)
         tries = f" ({r['attempts']}x)" if r["attempts"] > 1 else ""
         lines.append(f"{i:>3}  {r['entry']:<12} {r['ghidra_name'][:22]:<22} {r['size']:>5}  "
                      f"{(r['verdict_text'] + tries):<16} {r['name'] or ''}"
                      + (" (restored, not re-checked)" if r["restored"] else ""))
     return "\n".join(lines)
+
+
+@dataclass
+class Page:
+    """One page of the function list: rows offset .. offset+limit of s.order."""
+    offset: int
+    limit: int
+    total: int
+
+    @property
+    def stop(self) -> int:
+        return min(self.offset + self.limit, self.total)
+
+    @property
+    def next_offset(self) -> int | None:
+        return self.stop if self.stop < self.total else None
+
+    def fields(self, s: Session) -> dict[str, Any]:
+        return {"offset": self.offset, "limit": self.limit, "total": self.total, "next_offset": self.next_offset,
+                "functions": [s.function_row(e) for e in s.order[self.offset:self.stop]]}
+
+    def note(self, tool: str) -> str:
+        """"" when the whole list fits, else which rows are shown and how to get the next ones."""
+        if self.offset == 0 and self.next_offset is None:
+            return ""
+        shown = f"rows {self.offset + 1}-{self.stop} of {self.total}" if self.stop > self.offset else \
+            f"no rows (offset {self.offset}, {self.total} functions)"
+        more = (f"; call {tool} again with offset={self.next_offset} for the next ones" if self.next_offset is not None
+                else "")
+        return f"Function list: {shown}{more}.\n"
+
+
+def _page_limit(offset: int, limit: int | None) -> int:
+    """`limit` with its default, after checking both paging arguments (before any work is done)."""
+    if offset < 0:
+        raise ToolError("offset must be 0 or more.")
+    limit = PAGE_SIZE if limit is None else limit
+    if not 1 <= limit <= MAX_PAGE:
+        raise ToolError(f"limit must be between 1 and {MAX_PAGE}.")
+    return limit
 
 
 def _counts(s: Session) -> dict[str, int]:
@@ -816,6 +985,10 @@ class GlobalArg(BaseModel):
 BinaryArg = Annotated[str, Field(description="Absolute path to the binary (ELF or Mach-O, x86-64 or arm64).")]
 FunctionArg = Annotated[str, Field(description="The function: hex entry address (e.g. \"0x100003f40\"), "
                                                "Ghidra name (FUN_...), symbol, or the name it was recovered as.")]
+OffsetArg = Annotated[int, Field(description="First row of the function list to return (0-based). Default 0; "
+                                             "a result with more rows gives `next_offset`.")]
+LimitArg = Annotated[int | None, Field(description=f"Rows of the function list to return (default {PAGE_SIZE}, "
+                                                   f"at most {MAX_PAGE}). `counts` always covers every function.")]
 
 
 def create_server(store: Store | None = None) -> MCPServer:
@@ -829,8 +1002,8 @@ def create_server(store: Store | None = None) -> MCPServer:
             description="A folder name under the output root (./drdoom-out under the server's working "
                         "directory unless the server was started with --out-root) for <name>.c, <name>.smt2 "
                         "certificates and report.json. Relative, no '..'. Default: the binary's file name. "
-                        "Results already in its report.json for the same binary are picked up.")] = None
-                    ) -> CallToolResult:
+                        "Results already in its report.json for the same binary are picked up.")] = None,
+                    offset: OffsetArg = 0, limit: LimitArg = None, ctx: Context | None = None) -> CallToolResult:
         """Load a binary and analyze it with Ghidra (first call per binary takes seconds to minutes; later
         calls are instant). Returns every function drdoom can prove, in call-graph order (callees before
         their callers): recover them in this order so each caller sees its callees' recovered names and
@@ -839,10 +1012,14 @@ def create_server(store: Store | None = None) -> MCPServer:
         rejected (another attempt, at most 4 in all), failed and prover_bug (drdoom problems: move on).
         `verdict_text` is the status as it must be shown, with the loop bound K or the assumption: the
         _assuming ones are proven only if callers and callees use values as the declared types say. A
-        SETUP ERROR (Ghidra, Java) is not a problem with the binary: show the user the command it names."""
+        SETUP ERROR (Ghidra, Java) is not a problem with the binary: show the user the command it names.
+        Long lists come in pages (`offset`, `limit`, `next_offset`); file paths in other results are relative
+        to `out_dir`."""
         _check_sizes(binary=binary, out_dir=out_dir)
+        limit = _page_limit(offset, limit)
         with store.lock:
-            s = store.open(binary, out_dir)
+            s = store.open(binary, out_dir, progress_reporter(ctx))
+            page = Page(offset, limit, len(s.order))
             counts = _counts(s)
             nxt = s.next_todo()
             notes = [getattr(s, "out_note", ""), getattr(s, "restore_note", "")]
@@ -854,13 +1031,13 @@ def create_server(store: Store | None = None) -> MCPServer:
             notes = [n for n in notes if n]
             note = "".join(f"{n}\n" for n in notes)
             head = (f"{s.binary} ({s.image.arch.name}): {len(s.order)} functions, callees first. "
-                    f"Output: {s.out_dir}\n{_counts_line(counts)}\n{note}")
+                    f"Output: {s.out_dir}\n{_counts_line(counts)}\n{note}{page.note('drdoom_open')}")
             nxt_text = s.next_text(nxt)
-            return _result(f"{head}\n{_table(s)}\n\n{nxt_text}",
+            return _result(f"{head}\n{_table(s, page.offset, page.stop)}\n\n{nxt_text}",
                            {"binary": str(s.binary), "arch": s.image.arch.name,
                             "out_dir": str(s.out_dir), "counts": counts, "notes": notes,
                             "next": f"{nxt:#x}" if nxt is not None else None, "next_step": nxt_text,
-                            "functions": [s.function_row(e) for e in s.order]},
+                            **page.fields(s)},
                            message=f"{head}{nxt_text}")
 
     @server.tool(annotations=ro, structured_output=False)       # prose: JSON would only escape it
@@ -925,6 +1102,7 @@ def create_server(store: Store | None = None) -> MCPServer:
         callees_used: Annotated[list[str] | None, Field(
             description="Names of the listed callees the C calls, exactly as given under <callees>.")] = None,
         notes: Annotated[str, Field(description="Optional remarks for the human reviewer.")] = "",
+        ctx: Context | None = None,
     ) -> CallToolResult:
         """Check one candidate C translation of a function: lint, compile with clang (externs linked at the
         original addresses), try to prove it equivalent to the machine code with an SMT solver, then replay a
@@ -947,12 +1125,15 @@ def create_server(store: Store | None = None) -> MCPServer:
         - FAILED: a drdoom internal error. Tell the user and move on.
         - SETUP_ERROR: this machine can't compile (no clang, no compiler sandbox, a broken header setup). Not
           your C and not counted as an attempt: stop and tell the user the fix in `message`.
-        Never describe BOUNDED, TESTED or UNKNOWN to the user as proven or verified."""
+        Never describe BOUNDED, TESTED or UNKNOWN to the user as proven or verified. `c_file` and `certificate`
+        are relative to the output folder (`out_dir` from drdoom_open). `sandbox: "unsandboxed"` means the
+        compiler sandbox is off: tell the user."""
         _check_sizes(binary=binary, function=function, name=name, prototype=prototype, c_source=c_source,
                      notes=notes, globals=[(g.name, g.address) for g in globals or []],
                      callees_used=list(callees_used or []))
+        progress = progress_reporter(ctx)
         with store.lock:
-            s = store.get(binary)
+            s = store.get(binary, progress)
             e = s.entry(function)
             problem = compile_setup_problem()
             if problem:
@@ -965,7 +1146,7 @@ def create_server(store: Store | None = None) -> MCPServer:
             except ValueError as err:
                 raise ToolError(f"bad arguments: {err}") from None
             try:
-                rep, check, st = s.prove(e, cand)
+                rep, check, st = s.prove(e, cand, progress)
             except SetupProblem as err:
                 return _setup_result(s, e, str(err))
             except OutputError as err:
@@ -974,13 +1155,17 @@ def create_server(store: Store | None = None) -> MCPServer:
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
                                              idempotent_hint=True, open_world_hint=False))
-    def drdoom_status(binary: BinaryArg) -> CallToolResult:
+    def drdoom_status(binary: BinaryArg, offset: OffsetArg = 0, limit: LimitArg = None) -> CallToolResult:
         """Progress for a binary: every function in call-graph order with its status, `verdict_text` (the
         verdict as it must be shown, with its loop bound K or assumption) and recovered name, totals, the
-        output directory, and `caveat` (say it with the results). Writes report.json and SUMMARY.md there."""
+        output directory, and `caveat` (say it with the results). Writes report.json and SUMMARY.md there
+        (always for every function; the list in this result comes in pages: `offset`, `limit`,
+        `next_offset`)."""
         _check_sizes(binary=binary)
+        limit = _page_limit(offset, limit)
         with store.lock:
             s = store.get(binary)
+            page = Page(offset, limit, len(s.order))
             try:
                 path = s.write_report()
                 summary = s.write_summary()
@@ -988,12 +1173,13 @@ def create_server(store: Store | None = None) -> MCPServer:
                 raise ToolError(f"could not write the report: {err}") from None
             counts = _counts(s)
             head = (f"{s.binary}: {len(s.order)} functions; {_counts_line(counts)}\n"
-                    f"Output: {s.out_dir} (report: {path.name}, summary: {summary.name})\n")
-            return _result(f"{head}\n{_table(s)}\n\n{CAVEAT}",
-                           {"binary": str(s.binary), "out_dir": str(s.out_dir), "report": str(path),
-                            "summary": str(summary), "counts": counts, "caveat": CAVEAT,
-                            "functions": [s.function_row(e) for e in s.order]},
-                           message=f"{head}{CAVEAT}")
+                    f"Output: {s.out_dir} (report: {path.name}, summary: {summary.name})\n"
+                    f"{page.note('drdoom_status')}")
+            return _result(*_with_notes(
+                f"{head}\n{_table(s, page.offset, page.stop)}\n\n{CAVEAT}",
+                {"binary": str(s.binary), "out_dir": str(s.out_dir), "report": s.rel(path),
+                 "summary": s.rel(summary), "counts": counts, "caveat": CAVEAT, **page.fields(s)},
+                f"{head}{CAVEAT}", []))
 
     return server
 
@@ -1005,10 +1191,11 @@ def _setup_result(s: Session, e: int, problem: str) -> CallToolResult:
     st = s.states[e]
     nxt = ("Stop and tell the user about this setup problem and the fix it names. Don't change the C for it and "
            "don't go on to other functions: every compile fails the same way until it is fixed.")
-    text = f"SETUP ERROR: {problem}\n\n{nxt}"
-    return _result(text, {"function": f"{e:#x}", "ghidra_name": s.funcs[e].name, "verdict": SETUP_ERROR,
-                          "status": st.status, "attempt": st.attempts, "setup_error": problem,
-                          "next_step": nxt}, is_error=True)
+    text, data, message = _with_notes(
+        f"SETUP ERROR: {problem}\n\n{nxt}",
+        {"function": f"{e:#x}", "ghidra_name": s.funcs[e].name, "verdict": SETUP_ERROR, "status": st.status,
+         "attempt": st.attempts, "setup_error": problem, "next_step": nxt}, None, [])
+    return _result(text, data, message, is_error=True)
 
 
 def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check,
@@ -1028,15 +1215,21 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
     data["verdict_text"] = shown
     head = f"{shown}: {rep.name} for {s.funcs[e].name} @ {e:#x} (attempt {st.attempts})"
     if check.done:
-        data.update(c_file=rep.c_file, certificate=rep.certificate,
-                    certificate_extra=rep.certificate_extra or None, next=f"{nxt:#x}" if nxt is not None else None)
+        # Files are written only for the result that stands; paths are relative to out_dir.
+        saved = st.rep is rep
+        c_file = s.rel(rep.c_file) if saved else None
+        cert = s.rel(rep.certificate) if saved and rep.certificate else None
+        extra = {k: s.rel(v) for k, v in rep.certificate_extra.items()} if saved and rep.certificate_extra else None
+        data.update(c_file=c_file, certificate=cert, certificate_extra=extra,
+                    next=f"{nxt:#x}" if nxt is not None else None)
+        wrote = (f"Wrote {c_file} and {cert}." if cert else f"Wrote {c_file}.") if saved else "Wrote no files."
         step = f"Done. {nxt_text}"
         if rep.verdict == PROVEN:
             body = (f"The compiled C equals the machine code for every input, under drdoom's stated assumptions "
-                    f"({rep.detail}).\nWrote {rep.c_file} and {rep.certificate}.\n"
+                    f"({rep.detail}).\n{wrote}\n"
                     f"Callers now get: {rep.prototype}")
         elif rep.verdict == BOUNDED:
-            body = (f"Not a full proof: {rep.detail}.\nWrote {rep.c_file} and {rep.certificate}.\n"
+            body = (f"Not a full proof: {rep.detail}.\n{wrote}\n"
                     f"Callers now get: {rep.prototype}")
         elif rep.verdict in (PROVEN_ASSUMING, BOUNDED_ASSUMING):
             within = " within the loop bound" if rep.verdict == BOUNDED_ASSUMING else ""
@@ -1044,7 +1237,7 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
                     "Compared in full, the two versions differ in bits that this type says are unused "
                     "(e.g. the upper bits of the return register); the proof holds if every caller and callee "
                     f"uses the values as these types say ({rep.detail}). Accepted with this label, never as "
-                    f"plain PROVEN.\nWrote {rep.c_file} and {rep.certificate}.\n"
+                    f"plain PROVEN.\n{wrote}\n"
                     f"Callers now get: {rep.prototype}")
             step = (f"Done, as {shown}. If the original really returns or passes a wider value, declare that type "
                     f"and resubmit for a plain proof; otherwise always show the label with it. {nxt_text}")
@@ -1054,19 +1247,18 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
             step = ("This is a drdoom bug, not a problem with your C: nothing was recorded as proven. Tell the user "
                     f"and move on. {nxt_text}")
         elif rep.verdict == UNKNOWN:
-            body = (f"Not checked: {rep.detail}. Kept as UNKNOWN (no proof and no conclusive test) in "
-                    f"{rep.c_file}.\nCallers now get: {rep.prototype}")
+            body = (f"Not checked: {rep.detail}. Kept as UNKNOWN (no proof and no conclusive test). {wrote}\n"
+                    f"Callers now get: {rep.prototype}")
             step = (f"Kept as UNKNOWN: nothing about it was checked. Report it to the user as unchecked, never as "
                     f"tested or proven. {nxt_text}")
         else:   # TESTED
-            body = (f"No proof: {rep.detail}. Accepted as TESTED (random testing found no difference); wrote "
-                    f"{rep.c_file}.\nCallers now get: {rep.prototype}")
+            body = (f"No proof: {rep.detail}. Accepted as TESTED (random testing found no difference). {wrote}\n"
+                    f"Callers now get: {rep.prototype}")
             step = f"Done, as TESTED: not a proof; never call it proven or verified. {nxt_text}"
         if st.rep is not rep:
             body += f"\n(The earlier {pipeline.verdict_text(st.rep)} result for this function stands.)"
         data["next_step"] = step
-        text = f"{head}\n\n{body}\n\n{step}"
-        return _result(text, data)
+        return _result(*_with_notes(f"{head}\n\n{body}\n\n{step}", data, None, [getattr(s, "scratch_note", "")]))
 
     data.update(feedback=check.feedback, lint=check.lint or None, build_log=check.build_log or None,
                 counterexample=rep.counterexample)
@@ -1080,8 +1272,9 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
     if st.rep is not rep:
         step += f"\nThe earlier {pipeline.verdict_text(st.rep)} result for this function still stands."
     data["next_step"] = step
-    return _result(f"{head}\n\n{check.feedback}\n\n{step}", data,
-                   message=f"{head}. What differs or failed is in `feedback`.\n{step}")
+    return _result(*_with_notes(f"{head}\n\n{check.feedback}\n\n{step}", data,
+                                f"{head}. What differs or failed is in `feedback`.\n{step}",
+                                [getattr(s, "scratch_note", "")]))
 
 
 def main(ghidra_dir: str | None = None, out_root: str | None = None) -> None:

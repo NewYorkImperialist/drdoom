@@ -1,6 +1,7 @@
 """The recompile step is hardened against C that tries to escape it (security review F2)."""
 
 import pytest
+from pathlib import Path
 
 from drdoom import build, sandbox
 from drdoom.arch import AARCH64
@@ -179,3 +180,70 @@ def test_tools_fall_back_to_path(monkeypatch, tmp_path):
     monkeypatch.setattr(build.shutil, "which", lambda name: f"/usr/bin/{name}")
     assert build.tool("ld.lld") == "/usr/bin/ld.lld"
     assert build.clang() == "/usr/bin/clang"
+
+
+# -- pragmas (spike/review/SANDBOX-REVIEW.md H2): refused before clang runs, however they are spelled ------
+# `#pragma comment(lib, "<path>")` makes lld open a file and quote its first line; `#pragma GCC dependency`
+# is a file-existence oracle evaluated by the preprocessor itself; `#pragma clang __debug ...` crashes or
+# spins clang. Recovered C needs none of them.
+
+@pytest.mark.parametrize("make", [
+    lambda p: f'#pragma comment(lib, "{p}")\n' + OK,
+    lambda p: '_Pragma("comment(lib, \\"' + str(p) + '\\")")\n' + OK,
+    lambda p: f'#define P(x) _Pragma(#x)\nP(comment(lib, "{p}"))\n' + OK,
+    lambda p: f'#pragma GCC dependency "{p}"\n' + OK,
+    lambda p: f'%:pragma GCC dependency "{p}"\n' + OK,                      # digraph for #
+    lambda p: f'#/* */pragma GCC dependency "{p}"\n' + OK,                  # comment between # and pragma
+    lambda p: f'#pra\\\ngma GCC dependency "{p}"\n' + OK,                    # line splice
+    lambda p: "#pragma clang __debug crash\n" + OK,
+    lambda p: "#pragma clang __debug overflow_stack\n" + OK,
+    lambda p: "#pragma clang __debug llvm_fatal_error\n" + OK,
+], ids=["comment-lib", "_Pragma", "_Pragma-macro", "gcc-dependency", "digraph", "comment", "splice",
+        "debug-crash", "debug-overflow-stack", "debug-fatal-error"])
+def test_pragmas_are_refused(outside, tmp_path, make, text_checks_only):
+    with pytest.raises(build.BuildError, match="pragma") as e:
+        build.recompile(make(outside), "f", AARCH64, {}, workdir=tmp_path / "work")
+    assert "secret" not in str(e.value) and "42" not in e.value.log
+
+
+def test_gcc_dependency_is_no_existence_oracle(outside, tmp_path, text_checks_only):
+    errors = []
+    for i, p in enumerate((outside, outside.with_name("missing.h"))):
+        with pytest.raises(build.BuildError) as e:
+            build.recompile(f'#pragma GCC dependency "{p}"\n' + OK, "f", AARCH64, {}, workdir=tmp_path / f"w{i}")
+        errors.append(str(e.value))
+    assert errors[0] == errors[1]
+
+
+def test_link_ignores_dependent_libraries():
+    assert "--no-dependent-libraries" in build.LLD_FLAGS
+
+
+# -- headers: only clang's own freestanding ones, never the system's (Ubuntu's clang found /usr/include) ----
+
+@pytest.mark.parametrize("arch_name,abi", [("x86_64", ""), ("aarch64", ""), ("aarch64", "apple-arm64")])
+def test_only_clangs_own_header_folder_is_searched(arch_name, abi):
+    """The include search list (clang -### shows the folders the driver adds) holds clang's resource
+    folder and nothing else: no /usr/include, /usr/local/include or SDK, on any OS."""
+    import shlex
+    import subprocess
+    from drdoom.arch import ARCHES
+    flags = build.frontend_flags(ARCHES[arch_name], abi)
+    p = subprocess.run([*flags, "-###", "-c", "-x", "c", "/dev/null", "-o", "/dev/null"], capture_output=True,
+                       text=True, stdin=subprocess.DEVNULL)
+    cc1 = shlex.split(next(ln for ln in p.stderr.splitlines() if '"-cc1"' in ln))
+    own = build._resource_include(build.clang())
+    dirs = [cc1[i + 1] for i, a in enumerate(cc1[:-1])
+            if a in ("-isystem", "-internal-isystem", "-internal-externc-isystem", "-I", "-idirafter",
+                     "-iquote", "-isysroot")]
+    assert dirs and all(Path(d).resolve() == own for d in dirs), dirs
+
+
+def test_header_folder_lookup_needs_no_sandbox(monkeypatch):
+    # frontend_flags goes into report.json's build record, which is written even when compiling is refused.
+    monkeypatch.setattr(sandbox, "pick", lambda: sandbox.NONE)
+    build._resource_include.cache_clear()
+    try:
+        assert "-nostdinc" in build.frontend_flags(AARCH64)
+    finally:
+        build._resource_include.cache_clear()

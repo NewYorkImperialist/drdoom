@@ -131,8 +131,9 @@ def test_no_sandbox_is_a_setup_error_not_a_build_error(x86, tmp_path, monkeypatc
     r = call(mcp_server.create_server(store), steps)
     d = r.structured_content
     assert r.is_error and d["verdict"] == "SETUP_ERROR" and d["attempt"] == 0 and d["status"] == "todo"
-    assert "not a problem with your C" in d["message"] and "DRDOOM_NO_SANDBOX=1" in d["message"]
-    assert "--no-sandbox" not in d["message"]                     # plugin users can't pass flags
+    assert "not a problem with your C" in d["message"] and "README 'Sandbox'" in d["message"]
+    # The agent is never told how to switch the sandbox off (that is in the README, for the human).
+    assert "--no-sandbox" not in d["message"] and "DRDOOM_NO_SANDBOX" not in d["message"]
     assert "Stop and tell the user" in d["next_step"] and "SETUP ERROR" in text(r)
     assert not (tmp_path / "o" / "clamp.c").exists() and not (tmp_path / "o" / "attempts").exists()
     s = store.sessions[x86.path.resolve()]
@@ -407,3 +408,184 @@ def test_same_file_name_different_binary_gets_its_own_folder(x86, tmp_path, monk
     assert Path(d["out_dir"]).name.startswith(x86.path.name + "-")
     assert any("different file with the same name" in n for n in d["notes"])
     assert json.loads((first / "report.json").read_text())["counts"] == {"PROVEN": 1}
+
+
+# -- P2-6: paths relative to the output folder, paged function lists -----------------------------------
+
+
+def test_results_give_paths_relative_to_the_output_folder(x86, tmp_path):
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        wrong = await c.call_tool("drdoom_prove", prove_args(x86, which=2))
+        right = await c.call_tool("drdoom_prove", prove_args(x86))
+        return wrong, right, await c.call_tool("drdoom_status", {"binary": str(x86.path)})
+    wrong, right, status = call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
+    out = tmp_path / "o"
+    r = right.structured_content
+    assert (r["c_file"], r["certificate"]) == ("clamp.c", "clamp.smt2")
+    assert all(not Path(p).is_absolute() and (out / p).is_file() for p in (r.get("certificate_extra") or {}).values())
+    assert "Wrote clamp.c and clamp.smt2" in r["message"]
+    for res in (wrong, right):
+        for folder in (str(out), str(out.resolve())):
+            assert folder not in structured(res) and folder not in text(res)
+    st = status.structured_content
+    assert (st["report"], st["summary"]) == ("report.json", "SUMMARY.md") and st["out_dir"] == str(out.resolve())
+
+
+def test_a_result_that_does_not_replace_the_standing_one_writes_and_shows_no_files(x86, tmp_path, monkeypatch):
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        await c.call_tool("drdoom_prove", prove_args(x86))
+        fabricate(monkeypatch, pipeline.BOUNDED, prover={"verdict": "BOUNDED", "bound": 8}, detail="bounded",
+                  certificate="; drdoom equivalence certificate (weaker)\n(check-sat)\n")
+        return await c.call_tool("drdoom_prove", prove_args(x86))
+    r = call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
+    d = r.structured_content
+    assert d["c_file"] is None and d["certificate"] is None
+    assert "(weaker)" not in structured(r) and "(weaker)" not in text(r)
+    assert "earlier PROVEN result for this function stands" in d["message"]
+
+
+def test_open_and_status_page_the_function_list(x86, tmp_path):
+    binary = str(x86.path)
+
+    async def steps(c):
+        first = await c.call_tool("drdoom_open", {"binary": binary, "out_dir": "o", "limit": 2})
+        rest = await c.call_tool("drdoom_open", {"binary": binary, "out_dir": "o", "offset": 2, "limit": 100})
+        status = await c.call_tool("drdoom_status", {"binary": binary, "offset": 4, "limit": 1})
+        whole = await c.call_tool("drdoom_status", {"binary": binary})
+        return first, rest, status, whole
+    first, rest, status, whole = call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
+    f, r, s, w = (x.structured_content for x in (first, rest, status, whole))
+    assert next(iter(f)) == "message"
+    assert (f["offset"], f["limit"], f["total"], f["next_offset"], len(f["functions"])) == (0, 2, len(ALL), 2, 2)
+    assert "offset=2" in f["message"] and f["counts"] == {"todo": len(ALL)}
+    assert (r["offset"], r["next_offset"], len(r["functions"])) == (2, None, len(ALL) - 2)
+    assert [x["entry"] for x in f["functions"] + r["functions"]] == [x["entry"] for x in w["functions"]]
+    assert f["functions"][1]["entry"] in text(first) and r["functions"][0]["entry"] not in text(first)
+    assert (s["offset"], s["total"], s["next_offset"], len(s["functions"])) == (4, len(ALL), None, 1)
+    assert len(w["functions"]) == len(ALL) and w["next_offset"] is None and w["limit"] == mcp_server.PAGE_SIZE
+    report = json.loads((tmp_path / "o" / "report.json").read_text())
+    assert len(report["status"]) == len(ALL)                         # report.json is never paged
+
+
+# -- MCP progress during drdoom_prove -----------------------------------------------------------------
+
+
+def test_prove_reports_progress_by_phase(x86, tmp_path):
+    seen: list[str] = []
+
+    async def progress(value, total, message):
+        seen.append(message or "")
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        return await c.call_tool("drdoom_prove", prove_args(x86), progress_callback=progress)
+    r = call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
+    assert r.structured_content["verdict"] == "PROVEN"
+    phases = [m.split(":")[0] for m in seen]
+    assert phases[:3] == ["compiling", "proving", "random testing"], seen
+
+
+# -- a per-session cap on the scratch folders ---------------------------------------------------------
+
+
+def test_scratch_over_the_cap_drops_the_oldest_unaccepted_attempts(x86, tmp_path):
+    store = mcp_server.Store(analyze=fake_analyze(x86, ALL), options=store_for(x86).options, out_root=tmp_path,
+                             work_cap=1)
+    clamp = x86.functions["clamp"].addr
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        wrong = await c.call_tool("drdoom_prove", prove_args(x86, which=2))
+        right = await c.call_tool("drdoom_prove", prove_args(x86))
+        return wrong, right
+    wrong, right = call(mcp_server.create_server(store), steps)
+    work = Path(store.sessions[x86.path.resolve()].work.name)
+    assert not (work / f"{clamp:x}-0").exists() and (work / f"{clamp:x}-1").is_dir()   # the accepted one stays
+    w, r = wrong.structured_content, right.structured_content
+    assert "deleted the scratch of the 1 oldest attempt(s) that were not accepted" in w["notes"][0]
+    assert "still" in r["notes"][0] and "belongs to accepted results" in r["notes"][0]   # nothing else to delete
+    for d, res in ((w, wrong), (r, right)):
+        assert d["notes"][0] in d["message"] and d["notes"][0] in text(res)
+
+
+def test_scratch_under_the_cap_is_kept_without_a_note(x86, tmp_path):
+    clamp = x86.functions["clamp"].addr
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        return await c.call_tool("drdoom_prove", prove_args(x86, which=2))
+    store = store_for(x86, root=tmp_path)
+    r = call(mcp_server.create_server(store), steps)
+    assert "notes" not in r.structured_content
+    assert (Path(store.sessions[x86.path.resolve()].work.name) / f"{clamp:x}-0").is_dir()
+
+
+# -- an unsandboxed compiler is always said --------------------------------------------------------------
+
+
+def test_unsandboxed_is_said_in_every_prove_result_and_status(x86, tmp_path, monkeypatch):
+    monkeypatch.setenv(sandbox.OPT_OUT_ENV, "1")
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        wrong = await c.call_tool("drdoom_prove", prove_args(x86, which=2))
+        right = await c.call_tool("drdoom_prove", prove_args(x86))
+        return wrong, right, await c.call_tool("drdoom_status", {"binary": str(x86.path)})
+    for r in call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps):
+        d = r.structured_content
+        assert d["sandbox"] == "unsandboxed" and "unsandboxed" in d["message"].lower() and "unsandboxed" in text(r).lower()
+
+
+def test_sandboxed_results_do_not_mention_it(x86, tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox, "opted_out", lambda: False)
+    monkeypatch.setattr(mcp_server, "compile_setup_problem", lambda: None)
+    fabricate(monkeypatch, pipeline.TESTED, detail="tested", fuzz={"runs": 30, "conclusive": 30})
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        r = await c.call_tool("drdoom_prove", prove_args(x86))
+        return r, await c.call_tool("drdoom_status", {"binary": str(x86.path)})
+    for r in call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps):
+        assert "sandbox" not in r.structured_content and "unsandboxed" not in text(r).lower()
+
+
+def test_open_reports_progress_while_analyzing(x86, tmp_path):
+    seen: list[str] = []
+
+    async def progress(value, total, message):
+        seen.append(message or "")
+
+    async def steps(c):
+        return await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"},
+                                 progress_callback=progress)
+    call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
+    assert seen and seen[0].startswith("analyzing ") and "Ghidra" in seen[0]
+
+
+def test_waiting_on_the_main_thread_sends_heartbeats(monkeypatch):
+    import threading
+    import time
+    monkeypatch.setattr(mcp_server, "HEARTBEAT_S", 0.05)
+    mt, beats, got = mcp_server.MainThread(), [], []
+    worker = threading.Thread(target=lambda: got.append(mt.call(lambda: time.sleep(0.4) or 7,
+                                                                heartbeat=lambda: beats.append(1))))
+    mt.serving = True                      # as serve_until sets it, before the worker can call in
+    worker.start()
+    mt.serve_until(worker)
+    assert got == [7] and len(beats) >= 2
+
+
+def test_context_is_not_a_tool_argument(x86):
+    async def steps(c):
+        return await c.list_tools()
+    for t in call(mcp_server.create_server(store_for(x86)), steps).tools:
+        assert "ctx" not in t.input_schema.get("properties", {})
+
+
+def test_scratch_cap_comes_from_the_environment(monkeypatch):
+    monkeypatch.setenv(mcp_server.SCRATCH_CAP_ENV, "2")
+    assert mcp_server.scratch_cap_bytes() == 2 << 20 == mcp_server.Store().work_cap
+    monkeypatch.setenv(mcp_server.SCRATCH_CAP_ENV, "lots")
+    assert mcp_server.scratch_cap_bytes() == mcp_server.DEFAULT_SCRATCH_MB << 20

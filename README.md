@@ -438,17 +438,26 @@ DrDoom reads untrusted binaries and compiles C written by a language model, so:
   `#embed` is spelled, existence probes, `/dev/stdin`, a FIFO, devices and home-directory
   files all fail with the text checks switched off); the Linux backends come from a prototype
   tested on Linux and have not yet run in this test suite. The tools also run with no stdin,
-  a time limit and file-size limits. As a second layer, DrDoom checks the C: only
+  a time limit and file-size limits, in a process group that is killed when the tool exits or
+  times out, and a watchdog kills a tool whose memory passes 4 GiB (macOS ignores memory
+  limits set the usual way). In case a bug in clang or lld lets the C take over the compiler,
+  DrDoom also treats what the tools leave behind as hostile: on macOS they can't create
+  symbolic links, FIFOs, sockets or devices, every tool call writes into a new folder of its
+  own, and DrDoom reads back only the one file it expects from there, refusing links and
+  anything that isn't a regular file. As a second layer, DrDoom checks the C: only
   `<stdint.h>`, `<stddef.h>` and `<stdbool.h>` may be included, inline assembly, `.incbin`,
-  include probes, token pasting in macros and stray carriage returns are refused, and clang's
-  list of the files it opened must name nothing but the C and clang's own headers. These
-  checks give the model useful feedback; the sandbox is the boundary. If no sandbox works,
-  DrDoom refuses to compile unless you pass `--no-sandbox` (`drdoom --no-sandbox prove ...`,
-  `drdoom mcp --no-sandbox`, or `DRDOOM_NO_SANDBOX=1`; for the Claude Code plugin, set
-  `DRDOOM_NO_SANDBOX=1` in the environment you start `claude` from); then a hostile binary may be able to
-  make the compiler read files you own, so use it only on machines and binaries you trust.
-  Compiler messages about any file other than the C itself are dropped before they reach the
+  include probes, pragmas (`#pragma`, `_Pragma`), token pasting in macros and stray carriage
+  returns are refused, clang's list of the files it opened must name nothing but the C and
+  clang's own headers, and lld ignores libraries named inside object files. These checks give
+  the model useful feedback; the sandbox is the boundary. If no sandbox works, DrDoom refuses
+  to compile (see [Sandbox](#sandbox)). Compiler messages about any file other than the C itself are dropped before they reach the
   agent, and `report.json` keeps only the error lines.
+- **Keep your API key out of DrDoom's environment.** On macOS a process can read the
+  environment that other processes of the same user were started with, and no sandbox rule
+  stops it. If a bug in clang ever let hostile C take over the compiler, it could read an
+  `ANTHROPIC_API_KEY` that `drdoom prove` was started with. Log in with `ant auth login`
+  instead of exporting the key in the shell that runs DrDoom. The plugin (`drdoom mcp`) needs
+  no key.
 - **Where output goes.** `./drdoom-out/<binary>/` (C, certificates, `report.json`);
   attempts that weren't accepted go to its `attempts/` folder. The agent can only
   pick a folder inside `./drdoom-out` (start the server with `drdoom mcp --out-root DIR`
@@ -466,6 +475,23 @@ DrDoom reads untrusted binaries and compiles C written by a language model, so:
   size limits (C source: 256 KiB).
 - **Cost.** In the plugin, your own Claude Code session writes the C on your plan. The
   standalone CLI calls the Claude API with your key and shows the running cost.
+
+### Sandbox
+
+When no compiler sandbox works, DrDoom stops instead of compiling, and the plugin answers every
+`drdoom_prove` with a SETUP_ERROR that tells your agent to stop and tell you. To fix it:
+
+- **macOS:** `/usr/bin/sandbox-exec` must be present (it ships with macOS).
+- **Linux:** install bubblewrap (`sudo apt-get install -y bubblewrap`, Fedora: `sudo dnf install -y
+  bubblewrap`). Ubuntu 23.10 and later block the user namespaces it needs through AppArmor: either
+  `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`, or give `/usr/bin/bwrap` an
+  AppArmor profile with `userns,`. Without bubblewrap, DrDoom falls back to Landlock (kernel 5.13+).
+  `DRDOOM_SANDBOX=bwrap` or `DRDOOM_SANDBOX=landlock` makes it try only that one.
+
+Only on machines and binaries you trust, you can compile without a sandbox: `drdoom --no-sandbox
+prove ...`, `drdoom mcp --no-sandbox`, or `DRDOOM_NO_SANDBOX=1` (for the Claude Code plugin, set it in
+the environment you start `claude` from). Then a hostile binary may be able to make the compiler read
+files you own. DrDoom never tells your agent about this switch.
 
 ## Related work
 
@@ -508,24 +534,6 @@ No benchmarks have been run and no results are claimed yet.
 
 ## Install and run
 
-### Try it in one minute, without Ghidra
-
-[`examples/`](examples/) holds four real results: two PROVEN functions, a BOUNDED loop and a
-COUNTEREXAMPLE, each with its recovered C and certificate files. Checking them needs only z3:
-
-You need [uv](https://docs.astral.sh/uv/getting-started/installation/) and git. On Linux and macOS,
-uv installs with `curl -LsSf https://astral.sh/uv/install.sh | sh` (restart your shell afterwards).
-
-```sh
-git clone https://github.com/NewYorkImperialist/drdoom.git
-cd drdoom
-uvx --from z3-solver z3 examples/clamp/clamp.smt2                     # unsat: proven equal
-uvx --from z3-solver z3 examples/clamp-counterexample/clamp.query.smt2  # sat: they differ
-```
-
-`unsat` means no input makes the recovered C and the original machine code behave differently.
-[`examples/README.md`](examples/README.md) explains each example and the other files.
-
 ### Install as a Claude Code plugin / MCP server
 
 No API key needed. Your own agent writes the C on your existing plan, and DrDoom supplies the
@@ -549,7 +557,9 @@ starts are fast.
 Then ask Claude to decompile a binary, or run `/drdoom:prove <binary>`. The plugin starts the
 server with `uv run drdoom mcp` from its own copy of this repo. Results go to
 `./drdoom-out/<binary name>/`: `<name>.c` per accepted function, the `.smt2` certificates,
-`report.json`, `SUMMARY.md`, and `attempts/` for C that was not accepted.
+`report.json`, `SUMMARY.md`, and `attempts/` for C that was not accepted. Scratch build folders
+are kept for the session up to 1 GB (set `DRDOOM_MCP_SCRATCH_MB` to change it); past that, the
+oldest attempts that were not accepted are deleted.
 
 `drdoom mcp` is a plain stdio MCP server, so it works with any MCP client (Codex, Cursor, ...).
 From a checkout:
@@ -560,6 +570,24 @@ codex mcp add drdoom -- uv run --project /path/to/drdoom --extra ghidra drdoom m
 ```
 
 It still needs the prerequisites below, except the Claude credentials.
+
+### Try it in one minute, without Ghidra
+
+[`examples/`](examples/) holds four real results: two PROVEN functions, a BOUNDED loop and a
+COUNTEREXAMPLE, each with its recovered C and certificate files. Checking them needs only z3:
+
+You need [uv](https://docs.astral.sh/uv/getting-started/installation/) and git. On Linux and macOS,
+uv installs with `curl -LsSf https://astral.sh/uv/install.sh | sh` (restart your shell afterwards).
+
+```sh
+git clone https://github.com/NewYorkImperialist/drdoom.git
+cd drdoom
+uvx --from z3-solver z3 examples/clamp/clamp.smt2                     # unsat: proven equal
+uvx --from z3-solver z3 examples/clamp-counterexample/clamp.query.smt2  # sat: they differ
+```
+
+`unsat` means no input makes the recovered C and the original machine code behave differently.
+[`examples/README.md`](examples/README.md) explains each example and the other files.
 
 ### Prerequisites
 
