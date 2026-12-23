@@ -489,7 +489,8 @@ A proof is only as good as what it rests on. DrDoom assumes:
   only where its prototype declares a float or double (or, for an x86-64 variadic
   callee, XMM i when AL > i); callers read a function's vector result registers only
   as its return type says; after a call, every caller-saved vector register holds
-  junk except the callee's declared float result, and on arm64 d8-d15 are preserved.
+  junk except the callee's declared float result (with no known prototype, the low 8
+  bytes of each vector result register), and on arm64 d8-d15 are preserved.
 - No other thread, signal handler or device changes memory while the function runs.
 
 Certificates refer to "the assumptions in drdoom/equiv.py": that file's docstring lists
