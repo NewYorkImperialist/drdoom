@@ -104,7 +104,8 @@ def register_table(arch: Arch) -> dict[str, RegRef]:
 class Inputs:
     """Symbolic inputs shared by both versions: entry registers, initial memory, callee results."""
 
-    def __init__(self, arch: Arch, rodata: list[tuple[int, bytes]], stack_max: int = 0x10000):
+    def __init__(self, arch: Arch, rodata: list[tuple[int, bytes]], stack_max: int = 0x10000,
+                 readonly: list[tuple[int, int]] | None = None):
         self.arch = arch
         self.regs = register_table(arch)
         self.named: dict[str, z3.BitVecRef] = {}
@@ -119,6 +120,9 @@ class Inputs:
         self.stack_max = stack_max
         self.sp0 = self.named[arch.sp]
         self.rodata = rodata
+        # [lo, hi) ranges a store crashes on (read-only data, code): the rodata itself unless given.
+        self.readonly = _merge_ranges(readonly if readonly is not None
+                                      else [(a, a + len(d)) for a, d in rodata if d])
         self.mem0_raw = z3.Array("mem0", BV64, z3.BitVecSort(8))
         self.mem0 = self.mem0_raw
         # Read-only data is stated as facts about initial memory rather than built in as a chain of stores:
@@ -162,6 +166,20 @@ class Inputs:
                 return data[addr - a]
         return None
 
+
+
+# Lowest entry stack pointer (assumption A2; equiv.STACK_LO).
+STACK_FLOOR = 0x7000_0000_0000
+
+
+def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    out: list[list[int]] = []
+    for lo, hi in sorted(r for r in ranges if r[1] > r[0]):
+        if out and lo <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], hi)
+        else:
+            out.append([lo, hi])
+    return [(lo, hi) for lo, hi in out]
 
 
 def join_bytes(parts: list[z3.BitVecRef]) -> z3.BitVecRef:
@@ -283,6 +301,9 @@ class PathResult:
     mem: Memory
     events: list[CallEvent]
     trace: list[int]
+    # (condition, calls made so far) for each store on this path that may hit read-only memory, in order:
+    # on hardware the first one that does crashes the program there (equiv.Differ compares the crashes).
+    ro_faults: list[tuple[z3.BoolRef, int]] = field(default_factory=list)
 
 
 @dataclass
@@ -297,10 +318,12 @@ class State:
     trace: list[int]
     visited: dict[int, int]             # instruction address -> times entered on this path
     cut: bool = False                   # went past the loop bound: this path is left out of the proof
+    ro_faults: list[tuple[z3.BoolRef, int]] = field(default_factory=list)   # as PathResult
 
     def fork(self) -> "State":
         return State(dict(self.regs), dict(self.uniq), self.mem, self.addr, self.idx,
-                     list(self.cond), list(self.events), list(self.trace), dict(self.visited))
+                     list(self.cond), list(self.events), list(self.trace), dict(self.visited),
+                     ro_faults=list(self.ro_faults))
 
 
 @dataclass
@@ -415,8 +438,10 @@ class Executor:
             target = st.regs
         elif space == "unique":
             target = st.uniq
-        elif space == "ram":
-            st.mem = st.mem.store(z3.BitVecVal(vn.offset, 64), value, vn.size)
+        elif space == "ram":            # a store to a fixed address (e.g. x86 RIP-relative)
+            addr = z3.BitVecVal(vn.offset, 64)
+            self._readonly_store(st, addr, vn.size)
+            st.mem = st.mem.store(addr, value, vn.size)
             return
         else:
             raise Unsupported(f"write to space {space}")
@@ -437,6 +462,7 @@ class Executor:
         self._extra_exits: list[PathResult] = []
         self._carry_cache: dict[int, tuple[z3.ExprRef, bool]] = {}
         self._q_bases: set[int] | None = None
+        self._sp_base = self.inputs.sp0.get_id()
         entry = self.p.base
         st0 = State({}, {}, Memory(self.inputs), entry, 0, [], [], [entry], {entry: 1})
         work = [st0]
@@ -508,6 +534,7 @@ class Executor:
         elif o == OP.STORE:
             addr = self._addr64(r(1))
             self._assume_outside_frame(st, addr)
+            self._readonly_store(st, addr, ins[2].size)
             st.mem = st.mem.store(addr, r(2), ins[2].size)
         elif o in _BINOPS:
             a, b = r(0), r(1)
@@ -866,6 +893,29 @@ class Executor:
             c = z3.And(c, z3.Not(z3.And(z3.UGE(addr, sp0), z3.ULT(addr, sp0 + self.arch.pointer_bytes))))
         st.cond.append(c)
 
+    def _readonly_store(self, st: State, addr: z3.BitVecRef, n: int) -> None:
+        """Record when this n-byte store hits read-only data or code: a crash on hardware, where the
+        model would otherwise let it overwrite bytes the proof assumes never change."""
+        ranges = self.inputs.readonly
+        if not ranges:
+            return
+        # Byte addr+i (mod 2**64) is in [lo, hi) for some i < n exactly when addr - (lo - n + 1) < hi - lo + n - 1
+        # modulo 2**64: this also catches a store that wraps past the top of memory onto low addresses.
+        spans = [((lo - n + 1) % 2**64, hi - lo + n - 1) for lo, hi in ranges]
+        if z3.is_bv_value(addr):
+            a = addr.as_long()
+            if any((a - start) % 2**64 < size for start, size in spans):
+                st.ro_faults.append((z3.BoolVal(True), len(st.events)))
+            return
+        base, off = _split(addr)
+        if base is not None and base == self._sp_base and ranges[-1][1] + 2**32 < STACK_FLOOR:
+            off = off - 2**64 if off >= 2**63 else off
+            if abs(off) < 2**32:        # sp + small constant: above every range (assumption A2)
+                return
+        hit = z3.simplify(z3.Or(*[z3.ULT(addr - start, size) for start, size in spans]))
+        if not z3.is_false(hit):
+            st.ro_faults.append((hit, len(st.events)))
+
     def _may_point_into_frame(self, st: State, v: z3.BitVecRef) -> bool:
         """Whether v could be an address in this function's stack window on this path. Values not
         computed from the entry stack pointer can't be (assumption A6), which skips the solver."""
@@ -882,7 +932,7 @@ class Executor:
     def _exit(self, st: State, kind: str, ret_target: z3.BitVecRef | None) -> PathResult:
         return PathResult(list(st.cond), kind, self._observed_regs(st),
                           None if ret_target is None else z3.simplify(self._addr64(ret_target)),
-                          st.mem, list(st.events), list(st.trace))
+                          st.mem, list(st.events), list(st.trace), list(st.ro_faults))
 
     def _tailcall(self, st: State, target: z3.BitVecRef) -> PathResult:
         args = self._call_args(st, target)

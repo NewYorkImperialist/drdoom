@@ -60,6 +60,10 @@ class Pair:
         self.fixed = ([(a, a + len(d)) for im in images for a, d in im.rodata]
                       + [(s.addr, s.addr + len(s.data)) for im in images for s in im.segments if s.executable])
         self.code_ranges = [(entry, entry + len(code)), (rec.base, rec.base + len(rec.code))]
+        # Where a store crashes on hardware: read-only data and code that isn't also writable.
+        self.readonly = ([(a, a + len(d)) for im in images for a, d in im.rodata if d]
+                         + [(s.addr, s.addr + len(s.data)) for im in images for s in im.segments
+                            if s.executable and not s.writable])
 
     def prove(self, timeout_ms: int = 60000, loop_bound: int = equiv.DEFAULT_LOOP_BOUND) -> equiv.Result:
         return equiv.check(
@@ -68,13 +72,13 @@ class Pair:
             equiv.Version(self.rec.code, self.rec.base, f"recovered {self.name}"),
             self.sig, self.callee_sigs,
             rodata=binfmt.merged_rodata(self.original, self.rec.image),
-            timeout_ms=timeout_ms, loop_bound=loop_bound,
+            timeout_ms=timeout_ms, loop_bound=loop_bound, readonly=self.readonly,
         )
 
     def run(self, sc: replay.Scenario) -> tuple[list[str], bool]:
         """(differences, conclusive) for one scenario; inconclusive = both versions faulted, or the
         emulator couldn't model memory one of them touched (replay.conclusive)."""
-        kw = dict(protect=self.code_ranges, fixed=self.fixed)
+        kw = dict(protect=self.code_ranges, fixed=self.fixed, readonly=self.readonly)
         ra = replay.execute(self.arch, self.segments, self.entry, sc, self.callee_sigs, self.callees, **kw)
         rb = replay.execute(self.arch, self.segments, self.rec.base, sc, self.callee_sigs, self.callees, **kw)
         # One version returned and the other ran out of steps: often only a speed difference (a

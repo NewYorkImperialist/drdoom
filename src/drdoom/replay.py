@@ -77,8 +77,12 @@ _X86_FLAGS = {"CF": 0, "PF": 2, "AF": 4, "ZF": 6, "SF": 7, "DF": 10, "OF": 11}
 
 def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scenario,
             callee_sigs: dict[int, Signature], callees: set[int], max_insns: int = 200_000,
-            protect: list[tuple[int, int]] = (), fixed: list[tuple[int, int]] | None = None) -> Run:
+            protect: list[tuple[int, int]] = (), fixed: list[tuple[int, int]] | None = None,
+            readonly: list[tuple[int, int]] = ()) -> Run:
     """Run one function on a scenario.
+
+    readonly: the [lo, hi) ranges where a store crashes, as on hardware (and as the prover models it):
+    the run stops with an error at such a store.
 
     fixed: the [lo, hi) ranges whose initial bytes are the image's own (code and the read-only data the
     prover states as facts). Every other byte the function reads before writing it takes its value from
@@ -135,6 +139,11 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     mu.hook_add(uc.UC_HOOK_MEM_UNMAPPED, on_unmapped)
 
     def on_write(mu_, access, address, size, value, user):
+        if readonly and run.error is None and any((address - lo + size - 1) % 2**64 < hi - lo + size - 1
+                                                  for lo, hi in readonly):     # as symex._readonly_store
+            run.error = f"store to read-only memory at {address:#x} (a crash on hardware)"
+            mu_.emu_stop()
+            return
         for i in range(size):
             writes[(address + i) & MASK64] = (value >> (8 * i)) & 0xFF
 

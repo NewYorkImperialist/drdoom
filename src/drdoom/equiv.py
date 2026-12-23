@@ -29,9 +29,10 @@ from dataclasses import dataclass, field
 import z3
 
 from drdoom.arch import Arch
-from drdoom.symex import (Executor, Inputs, LoopFound, PathResult, Program, Signature, Unsupported)
+from drdoom.symex import (STACK_FLOOR, Executor, Inputs, LoopFound, PathResult, Program, Signature,
+                          Unsupported)
 
-STACK_LO = 0x7000_0000_0000
+STACK_LO = STACK_FLOOR
 STACK_HI = 0x7FFF_FFFF_0000
 RECOMPILED_BASE = 0x6000_0000_0000
 
@@ -128,19 +129,43 @@ class Differ:
         return z3.And(z3.Not(self.inputs.in_stack_window(probe)), ma.byte(probe) != mb.byte(probe))
 
     def parts(self, pa: PathResult, pb: PathResult) -> list[tuple[str, z3.BoolRef]]:
+        plain = self._parts(pa, pb)
+        if not pa.ro_faults and not pb.ro_faults:
+            return plain
+        # A store into read-only data or code crashes on hardware. Neither crashes: compare as usual. One
+        # crashes: a difference. Both crash: compare what escaped before the crash, the calls made and what
+        # each callee saw. Memory is not compared: nothing reads a crashed program's memory afterwards
+        # (README), and a vectorised original crashes before its wide store lands while a byte loop has
+        # already written the bytes below the read-only one.
+        ha, hb = _any(pa.ro_faults), _any(pb.ro_faults)
+        out = [(name, z3.And(z3.Not(z3.Or(ha, hb)), c)) for name, c in plain]
+        out.append(("a store into read-only memory (a crash on hardware) in one version only", ha != hb))
+        both = z3.And(ha, hb)
+        na, nb = _crash_calls(pa.ro_faults), _crash_calls(pb.ro_faults)
+        out.append(("calls made before the read-only store crash", z3.And(both, na != nb)))
+        for k, (ea, eb) in enumerate(zip(pa.events, pb.events)):
+            before = z3.And(both, z3.ULT(z3.BitVecVal(k, 16), na))
+            for name, c in self._event_parts(k, ea, eb):
+                out.append((f"{name} (before the read-only store crash)", z3.And(before, c)))
+        return out
+
+    def _event_parts(self, k: int, ea, eb) -> list[tuple[str, z3.BoolRef]]:
+        if ea.tail != eb.tail:
+            return [(f"call {k} tail-call mismatch", z3.BoolVal(True))]
+        out = [(f"call {k} target", ea.target != eb.target)]
+        for i, (x, y) in enumerate(zip(ea.args, eb.args)):
+            out.append((f"call {k} argument {i}", x != y))
+        out.append((f"call {k} memory seen by callee", self.mem_differs(ea.mem, eb.mem, self.event_probe(k))))
+        return out
+
+    def _parts(self, pa: PathResult, pb: PathResult) -> list[tuple[str, z3.BoolRef]]:
         if pa.kind != pb.kind:
             return [(f"exit kind ({pa.kind} vs {pb.kind})", z3.BoolVal(True))]
         if len(pa.events) != len(pb.events):
             return [(f"number of calls ({len(pa.events)} vs {len(pb.events)})", z3.BoolVal(True))]
         out: list[tuple[str, z3.BoolRef]] = []
         for k, (ea, eb) in enumerate(zip(pa.events, pb.events)):
-            if ea.tail != eb.tail:
-                out.append((f"call {k} tail-call mismatch", z3.BoolVal(True)))
-                continue
-            out.append((f"call {k} target", ea.target != eb.target))
-            for i, (x, y) in enumerate(zip(ea.args, eb.args)):
-                out.append((f"call {k} argument {i}", x != y))
-            out.append((f"call {k} memory seen by callee", self.mem_differs(ea.mem, eb.mem, self.event_probe(k))))
+            out.extend(self._event_parts(k, ea, eb))
         if pa.kind == "return":
             out.append(("return address", pa.ret_target != pb.ret_target))
             if self.sig.ret_bytes:
@@ -156,12 +181,27 @@ class Differ:
         return out
 
 
+def _any(faults) -> z3.BoolRef:
+    return z3.Or(*[h for h, _ in faults]) if faults else z3.BoolVal(False)
+
+
+def _crash_calls(faults) -> z3.BitVecRef:
+    """Calls made before the first read-only store that hits (meaningful only when one does)."""
+    n = z3.BitVecVal(0, 16)
+    for h, calls in reversed(faults):
+        n = z3.If(h, z3.BitVecVal(calls, 16), n)
+    return n
+
+
 def check(arch: Arch, a: Version, b: Version, sig: Signature,
           callee_sigs: dict[int, Signature] | None = None,
           rodata: list[tuple[int, bytes]] | None = None,
-          timeout_ms: int = 60000, loop_bound: int = DEFAULT_LOOP_BOUND) -> Result:
+          timeout_ms: int = 60000, loop_bound: int = DEFAULT_LOOP_BOUND,
+          readonly: list[tuple[int, int]] | None = None) -> Result:
     """PROVEN, BOUNDED (loops: proven for inputs within the loop bound), COUNTEREXAMPLE, UNKNOWN,
     UNSUPPORTED, or LOOP (only with loop_bound=0).
+
+    readonly: [lo, hi) ranges where a store crashes (read-only data and code); default: the rodata ranges.
 
     With loops, each version is unrolled until some instruction would run more than K+1 times; paths that
     go further are cut. Paths partition the inputs, so asking for a difference among the complete paths
@@ -171,7 +211,7 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     if sig.has_float:
         return Result(UNSUPPORTED, "the prototype has floating-point or vector values, which the prover "
                       "does not compare yet", seconds=0.0)
-    inputs = Inputs(arch, rodata or [])
+    inputs = Inputs(arch, rodata or [], readonly=readonly)
     assume = assumptions(arch, inputs)
     k = loop_bound
     while True:

@@ -302,6 +302,13 @@ match:
 - the return target;
 - all memory outside the function's own stack frame.
 
+Crashes count too. An x86 divide error, or a store into the binary's read-only
+data or code, stops the program on real hardware. If one version crashes and the
+other doesn't, that is a difference. If both crash, only what escaped before the
+crash is compared: the calls made and what each callee saw (at a divide error, at
+the same point, memory too). DrDoom assumes nothing reads a crashed program's
+memory afterwards, e.g. no crash handler that inspects it.
+
 Anything else (scratch registers, the contents of the function's own frame,
 instruction order, register allocation) is allowed to differ.
 
