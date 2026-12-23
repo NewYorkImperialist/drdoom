@@ -490,6 +490,17 @@ def return_use_lookup(image: binfmt.Image, funcs: dict) -> Callable[[int], retus
         if entry not in cache:
             cache[entry] = retuse.return_use(image.arch, entry, ranges)
         return cache[entry]
+    analysis: list = []
+
+    def demand(entry: int) -> retuse.DemandedBits:
+        """The bits of entry's return value its known callers depend on (demanded-bits analysis, exact where
+        return_use's byte count overestimates: AArch64 callers read w0 and mask it)."""
+        if not analysis:
+            # Every function may have callers outside what was analysed, so a caller's own return value counts
+            # as demanded in full: what a call site demands of the result is then what the caller's code uses.
+            analysis.append(retuse.DemandAnalysis(image.arch, ranges, open_callers=set(ranges)))
+        return analysis[0].ret_demand(entry)
+    lookup.demand = demand                # type: ignore[attr-defined]
     return lookup
 
 
@@ -539,6 +550,16 @@ def callee_signature(rep: FunctionReport) -> Signature | None:
         return cproto.parse_prototype(rep.prototype)
     except cproto.PrototypeError:
         return None
+
+
+def caller_signature(rep: FunctionReport) -> Signature | None:
+    """The signature callers compare their calls to this function at: only when its own proof (PROVEN or
+    BOUNDED, labelled or not) bounds what the original reads (review M2), and then marked trusted. Otherwise
+    None, and callers keep Ghidra's prototype."""
+    if rep.verdict not in CERTIFIED:
+        return None
+    sig = callee_signature(rep)
+    return None if sig is None else dataclasses.replace(sig, trusted=True)
 
 
 @dataclass
@@ -764,6 +785,27 @@ def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Rec
         return Proof(r, pair(True, True), full=r1)
 
 
+def _refuted_return_label(ctx: CheckContext, entry: int, plan: Plan, proof: Proof) -> str:
+    """Review M3: a proof that relies on the declared return type, when the original's known callers depend on
+    more bits of the return register than that type defines. The assumption is checkable and false, so the
+    candidate is rejected (with what to declare) instead of labelled. Kept when no caller is known."""
+    demand = getattr(ctx.return_use, "demand", None)
+    if "ret" not in proof.relaxed or demand is None or proof.res.verdict not in (equiv.PROVEN, equiv.BOUNDED):
+        return ""
+    try:
+        d = demand(entry)
+    except Exception:  # noqa: BLE001 - the analysis is a check on a label; no answer keeps the label
+        return ""
+    used = retuse.mask_width(d.known)
+    if used <= plan.sig.ret_bytes:
+        return ""
+    sites = ", ".join(f"{s.site:#x}" for s in d.sites if s.mask >> (8 * plan.sig.ret_bytes))[:200]
+    return (f"the proof holds only if callers use just {plan.sig.ret_bytes} byte(s) of the return value (return "
+            f"type {plan.ret_type}), but callers in the original binary depend on {used} byte(s) of the return "
+            f"register (call sites: {sites}). Declare a return type of that width (4 bytes: int/uint32_t; "
+            f"8 bytes: long/uint64_t/a pointer) and return the full value.")
+
+
 def _reject(rep: FunctionReport, rnd: int, problems: list[str], when: str = "compiling") -> Check:
     text = "\n".join(f"- {p}" for p in problems)
     rep.rounds.append(Round(rnd, "lint", "rejected", text))
@@ -834,6 +876,9 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
         proof = Proof(res, verify.Pair(ctx.image, rep.entry, code, rec, plan.sig, callee_sigs, result.name))
     else:
         proof = prove_u3(ctx, rep, code, rec, plan, result.name)
+        refuted = _refuted_return_label(ctx, rep.entry, plan, proof)
+        if refuted:
+            return _reject(rep, rnd, [refuted], "accepting the proof")
     res, pair = proof.res, proof.pair
     rep.prover = _prover_dict(res)
     if proof.full is not None:
@@ -1083,11 +1128,11 @@ class Pipeline:
         if rep.certificate:
             cert = write_certificate(rep, self.outdir, stem, getattr(self, "record", None))
             rep.detail = f"certificate {cert.name}; {rep.detail}"
-        # Callers get this function's recovered name and prototype, even when it isn't proven, and compare
-        # their calls to it at the signature its C compiled to.
+        # Callers get this function's recovered name and prototype, even when it isn't proven; they compare
+        # their calls to it at the signature its C compiled to only when it is proven (caller_signature).
         try:
             if cproto.prototype_name(result.prototype) == result.name:
-                sig = callee_signature(rep)
+                sig = caller_signature(rep)
                 if sig is not None:
                     self.sigs[f.entry] = sig
                 self.recovered[f.entry] = (result.name, result.prototype)
