@@ -21,8 +21,10 @@ def test_arm64_a7_and_a8_are_complete():
     a = by_number(AARCH64)
     a7 = a["A7"]
     assert a7.startswith("A7. A callee that may reach the caller's frame"), a7
-    assert "don't point at a slot the caller saved a register in (one holding the register's entry value at " \
-           "the call, from which the register is restored at exit)." in a7, a7
+    assert "(into its own frame), or at a slot the caller saved a register in (one holding the register's entry " \
+           "value at the call, from which the register is restored at exit), unless it or an earlier callee was " \
+           "given that slot's address; nor does the object the caller accesses at exactly that address overlap " \
+           "such a slot." in a7, a7
     assert "saved-register slots included, and leaves the same bytes there in both versions." in a7, a7
     assert a["A8"].endswith("(compiled code never reads its outgoing argument area back)."), a["A8"]
 

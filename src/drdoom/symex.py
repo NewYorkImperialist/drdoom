@@ -481,12 +481,13 @@ class CallEvent:
     sret_ptr: "z3.BitVecRef | None" = None
     sret_declared: bool = False
     # A call whose stack arguments no signature fully describes (no signature, a call-site one, a variadic
-    # callee, a signature not trusted; Part B item 4, review H3): the byte offsets from stack_at, past the declared slots, that this version stored
-    # to at a constant offset from the stack pointer, in the run of 8-byte slots that starts at the first
-    # undeclared slot (one empty slot allowed, for alignment padding; at most MAX_STACK_RUN slots). None
-    # otherwise. stack_last: the origin (as reg_origin) of the last argument register; stack_full: the
-    # signature declares every argument register. They say whether the callee can have stack arguments at all
-    # without a struct passed in memory (equiv.Differ).
+    # callee, a signature not trusted; Part B item 4, review H3): the byte offsets from stack_at, past the
+    # declared slots, that this version stored to at a constant offset from the stack pointer, in the run of
+    # 8-byte slots that starts at the first undeclared slot (one empty slot allowed, for alignment padding; at
+    # most MAX_STACK_RUN slots). None otherwise. stack_last: the origin (as reg_origin) of the last argument
+    # register; stack_full: the signature makes the callee take stack arguments (a plain one declares some; a
+    # call-site or variadic one declares every argument register). They say whether the callee can have
+    # stack arguments at all without a struct passed in memory (equiv.Differ).
     stack_bytes: "frozenset[int] | None" = None
     stack_last: str = ""
     stack_full: bool = False

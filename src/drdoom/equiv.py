@@ -34,7 +34,7 @@ Assumptions (part of the trusted base, recorded in every certificate):
       its stack pointer at the call up to the caller's entry stack pointer, saved-register slots included,
       and leaves the same bytes there in both versions. It reaches the frame no other way. It doesn't write
       the caller's return address or anything above the entry stack pointer. The address it returns (in its
-      result registers) doesn't point below its stack pointer at the call (into its own frame), at that
+      result registers) doesn't point below its stack pointer at the call (into its own frame), or at that
       return address (x86-64) or at a slot the caller saved a register in (one holding the register's entry
       value at the call, from which the register is restored at exit), unless it or an earlier callee was
       given that slot's address; nor does the object the caller accesses at exactly that address overlap
@@ -987,7 +987,8 @@ def backstop_text(timeout_ms: int | None) -> str:
 
 # Clauses of the assumptions above that apply only to x86-64 (an assumption that starts "(x86-64)" is left out
 # whole). Removed on other architectures, so the rest of each assumption stays intact.
-_X86_ONLY_CLAUSES = (", nor, on x86-64, at the return address the call pushed", "that return address (x86-64) or at ")
+_X86_ONLY_CLAUSES = (", nor, on x86-64, at the return address the call pushed", "that return address (x86-64) or at ",
+                     " or that return address")
 
 
 def _assumption_text(arch: Arch) -> list[str]:
