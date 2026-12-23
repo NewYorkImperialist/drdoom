@@ -125,7 +125,7 @@ def test_agent_loop_counterexample_then_proven(x86, tmp_path):
 
     r = right.structured_content
     assert (r["verdict"], r["status"], r["attempt"]) == ("PROVEN", "proven", 2)
-    assert Path(r["c_file"]) == out / "clamp.c" and Path(r["certificate"]) == out / "clamp.smt2"
+    assert (r["c_file"], r["certificate"]) == ("clamp.c", "clamp.smt2")          # relative to out_dir
     assert (out / "clamp.smt2").read_text().startswith("; drdoom equivalence certificate")
     assert (out / "clamp.c").read_text().startswith(
         "/* drdoom: PROVEN: equal to the machine code on every input, under drdoom's stated assumptions; "
