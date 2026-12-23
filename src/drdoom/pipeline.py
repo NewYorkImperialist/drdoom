@@ -1150,12 +1150,23 @@ class Pipeline:
         return out
 
     def _callee_sig(self, c: Callee) -> Signature:
+        """What calls to callee c are compared at: the signature of its proven C (self.sigs), else Ghidra's
+        prototype. A recovered prototype whose C was not proven is not used (review H5): c carries it for the
+        scribe only. It can still make the call more conservative: a floating-point value in it counts."""
         if c.address in self.sigs:
             return self.sigs[c.address]
+        ghidra = callee_info(c.address, self.funcs, {}, c.name).prototype
         try:
-            return cproto.parse_prototype(c.prototype)
+            sig = cproto.parse_prototype(ghidra)
         except cproto.PrototypeError:
-            return Signature(8, [8] * len(self.image.arch.arg_regs))
+            sig = Signature(8, [8] * len(self.image.arch.arg_regs))
+        if c.prototype != ghidra and not sig.has_float:
+            try:
+                if cproto.parse_prototype(c.prototype).has_float:
+                    sig = dataclasses.replace(sig, has_float=True)
+            except cproto.PrototypeError:
+                pass
+        return sig
 
     def _evaluate(self, rep: FunctionReport, rnd: int, request: ScribeRequest, result: ScribeResult,
                   code: bytes, callee_sigs: dict[int, Signature]) -> tuple[bool, str, str]:
