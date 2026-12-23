@@ -353,16 +353,27 @@ DrDoom reads untrusted binaries and compiles C written by a language model, so:
   decompilation are passed to the model that writes the C. They are marked as data,
   but a hostile binary can still try to steer the agent. In Claude Code, keep the
   default permission prompts on for tools other than DrDoom's while it runs.
-- **What the compiler may do.** Only `<stdint.h>`, `<stddef.h>` and `<stdbool.h>` may be
-  included, every preprocessor line is checked, and inline assembly, `.incbin`
-  and include probes are rejected after preprocessing. DrDoom also asks clang which
-  files it actually opened and refuses the C if that is anything but the C itself and
-  clang's own headers, however the `#include` or `#embed` was spelled. Token pasting in
-  macros and stray carriage returns are refused. clang and lld run with no stdin,
-  a time limit and file-size limits. Compiler messages about any file other than the
-  C itself are dropped before they reach the agent, and `report.json` keeps only the
-  error lines. These are checks, not a sandbox: clang still runs as you, so run
-  DrDoom on a machine and account you would use to open the binary in a disassembler.
+- **What the compiler may do.** The C that your agent writes is untrusted, so clang and lld
+  run in an OS sandbox where they can see only the compiler, the system libraries it loads and
+  one work folder, with no network, a clean environment (no API keys, no `HOME`) and no access
+  to your home directory. On macOS this is `sandbox-exec` with a deny-by-default profile, and a
+  file outside it looks like a missing file, so `__has_include` can't tell whether it exists.
+  On Linux it is bubblewrap, or Landlock where user namespaces are unavailable (Landlock hides
+  what files contain but not whether they exist). The macOS sandbox is what the test suite
+  attacks (`tests/test_sandbox.py`: reads outside the work folder however the `#include` or
+  `#embed` is spelled, existence probes, `/dev/stdin`, a FIFO, devices and home-directory
+  files all fail with the text checks switched off); the Linux backends come from a prototype
+  tested on Linux and have not yet run in this test suite. The tools also run with no stdin,
+  a time limit and file-size limits. As a second layer, DrDoom checks the C: only
+  `<stdint.h>`, `<stddef.h>` and `<stdbool.h>` may be included, inline assembly, `.incbin`,
+  include probes, token pasting in macros and stray carriage returns are refused, and clang's
+  list of the files it opened must name nothing but the C and clang's own headers. These
+  checks give the model useful feedback; the sandbox is the boundary. If no sandbox works,
+  DrDoom refuses to compile unless you pass `--no-sandbox` (`drdoom --no-sandbox prove ...`,
+  `drdoom mcp --no-sandbox`, or `DRDOOM_NO_SANDBOX=1`); then a hostile binary may be able to
+  make the compiler read files you own, so use it only on machines and binaries you trust.
+  Compiler messages about any file other than the C itself are dropped before they reach the
+  agent, and `report.json` keeps only the error lines.
 - **Where output goes.** `./drdoom-out/<binary>/` (C, certificates, `report.json`);
   attempts that weren't accepted go to its `attempts/` folder. The agent can only
   pick a folder inside `./drdoom-out` (start the server with `drdoom mcp --out-root DIR`

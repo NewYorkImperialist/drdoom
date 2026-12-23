@@ -12,7 +12,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-from drdoom import binfmt
+from drdoom import binfmt, sandbox
 from drdoom.arch import Arch
 from drdoom.equiv import RECOMPILED_BASE
 
@@ -58,6 +58,17 @@ def clang() -> str:
 def macos_sdk() -> str:
     p = subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=True)
     return p.stdout.strip()
+
+
+# Test dylibs (build_original 'macho', trusted test sources only) link with Xcode's ld, found here outside
+# the sandbox (`xcrun -f ld`) and passed to clang, because the /usr/bin/ld shim runs xcodebuild through sh.
+@functools.lru_cache(maxsize=None)
+def _apple_linker(sdk: str) -> tuple[str, tuple[str, ...]]:
+    """(linker path, paths the sandboxed build may read) for linking a test dylib against `sdk`."""
+    p = subprocess.run(["xcrun", "-f", "ld"], capture_output=True, text=True)
+    ld = p.stdout.strip() or "/usr/bin/ld"
+    toolchain = str(Path(ld).parent.parent)                  # <toolchain>/usr/bin/ld -> <toolchain>/usr
+    return ld, tuple(x for x in (sdk, toolchain) if x and os.path.exists(x))
 
 
 TOOL_TIMEOUT_S = 120                  # wall clock per clang / lld call
@@ -149,12 +160,23 @@ def summarize_log(log: str, max_lines: int = 5, width: int = 200) -> str:
 
 
 def _run(cmd: list[str], what: str, own: str | None = None, stdin: str | None = None,
-         timeout: float = TOOL_TIMEOUT_S) -> str:
+         timeout: float = TOOL_TIMEOUT_S, workdir: Path | None = None, read: tuple = (),
+         run: tuple = ()) -> str:
+    """Run a tool in the OS sandbox (`sandbox.py`): it may read the toolchain, `read` and `workdir`
+    (default: the folder of `own`), write only `workdir`, and start only the toolchain and `run`."""
+    try:
+        kind = sandbox.current()
+    except sandbox.SandboxUnavailable as e:
+        raise BuildError(f"{what} failed: {e}", "") from None
+    if workdir is None and own is not None:
+        workdir = Path(own).parent
+    argv, pre, env, cwd = sandbox.prepare(kind, cmd, workdir, read, run, _limits)
+    sandbox.note_used(kind)
     # stdin from /dev/null: `#include "/dev/stdin"` must not read the MCP server's protocol pipe.
     # (`stdin` text is only for drdoom's own probes.)
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout,
-                           preexec_fn=_limits,
+        p = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout,
+                           preexec_fn=pre, env=env, cwd=cwd,
                            **({"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}))
     except subprocess.TimeoutExpired:
         raise BuildError(f"{what} failed: took longer than {timeout:g} s", "") from None
@@ -172,15 +194,21 @@ _PP_FORBIDDEN = re.compile(r"\b(?:__asm__|__asm|asm)\b|\.incbin\b|\b__has_(?:inc
 def build_original(src: Path, arch: Arch, out: Path, fmt: str) -> Path:
     """Build a test binary in the format real targets use: 'macho' (arm64 dylib) or 'elf' (static exe)."""
     out.parent.mkdir(parents=True, exist_ok=True)
+    work, src_abs, out_abs = out.parent.resolve(), src.resolve(), out.resolve()
     if fmt == "macho":
         target = "arm64-apple-macos13" if arch.name == "aarch64" else "x86_64-apple-macos13"
-        _run([clang(), "-isysroot", macos_sdk(), "-target", target, *COMMON_CFLAGS, "-dynamiclib",
-              "-o", str(out), str(src)], "compile (Mach-O)")
+        sdk = macos_sdk()
+        ld, read = _apple_linker(sdk)
+        _run([clang(), "-isysroot", sdk, "-target", target, *COMMON_CFLAGS, "-dynamiclib", f"--ld-path={ld}",
+              "-o", str(out_abs), str(src_abs)], "compile (Mach-O)", workdir=work, read=(src_abs, *read),
+             run=(ld,))
     elif fmt == "elf":
-        obj = out.with_suffix(".o")
+        obj = out_abs.with_suffix(".o")
         _run([clang(), f"--target={arch.clang_target_elf}", *COMMON_CFLAGS, "-fno-pic",
-              *arch.extra_cflags, "-c", "-o", str(obj), str(src)], "compile (ELF)")
-        _run([tool("ld.lld"), "--no-pie", "-static", "--entry=0", "-o", str(out), str(obj)], "link (ELF)")
+              *arch.extra_cflags, "-c", "-o", str(obj), str(src_abs)], "compile (ELF)", workdir=work,
+             read=(src_abs,))
+        _run([tool("ld.lld"), "--no-pie", "-static", "--entry=0", "-o", str(out_abs), str(obj)], "link (ELF)",
+             workdir=work)
     else:
         raise ValueError(fmt)
     return out
@@ -189,7 +217,8 @@ def build_original(src: Path, arch: Arch, out: Path, fmt: str) -> Path:
 def strip(binary: Path, out: Path) -> Path:
     strip_tool = tool("llvm-strip")
     shutil.copy(binary, out)
-    _run([strip_tool, "-x" if binary.suffix == ".dylib" else "--strip-all", str(out)], "strip")
+    _run([strip_tool, "-x" if binary.suffix == ".dylib" else "--strip-all", str(out.resolve())], "strip",
+         workdir=out.parent.resolve())
     return out
 
 
@@ -223,6 +252,7 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
     c_source = _clean_source(c_source)
     work = Path(workdir or tempfile.mkdtemp(prefix="drdoom-"))
     work.mkdir(parents=True, exist_ok=True)
+    work = work.resolve()                 # the tools run with the work folder as their current directory
     src = work / f"{func}.c"
     src.write_text(c_source)
     obj = work / f"{func}.o"
@@ -364,7 +394,7 @@ def _compile_apple_arm64(src: Path, obj: Path, work: Path, arch: Arch) -> str | 
     ll.write_text(retarget_ir(ir, elf_target(arch)))
     _run([clang(), f"--target={arch.clang_target_elf}", *COMMON_CFLAGS, *RECOMPILE_CFLAGS, "-ffixed-x18",
           "-mno-outline-atomics", "-Wno-unused-command-line-argument", "-fno-color-diagnostics",
-          "-c", "-o", str(obj), str(ll)], "compile recovered C (retargeted IR)")
+          "-c", "-o", str(obj), str(ll)], "compile recovered C (retargeted IR)", workdir=work)
     return problem
 
 
