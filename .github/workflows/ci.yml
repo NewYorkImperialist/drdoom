@@ -1,8 +1,9 @@
 name: CI
 
+# Manual only for now: the repo is private, where macOS runners count 10x against the free
+# GitHub Actions minutes. Switch back to push/pull_request at launch (owner's call).
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
