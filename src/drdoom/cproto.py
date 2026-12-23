@@ -139,14 +139,25 @@ def type_bytes(text: str, *, is_return: bool = False) -> int:
 
 
 def parse_prototype(proto: str) -> Signature:
-    """`Signature(ret_bytes, arg_bytes)` for a prototype such as `int clamp(int v, int lo, int hi)`."""
+    """`Signature(ret_bytes, arg_bytes)` for a prototype such as `int clamp(int v, int lo, int hi)`.
+
+    Plain `float` and `double` parameters take the vector argument registers in order (x86-64 SysV and
+    AAPCS64 alike: XMM i, v i) and a plain float or double result the first one (Signature.float_args,
+    float_ret, float_exact). Anything else floating-point (long double, vectors, _Complex, more than eight
+    float parameters) leaves float_exact off, so the prover refuses it."""
     ret, _, params = split_prototype(proto)
     # Floating-point parameters travel in vector registers, so they take no integer argument slot.
     ints = [p for p in params if not _is_float(p)]
-    return Signature(type_bytes(ret, is_return=True) if ret else 4,   # implicit int
+    fl = [p for p in params if _is_float(p)]
+    has_float = any(_is_float(t) or _is_vector(t) for t in [ret, *params])
+    exact = (has_float and len(fl) <= 8 and not any(_is_vector(t) or not _scalar_float(t) for t in fl)
+             and not _is_vector(ret) and (not _is_float(ret) or _scalar_float(ret)))
+    float_ret = ((0, _float_bytes(ret)),) if ret and _is_float(ret) and _scalar_float(ret) else ()
+    return Signature(0 if float_ret else type_bytes(ret, is_return=True) if ret else 4,   # implicit int
                      [type_bytes(p) for p in ints], variadic=is_variadic(proto),
-                     has_float=any(_is_float(t) or _is_vector(t) for t in [ret, *params]),
-                     ret_ext=_extension(ret) if ret else "")
+                     has_float=has_float, ret_ext=_extension(ret) if ret and not float_ret else "",
+                     float_args=tuple((i, _float_bytes(p)) for i, p in enumerate(fl) if _scalar_float(p)),
+                     float_ret=float_ret, float_exact=exact)
 
 
 _SIGNED_TYPEDEFS = {"int8_t", "int16_t", "int32_t", "int64_t", "ssize_t", "ptrdiff_t", "intptr_t"}
@@ -185,7 +196,19 @@ def _is_vector(param: str) -> bool:
 
 def _is_float(param: str) -> bool:
     t = _ATTRIBUTE.sub(" ", param)
-    return not any(c in t for c in "*[(") and bool({"float", "double"} & set(_IDENT.findall(t)))
+    return not any(c in t for c in "*[(") and bool({"float", "double", "float10", "longdouble"}
+                                                   & set(_IDENT.findall(t)))
+
+
+def _scalar_float(param: str) -> bool:
+    """A plain `float` or `double` (not long double, Ghidra's x87 float10, _Complex or a vector)."""
+    words = set(_IDENT.findall(_ATTRIBUTE.sub(" ", param))) - _QUALIFIERS
+    return (_is_float(param) and not _is_vector(param) and "long" not in words
+            and not words & {"float10", "longdouble", "_Complex"} and len(words & {"float", "double"}) == 1)
+
+
+def _float_bytes(param: str) -> int:
+    return 8 if "double" in _IDENT.findall(_ATTRIBUTE.sub(" ", param)) else 4
 
 
 def prototype_name(proto: str) -> str:

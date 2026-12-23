@@ -43,3 +43,16 @@ def test_a6_is_per_byte_and_its_x86_clause_is_left_out_on_arm64():
     a, x = by_number(AARCH64), by_number(X86_64)
     assert "touch no byte of the function's stack window, unless a callee" in a["A6"], a["A6"]
     assert "nor (x86-64) the return address its call pushed" in x["A6"], x["A6"]
+
+
+def test_float_assumptions_are_per_architecture():
+    """A12 (the default floating-point mode) and A13 (floats at calls) name only the proof's own architecture's
+    registers and rules."""
+    a, x = by_number(AARCH64), by_number(X86_64)
+    assert "FPCR = 0 on arm64" in a["A12"] and "MXCSR" not in a["A12"] and "Rosetta" not in a["A12"]
+    assert "MXCSR = 0x1F80 on x86-64" in x["A12"] and "FPCR" not in x["A12"] and "M1" not in x["A12"]
+    assert "XMM" not in a["A13"] and "d8-d15" in a["A13"] and "(arguments v0-v7, results v0-v3)" in a["A13"]
+    assert "v0-v7" not in x["A13"] and "d8-d15" not in x["A13"] and "when AL > i" in x["A13"]
+    assert "(arguments XMM0-7, results XMM0-1)" in x["A13"]
+    for t in (*a.values(), *x.values()):
+        assert "  " not in t and " ," not in t and " ." not in t and " ;" not in t, t

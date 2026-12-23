@@ -341,12 +341,23 @@ match:
   (x86-64 RDI, arm64 x8) is compared by that memory and, on x86-64, by RAX, which
   must hand the address back; on arm64 x0 is undefined and is left out with a
   label;
+- float and double values: a floating-point return value, and each float or double
+  argument passed at a call, in the low 4 or 8 bytes of its vector register (XMM or
+  v), bit for bit. NaN payloads count: two versions that give different NaN bits
+  for some input (`a*b` against `b*a` with two NaN operands, say) are not proven
+  equal. A vector register no prototype declares a float in is compared at a call
+  whose callee has no known prototype (when the original writes it or it holds a
+  floating-point parameter) and otherwise left out with a label; so are the vector
+  result registers of a function declared `void`. Floating-point
+  SIMD (vector) code, `long double`, x87 code, half precision, `__float128`, complex types and code
+  that changes the rounding mode are not supported;
 - what a callee returns is the same in both versions only in the bits its ABI makes
   it define (the declared width; Apple arm64: 32 bits for char and short). The bits
   above are unknown and may differ between the versions. If a proof needs them to
   be zero, as the prototype says, it is labelled, e.g. PROVEN (assumes result types
   of g);
-- callee-saved registers and the stack pointer on return;
+- callee-saved registers and the stack pointer on return (on arm64 also the low
+  8 bytes of v8-v15, d8-d15, which the calling convention makes callee-saved);
 - the return target;
 - all memory outside the function's own stack frame.
 
@@ -391,7 +402,9 @@ A proof is only as good as what it rests on. DrDoom assumes:
   leaves untouched on to that callee, as the original does), not their widths, and
   not that the unused bits of its result are zero. Prototypes of callees whose
   recovered C was not proven are not used for comparison at all (Ghidra's prototype
-  is; a floating-point value in either makes the call unsupported).
+  is: its float and double values are compared in their vector registers; a
+  floating-point value only the recovered prototype has, or one of another type,
+  makes the call unsupported).
 - Out-parameters and local buffers (`int v; get(&v);`): a callee may reach the
   caller's stack frame when a pointer into it is in an argument register (on arm64
   also x8, where a function returning a struct takes the address to fill; and GCC's
@@ -458,10 +471,25 @@ A proof is only as good as what it rests on. DrDoom assumes:
   emulator maps memory wherever the function looks. Labelling such proofs "assumes valid
   pointers", or turning them into counterexamples, is planned (`spike/rd-memfault/DESIGN.md`).
 - On x86-64, the direction flag is clear at entry (the ABI requires it).
+- Floating point runs in its default mode, in the function and in every callee:
+  round to nearest, ties to even, no flush-to-zero or denormals-are-zero, exceptions
+  masked (x86-64 MXCSR = 0x1F80; arm64 FPCR = 0). Code that writes the control
+  register or reads the exception flags is not proven; a callee that changes the
+  rounding mode (`fesetround`) breaks this assumption unseen. The exception flags
+  are not compared. NaN results follow each chip's rules as measured on an Apple M1
+  and under Rosetta 2 (x86-64: the first NaN operand, quieted; arm64: the first
+  signalling NaN, then the first quiet one).
+- Floating-point values cross calls as the C calling convention says: in the low 4
+  or 8 bytes of the vector argument and result registers, the rest of each register
+  junk the receiver doesn't read; a callee reads a vector register as an argument
+  only where its prototype declares a float or double (or, for an x86-64 variadic
+  callee, XMM i when AL > i); callers read a function's vector result registers only
+  as its return type says; after a call, every caller-saved vector register holds
+  junk except the callee's declared float result, and on arm64 d8-d15 are preserved.
 - No other thread, signal handler or device changes memory while the function runs.
 
 Certificates refer to "the assumptions in drdoom/equiv.py": that file's docstring lists
-them, numbered A1-A11, in the prover's own terms.
+them, numbered A1-A13, in the prover's own terms.
 
 The proof is about the recovered C **as compiled by clang with the recorded
 flags**. A different compiler, different flags, or undefined behavior that another

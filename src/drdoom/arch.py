@@ -27,6 +27,14 @@ class Arch:
     # Vector/FP registers a call may change (each gets a fresh per-version value after a call).
     vector_caller_saved: tuple[str, ...] = field(default_factory=tuple)
     ret_reg2: str = ""               # second half of a 9-16 byte return value
+    # Floating-point ABI (spike/floats/PLAN.md section 7). vector_regs: the 128-bit vector registers, each a
+    # named symbolic input at entry (in_XMM0, in_q0). vector_arg_regs: vector register i carries the i-th
+    # float/double argument (Signature.float_args) and, for i < len(vector_ret_regs), part of a float result.
+    # vector_callee_saved: what a callee preserves of them (arm64: the low 8 bytes of v8-v15, d8-d15).
+    vector_regs: tuple[str, ...] = field(default_factory=tuple)
+    vector_arg_regs: tuple[str, ...] = field(default_factory=tuple)
+    vector_ret_regs: tuple[str, ...] = field(default_factory=tuple)
+    vector_callee_saved: tuple[str, ...] = field(default_factory=tuple)
 
 
 _X = tuple(f"x{i}" for i in range(31))
@@ -53,6 +61,10 @@ AARCH64 = Arch(
     # v0-v7 and v16-v31 are caller-saved; v8-v15 keep only their low 64 bits (d8-d15) across calls.
     vector_caller_saved=tuple(f"q{i}" for i in (*range(8), *range(16, 32))),
     ret_reg2="x1",
+    vector_regs=tuple(f"q{i}" for i in range(32)),
+    vector_arg_regs=tuple(f"q{i}" for i in range(8)),
+    vector_ret_regs=tuple(f"q{i}" for i in range(4)),          # a homogeneous aggregate of up to 4
+    vector_callee_saved=tuple(f"d{i}" for i in range(8, 16)),
 )
 
 _X86_GPR = ("RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "RSP",
@@ -77,6 +89,9 @@ X86_64 = Arch(
     extra_cflags=(),
     vector_caller_saved=tuple(f"ZMM{i}" for i in range(16)),   # SysV: every vector register
     ret_reg2="RDX",
+    vector_regs=tuple(f"XMM{i}" for i in range(16)),
+    vector_arg_regs=tuple(f"XMM{i}" for i in range(8)),
+    vector_ret_regs=("XMM0", "XMM1"),                          # struct {double, double}
 )
 
 ARCHES = {a.name: a for a in (AARCH64, X86_64)}

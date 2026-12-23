@@ -49,7 +49,7 @@ from drdoom.outdir import OutDir, OutputError
 from drdoom.persona import Events, Output
 from drdoom.scribe import (Callee, CallUsage, DataRef, ScribeError, ScribeRefusal, ScribeRequest,
                            ScribeResult, StringRef)
-from drdoom.symex import Signature
+from drdoom.symex import Signature, float_refused
 
 PROVEN, BOUNDED, TESTED, UNKNOWN, COUNTEREXAMPLE, FAILED, REFUSED, PROVER_BUG = (
     "PROVEN", "BOUNDED", "TESTED", "UNKNOWN", "COUNTEREXAMPLE", "FAILED", "REFUSED", "PROVER_BUG")
@@ -633,12 +633,15 @@ def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[st
             sites.setdefault(pinned[c.callee], []).append(s)
     if original_prototype:
         # Ghidra's view of the original machine code: a float there that the C doesn't have (a `void f(void)`
-        # for a function returning double) would otherwise go unseen, since the prover compares no vector
-        # registers. Only ever makes the result more conservative.
+        # for a function returning double), or the reverse, would otherwise go unseen, since the prover compares
+        # the vector registers the C's own type names. Only ever makes the result more conservative.
         try:
-            if cproto.parse_prototype(cproto.ghidra_to_c(original_prototype)).has_float:
-                reasons.append("Ghidra's analysis of the original machine code gives this function floating-point "
-                               "or vector values, which the prover does not compare yet")
+            g = cproto.parse_prototype(cproto.ghidra_to_c(original_prototype))
+            if (g.has_float or own.has_float) and (
+                    float_refused(g) or set(g.float_args) != set(own.float_args)
+                    or set(g.float_ret) != set(own.float_ret)):
+                reasons.append("Ghidra's analysis of the original machine code gives this function different "
+                               "floating-point values than the C does (or ones the prover does not model)")
         except cproto.PrototypeError:
             pass
     names = {a: n for n, a in pinned.items()}

@@ -37,7 +37,7 @@ from unicorn import x86_const as X86
 
 from drdoom import equiv, sleigh_fixes
 from drdoom.arch import AARCH64, X86_64
-from drdoom.equiv import UNSUPPORTED
+from drdoom.equiv import PROVEN, UNSUPPORTED
 from drdoom.symex import Signature as S
 
 OP = pypcode.OpCode
@@ -888,12 +888,12 @@ def _check_a64(*words):
                        equiv.Version(code, equiv.RECOMPILED_BASE, "recompiled"), S(8, [8]))
 
 
-def test_executor_refuses_fma_cleanly():
-    """The executor has no drdoom_fma yet: UNSUPPORTED naming the op, not a crash or a proof."""
-    r = _check_a64(A64_INSNS["fmadd d0, d1, d2, d3"])
-    assert r.verdict == UNSUPPORTED and "drdoom_fma" in r.reason, (r.verdict, r.reason)
-    r = _check_a64(A64_INSNS["fnmsub d0, d1, d2, d3"])
-    assert r.verdict == UNSUPPORTED, (r.verdict, r.reason)
+def test_executor_models_fma():
+    """drdoom_fma is modelled (floatsem.fma): the same fused instruction on both sides is a proof, not a
+    refusal (tests/test_float_ops.py checks its bits against Unicorn and the chip)."""
+    for name in ("fmadd d0, d1, d2, d3", "fnmsub d0, d1, d2, d3"):
+        r = _check_a64(A64_INSNS[name])
+        assert r.verdict == PROVEN and not r.relaxed, (name, r.verdict, r.reason)
 
 
 def test_executor_refuses_refused_instructions():
