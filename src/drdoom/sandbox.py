@@ -62,12 +62,18 @@ def opted_out() -> bool:
     return _opt_out or os.environ.get(OPT_OUT_ENV, "").strip().lower() in ("1", "true", "yes")
 
 
+FORCE_ENV = "DRDOOM_SANDBOX"          # bwrap | landlock: try only that backend (testing a fallback)
+
+
 def candidates() -> tuple[str, ...]:
     if sys.platform == "darwin":
-        return (SANDBOX_EXEC,)
-    if sys.platform.startswith("linux"):
-        return (BWRAP, LANDLOCK)
-    return ()
+        found: tuple[str, ...] = (SANDBOX_EXEC,)
+    elif sys.platform.startswith("linux"):
+        found = (BWRAP, LANDLOCK)
+    else:
+        return ()
+    forced = os.environ.get(FORCE_ENV, "").strip().lower()
+    return (forced,) if forced in found else found
 
 
 @functools.lru_cache(maxsize=None)
@@ -91,10 +97,23 @@ def current() -> str:
 
 def unavailable_message() -> str:
     tried = ", ".join(candidates()) or "none for this OS"
+    hint = ""
+    if (shutil.which(BWRAP) and _sysctl("kernel/apparmor_restrict_unprivileged_userns") == "1"
+            and sys.platform.startswith("linux")):
+        hint = (" bubblewrap is installed but this system (Ubuntu 23.10+/24.04) blocks unprivileged user "
+                "namespaces through AppArmor: run `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` "
+                "or give /usr/bin/bwrap an AppArmor profile with `userns,`.")
     return ("no sandbox for the compiler is available on this machine (tried: " + tried + "). drdoom "
             "compiles C that a hostile binary can influence, so it refuses to run clang unsandboxed. "
             "Pass --no-sandbox (or set DRDOOM_NO_SANDBOX=1) to compile without one, only on machines and "
-            "binaries you trust.")
+            "binaries you trust." + hint)
+
+
+def _sysctl(name: str) -> str:
+    try:
+        return Path("/proc/sys", name).read_text().strip()
+    except OSError:
+        return ""
 
 
 def describe() -> str:
@@ -113,6 +132,22 @@ def describe() -> str:
 def _prefix(exe: str) -> str:
     """<prefix>/bin/tool -> <prefix>, through symlinks (Homebrew's opt/ links point into Cellar/)."""
     return str(Path(os.path.realpath(exe)).parent.parent)
+
+
+def _exec_path(exe: str) -> str:
+    """The path to start `exe` by inside a Linux sandbox. Not the fully resolved path: LLVM's tools are
+    multi-call binaries that pick their role from argv[0] (/usr/bin/ld.lld -> .../lld), so the link's own
+    name must survive. Follow the symlink chain only until it lands under /usr, which every backend
+    exposes (CI links /opt/homebrew/opt/lld/bin/ld.lld to /usr/bin/ld.lld); else use the real path."""
+    p, seen = os.path.abspath(exe), 0
+    while seen < 16:
+        if p.startswith("/usr/") and os.path.realpath(p).startswith("/usr/"):
+            return p                 # (/usr/bin/x -> /etc/alternatives/x -> /usr/... is not inside /usr)
+        if not os.path.islink(p):
+            break
+        p = os.path.normpath(os.path.join(os.path.dirname(p), os.readlink(p)))
+        seen += 1
+    return os.path.realpath(exe)
 
 
 def toolchain_roots(cmd: list[str]) -> list[str]:
@@ -220,7 +255,7 @@ def prepare(kind: str, cmd: list[str], workdir: Path | None, read: Iterable[str 
         return ["/usr/bin/sandbox-exec", "-p", profile, *cmd], base_preexec, env, cwd
     if kind in (BWRAP, LANDLOCK):
         # by its real path: a symlink to it (CI links /opt/homebrew/opt/lld/bin/ld.lld) is not in the sandbox
-        cmd = [os.path.realpath(cmd[0]), *cmd[1:]]
+        cmd = [_exec_path(cmd[0]), *cmd[1:]]
     if kind == BWRAP:
         return bwrap_cmd(cmd, wd, read, env), base_preexec, env, cwd
     if kind == LANDLOCK:
@@ -229,8 +264,9 @@ def prepare(kind: str, cmd: list[str], workdir: Path | None, read: Iterable[str 
         def pre() -> None:
             if base_preexec:
                 base_preexec()
-            landlock_apply(ro=roots + ["/dev/null", "/lib", "/lib64", "/etc/ld.so.cache"],
+            landlock_apply(ro=roots + ["/lib", "/lib64", "/etc/ld.so.cache"],
                            rw=[wd] if wd else [])
+            seccomp_no_sockets()
         return list(cmd), pre, env, cwd
     raise ValueError(kind)
 
@@ -344,13 +380,13 @@ def bwrap_cmd(cmd: list[str], workdir: str | None, read: Iterable[str] = (),
         if k == "TMPDIR":
             v = workdir or "/tmp"
         b += ["--setenv", k, v]
+    b += ["--tmpfs", "/tmp"]                # first: a `read` or work folder under /tmp is mounted on top of it
     for r in ["/usr", *toolchain_roots(cmd), *read]:
         if os.path.exists(r):
             b += ["--ro-bind", r, r]
     for link in ("bin", "sbin", "lib", "lib64", "lib32"):     # usr-merged systems: /lib -> usr/lib
         if os.path.islink(f"/{link}"):
             b += ["--symlink", os.readlink(f"/{link}"), f"/{link}"]
-    b += ["--tmpfs", "/tmp"]
     if workdir:
         b += ["--bind", workdir, workdir, "--chdir", workdir]
     return b + ["--", *cmd]
@@ -414,3 +450,31 @@ def landlock_apply(ro: list[str], rw: list[str]) -> None:
     if libc.syscall(nr_restrict, fd, 0) < 0:
         raise OSError(ctypes.get_errno(), "landlock_restrict_self")
     os.close(fd)
+
+
+# ---------------------------------------------------------------------------------- seccomp: no sockets
+
+_SOCKET_NR = {"x86_64": (0xC000003E, 41), "aarch64": (0xC00000B7, 198)}     # (AUDIT_ARCH_*, __NR_socket)
+
+
+def seccomp_no_sockets() -> None:
+    """Call in the child before exec (after PR_SET_NO_NEW_PRIVS). socket() then fails with EACCES, for every
+    family: clang and lld never open one, and Landlock alone leaves path-based unix sockets and UDP open.
+    Filter: wrong architecture -> kill; socket -> EACCES; everything else allowed."""
+    import struct
+    arch, nr = _SOCKET_NR[os.uname().machine]
+    prog = [(0x20, 0, 0, 4),                      # ld  arch
+            (0x15, 1, 0, arch),                   # jeq arch ? skip the kill
+            (0x06, 0, 0, 0x80000000),             # SECCOMP_RET_KILL_PROCESS
+            (0x20, 0, 0, 0),                      # ld  syscall number
+            (0x15, 0, 1, nr),                     # jeq socket ? next : skip
+            (0x06, 0, 0, 0x00050000 | _errno.EACCES),
+            (0x06, 0, 0, 0x7FFF0000)]             # SECCOMP_RET_ALLOW
+    raw = ctypes.create_string_buffer(b"".join(struct.pack("<HBBI", *i) for i in prog))
+
+    class Prog(ctypes.Structure):
+        _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl(38, 1, 0, 0, 0)                    # PR_SET_NO_NEW_PRIVS
+    if libc.prctl(22, 2, ctypes.byref(Prog(len(prog), ctypes.addressof(raw))), 0, 0) != 0:   # SET_SECCOMP, FILTER
+        raise OSError(ctypes.get_errno(), "seccomp filter")

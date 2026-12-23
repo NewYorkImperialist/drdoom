@@ -6,7 +6,7 @@
     {
       "name": "drdoom",
       "source": "./",
-      "description": "MCP server and skill: your agent writes C for each function of a stripped binary, drdoom proves it equal to the machine code."
+      "description": "MCP server and skill: your agent writes C for each function of a stripped binary; drdoom checks it against the machine code (proof, bounded proof, counterexample or random testing)."
     }
   ]
 }

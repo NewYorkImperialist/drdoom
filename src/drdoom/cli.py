@@ -156,14 +156,6 @@ def setup(ctx: click.Context, ghidra_path: Path | None, yes: bool) -> None:
         _print_check(out, c)
     if saved_config:
         out.info(f"Saved ghidra_dir to {_config.config_path()}")
-    by_name = {c.name: c for c in checks}
-    if not by_name["Ghidra"].ok:
-        out.persona(Events.missing_ghidra)
-    if not by_name["JDK 21+"].ok:
-        out.persona(Events.missing_java)
-    if not by_name["Claude credentials"].ok:
-        out.persona(Events.missing_credentials)
-
     ok = not _setup.missing(checks)
     _print_fixes(out, checks)
     out.emit_json({

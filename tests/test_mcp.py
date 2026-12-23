@@ -127,7 +127,9 @@ def test_agent_loop_counterexample_then_proven(x86, tmp_path):
     assert (r["verdict"], r["status"], r["attempt"]) == ("PROVEN", "proven", 2)
     assert Path(r["c_file"]) == out / "clamp.c" and Path(r["certificate"]) == out / "clamp.smt2"
     assert (out / "clamp.smt2").read_text().startswith("; drdoom equivalence certificate")
-    assert (out / "clamp.c").read_text().startswith("/* drdoom: PROVEN. clamp recovered from clamp")
+    assert (out / "clamp.c").read_text().startswith(
+        "/* drdoom: PROVEN: equal to the machine code on every input, under drdoom's stated assumptions; "
+        "certificate clamp.smt2. clamp recovered from clamp")
     assert "Callers now get: int clamp(int v, int a, int b)" in text(right)
 
     # The caller now sees the recovered name and prototype.
@@ -267,7 +269,7 @@ def test_rejected_attempts_are_kept_apart_from_accepted_c(x86, tmp_path):
     call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
     out = tmp_path / "o"
     assert not (out / "main.c").exists() and (out / "attempts" / "main.c").exists()
-    assert (out / "clamp.c").read_text().startswith("/* drdoom: PROVEN.")
+    assert (out / "clamp.c").read_text().startswith("/* drdoom: PROVEN:")
     assert not (out / "attempts" / "clamp.c").exists()          # the counterexample attempt is replaced
 
 
@@ -321,7 +323,7 @@ def test_a_tampered_report_is_ignored(x86, tmp_path):
     call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
     path = tmp_path / "o" / "report.json"
     doc = json.loads(path.read_text())
-    assert doc["functions"][0]["verdict"] == "COUNTEREXAMPLE" and doc.get("signature")
+    assert doc["functions"][0]["verdict"] == "COUNTEREXAMPLE" and doc.get("report_hmac")
     doc["functions"][0]["verdict"] = "PROVEN"
     doc["status"] = {k: "proven" for k in doc["status"]}
     path.write_text(json.dumps(doc))
