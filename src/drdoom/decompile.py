@@ -7,6 +7,9 @@ SHA-256 and the analysis settings, so a second `analyze()` on the same bytes onl
 
 The JVM can be started only once per process (a PyGhidra/JPype restriction), so `start_ghidra()` is
 guarded at module level and refuses to switch to a different Ghidra install afterwards.
+
+Ghidra's settings folder (preferences with its recent projects, application.log, java_home.save, osgi/) is
+drdoom's own (`config.ghidra_settings_root()`), never the user's ~/Library/ghidra or ~/.config/ghidra.
 """
 
 from __future__ import annotations
@@ -97,7 +100,8 @@ def pyghidra_available() -> bool:
 
 
 def start_ghidra(ghidra_dir: str | Path | None = None) -> Path:
-    """Start the JVM and initialize headless Ghidra (once per process). Returns the install used."""
+    """Start the JVM and initialize headless Ghidra (once per process), with its settings in drdoom's own
+    folder. Returns the install used."""
     global _started_dir
     with _jvm_lock:
         install = find_ghidra(ghidra_dir)
@@ -114,10 +118,35 @@ def start_ghidra(ghidra_dir: str | Path | None = None) -> Path:
         except ImportError as e:
             raise GhidraUnavailable("pyghidra is not installed: `uv sync --extra ghidra`") from e
         if not pyghidra.started():
-            pyghidra.start(install_dir=install)
+            _launch(install)
             _quiet_java_logging()
         _started_dir = install
         return install
+
+
+def _launch(install: Path) -> None:
+    """`pyghidra.start(install_dir=install)`, with Ghidra's settings folder moved into drdoom's.
+
+    Ghidra takes the folder from -Dapplication.settingsdir first (support/launch.properties), so the JVM gets
+    that. Before the JVM starts, pyghidra runs Ghidra's LaunchSupport in a separate java to find the JDK, and it
+    writes java_home.save to the settings folder it finds through XDG_CONFIG_HOME, so that is set while
+    starting. Java takes user.home from the account, not $HOME, so neither can be left to the environment."""
+    from pyghidra.launcher import HeadlessPyGhidraLauncher
+
+    from drdoom import config
+    settings = config.ghidra_settings_root()
+    settings.mkdir(parents=True, exist_ok=True)
+    launcher = HeadlessPyGhidraLauncher(install_dir=install)
+    launcher.add_vmargs(f"-Dapplication.settingsdir={settings}")
+    saved = os.environ.get("XDG_CONFIG_HOME")
+    os.environ["XDG_CONFIG_HOME"] = str(settings)
+    try:
+        launcher.start()
+    finally:
+        if saved is None:
+            os.environ.pop("XDG_CONFIG_HOME", None)
+        else:
+            os.environ["XDG_CONFIG_HOME"] = saved
 
 
 def _quiet_java_logging() -> None:
