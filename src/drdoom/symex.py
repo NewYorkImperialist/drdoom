@@ -536,9 +536,11 @@ class CallEvent:
     fdecl: tuple = ()
     fsig: bool = False
     fvariadic: bool = False
-    # The floating-point operations this version ran before the call (State.fops): the exception flags the
-    # callee can read are the caller's flags at entry plus what those operations and earlier callees raised.
-    fops: frozenset = frozenset()
+    # The floating-point operations this version ran before the call, one set per segment: entry to call 0,
+    # call 0 to call 1, ..., the last call to this one (State.fops). The exception flags the callee sees are
+    # the flags at entry, then each segment's operations and each earlier callee in turn (a callee may set,
+    # clear or restore them): the same segments give the same flags.
+    fops: tuple = ()
 
 
 ENTRY, CLOBBER, CLOBBER2, RESULT2, SET = "entry", "clobber", "clobber2", "result2", "set"
@@ -574,7 +576,7 @@ class PathResult:
     # SET, (call index, target, chain) as CallEvent.clobbered_by, or None)} (equiv.Differ: a value a callee left
     # there is junk, unless that callee kept it: the "clobber" label).
     vorigin: dict = field(default_factory=dict)
-    fops: frozenset = frozenset()       # State.fops at the exit (CallEvent.fops)
+    fops: tuple = ()                    # the segments at the exit, the last one since the last call (CallEvent.fops)
 
 
 class FloatOp:
@@ -598,6 +600,8 @@ class FloatOp:
         return f"FloatOp{self.key[:3]}"
 
 
+# User ops that set arm64's cumulative saturation flag FPSR.QC when they saturate (recorded as FloatOps).
+QC_USEROPS = frozenset({"NEON_uqsub", "NEON_uqxtn", "NEON_uqxtn2"})
 # P-code float ops that never raise an exception flag (they only touch the sign bit).
 _NO_FLAGS = frozenset({OP.FLOAT_NEG, OP.FLOAT_ABS})
 
@@ -629,16 +633,18 @@ class State:
     # What the last call left in each argument register: {register: (value, CLOBBER / CLOBBER2 / RESULT2 / SET, call
     # index, target)} (CallEvent.reg_origin).
     clobbers: dict = field(default_factory=dict)
-    # Every floating-point operation that may raise an exception flag run so far on this path (FloatOp; the
-    # flags are sticky, so a set: equiv.Differ labels "fpflags" where the versions' sets differ).
+    # Every floating-point operation that may raise an exception flag (or arm64's saturation flag QC) run on
+    # this path since the last call (FloatOp; the flags are sticky, so a set), and the sets of the earlier
+    # segments, one per call (CallEvent.fops; equiv.Differ labels "fpflags" where the versions' differ).
     fops: frozenset = frozenset()
+    fsegs: tuple = ()
 
     def fork(self) -> "State":
         return State(dict(self.regs), dict(self.uniq), self.mem, self.addr, self.idx,
                      list(self.cond), list(self.events), list(self.trace), dict(self.visited),
                      ro_faults=list(self.ro_faults), frame_visible=self.frame_visible, tainted=self.tainted,
                      entry_regs_at=self.entry_regs_at, exact_access=self.exact_access,
-                     clobbers=dict(self.clobbers), fops=self.fops)
+                     clobbers=dict(self.clobbers), fops=self.fops, fsegs=self.fsegs)
 
 
 @dataclass
@@ -1140,6 +1146,9 @@ class Executor:
             if impl is None or out is None:
                 raise Unsupported(f"CALLOTHER {name} at {insn.addr:#x} ({self.p.disasm(insn.addr)})")
             args = [r(i) for i in range(1, len(ins))]
+            if name in QC_USEROPS:
+                # Saturating: sets FPSR.QC when it saturates (sticky, readable like the exception flags).
+                st.fops = st.fops | {FloatOp(self.p.mnem(insn.addr), name, out.size, args)}
             self.write(st, out, impl(out.size, *args))
             self._zero_vector_upper(st, out)
         elif o in floatsem.FLOAT_OPS and out is not None:
@@ -1442,6 +1451,13 @@ class Executor:
         origin, by = self._origin(st, reg)
         return self.reg(st, reg), sig is not None and sig.sret, origin, by
 
+    @staticmethod
+    def _flag_segments(st: State) -> tuple:
+        """CallEvent.fops for a call now: the segments so far, this one closed (the next starts empty)."""
+        st.fsegs = st.fsegs + (st.fops,)
+        st.fops = frozenset()
+        return st.fsegs
+
     def _vector_args(self, st: State, sig: Signature | None) -> dict:
         """CallEvent's vector-argument fields for a call to a callee with signature (or call-site type) `sig`."""
         regs = self.arch.vector_arg_regs
@@ -1500,7 +1516,7 @@ class Executor:
                                    site=site, raw=raw, al=al, stack_at=simplify(at), sret_ptr=x8,
                                    sret_declared=x8_declared, sret_origin=x8_origin, stack_bytes=stack_bytes,
                                    stack_last=stack_last, stack_full=stack_full, sret_by=x8_by, sig=csig,
-                                   fops=st.fops, **vec))
+                                   fops=self._flag_segments(st), **vec))
         if frame is None:
             # The ABI gives the callee its stack-argument slots, and it may overwrite them (review F2-3): the
             # declared ones get what the callee left. Undeclared slots keep their values (an assumption: compiled
@@ -1883,7 +1899,7 @@ class Executor:
             how, who = self._origin(st, name)
             vorigin[name] = (how, who)
         return PathResult(list(st.cond) + facts, kind, regs, target, st.mem, list(st.events), list(st.trace),
-                          list(st.ro_faults), facts=len(facts), vorigin=vorigin, fops=st.fops)
+                          list(st.ro_faults), facts=len(facts), vorigin=vorigin, fops=st.fsegs + (st.fops,))
 
     def _handed_back_facts(self, st: State, kind: str, regs: dict, target) -> list[z3.BoolRef]:
         """A7 for the address a callee that saw the frame returns (its result register, and the second one):
@@ -1947,7 +1963,7 @@ class Executor:
         x8, x8_declared, x8_origin, x8_by = self._sret_ptr(st, csig)
         st.events.append(CallEvent(t, args, st.mem, tail=True, reg_origin=origin, clobbered_by=clobbered_by,
                                    sret_ptr=x8, sret_declared=x8_declared, sret_origin=x8_origin, sret_by=x8_by,
-                                   sig=csig, fops=st.fops, **self._vector_args(st, csig)))
+                                   sig=csig, fops=self._flag_segments(st), **self._vector_args(st, csig)))
         return self._exit(st, "tailcall", None)
 
 

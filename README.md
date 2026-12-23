@@ -354,8 +354,10 @@ match:
   return one) is labelled, e.g. PROVEN (assumes argument types of g). At an x86-64
   variadic call each XMM i with AL > i is compared whole (a `va_arg` of a vector
   type reads all 16 bytes). A call to a `<fenv.h>` function (`fetestexcept`,
-  `fesetround`, ...) is not supported. Floating-point
-  SIMD (vector) code, `long double`, x87 code, half precision, `__float128`, complex types and code
+  `fesetround`, ...) is not supported, nor is code that writes the floating-point
+  status (arm64 `msr fpsr`, any x87 instruction such as `fnclex`). A
+  `_Complex float` or `_Complex double` is compared as its two parts. Floating-point
+  SIMD (vector) code, `long double`, x87 code, half precision, `__float128` and code
   that changes the rounding mode are not supported;
 - what a callee returns is the same in both versions only in the bits its ABI makes
   it define (the declared width; Apple arm64: 32 bits for char and short). The bits

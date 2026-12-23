@@ -135,11 +135,25 @@ REFUSED = [
     ("x86_64", "ldmxcsr dword ptr [rdi]", "0fae17", "MXCSR"),
     ("x86_64", "stmxcsr dword ptr [rdi]", "0fae1f", "MXCSR"),
     ("x86_64", "addpd xmm0, xmm1", "660f58c1", "not been checked"),
+    # Writes to the floating-point status or state that callers can see (review round 4): refused, as reads are.
+    ("aarch64", "msr fpsr, x0", 0xd51b4420, "fpsr"),
+    ("aarch64", "msr fpsr, xzr", 0xd51b443f, "fpsr"),
+    ("x86_64", "fnclex", "dbe2", "x87"),
+    ("x86_64", "fninit", "dbe3", "x87"),
+    ("x86_64", "fldcw word ptr [rdi]", "d92f", "x87"),
+    ("x86_64", "fnstcw word ptr [rdi]", "d93f", "x87"),
+    ("x86_64", "fnstsw ax", "dfe0", "x87"),
+    ("x86_64", "fnsave [rdi]", "dd37", "x87"),
+    ("x86_64", "frstor [rdi]", "dd27", "x87"),
+    ("x86_64", "fldenv [rdi]", "d927", "x87"),
+    ("x86_64", "fnstenv [rdi]", "d937", "x87"),
+    ("x86_64", "fxch st(1)", "d9c9", "x87"),
+    ("x86_64", "emms", "0f77", "x87"),
 ]
 
 # Checked against the chip in spike/floats (section 6.7) and lifted right: left exactly as Ghidra lifts them.
 UNCHANGED = [
-    ("aarch64", "mrs x0, fpcr", 0xd53b4400), ("aarch64", "msr fpsr, x0", 0xd51b4420),
+    ("aarch64", "mrs x0, fpcr", 0xd53b4400),
     ("aarch64", "fadd d0, d1, d2", 0x1e622820), ("aarch64", "fcvt s0, d1", 0x1e624020),
     ("aarch64", "scvtf d0, x1", 0x9e620020), ("aarch64", "ucvtf s0, w1", 0x1e230020),
     ("aarch64", "fcsel d0, d1, d2, gt", 0x1e62cc20), ("aarch64", "fcmp d0, d1", 0x1e612000),
