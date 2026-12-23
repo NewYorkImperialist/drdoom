@@ -297,7 +297,8 @@ match:
 
 - the return value, at its declared width;
 - the sequence of calls: each call's target and arguments, and the memory visible
-  to the callee at the time of the call;
+  to the callee at the time of the call (including the function's own stack frame,
+  once a callee has been handed a pointer into it);
 - callee-saved registers and the stack pointer on return;
 - the return target;
 - all memory outside the function's own stack frame.
@@ -323,9 +324,20 @@ A proof is only as good as what it rests on. DrDoom assumes:
   at the return address its call pushed. The same holds for every address the
   function did not compute from its own stack pointer: pointers loaded from memory
   or returned by callees, plus any offset from them. (No real caller can hand a
-  function a pointer into a stack frame that does not exist yet.)
+  function a pointer into a stack frame that does not exist yet.) The one exception
+  is below.
 - Callees are unknown functions of what they can observe: their results depend only
   on their arguments and the memory visible to them.
+- Out-parameters and local buffers (`int v; get(&v);`): a callee reaches the
+  caller's stack frame only through pointers into it that it was given, and doesn't
+  depend on where the frame sits in memory (C's own rule). DrDoom lets such a callee
+  read and write the caller's whole live frame, except the slots holding saved
+  registers and the return address. It compares every byte the callee can see there,
+  and the callee changes the frame the same way in both versions. Addresses such a
+  callee hands back (its result, or pointers it left in memory) may point into that
+  frame. If the two versions lay out their frames differently where the callee can
+  look, the prover gives up and the function falls back to differential testing
+  (TESTED at best).
 
 The proof is about the recovered C **as compiled by clang with the recorded
 flags**. A different compiler, different flags, or undefined behavior that another
@@ -337,8 +349,9 @@ a function proven equal can still be badly named.
 > **Known gaps, being fixed (December 2026).** An internal audit found cases where the
 > prover says PROVEN but the two versions differ: floating-point and vector values,
 > stack-passed and variadic arguments, results written back through pointers to the
-> caller's locals, struct returns, crashes, some x86 bit-scan instructions, and a few
-> SLEIGH instruction descriptions that disagree with real CPUs. Details and fixes:
+> caller's locals (now modelled, see above), struct returns, crashes, some x86
+> bit-scan instructions, and a few SLEIGH instruction descriptions that disagree with
+> real CPUs. Details and fixes:
 > `spike/SOUNDNESS-AUDIT.md` and `spike/SEMANTICS-VALIDATION.md`.
 
 ## Security
