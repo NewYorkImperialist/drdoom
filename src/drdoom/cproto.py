@@ -145,7 +145,27 @@ def parse_prototype(proto: str) -> Signature:
     ints = [p for p in params if not _is_float(p)]
     return Signature(type_bytes(ret, is_return=True) if ret else 4,   # implicit int
                      [type_bytes(p) for p in ints], variadic=is_variadic(proto),
-                     has_float=any(_is_float(t) or _is_vector(t) for t in [ret, *params]))
+                     has_float=any(_is_float(t) or _is_vector(t) for t in [ret, *params]),
+                     ret_ext=_extension(ret) if ret else "")
+
+
+_SIGNED_TYPEDEFS = {"int8_t", "int16_t", "int32_t", "int64_t", "ssize_t", "ptrdiff_t", "intptr_t"}
+_UNSIGNED_TYPEDEFS = {"uint8_t", "uint16_t", "uint32_t", "uint64_t", "size_t", "uintptr_t", "bool", "_Bool",
+                      "byte", "uchar", "ushort", "uint", "ulong"}
+
+
+def _extension(text: str) -> str:
+    """"sext" / "zext": how an integer type of this text is extended to a wider register; "" when it isn't
+    clear (plain char is signed on some targets and unsigned on others; pointers; unknown typedefs)."""
+    t = _ATTRIBUTE.sub(" ", text)
+    if any(c in t for c in "*[("):
+        return ""
+    words = set(_IDENT.findall(t)) - set(_QUALIFIERS)
+    if "unsigned" in words or words & _UNSIGNED_TYPEDEFS:
+        return "zext"
+    if "signed" in words or "short" in words or words & _SIGNED_TYPEDEFS:
+        return "sext"
+    return ""
 
 
 def is_variadic(proto: str) -> bool:

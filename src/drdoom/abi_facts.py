@@ -832,7 +832,9 @@ def signature(f: AbiFacts, arch: Arch, abi: str = "") -> tuple[Signature, list[s
             widths += [w for _, w in sorted(stack)]
     if abi == APPLE_ARM64 and f.variadic and f.role != "declaration":
         reasons.append(f"{who} is variadic: Apple arm64 passes variadic arguments on the stack (not proven yet)")
-    sig = Signature(ret_bytes, widths, variadic=f.variadic or f.unprototyped, has_float=f.has_float)
+    ints = [p for p in r.parts if not p.is_float] if r.cls == "int" else []
+    ext = {"signext": "sext", "zeroext": "zext"}.get(ints[0].ext, "") if len(ints) == 1 else ""
+    sig = Signature(ret_bytes, widths, variadic=f.variadic or f.unprototyped, has_float=f.has_float, ret_ext=ext)
     return sig, list(dict.fromkeys(reasons))
 
 
@@ -841,8 +843,11 @@ def merge(sigs: list[Signature]) -> Signature:
     widest return, the most arguments at the widest width each. Comparing more can only report more."""
     n = max((len(s.arg_bytes) for s in sigs), default=0)
     widths = [max((s.arg_bytes[i] for s in sigs if i < len(s.arg_bytes)), default=0) for i in range(n)]
-    return Signature(max((s.ret_bytes for s in sigs), default=8), widths,
-                     variadic=any(s.variadic for s in sigs), has_float=any(s.has_float for s in sigs))
+    ret = max((s.ret_bytes for s in sigs), default=8)
+    # The extension of a narrow result only when every view of that width agrees on it.
+    exts = {s.ret_ext for s in sigs if s.ret_bytes == ret}
+    return Signature(ret, widths, variadic=any(s.variadic for s in sigs), has_float=any(s.has_float for s in sigs),
+                     ret_ext=exts.pop() if len(exts) == 1 else "")
 
 
 def summary(ff: FunctionFacts, reasons: list[str] | None = None) -> dict:

@@ -44,7 +44,7 @@ def test_correct_loop_is_bounded(orig, name):
     sig, good, _ = LOOP_CASES[name]
     r, _, fuzz_fail = prove_and_replay(orig, name, H + good, sig, {}, [], fuzz=100)
     assert r.verdict == BOUNDED, (r.verdict, r.reason)
-    assert 1 <= r.bound <= equiv.DEFAULT_LOOP_BOUND and f"unrolled {r.bound} time" in r.reason
+    assert 1 <= r.bound <= equiv.DEFAULT_LOOP_BOUND and f"at most {r.bound} iteration" in r.reason
     assert "; BOUNDED:" in r.smt2
     assert not fuzz_fail, fuzz_fail
     if r.lemmas_smt2:
