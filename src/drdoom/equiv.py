@@ -4,7 +4,7 @@ Claim checked: for every entry state allowed by the assumptions below, both func
 observable behaviour:
   * the same sequence of calls (target, arguments at the widths the callee's Signature gives, every byte of
     memory the callee can see outside the caller's stack window, and the part of the frame it can reach;
-    a callee with no Signature gets every argument register compared at 8 bytes, except what A9 says it
+    a callee with no Signature gets every argument register compared at 8 bytes, except what A10 says it
     can't use and what a labelled relaxation leaves out, Result.relaxed),
   * the same exit kind (return or tail call) and return target,
   * the same return value at the width the function's Signature gives,
@@ -38,7 +38,8 @@ Assumptions (part of the trusted base, recorded in every certificate):
   A8. A callee may overwrite the stack-argument slots its signature declares (the ABI gives them to it);
       the caller doesn't read back undeclared outgoing stack-argument slots after a call (compiled code
       never reads its outgoing argument area back).
-  A9. The original follows the ABI at its calls: it passes no callee an argument in a caller-saved register
+  A9. Memory is total: no load or store faults, except a store into read-only data or code (symex.py).
+  A10. The original follows the ABI at its calls: it passes no callee an argument in a caller-saved register
       that still holds what an earlier call left there, unless it is part of that call's result (compiled code
       sets up every argument after the previous call returns). So such a register is not compared at a call
       whose callee has no signature; the second result register only when both versions pass on what the
@@ -46,7 +47,7 @@ Assumptions (part of the trusted base, recorded in every certificate):
       target and inputs are compared). On arm64 the same goes for x8 when it holds what an earlier call left
       there, or its value at entry in a function not declared to return a struct through x8 (then it is the
       caller's junk: the original passes no struct-return address on).
-  A10. At a call whose stack arguments no signature fully describes (no signature, a function-pointer type
+  A11. At a call whose stack arguments no signature fully describes (no signature, a function-pointer type
       from the recovered C, a variadic callee's extra arguments), the callee reads only stack-argument bytes
       the original stored at a constant offset from the stack pointer, in the run of 8-byte slots from the
       first undeclared one (one empty slot allowed, for alignment padding; at most 32 slots). Those bytes are
@@ -65,9 +66,9 @@ Relaxations (only with a label: Result.relaxed names them, the certificate heade
       bound what it reads (Signature.trusted), x8 (where a struct-
       returning callee takes its result pointer) is not compared, unless it holds a frame address (then the
       frame model applies, as for any argument register), what an earlier call left there, or its value at
-      entry (A9).
+      entry (A10).
   "stack": at such a call where the original leaves its last argument register unset (and doesn't pass its
-      own last parameter there), the A10 bytes are not compared: by the registers the callee takes no stack
+      own last parameter there), the A11 bytes are not compared: by the registers the callee takes no stack
       arguments, unless a struct is passed in memory (or, on Apple arm64, the call is variadic).
 Struct returns (Signature.sret): x86-64 compares RAX (the struct's address) and not RDX; at a call to an
 sret callee, arm64 compares x8, and x86-64 compares RDI as the first argument.
@@ -283,10 +284,10 @@ class Differ:
         The callee is the same in both versions (the targets are compared), so what it can rely on is what the
         original sets up for it. Left out:
           * CLOBBER: what an earlier call left in a register that never carries a result, passed on untouched.
-            By the ABI it holds nothing the callee may use (assumption A9). No label.
+            By the ABI it holds nothing the callee may use (assumption A10). No label.
           * CLOBBER2 / RESULT2, the second result register untouched since call kk returned, when the rewrite's
             (eb) also passes on what its call kk left there: if it is part of kk's result, it is the same in
-            both (kk's target and inputs are compared); if not, A9. No label.
+            both (kk's target and inputs are compared); if not, A10. No label.
           * CLOBBER2 otherwise: after a callee whose signature gives a result of at most 8 bytes (or a struct
             returned through memory). Right only if that (unchecked) declaration is: labelled "ret2".
           * ENTRY past this function's own declared parameters (and not variadic): the caller's junk, by the
@@ -350,7 +351,7 @@ class Differ:
             m = site_register_count(self.arch, site)
             for j in range(m, len(self.arch.arg_regs)):
                 if j in pa or j in pb or ea.reg_origin[j] == CLOBBER or ea.raw[j].eq(eb.raw[j]):
-                    continue            # frame pointers: below; CLOBBER: A9 alone
+                    continue            # frame pointers: below; CLOBBER: A10 alone
                 self.twins.append(Twin("site", f"call {k}: {self.arch.arg_regs[j]} is not compared (past the {m} "
                                        "argument register(s) its function-pointer type declares)",
                                        ea.raw[j] != eb.raw[j]))
@@ -363,7 +364,7 @@ class Differ:
         return out
 
     def _stack_parts(self, k: int, ea, eb) -> list[tuple[str, z3.BoolRef]]:
-        """Stack arguments no signature describes (CallEvent.stack_bytes; assumption A10): the bytes the original
+        """Stack arguments no signature describes (CallEvent.stack_bytes; assumption A11): the bytes the original
         stored in the run of slots above the stack pointer at the call, compared 8-byte slot by slot (only the
         bytes the original stored). Compared outright when the call can have stack arguments by its registers
         alone: the original sets its last argument register (or passes its own last parameter there), or the
@@ -394,7 +395,7 @@ class Differ:
 
     def _sret_parts(self, k: int, ea, eb) -> list[tuple[str, z3.BoolRef]]:
         """arm64: x8, the struct-return pointer, at a callee declared sret (compared) or not (left out only with
-        the label "x8", unless it is what an earlier call left there: A9). A frame address in it is modelled
+        the label "x8", unless it is what an earlier call left there: A10). A frame address in it is modelled
         like one in any argument register (the callee may reach the frame)."""
         if ea.sret_ptr is None and eb.sret_ptr is None:
             return []
@@ -411,7 +412,7 @@ class Differ:
         if ea.sret_declared:
             return [(f"call {k} {what}", ea.sret_ptr != eb.sret_ptr)]
         if ea.sret_origin == CLOBBER or (ea.sret_origin == ENTRY and not self.sig.sret):
-            return []                   # A9: what an earlier call left there, or the caller's junk
+            return []                   # A10: what an earlier call left there, or the caller's junk
         if not ea.sret_ptr.eq(eb.sret_ptr):
             why = ("is not declared to return a struct" if ea.reg_origin is None and ea.site is None
                    else "has no known signature")

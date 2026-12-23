@@ -2,7 +2,7 @@
 the extra arguments of a variadic call, every stack argument of a call through a pointer, and those past the
 ones a function-pointer type declares. They used to be compared nowhere (review R4/R5, W3/W4: wrong PROVEN).
 
-Rule (assumption A10): the callee reads only stack-argument bytes the original stored, in the run of 8-byte
+Rule (assumption A11): the callee reads only stack-argument bytes the original stored, in the run of 8-byte
 slots from the stack pointer at the call that the original stored to (a gap of one slot allowed, for
 alignment padding). Those bytes are compared.
 """

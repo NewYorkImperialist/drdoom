@@ -153,7 +153,7 @@ def test_x8_at_a_callee_whose_own_proof_bounds_its_reads_is_not_compared():
 
 def test_x8_still_holding_its_entry_value_is_junk():
     """The original leaves x8 as it came (the caller's junk: this function returns no struct); the rewrite uses
-    it for a temporary. Not compared, no label (A9)."""
+    it for a temporary. Not compared, no label (A10)."""
     a = f"{ENTER}; {CALL_G}; mov x0, #0; {LEAVE}"
     b = f"{ENTER}; mov x8, #5; {CALL_G}; mov x0, #0; {LEAVE}"
     for callee in ({G: S(8, [])}, {}):
@@ -162,7 +162,7 @@ def test_x8_still_holding_its_entry_value_is_junk():
 
 
 def test_x8_after_an_earlier_call_is_junk():
-    """x8 still holding what the first call left there (A9): not compared, no label."""
+    """x8 still holding what the first call left there (A10): not compared, no label."""
     body = f"{ENTER}; {CALL_G}; {CALL_G}; mov x0, #0; {LEAVE}"
     r = check_asm(AARCH64, body, body, S(8, []), {})
     assert r.verdict == PROVEN and r.relaxed == [], (r.verdict, r.reason, r.relaxed)

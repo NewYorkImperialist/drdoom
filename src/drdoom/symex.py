@@ -447,7 +447,7 @@ class CallEvent:
     # A call whose callee has no signature (Part B item 1): where each argument register's value comes from
     # in this version, one entry per register of Arch.arg_regs (None when the callee has a signature):
     #   ENTRY    no byte of it was written since entry: the caller's value, a parameter or the caller's junk;
-    #   CLOBBER  exactly what an earlier call left in a register that never carries a result (assumption A9);
+    #   CLOBBER  exactly what an earlier call left in a register that never carries a result (assumption A10);
     #   CLOBBER2 the same for the second result register, after a callee whose untrusted signature gives a
     #            result of at most 8 bytes or returns its struct through memory (leaving it out trusts that
     #            declaration: labelled, unless the other version passes on what the same call left there);

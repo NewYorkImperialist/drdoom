@@ -29,7 +29,7 @@ Everything else may differ: register allocation, instruction order, the function
 
 7. Keep every memory write the original makes, with the same address, width and value, in the same order relative to calls. Do not add writes it doesn't make, and do not keep values in globals or out-parameters that the original keeps in registers.
 
-8. No intrinsics or builtins, no vector types, no inline assembly, no `volatile`, no `__attribute__` annotations.
+8. No intrinsics or builtins, no vector types, no inline assembly, no `volatile`, no `__attribute__` annotations, no pragmas. drdoom refuses the C if the word `pragma`, `_Pragma` or `__pragma` appears anywhere in it, so don't write the word at all, not even in a comment.
 
 9. Structs. You may define struct types to make field accesses readable, but their layout must match the offsets the original uses exactly. Add a `_Static_assert(offsetof(struct s, field) == 0x18, "...");` for each field you rely on.
 
