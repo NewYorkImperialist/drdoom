@@ -80,3 +80,20 @@ def test_n2_an_original_overflowing_right_at_a_returned_pointer_is_the_stated_a7
     # out-parameter pattern, tests/test_outparams.py T1_same, isn't a false alarm). This original breaks it.
     r = _n2(target, "b")
     assert r.verdict == PROVEN, (r.verdict, r.reason)
+
+
+# ------------------------------------------------------------------ A6 taken from the recovered C's accesses
+# spike/review/IDENTICAL-CX.md, a6_vacuous.py: A6 was added for whichever version made the access, and the inputs
+# are shared, so the recovered C could make an access A6 rules out exactly where it misbehaves. Original: return 0.
+# Recovered: when p is just above a local, read far below it (inside the stack window) and return 1.
+
+A6_ORIG = "long f(char *p) { return 0; }\n"
+A6_REC = ("long f(char *p) { char l; if ((unsigned long)(p - &l) < 0x1000) {\n"
+          "    (void)*(volatile char *)(p - 0x2000); return 1; } return 0; }\n")
+
+
+@both
+def test_a6_from_the_recovered_cs_access_is_not_assumed(target):
+    img = original(A6_ORIG, target)
+    r = prove(img, "f", A6_REC, S(8, [8]), {}, [])
+    assert r.verdict != PROVEN, (r.verdict, r.reason)

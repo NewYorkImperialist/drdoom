@@ -1638,8 +1638,13 @@ class Executor:
         function's stack window, nor (x86-64) at the return address its call pushed. Without it the
         solver can aim e.g. strm->state at the function's own spill slots, which no real caller can do.
 
-        Not for values a callee that could see the frame handed back: those may be frame addresses (A7)."""
-        if z3.is_bv_value(addr) or self._carries_sp(addr):
+        Not for values a callee that could see the frame handed back: those may be frame addresses (A7).
+
+        The original's accesses only (Executor tag "A"): the versions share their inputs, so a fact from the
+        recovered C's accesses would let it make an access A6 rules out exactly where it misbehaves, and those
+        inputs would never be compared (IDENTICAL-CX.md, a6_vacuous.py). A6 so assumes the original doesn't
+        reach into its own stack window through a pointer it didn't compute from the stack pointer."""
+        if self.tag != "A" or z3.is_bv_value(addr) or self._carries_sp(addr):
             return
         if self._may_hold_frame_address(st, addr):
             # A7 constrains what such a callee hands back (_handed_back_facts), never this function's own

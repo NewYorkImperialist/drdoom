@@ -378,10 +378,11 @@ A proof is only as good as what it rests on. DrDoom assumes:
 - Pointer arguments do not point into the callee's own stack frame, or (on x86-64)
   at the return address its call pushed. The same holds for every address the
   function did not compute from its own stack pointer: pointers loaded from memory
-  or returned by callees, plus any offset from them. No byte of an access through
-  such an address lands there. (No real caller can hand a
-  function a pointer into a stack frame that does not exist yet.) The one exception
-  is below.
+  or returned by callees, plus any offset from them. No byte of the original's
+  accesses through such an address lands there. (No real caller can hand a
+  function a pointer into a stack frame that does not exist yet.) Only the
+  original's accesses count: the recovered C's accesses add no assumption, so it
+  can't rule out the inputs where it misbehaves. The one exception is below.
 - Callees are unknown functions of what they can observe: their results depend only
   on their arguments and the memory visible to them. A plain PROVEN takes nothing
   from a callee's prototype beyond where its arguments and result sit and how wide
