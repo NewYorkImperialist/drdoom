@@ -413,6 +413,9 @@ class CallEvent:
     # When the callee can see the frame (F2): (frame_lo, the bytes at offsets frame_lo..-1 at the call, the
     # offsets of the slots holding saved registers and the return address, which the callee leaves alone).
     frame: tuple[int, tuple, frozenset] | None = None
+    # The frame is visible only because a frame address is stored in it (no argument points into it and no
+    # earlier callee saw it): review F2-1.
+    frame_stored_only: bool = False
 
 
 @dataclass
@@ -1056,10 +1059,12 @@ class Executor:
         sp_call = self.reg(st, self.arch.sp)
         ptrs = self._frame_pointers(st, k, args)
         frame = None
-        if ptrs or st.frame_visible:
+        stored = not ptrs and not st.frame_visible and self._frame_address_stored(st, k, sp_call)
+        if ptrs or st.frame_visible or stored:
             frame = self._visible_frame(st, k, sp_call, ptrs)
             st.frame_visible = True
-        st.events.append(CallEvent(simplify(target), args, st.mem, frame_ptrs=ptrs, frame=frame))
+        st.events.append(CallEvent(simplify(target), args, st.mem, frame_ptrs=ptrs, frame=frame,
+                                   frame_stored_only=stored))
         if frame is None:
             st.mem = st.mem.after_call(k, sp_call, self.tag)
         else:
@@ -1141,6 +1146,37 @@ class Executor:
             if -self.inputs.stack_max <= c < 0:
                 out[i] = c
         return out
+
+    def _frame_address_stored(self, st: State, k: int, sp_call: z3.BitVecRef) -> bool:
+        """Whether a byte of the live frame, from the stack pointer at call k (above the pushed return address
+        on x86-64) up to the entry stack pointer, may hold an address in this function's frame (review F2-1).
+
+        Such a byte is readable by the callee whatever its prototype says: it may sit in a stack-argument
+        slot the prototype doesn't declare (a fallback or Ghidra signature with too few parameters, a 7th+
+        variadic argument), or inside an object the callee reaches. So the callee may reach the frame, and
+        the frame model has to be used. Conservative: a frame address kept in a local that nothing passes
+        also counts."""
+        sp0 = self.inputs.sp0
+        lo = None
+        m = st.mem
+        while m is not None:
+            for sa, sv, (sbase, soff) in m.stores:
+                if not self._carries_sp(sv):
+                    continue
+                if lo is None:
+                    call_off = sp_offset(sp_call, sp0)
+                    if call_off is None:
+                        call_off = self._frame_offset(st, sp_call)
+                        if call_off is None:
+                            return True        # _visible_frame refuses it
+                    lo = call_off + (self.arch.pointer_bytes if self.arch.call_pushes_return else 0)
+                c = sp_offset(sa, sp0)
+                if c is None:
+                    return True                # a store this function can't place: assume it is in the frame
+                if lo <= c < 0 and self._carries_sp(st.mem.byte(sp0 + c)):
+                    return True
+            m = m.prev
+        return False
 
     def _frame_offset(self, st: State, v: z3.BitVecRef) -> int | None:
         """c if v equals sp0 + c for one constant c on this path (syntactically, or by the solver: e.g.

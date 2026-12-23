@@ -204,7 +204,7 @@ class Differ:
                 out.append((f"call {k} argument {i}", x != y))
         for i in sorted((set(pa) | set(pb)) - set(range(n))):
             out.extend(self._frame_pointer_parts(k, i, pa.get(i), pb.get(i), declared=False))
-        out.extend(self._frame_parts(k, ea.frame, eb.frame))
+        out.extend(self._frame_parts(k, ea, eb))
         out.append((f"call {k} memory seen by callee", self.mem_differs(ea.mem, eb.mem, self.event_probe(k))))
         return out
 
@@ -223,12 +223,17 @@ class Differ:
         return [(tag + f"call {k} argument {i}: a pointer into the stack frame in one version only", z3.BoolVal(True))]
 
     @staticmethod
-    def _frame_parts(k: int, fa, fb) -> list[tuple[str, z3.BoolRef]]:
+    def _frame_parts(k: int, ea, eb) -> list[tuple[str, z3.BoolRef]]:
         """The live frame callee k can see (F2): its bytes, relative to the entry stack pointer."""
+        fa, fb = ea.frame, eb.frame
         if fa is None and fb is None:
             return []
         if fa is None or fb is None:
-            return [(f"call {k}: the callee can see the stack frame in one version only", z3.BoolVal(True))]
+            # Visible in one version only because that version keeps a frame address in its frame (a spill,
+            # a local holding &other): a layout difference, unless the address is passed as an argument.
+            only = (ea if fa is not None else eb).frame_stored_only
+            return [((LAYOUT if only else "") + f"call {k}: the callee can see the stack frame in one version only",
+                     z3.BoolVal(True))]
         if fa[0] != fb[0]:
             return [(LAYOUT + f"call {k}: the callee sees stack frames of different sizes ({-fa[0]} vs "
                      f"{-fb[0]} bytes)", z3.BoolVal(True))]
