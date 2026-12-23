@@ -1,0 +1,58 @@
+{
+  "example": "header_sum",
+  "about": "Byte loads and a weighted sum in a different order, proven on arm64; the query is normalised, so it comes with the un-normalised query and one lemma per rewrite.",
+  "function": "header_sum",
+  "source": "spike/target.c",
+  "target": "aarch64-macho",
+  "arch": "aarch64",
+  "entry": "0x484",
+  "original_bytes": "08004039001040bc00a4082f09000090217543fd00c0612e091440390a1840390b1c40396a010a4a00b8b14e0b00261e6941090b4801080b2001080bc0035fd61f2003d51f2003d51f2003d51f2003d51f2003d51f2003d51f2003d51f2003d51f2003d51f2003d51f2003d51f2003d51f2003d51f2003d51f2003d5",
+  "prototype": "uint32_t header_sum(const uint8_t *header)",
+  "signature": {
+    "ret_bytes": 4,
+    "arg_bytes": [
+      8
+    ]
+  },
+  "verdict": "PROVEN",
+  "reason": "",
+  "bound": null,
+  "paths": [
+    1,
+    1
+  ],
+  "recompile_flags": [
+    "-O2",
+    "-ffreestanding",
+    "-fno-stack-protector",
+    "-fno-asynchronous-unwind-tables",
+    "-fno-unwind-tables",
+    "-fno-exceptions",
+    "-fno-pic",
+    "-fno-builtin",
+    "-fno-inline-functions",
+    "-fno-vectorize",
+    "-fno-slp-vectorize",
+    "-fsigned-char",
+    "-ffixed-x18",
+    "--target=aarch64-linux-gnu"
+  ],
+  "files": {
+    "header_sum.c": "the recovered C",
+    "header_sum.smt2": "unsat",
+    "header_sum.original.smt2": "unsat",
+    "header_sum.lemmas.smt2": "unsat for every block"
+  },
+  "assumptions": [
+    "A1. Ghidra's SLEIGH semantics for the instruction set are correct.",
+    "A2. The stack pointer at entry is ABI-aligned and lies in [STACK_LO, STACK_HI); the stack window",
+    "[sp - stack_max, sp) does not overlap either binary image.",
+    "A3. No integer argument register points into the stack window (callers don't pass pointers into a",
+    "A4. Callees behave as functions of what they can observe (same inputs -> same results)."
+  ],
+  "fuzz": {
+    "runs": 200,
+    "conclusive": 200,
+    "failure": null
+  }
+}
