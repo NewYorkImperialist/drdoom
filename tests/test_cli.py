@@ -110,6 +110,7 @@ def prove_options(monkeypatch):
         return pipeline.RunReport(str(binary), "x86_64", "m", None, str(out_dir))
     monkeypatch.setattr(binfmt, "load", lambda path: None)
     monkeypatch.setattr(cli, "_check_credentials", lambda out: None)
+    monkeypatch.setattr(cli, "_check_sandbox", lambda: "test")
     monkeypatch.setattr(cli, "_make_scribe", lambda model, effort: None)
     monkeypatch.setattr(cli, "_make_analyzer", lambda cfg, out: None)
     monkeypatch.setattr(pipeline, "run", fake_run)
