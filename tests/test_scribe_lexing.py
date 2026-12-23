@@ -4,9 +4,11 @@ Offline: no clang, no network (the build-side halves of these are in tests/test_
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
-from drdoom import build, scribe
+from drdoom import build, pipeline, scribe
 from drdoom.scribe import Callee, DataRef, ScribeRequest
 
 HEAD = "#include <stdint.h>\n#include <stddef.h>\n"
@@ -132,3 +134,39 @@ def test_splice_with_white_space_is_refused(src):
 def test_plain_line_splices_pass():
     assert problems(HEAD + "#define ADD(a, b) \\\n    ((a) + \\\n     (b))\n"
                     "uint32_t f(uint32_t x) { return ADD(x, 1); }\n") == []
+
+
+# --- no regex here is quadratic: inputs near the size limit take well under a second (review 7, S6) ------
+
+N = pipeline.MAX_C_SOURCE - 1024
+
+
+@pytest.mark.parametrize("body", [
+    "\n" * N + "x",                                   # each line start used to scan every newline after it
+    "\v" * N + "x",
+    "\n \t" * (N // 3) + "x",
+    "struct" + " " * N + "x;",                         # struct/union/enum head: two \s* around an empty \w*
+    "typedef struct a" + " " * N + "x",
+    "struct x " * (N // 9),
+    "struct " * (N // 7) + "{",
+    "/*" * (N // 2),
+    ("\\" + " " * 50) * (N // 51),
+    "#" + " " * N + "x",
+    "." + " " * N + "x",
+    "[" + " " * N,
+    "R\"(" * (N // 3),
+    "_Static_assert(offsetof(" * (N // 24),
+], ids=["newlines", "vtabs", "blank-lines", "struct-ws", "typedef-ws", "many-struct", "many-struct-brace",
+        "comments", "splice-ws", "hash-ws", "member-ws", "bracket-ws", "raw", "asserts"])
+def test_checks_take_linear_time(body):
+    src = "uint32_t f(uint32_t x) { return x; }\n" + body
+    assert len(src) <= pipeline.MAX_C_SOURCE
+    t = time.perf_counter()
+    problems(src)
+    assert time.perf_counter() - t < 1.0
+
+
+def test_a_null_directive_does_not_swallow_the_next_line():
+    # `#` alone is the null directive; reading on past its newline took the next line as its text.
+    p = problems(HEAD + "#\n#include <emmintrin.h>\n" + BODY)
+    assert any("emmintrin.h" in m and "not allowed" in m for m in p), p

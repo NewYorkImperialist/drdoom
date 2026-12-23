@@ -566,7 +566,9 @@ class Scribe:
 
 # --- cheap local checks -------------------------------------------------------------------
 
-_DIRECTIVE = re.compile(r"^\s*#\s*(\w*)(.*)$", re.M)
+# White space within the line only, possessive: `\s*` ran on through newlines (from every line start, so
+# quadratic in the number of lines) and read the line after a lone `#` as that null directive's text.
+_DIRECTIVE = re.compile(r"^[ \t\v\f]*+#[ \t\v\f]*+(\w*+)(.*)$", re.M)
 # No #pragma: some make clang or lld open files (build._clean_source refuses them, _Pragma too).
 _ALLOWED_DIRECTIVES = {"", "include", "define", "undef", "if", "ifdef", "ifndef", "elif", "elifdef",
                        "elifndef", "else", "endif"}
@@ -599,12 +601,14 @@ C_STD = "gnu17"
 # string can't hide the code after it. Raw strings: clang accepts R"d(...)d" in gnu17. A string or character
 # literal ends at the end of its line, as in clang, even after a backslash (a backslash and a newline that
 # were a line splice are already gone); one that ends there unclosed is refused (`_literal_problems`).
+# The lookahead (the characters a lexeme can start with) only makes it quicker.
 _LEXEME = re.compile(
+    r"(?=[\d.'\"/uULR])(?:"
     r"(?P<num>(?<![\w.])\.?\d(?:[eEpP][+-]|[\w.])*+)"
     r"|(?P<raw>(?<!\w)(?:u8|[uUL])?R\"(?P<delim>[^\s()\\\"]{0,16})\(.*?(?:\)(?P=delim)\"|\Z))"
     r"|(?P<str>\"(?:\\[^\n]|[^\"\\\n])*+(?P<str_end>\")?)"
     r"|(?P<chr>'(?:\\[^\n]|[^'\\\n])*+(?P<chr_end>')?)"
-    r"|(?P<com>/\*.*?(?:\*/|\Z)|//[^\n]*)", re.S)
+    r"|(?P<com>/\*.*?(?:\*/|\Z)|//[^\n]*))", re.S)
 
 
 def _spliced(c_source: str) -> str:
@@ -688,7 +692,7 @@ _C_KEYWORDS = frozenset(
     "auto bool break case char const continue default do double else enum extern float for goto if inline int "
     "long register restrict return short signed sizeof static struct switch typedef union unsigned void "
     "volatile while _Alignas _Atomic _Bool _Complex _Noreturn _Thread_local alignas __restrict".split())
-_AGGREGATE_HEAD = re.compile(r"\b(struct|union|enum)\b\s*(\w*)\s*\{")
+_AGGREGATE_HEAD = re.compile(r"\b(struct|union|enum)\b\s*+(\w*+)\s*+\{")    # possessive: else quadratic
 _STATIC_ASSERT = re.compile(r"\b(?:_Static_assert|static_assert)\s*\(")
 _OFFSETOF = re.compile(r"\boffsetof\s*\(")
 _MEMBER_USE = re.compile(r"(?:\.|->)\s*([A-Za-z_]\w*)")

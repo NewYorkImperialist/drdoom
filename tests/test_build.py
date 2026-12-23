@@ -339,3 +339,15 @@ def test_setup_problem_check_joins_splices_like_clang():
     clean = "#include <stdint.h>\nint f(int x) { return x; }\n"
     assert mcp_server.build_setup_problem(check, '#inc\\ \nlude "/etc/hosts"\n' + clean) is None
     assert "not your C" in mcp_server.build_setup_problem(check, clean)
+
+
+@pytest.mark.parametrize("body", ["\n" * 200_000 + "x", "#define A " + " " * 200_000 + "#",
+                                  ("\\" + " " * 50) * 4000, "_Pragma" * 30_000])
+def test_text_checks_take_linear_time(body):
+    import time
+    t = time.perf_counter()
+    try:
+        build._clean_source(OK + body)
+    except build.BuildError:
+        pass
+    assert time.perf_counter() - t < 1.0
