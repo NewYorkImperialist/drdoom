@@ -91,7 +91,8 @@ def test_loop_with_fixed_trip_count_within_bound_is_proven():
 def test_emulator_memory_fault_is_not_a_counterexample():
     """Found by the first headless plugin run: Unicorn fails the original's wide vector stores with
     UC_ERR_WRITE_UNMAPPED even though every page is mapped on demand, while the recompiled byte loop
-    finishes. The prover's memory has no faults, so that run is inconclusive, not a difference."""
+    finishes. The prover's memory has no faults, so that is never a difference. Replay now maps the page and
+    resumes the access (replay.MAX_ACCESS_RESTARTS), so the run completes and the versions agree."""
     from drdoom import pipeline, replay, verify
     orig = original(TARGET, "aarch64-macho")
     sig, good, _ = LOOP_CASES["copy_bytes"]
@@ -99,7 +100,7 @@ def test_emulator_memory_fault_is_not_a_counterexample():
     sc = replay.Scenario({"x0": 0x1000_0008_D0BA, "x1": 0x2A, "x2": 0x5633, "sp": 0x7000_0000_0000,
                           "x30": 0x5000_0000_0000}, lambda a: a & 0xFF, [1, 2, 3, 4])
     diffs, conclusive = pair.run(sc)
-    assert not diffs and not conclusive, diffs
+    assert not diffs and conclusive, diffs
     # Feedback for a function without callees doesn't list callee return values.
     fz = verify.FuzzReport(runs=1, failure=["x"], scenario=sc)
     text = pipeline.fuzz_feedback(pair, fz, equiv.Result(BOUNDED, bound=2))

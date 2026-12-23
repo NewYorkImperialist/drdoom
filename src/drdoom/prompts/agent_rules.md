@@ -26,7 +26,7 @@
 
 - COUNTEREXAMPLE: the prover found concrete inputs (argument registers at the widths of your prototype, the bytes behind pointer arguments, memory bytes, values returned by callees) on which the original machine code and your compiled C differ, and names the observable that differs (return value, a call's arguments, a memory write, ...). Trace those inputs through the disassembly to the instruction that produces that observable, and change the C so it does exactly what the machine code does there, even if the original behaviour looks like a bug.
 - BUILD ERROR: clang or the linker rejected the C. An undefined symbol usually means a call or global that is not in the lists you were given, or a global missing from `globals`.
-- REJECTED: drdoom's checks found a rule violation before compiling (a forbidden header, builtin or `volatile`, a callee name that is not listed, a global address that is not listed, a prototype that does not match `name` or the definition).
+- REJECTED: drdoom's checks found a rule violation before compiling (a forbidden header, builtin or `volatile`, the word `pragma` anywhere, comments included, a callee name that is not listed, a global address that is not listed, a prototype that does not match `name` or the definition).
 
 Submit the complete corrected translation unit again, never a diff, and keep the parts that were already right. After 3 fixes (4 attempts), leave the function as it is and move on.
 

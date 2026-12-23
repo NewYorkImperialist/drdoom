@@ -74,7 +74,8 @@ def _print_fixes(out: Output, checks: list[_setup.Check]) -> None:
         out.console.print(Text("Optional:", style="bold yellow"))
         _print_fix_list(out, extra)
     if need:
-        out.console.print(Text("Then run drdoom setup again.", style="dim"))
+        out.console.print(Text(f"Then run {_setup.drdoom_command('setup')} again.", style="dim"),
+                          soft_wrap=True)
 
 
 def _print_fix_list(out: Output, checks: list[_setup.Check]) -> None:
@@ -133,12 +134,21 @@ def setup(ctx: click.Context, ghidra_path: Path | None, yes: bool) -> None:
 
     checks, found = _setup.run_checks(str(ghidra_path) if ghidra_path else None, cfg)
 
-    if ghidra_path is not None:
-        if found.path:
-            cfg.ghidra_dir = str(found.path)
-            _config.save(cfg)
-            saved_config = True
-    elif found.path is None:
+    if found.path is not None and (ghidra_path is not None or (
+            found.source == "GHIDRA_INSTALL_DIR" and cfg.ghidra_dir != str(found.path))):
+        # Save it: the plugin's MCP server is started by Claude Code and may not see this shell's env.
+        cfg.ghidra_dir = str(found.path)
+        _config.save(cfg)
+        saved_config = True
+
+    # The results come first; the download question after them, so the user sees what else is missing.
+    for c in checks:
+        _print_check(out, c)
+    if saved_config:
+        out.info(f"Saved ghidra_dir to {_config.config_path()}")
+
+    # No download when the user pointed --ghidra or GHIDRA_INSTALL_DIR somewhere wrong: the fix list says so.
+    if found.path is None and _setup.wrong_user_ghidra(found) is None:
         got = _offer_ghidra_download(out, yes)
         if got:
             cfg.ghidra_dir = str(got[0])
@@ -146,16 +156,8 @@ def setup(ctx: click.Context, ghidra_path: Path | None, yes: bool) -> None:
             saved_config = True
             found = _setup.GhidraFind(got[0], got[1], "download", [])
             checks = [_setup.check_ghidra(found) if c.name == "Ghidra" else c for c in checks]
-    elif found.source == "GHIDRA_INSTALL_DIR" and cfg.ghidra_dir != str(found.path):
-        # Save it: the plugin's MCP server is started by Claude Code and may not see this shell's env.
-        cfg.ghidra_dir = str(found.path)
-        _config.save(cfg)
-        saved_config = True
-
-    for c in checks:
-        _print_check(out, c)
-    if saved_config:
-        out.info(f"Saved ghidra_dir to {_config.config_path()}")
+            _print_check(out, next(c for c in checks if c.name == "Ghidra"))
+            out.info(f"Saved ghidra_dir to {_config.config_path()}")
     ok = not _setup.missing(checks)
     _print_fixes(out, checks)
     out.emit_json({
@@ -199,9 +201,10 @@ def _make_analyzer(cfg: _config.Config, out: Output):
     found = _setup.find_ghidra(None, cfg)
     if found.path is None:
         out.persona(Events.missing_ghidra)
-        raise _Abort("no Ghidra install found: run `drdoom setup` (or set GHIDRA_INSTALL_DIR)")
+        raise _Abort(f"no Ghidra install found: run `{_setup.drdoom_command('setup')}` "
+                     "(or set GHIDRA_INSTALL_DIR)")
     if not decompile.pyghidra_available():
-        raise _Abort("pyghidra is not installed: run `uv sync --extra ghidra`")
+        raise _Abort(f"pyghidra is not installed: run `{_setup.sync_command()}`")
     return partial(decompile.analyze, ghidra_dir=found.path,
                    project_dir=_config.ghidra_project_root())
 

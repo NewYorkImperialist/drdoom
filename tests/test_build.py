@@ -1,5 +1,7 @@
 """The recompile step is hardened against C that tries to escape it (security review F2)."""
 
+import subprocess
+
 import pytest
 from pathlib import Path
 
@@ -16,6 +18,12 @@ def text_checks_only(monkeypatch):
     monkeypatch.setattr(sandbox, "current", lambda: sandbox.NONE)
 
 
+def _EACCES() -> str:
+    """Landlock cannot hide that a file exists: a probe of a file outside the work folder is refused with
+    "Permission denied" (the other backends say "file not found"). Either way the build fails closed."""
+    return "|Permission denied" if sandbox.pick() == sandbox.LANDLOCK else ""
+
+
 def test_plain_c_builds():
     assert build.recompile(OK, "f", AARCH64, {}).code
 
@@ -25,7 +33,7 @@ def test_plain_c_builds():
     '#if __has_include("/etc/hosts")\nint f(int a) { return 1; }\n#else\nint f(int a) { return 0; }\n#endif\n',
 ])
 def test_hidden_asm_and_probes_are_rejected(src):
-    with pytest.raises(build.BuildError, match="after preprocessing|token pasting|opened a file"):
+    with pytest.raises(build.BuildError, match="after preprocessing|token pasting|opened a file" + _EACCES()):
         build.recompile(src, "f", AARCH64, {})
 
 
@@ -50,13 +58,20 @@ def outside(tmp_path):
     return f
 
 
+def _clang_major() -> int:
+    out = subprocess.run([build.clang(), "-dM", "-E", "-x", "c", "/dev/null"], capture_output=True, text=True).stdout
+    return next((int(ln.split()[2]) for ln in out.splitlines() if ln.startswith("#define __clang_major__")), 0)
+
+
 @pytest.mark.parametrize("make", [
     lambda p: f'#include "{p}"\n' + OK,                                          # plain absolute include
     lambda p: f'const char *s = "/*";\n#include "{p}"\n' + OK,                   # /* inside a string literal
     lambda p: f'#define P "{p}"\n#include P\n' + OK,                             # include through a macro
     lambda p: f'static const unsigned char b[] = {{\n#embed "{p}"\n}};\n' + OK,   # #embed (C23)
 ], ids=["absolute", "comment_in_string", "macro", "embed"])
-def test_including_a_file_outside_is_refused(outside, tmp_path, make, text_checks_only):
+def test_including_a_file_outside_is_refused(outside, tmp_path, make, text_checks_only, request):
+    if "embed" in request.node.callspec.id and _clang_major() < 19:
+        pytest.skip("this clang predates #embed (clang 19): `#embed` is just a syntax error here, no file is read")
     with pytest.raises(build.BuildError, match="opened a file") as e:
         build.recompile(make(outside), "f", AARCH64, {}, workdir=tmp_path / "work")
     assert "secret" not in str(e.value) and "42" not in e.value.log
@@ -118,7 +133,7 @@ def test_diagnostics_from_other_files_are_dropped(tmp_path, monkeypatch, sandbox
     assert str(tmp_path) not in log and str(work) not in log     # no host paths
     # Refused before compiling (the file is not one of clang's headers), or its diagnostics dropped, or
     # (in the sandbox) the file is not there at all.
-    assert "opened a file" in str(ei.value) or "omitted" in log or (sandboxed and "file not found" in log)
+    assert "opened a file" in str(ei.value) or "omitted" in log or (sandboxed and ("file not found" in log or "Permission denied" in log))
 
 
 def test_own_diagnostics_are_kept_without_the_work_directory(tmp_path):

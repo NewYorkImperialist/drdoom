@@ -1,22 +1,28 @@
 """Ghidra integration: analyze stripped builds of the spike target and check what the LLM will be given.
 
-Skipped unless PyGhidra is installed (`uv sync --extra ghidra`) and a Ghidra install is found
-($GHIDRA_INSTALL_DIR, else the local install below).
+Skipped unless PyGhidra is installed (`uv sync --extra ghidra`) and a Ghidra install is found the way
+`drdoom setup` finds one: $GHIDRA_INSTALL_DIR, then `ghidra_dir` in $DRDOOM_HOME/config.toml, then a Ghidra
+that `drdoom setup` downloaded into $DRDOOM_HOME/ghidra.
 """
 
 from __future__ import annotations
 
+import json
 import os
+import pwd
+import subprocess
+import sys
+import types
 from pathlib import Path
 
 import pytest
 
-from drdoom import binfmt, build
+from drdoom import binfmt, build, config
 from drdoom import decompile as dc
+from drdoom import setup as dsetup
 from drdoom.arch import AARCH64, X86_64
 from drdoom.decompile import DecompiledFunction, call_graph_order
 
-LOCAL_GHIDRA = Path("/Users/jaydenlin/dev/re/turing-complete/tools/ghidra-12.1.4/ghidra_12.1.4_PUBLIC")
 TARGET_C = Path(__file__).parent.parent / "spike" / "target.c"
 NAMES = ["clamp", "abs_diff", "rotl32", "is_pow2", "sat16", "move_point", "header_sum", "next_state",
          "scaled_clamp", "bump", "str_len", "checksum", "copy_bytes"]
@@ -24,10 +30,11 @@ TARGETS = {"aarch64-macho": (AARCH64, "macho", "target.dylib"), "x86_64-elf": (X
 
 
 def _ghidra_dir() -> Path | None:
-    for cand in (os.environ.get("GHIDRA_INSTALL_DIR"), LOCAL_GHIDRA):
-        if cand and dc.find_ghidra(cand):
-            return Path(cand)
-    return None
+    try:
+        cfg = config.load()
+    except Exception:  # noqa: BLE001 - an unreadable config means no configured Ghidra: skip, don't error
+        cfg = config.Config()
+    return dsetup.find_ghidra(None, cfg).path
 
 
 GHIDRA = _ghidra_dir()
@@ -121,3 +128,91 @@ def test_decompiling_stops_at_the_time_limit(target, project_dir):
     _, stripped, _ = target
     with pytest.raises(dc.AnalysisTimeout, match="DRDOOM_ANALYSIS_MAX_SECONDS"):
         dc.analyze(stripped, GHIDRA, project_dir=project_dir, max_seconds=0)
+
+
+# -- Ghidra keeps its settings in drdoom's folder, not the user's (spike/launch/FRESH-INSTALL.md item 5) -----
+
+
+def _fake_ghidra(tmp_path: Path) -> Path:
+    install = tmp_path / "ghidra_9.9_PUBLIC"
+    (install / "Ghidra").mkdir(parents=True)
+    (install / "Ghidra" / "application.properties").write_text("application.version=9.9\n")
+    return install
+
+
+def test_start_ghidra_points_its_settings_at_drdooms_folder(tmp_path, monkeypatch):
+    """The JVM gets -Dapplication.settingsdir, and LaunchSupport (a separate java run that pyghidra starts to
+    find the JDK, and which writes java_home.save) gets XDG_CONFIG_HOME, both inside drdoom's own folder."""
+    monkeypatch.setenv("DRDOOM_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", "/users/own/config")
+    seen: dict = {}
+
+    class FakeLauncher:
+        def __init__(self, verbose=False, *, install_dir=None):
+            seen["install"] = install_dir
+            self.vm_args = ["-Dfrom.launch.properties=1"]
+
+        def add_vmargs(self, *args):
+            self.vm_args += args
+
+        def start(self):
+            seen["vm_args"] = list(self.vm_args)
+            seen["xdg"] = os.environ.get("XDG_CONFIG_HOME")
+    fake = types.ModuleType("pyghidra")
+    fake.started = lambda: False
+    fake_launcher = types.ModuleType("pyghidra.launcher")
+    fake_launcher.HeadlessPyGhidraLauncher = FakeLauncher
+    fake.launcher = fake_launcher
+    monkeypatch.setitem(sys.modules, "pyghidra", fake)
+    monkeypatch.setitem(sys.modules, "pyghidra.launcher", fake_launcher)
+    monkeypatch.setattr(dc, "_started_dir", None)
+
+    install = _fake_ghidra(tmp_path)
+    assert dc.start_ghidra(install) == install
+    settings = config.ghidra_settings_root()
+    assert settings == (tmp_path / "home" / "ghidra-settings").absolute() and settings.is_dir()
+    assert seen["install"] == install
+    assert f"-Dapplication.settingsdir={settings}" in seen["vm_args"]
+    assert "-Dfrom.launch.properties=1" in seen["vm_args"]
+    assert seen["xdg"] == str(settings)
+    assert os.environ["XDG_CONFIG_HOME"] == "/users/own/config"     # restored after the start
+
+
+_SETTINGS_PROBE = """
+import json, sys
+from pathlib import Path
+from drdoom import decompile as dc
+funcs = dc.analyze(Path(sys.argv[1]), Path(sys.argv[2]), project_dir=Path(sys.argv[3]))
+from java.lang import System
+from ghidra.framework import Application
+print(json.dumps({"n": len(funcs), "prop": str(System.getProperty("application.settingsdir")),
+                  "user_settings": str(Application.getUserSettingsDirectory().getAbsolutePath())}))
+"""
+
+
+@needs_ghidra
+def test_a_real_decompile_leaves_the_users_ghidra_settings_alone(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    orig = build.build_original(TARGET_C, X86_64, work / "target.elf", "elf")
+    stripped = build.strip(orig, work / "stripped.elf")
+    home, projects = tmp_path / "home", tmp_path / "projects"
+    env = {k: v for k, v in os.environ.items() if k not in ("XDG_CONFIG_HOME", "GHIDRA_INSTALL_DIR")}
+    env["DRDOOM_HOME"] = str(home)
+    r = subprocess.run([sys.executable, "-c", _SETTINGS_PROBE, str(stripped), str(GHIDRA), str(projects)],
+                       env=env, capture_output=True, text=True, timeout=900,
+                       cwd=Path(__file__).resolve().parents[1])
+    assert r.returncode == 0, r.stderr[-3000:]
+    got = json.loads(r.stdout.strip().splitlines()[-1])
+    settings = (home / "ghidra-settings").absolute()
+    assert got["n"] > 0 and got["prop"] == str(settings)
+    assert Path(got["user_settings"]).resolve().is_relative_to(settings.resolve())
+    prefs = list(settings.rglob("preferences"))
+    assert prefs and str(projects) in prefs[0].read_text()             # Ghidra wrote its recent projects here
+    # ... and not into the user's own Ghidra settings (Java takes user.home from the account, not $HOME).
+    real_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    user_dir = real_home / "Library" / "ghidra" if sys.platform == "darwin" else real_home / ".config" / "ghidra"
+    for p in user_dir.glob("*/preferences"):
+        assert str(projects) not in p.read_text(errors="replace"), p
+    for p in user_dir.glob("*/application.log"):
+        assert str(tmp_path) not in p.read_text(errors="replace")[-200_000:], p

@@ -344,15 +344,27 @@ def test_junk_in_the_upper_argument_bits_gives_a_labelled_proof():
     passes 0 when the low byte is 0. Equal at the declared width only: labelled."""
     rep, _ = check("aarch64-elf", ARG_ORIG, ARG_REC, "int f(int a, int b)", {"g": "int g(uint8_t v)"})
     assert rep.verdict == pipeline.PROVEN_ASSUMING, (rep.verdict, rep.prover)
-    assert rep.assumes == ["argument types of g"] and rep.label == "PROVEN (assumes argument types of g)"
+    # Also, since the review fixes: x0 before the call differs (a + b vs s), so taking it to hold g's result
+    # after the call is labelled ("result": a callee that returns nothing may leave it unchanged); and the
+    # rewrite uses x8 for a temporary where the original leaves its entry value ("x8 entry").
+    assert rep.assumes[0] == "argument types of g", rep.assumes
+    assert all(a.startswith(("callees write their result to x0", "this function returns no struct"))
+               for a in rep.assumes[1:]), rep.assumes
+    assert rep.label.startswith("PROVEN (assumes argument types of g"), rep.label
     assert rep.prover["full_width"] == {"verdict": "COUNTEREXAMPLE", "reason": "call 0 argument 0"}
     assert any("g uses only bits 0..7 of argument 0 (x0)" in ln for ln in rep.certificate.splitlines())
 
 
 @pytest.mark.parametrize("target", ["x86_64-elf", "aarch64-macho"])
 def test_callers_that_extend_small_arguments_prove_plainly(target):
-    """x86-64 clang and Apple arm64 callers extend a uint8_t argument to 32 bits, so both versions agree."""
+    """x86-64 clang and Apple arm64 callers extend a uint8_t argument to 32 bits, so both versions agree.
+    (arm64: the two versions keep different temporaries in x8 at the call, and g's own C isn't proven, so
+    leaving x8 out rests on g's declared type: the "x8" label, and only that.)"""
     rep, _ = check(target, ARG_ORIG, ARG_REC, "int f(int a, int b)", {"g": "int g(uint8_t v)"})
+    if target == "aarch64-macho":
+        assert rep.verdict == pipeline.PROVEN_ASSUMING, (rep.verdict, rep.prover)
+        assert rep.assumes == ["callees not declared to return a struct through x8 don't read x8"], rep.assumes
+        return
     assert rep.verdict == pipeline.PROVEN and not rep.assumes, (rep.verdict, rep.prover)
 
 

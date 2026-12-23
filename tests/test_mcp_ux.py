@@ -5,6 +5,7 @@ verdicts keep their loop bound and assumptions wherever they are shown; `next` s
 from __future__ import annotations
 
 import json
+import shlex
 import shutil
 from pathlib import Path
 
@@ -170,7 +171,10 @@ def test_header_check_setup_problem_is_not_counted_as_an_attempt(x86, tmp_path, 
         return await c.call_tool("drdoom_prove", prove_args(x86))
     r = call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
     assert r.structured_content["verdict"] == "SETUP_ERROR" and r.structured_content["attempt"] == 0
-    assert "known drdoom issue" in r.structured_content["message"]
+    msg = r.structured_content["message"]
+    assert "setup problem" in msg and "Stop and tell the user" in msg
+    # the /usr/include/stdint.h failure was fixed (build._header_flags: -nostdinc -isystem <resource dir>)
+    assert "known drdoom issue" not in msg and "/usr/include" not in msg
 
 
 # -- P0-3: the setup command is one plugin users can run ----------------------------------------------
@@ -195,7 +199,17 @@ def test_missing_ghidra_names_the_plugin_setup_command(x86, tmp_path, monkeypatc
     assert "doesn't need a restart" in t
 
 
-def test_missing_ghidra_outside_the_plugin_says_drdoom_setup(monkeypatch):
+def test_missing_ghidra_outside_the_plugin_names_a_command_that_runs(x86, tmp_path, monkeypatch):
+    # From a checkout there is no `drdoom` on PATH: the command is uv run --project <checkout>.
+    checkout = Path(dsetup.__file__).resolve().parents[2]
+    want = f"uv run --project {shlex.quote(str(checkout))} --extra ghidra drdoom setup"
+    assert mcp_server.setup_command() == want
+    assert mcp_server.sync_command() == f"uv sync --project {shlex.quote(str(checkout))} --extra ghidra"
+    _no_ghidra(monkeypatch)
+    with pytest.raises(mcp_server.ToolError) as e:
+        mcp_server.Store(out_root=tmp_path).analyze(x86.path)
+    assert f"\n  {want}\n" in str(e.value)
+    monkeypatch.setattr(dsetup, "checkout_root", lambda: None)    # installed as a tool: `drdoom` is on PATH
     assert mcp_server.setup_command() == "drdoom setup"
     monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", "/p dir")
     assert mcp_server.setup_command() == "uv run --frozen --project '/p dir' --extra ghidra drdoom setup"
@@ -589,3 +603,55 @@ def test_scratch_cap_comes_from_the_environment(monkeypatch):
     assert mcp_server.scratch_cap_bytes() == 2 << 20 == mcp_server.Store().work_cap
     monkeypatch.setenv(mcp_server.SCRATCH_CAP_ENV, "lots")
     assert mcp_server.scratch_cap_bytes() == mcp_server.DEFAULT_SCRATCH_MB << 20
+
+
+# -- fresh-install fixes (spike/launch/FRESH-INSTALL.md) -------------------------------------------------
+
+
+def test_sandbox_setup_problem_says_sandbox_exec_failed_when_it_is_there(monkeypatch):
+    monkeypatch.setattr(mcp_server.sys, "platform", "darwin")
+    monkeypatch.setattr(build, "clang", lambda: shutil.which("sh"))
+
+    def unavailable():
+        raise sandbox.SandboxUnavailable("none")
+    monkeypatch.setattr(sandbox, "current", unavailable)
+    monkeypatch.setattr(dsetup, "SANDBOX_EXEC_PATH", shutil.which("sh"))
+    monkeypatch.setattr(dsetup, "sandbox_exec_failure", lambda: "sandbox_apply: Operation not permitted")
+    msg = mcp_server.compile_setup_problem()
+    assert "is there but failed: sandbox_apply: Operation not permitted" in msg and "missing" not in msg
+    monkeypatch.setattr(dsetup, "SANDBOX_EXEC_PATH", "/nonexistent/sandbox-exec")
+    assert "/nonexistent/sandbox-exec is missing: it ships with macOS" in mcp_server.compile_setup_problem()
+
+
+def test_open_on_a_folder_says_it_is_a_folder(x86, tmp_path, monkeypatch):
+    (tmp_path / "bins").mkdir()
+    monkeypatch.chdir(tmp_path)
+
+    async def steps(c):
+        return [await c.call_tool("drdoom_open", {"binary": b})
+                for b in (str(tmp_path / "bins"), str(tmp_path / "gone.elf"), "gone.elf")]
+    folder, missing, relative = call(mcp_server.create_server(store_for(x86, root=tmp_path / "out")), steps)
+    assert folder.is_error and "is a folder, not a binary file" in text(folder) and "no such file" not in text(folder)
+    assert missing.is_error and "no such file" in text(missing) and "absolute path" not in text(missing)
+    assert relative.is_error and "no such file" in text(relative) and "absolute path" in text(relative)
+
+
+def test_failed_open_leaves_no_empty_output_folder(x86, tmp_path, monkeypatch):
+    notes = tmp_path / "notes.txt"
+    notes.write_text("not a binary\n")
+    root = tmp_path / "out"
+
+    def no_ghidra(binary):
+        raise mcp_server.ToolError("SETUP ERROR: Ghidra was not found.")
+
+    async def steps(c):
+        return [await c.call_tool("drdoom_open", {"binary": str(notes)}),
+                await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "sub/x86"})]
+    bad, setup = call(mcp_server.create_server(mcp_server.Store(analyze=no_ghidra, out_root=root)), steps)
+    assert bad.is_error and "not an ELF or Mach-O" in text(bad)
+    assert setup.is_error and "SETUP ERROR" in text(setup)
+    assert not root.exists() or list(root.rglob("*")) == []
+    # A successful open still makes the folder.
+    ok = call(mcp_server.create_server(store_for(x86, root=root)),
+              lambda c: c.call_tool("drdoom_open", {"binary": str(x86.path)}))
+    assert not ok.is_error and (root / x86.path.name).is_dir()

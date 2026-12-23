@@ -159,6 +159,9 @@ that stayed within the bound contradicts the proof, so it is a PROVER_BUG.
 |---|---|---|
 | x86-64 | ELF | In development |
 | AArch64 | Mach-O (ELF too) | In development |
+| x86-64 | Mach-O | Loaded, not tested |
+
+For a universal (fat) Mach-O, DrDoom reads only the first slice.
 
 There are no confidence ratings here because nothing has been benchmarked yet.
 
@@ -206,8 +209,10 @@ loop:
   │            ▼      ▼       ▼       ▼
   │      ┌───────────────┐  ┌────────────────┐
   │      │    Verdict    │  │ Counterexample │
-  │      │ PROVEN + .smt2│  │ one input that │
-  │      │   or TESTED   │  │replays on both │
+  │      │ PROVEN + .smt2│  │   one input,   │
+  │      │   or TESTED   │  │  replayed on   │
+  │      │               │  │ both when the  │
+  │      │               │  │  emulator can  │
   │      └───────────────┘  └────────┬───────┘
   │                                  │
   │                                  ▼
@@ -256,8 +261,9 @@ prover's description stands.
 
 **Repair.** The counterexample, the failing C, and the observed difference go back
 to Claude, which revises the C. The new version goes through Recompile and Prove
-again. After three rounds without success, the function keeps its COUNTEREXAMPLE
-verdict.
+again. After three repair rounds without success, the function ends as
+COUNTEREXAMPLE if the last problem was a difference, or FAILED if it was anything
+else (the C didn't build, or was rejected).
 
 ## Certificates
 
@@ -316,10 +322,25 @@ match:
   to the callee at the time of the call (including the function's own stack frame,
   once a callee may reach it). Arguments are compared whole: every argument
   register (only the declared ones when the callee's own recovered C was proven,
-  which bounds what it reads) and every stack argument, at 8 bytes. If the two
+  not just BOUNDED, and calls nothing itself: then its proof bounds what it reads) and every stack argument, at 8 bytes, including the
+  undeclared ones the original stores (see the trusted base). If the two
   differ only where the callee's prototype says it doesn't look, the proof is
   repeated with the declared arguments and labelled, e.g. PROVEN (assumes argument
-  types of g);
+  types of g). A callee with no known prototype (a call through a function pointer,
+  say) has every argument register compared, except junk the calling convention
+  says it can't use (see the trusted base) and, with a label, a register the
+  original never writes past the function's own declared parameters, or the second
+  result register after a callee declared to return at most 8 bytes (or a struct
+  through memory). On arm64 every callee is also given x8 (where a function
+  returning a struct takes the address to fill), whatever its prototype or proof
+  says: compared for a callee declared to return a struct, otherwise left out with
+  a label (a frame address in it counts as one in any argument register; x8 still
+  holding what an earlier call left there is treated like the junk above; x8 still
+  holding its entry value is left out with its own label, since it is junk only if
+  the function really returns no struct, as its recovered C says). A function returning a struct through memory
+  (x86-64 RDI, arm64 x8) is compared by that memory and, on x86-64, by RAX, which
+  must hand the address back; on arm64 x0 is undefined and is left out with a
+  label;
 - what a callee returns is the same in both versions only in the bits its ABI makes
   it define (the declared width; Apple arm64: 32 bits for char and short). The bits
   above are unknown and may differ between the versions. If a proof needs them to
@@ -352,31 +373,47 @@ A proof is only as good as what it rests on. DrDoom assumes:
   number can be PROVEN even though it would be wrong once the binary is loaded
   somewhere else.
 - The stack pointer is ABI-aligned on entry, and the stack frame does not overlap
-  the binary's own memory.
+  the binary's own memory. DrDoom takes the frame to be the 64 KiB below the entry
+  stack pointer.
 - Pointer arguments do not point into the callee's own stack frame, or (on x86-64)
   at the return address its call pushed. The same holds for every address the
   function did not compute from its own stack pointer: pointers loaded from memory
-  or returned by callees, plus any offset from them. (No real caller can hand a
-  function a pointer into a stack frame that does not exist yet.) The one exception
-  is below.
+  or returned by callees, plus any offset from them. No byte of the original's
+  accesses through such an address lands there. (No real caller can hand a
+  function a pointer into a stack frame that does not exist yet.) Only the
+  original's accesses count: the recovered C's accesses add no assumption, so it
+  can't rule out the inputs where it misbehaves. The one exception is below.
 - Callees are unknown functions of what they can observe: their results depend only
   on their arguments and the memory visible to them. A plain PROVEN takes nothing
   from a callee's prototype beyond where its arguments and result sit and how wide
-  its result is at most: not how many argument registers it reads (unless the
-  callee's own recovered C was proven), not their widths, and not that the unused
-  bits of its result are zero. Prototypes of callees whose recovered C
-  was not proven are not used for comparison at all (Ghidra's prototype is).
+  its result is at most: not how many argument registers or stack arguments it reads
+  (unless the callee's own recovered C was proven, not just BOUNDED, and makes no
+  call: a recovered callee that calls something passes every argument register it
+  leaves untouched on to that callee, as the original does), not their widths, and
+  not that the unused bits of its result are zero. Prototypes of callees whose
+  recovered C was not proven are not used for comparison at all (Ghidra's prototype
+  is; a floating-point value in either makes the call unsupported).
 - Out-parameters and local buffers (`int v; get(&v);`): a callee may reach the
-  caller's stack frame when a pointer into it is in an argument register, in a
-  declared stack argument, or stored anywhere in the live frame (an undeclared or
-  variadic stack argument, a field of a struct it gets), or when an earlier callee
-  could reach it. DrDoom then lets the callee read and write the caller's whole live
+  caller's stack frame when a pointer into it is in an argument register (on arm64
+  also x8, where a function returning a struct takes the address to fill; and GCC's
+  static-chain register, R10 or x18, through which a nested function reaches its
+  parent's frame), in a declared stack argument, or stored anywhere in the live frame
+  (an undeclared or variadic stack argument, a field of a struct it gets), or when an
+  earlier callee could reach it. It reaches the frame no other way. DrDoom then lets the callee read and write the caller's whole live
   frame, from the callee's stack pointer up, saved-register slots included. It
   compares every byte the callee can see there, and the callee changes the frame the
   same way in both versions. It assumes the callee doesn't write the caller's return
-  address or anything above the caller's entry stack pointer. Addresses such a callee
-  hands back (its result, or pointers it left in memory) may point into the frame,
-  but not at a slot where the caller saved a register it restores on return.
+  address or anything above the caller's entry stack pointer. The address such a callee
+  returns may point into the frame, but not below the callee's own stack pointer (into
+  its own frame, gone once it returns), nor strictly inside a slot where the caller
+  saved a register it restores on return, unless the callee was given that slot's
+  address. A slot's first byte is allowed: it is the one-past-the-end pointer of the
+  object below it, which C allows and `mempcpy`-like callees return. The object the
+  original reads or writes at exactly the returned address is assumed not to overlap
+  such a slot (the original doesn't overflow right at a returned pointer); the
+  recovered C's accesses add no such assumption. Nothing is assumed about pointers it
+  leaves in memory, or about the caller's accesses past what it returns: a buffer
+  overflow past a returned pointer is compared like any other store.
   If the two versions put the passed pointers, the frame's size or the saved
   registers at different places, the prover gives up and the function falls back to
   differential testing (TESTED at best). Other differences in frame bytes the callee
@@ -385,6 +422,50 @@ A proof is only as good as what it rests on. DrDoom assumes:
 - A callee may overwrite the stack slots of the arguments its prototype declares.
   The caller doesn't read its other outgoing stack-argument slots back after a call
   (compiled code never does).
+- The original follows the C calling convention at its calls (results come back only
+  in the result registers; Swift and LLVM's fastcc can return values in further
+  registers, which DrDoom would take for junk), and when it passes a callee a
+  caller-saved register that an earlier call left untouched, either the callee doesn't
+  read it, or the calls in between are direct calls that left the register unchanged,
+  so it still holds its value from before them. (Compilers that allocate registers
+  across functions, such as GCC with `-fipa-ra`, its default at `-O2`, keep live values
+  in caller-saved registers across direct calls they know don't touch them. No
+  compiler does that across a call through a function pointer.) At a call whose callee
+  has no known prototype, such registers are not compared; if their values from before
+  those calls can differ between the two versions, the proof is labelled. The same
+  goes for the second result register when both versions pass on what the same earlier
+  call left there, for registers past a function-pointer type's count, for tail calls,
+  and on arm64 for x8 (where a function returning a struct takes the address to
+  fill). Likewise a callee's result register is taken to hold its result
+  after the call; a callee that returns nothing may have left the value from before the
+  call there instead, so if the proof uses that result and the two versions held
+  different values in the register before the call, the proof is labelled.
+- Where no prototype says how many stack arguments a call has (no prototype, a
+  function-pointer type, a variadic callee's extra arguments, or a prototype from
+  Ghidra or from recovered C that was not proven, which may miss a parameter), the
+  callee reads
+  only stack-argument bytes the original stored at fixed places right above the
+  stack pointer, in one run of 8-byte slots below the function's entry stack pointer
+  (at most three empty slots in a row, the padding for a 32-byte alignment). Those
+  bytes are compared; a call with a run longer than 128 slots is not proven. If the
+  original leaves its last argument register unset, they are left out with a label
+  instead: the callee is assumed to read no stack argument, which is wrong if an
+  argument went on the stack anyway (a struct passed in memory, an `__int128` or
+  `long double`, a floating-point argument past the vector registers, an Apple arm64
+  variadic argument).
+- Memory is always there: a load through any pointer returns a value, and a store through
+  any pointer succeeds. Nothing faults except the two crashes described under
+  [What "equivalent" means](#what-equivalent-means): an x86 divide error and a store into
+  read-only data or code. So if one version reads through a bad pointer (NULL, say)
+  where the other doesn't, the two can still be PROVEN equal, although on real hardware
+  the first one crashes there. Differential testing doesn't catch it either, because the
+  emulator maps memory wherever the function looks. Labelling such proofs "assumes valid
+  pointers", or turning them into counterexamples, is planned (`spike/rd-memfault/DESIGN.md`).
+- On x86-64, the direction flag is clear at entry (the ABI requires it).
+- No other thread, signal handler or device changes memory while the function runs.
+
+Certificates refer to "the assumptions in drdoom/equiv.py": that file's docstring lists
+them, numbered A1-A11, in the prover's own terms.
 
 The proof is about the recovered C **as compiled by clang with the recorded
 flags**. A different compiler, different flags, or undefined behavior that another
@@ -393,13 +474,14 @@ compiler exploits differently is outside what the proof covers.
 Names, comments, notes and types shown next to a verdict are not part of the proof:
 a function proven equal can still be badly named.
 
-> **Known gaps, being fixed (December 2026).** An internal audit found cases where the
-> prover says PROVEN but the two versions differ: floating-point and vector values,
-> stack-passed and variadic arguments, results written back through pointers to the
-> caller's locals (now modelled, see above), struct returns, crashes, some x86
-> bit-scan instructions, and a few SLEIGH instruction descriptions that disagree with
-> real CPUs. Details and fixes:
-> `spike/SOUNDNESS-AUDIT.md` and `spike/SEMANTICS-VALIDATION.md`.
+> **Known gaps (December 2026).** An internal audit and five independent reviews found
+> more than 30 ways the prover could say PROVEN when the two versions differ. Each one
+> has a regression test and is now fixed or ends as "not supported" (tested only),
+> except two: crashes on bad pointers are not modelled (see the memory assumption
+> above), and a store that writes back the value already there (`*p = *p`), into
+> memory that is read-only only on some systems, can be PROVEN equal to no store.
+> Details: `spike/SOUNDNESS-AUDIT.md`, `spike/SEMANTICS-VALIDATION.md`, `spike/review/`
+> and the status table in `spike/launch/READINESS.md`.
 
 ## Security
 
@@ -449,7 +531,8 @@ DrDoom reads untrusted binaries and compiles C written by a language model, so:
   pick a folder inside `./drdoom-out` (start the server with `drdoom mcp --out-root DIR`
   to move it). DrDoom refuses to write through a symbolic link there, so an archive
   can't redirect output into your files. Ghidra's analysis cache goes to a per-user
-  cache directory.
+  cache directory, and Ghidra's settings and log to `~/.drdoom/ghidra-settings`, so DrDoom
+  doesn't change your own Ghidra settings (recent projects, last opened project).
 - **Saved progress.** The plugin's `report.json` is signed with a key in `~/.drdoom`
   and is only picked up again if the signature matches, so a `report.json` that came
   with a download can't mark functions as proven. Picked-up results are labelled
@@ -590,24 +673,37 @@ uvx --from z3-solver z3 examples/clamp-counterexample/clamp.query.smt2  # sat: t
 
 ### Quick start
 
-*The standalone CLI (`drdoom prove`) is under construction; `drdoom setup` and the plugin work.*
+**Claude Code plugin** (no API key, no `ant`). Run the two `claude plugin` commands
+[above](#install-as-a-claude-code-plugin--mcp-server), then ask Claude to decompile a binary. If
+Ghidra or anything else is missing, the first `drdoom_open` prints the `drdoom setup` command to
+paste into a terminal.
+
+**MCP server from a checkout** (Codex, Cursor or any MCP client; no API key, no `ant`):
 
 ```sh
 git clone https://github.com/NewYorkImperialist/drdoom.git
 cd drdoom
-uv sync --extra ghidra
-ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
-uv run drdoom setup            # checks Python, clang, Ghidra + JDK 21, the compiler sandbox,
-                               # z3 and (optional) credentials, and
-                               # prints the command that fixes each missing one;
+uv sync --extra ghidra         # keep --extra ghidra: a plain uv sync removes pyghidra
+uv run drdoom setup            # checks Python, clang, Ghidra + JDK 21, the compiler sandbox and z3,
+                               # prints the command that fixes each missing one, then
                                # offers to download Ghidra if it's missing
-uv run drdoom prove <binary>
 ```
+
+Then add the server to your client with the `claude mcp add` or `codex mcp add` line above.
 
 `drdoom setup` prints the exact install command for your system (Homebrew, apt or dnf) for
 anything it finds missing. If it can't reach github.com to download Ghidra, download the
 `ghidra_*_PUBLIC_*.zip` from the [releases page](https://github.com/NationalSecurityAgency/ghidra/releases),
-unzip it, and run `uv run drdoom setup --ghidra /path/to/ghidra`.
+unzip it, and run `uv run drdoom setup --ghidra /path/to/ghidra`. Run the `uv run` commands in
+the checkout folder, or add `--project /path/to/drdoom` after `uv run`.
+
+**Standalone CLI** (`drdoom prove`). This one is still under construction. It calls the Claude
+API itself, so after the checkout steps above it also needs credentials:
+
+```sh
+ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+uv run drdoom prove <binary>
+```
 
 ## License
 

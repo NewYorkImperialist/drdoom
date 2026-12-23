@@ -2,10 +2,12 @@
 
 Persona text lives in ``LINES``. Every entry is a neutral placeholder marked
 ``# TODO-approve``: the project owner approves each character line personally
-before it ships, so nothing here is final dialogue.
+before it ships, so nothing here is final dialogue. Placeholders (lines that
+start with ``[placeholder]``) are never printed, so until a line is approved
+``persona()`` prints nothing for its event.
 
 Modes:
-- ``normal``: banner, coloured verdict lines, persona lines, summary.
+- ``normal``: banner, coloured verdict lines, approved persona lines, summary.
 - ``quiet``: verdict lines, errors and the summary; no banner, no persona lines.
 - ``json``: nothing while running; the command ends with one JSON document from
   ``emit_json``.
@@ -107,6 +109,7 @@ VERDICT_STYLES: dict[str, str] = {
 }
 
 MODES = ("normal", "quiet", "json")
+PLACEHOLDER = "[placeholder]"          # a line not approved yet: never printed
 
 
 class _KeepMissing(dict):
@@ -159,13 +162,16 @@ class Output:
             _banner.print_run_header(self.console, target, output_dir, model)
 
     def persona(self, event: Events | str, **fmt: Any) -> None:
-        """A character line. Shown only in normal mode."""
+        """A character line. Shown only in normal mode, and only once the line is approved."""
         if not self.normal:
             return
         event = Events(event)
         i = self._rotation.get(event, 0)
         self._rotation[event] = i + 1
-        self.console.print(Text("  " + format_line(event, i, **fmt), style="italic yellow"))
+        line = format_line(event, i, **fmt)
+        if line.startswith(PLACEHOLDER):
+            return
+        self.console.print(Text("  " + line, style="italic yellow"))
 
     def verdict(self, index: int, total: int, orig_name: str, new_name: str,
                 verdict: str, detail: str = "", *, cost_usd: float | None = None) -> None:

@@ -297,7 +297,8 @@ _RUSAGE_INFO_V0 = 0
 
 def group_memory(pgid: int) -> int:
     """Bytes of memory used by the processes in group `pgid`: on macOS their physical footprint (what
-    jetsam counts, compressed and swapped pages included), on Linux their resident sets; 0 elsewhere."""
+    jetsam counts, compressed and swapped pages included), on Linux their resident sets, descendants
+    that left the group (bwrap's tool) included; 0 elsewhere."""
     if sys.platform == "darwin":
         lib = _libsystem()
         pids = (ctypes.c_int * 1024)()
@@ -309,20 +310,33 @@ def group_memory(pgid: int) -> int:
                 total += info[9]
         return total
     if sys.platform.startswith("linux"):
-        total, page = 0, os.sysconf("SC_PAGE_SIZE")
+        # The tool's group, plus everything below it in the process tree: bwrap's --new-session and
+        # --unshare-pid put the real tool in a session and group of its own, so the group alone would see
+        # only bwrap's few hundred KiB (and a runaway clang would never be stopped).
+        page = os.sysconf("SC_PAGE_SIZE")
+        procs: dict[int, tuple[int, int, int]] = {}                  # pid -> (ppid, pgrp, resident pages)
         for d in os.listdir("/proc"):
             if not d.isdigit():
                 continue
             try:
                 with open(f"/proc/{d}/stat") as f:
-                    fields = f.read().rsplit(")", 1)[1].split()
-                if int(fields[2]) != pgid:                 # state, ppid, pgrp
-                    continue
+                    fields = f.read().rsplit(")", 1)[1].split()      # state, ppid, pgrp, ...
                 with open(f"/proc/{d}/statm") as f:
-                    total += int(f.read().split()[1]) * page
+                    procs[int(d)] = (int(fields[1]), int(fields[2]), int(f.read().split()[1]))
             except (OSError, ValueError, IndexError):
                 continue
-        return total
+        counted = {pid for pid, (_, grp, _) in procs.items() if grp == pgid}
+        counted.add(pgid)
+        kids: dict[int, list[int]] = {}
+        for pid, (ppid, _, _) in procs.items():
+            kids.setdefault(ppid, []).append(pid)
+        todo = list(counted)
+        while todo:
+            for kid in kids.get(todo.pop(), ()):
+                if kid not in counted:
+                    counted.add(kid)
+                    todo.append(kid)
+        return sum(procs[pid][2] for pid in counted if pid in procs) * page
     return 0
 
 

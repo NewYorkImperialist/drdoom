@@ -28,7 +28,6 @@ import logging
 import os
 import queue
 import re
-import shlex
 import shutil
 import sys
 import tempfile
@@ -617,26 +616,18 @@ class SetupProblem(Exception):
     """This machine can't compile or analyze (no sandbox, no clang, a broken header setup): not the C's fault."""
 
 
-def plugin_root() -> str | None:
-    """The plugin's folder when the server runs as the Claude Code plugin (plugin.json passes it on)."""
-    return os.environ.get("DRDOOM_PLUGIN_ROOT") or os.environ.get("CLAUDE_PLUGIN_ROOT") or None
-
-
-def _uv_command(*args: str) -> str:
-    root = plugin_root()
-    venv = os.environ.get("UV_PROJECT_ENVIRONMENT")
-    env = f"UV_PROJECT_ENVIRONMENT={shlex.quote(venv)} " if venv else ""
-    return f"{env}uv {args[0]} --frozen --project {shlex.quote(root or '.')} --extra ghidra {' '.join(args[1:])}".rstrip()
+plugin_root = _setup.plugin_root
 
 
 def setup_command() -> str:
     """What a user can paste into a terminal to run `drdoom setup`: in the plugin's own environment when the
-    server runs as the plugin (there is no `drdoom` command on PATH then), else plain `drdoom setup`."""
-    return _uv_command("run", "drdoom", "setup") if plugin_root() else "drdoom setup"
+    server runs as the plugin, `uv run --project <checkout>` from a checkout (there is no `drdoom` command on
+    PATH in either case), else plain `drdoom setup`."""
+    return _setup.drdoom_command("setup")
 
 
 def sync_command() -> str:
-    return _uv_command("sync") if plugin_root() else "uv sync --extra ghidra   # in the drdoom checkout"
+    return _setup.sync_command()
 
 
 def ghidra_missing_message() -> str:
@@ -664,7 +655,7 @@ def compile_setup_problem() -> str | None:
                    "bubblewrap`), then restart Claude Code. If bwrap is installed and still fails, unprivileged "
                    "user namespaces are probably disabled.")
         else:
-            fix = "On macOS, /usr/bin/sandbox-exec must be present."
+            fix = f"On macOS: {_setup.sandbox_hint()}."
         return (f"drdoom cannot compile on this machine: no compiler sandbox works here (tried: {tried}). This is "
                 "a setup problem, not a problem with your C. Stop and tell the user: the compiler sandbox is "
                 f"unavailable (see README 'Sandbox'). {fix}")
@@ -678,8 +669,9 @@ _FILE_DIRECTIVE = re.compile(r"#\s*(?:include|include_next|import|embed|pragma)|
 
 def build_setup_problem(check: pipeline.Check, c_source: str) -> str | None:
     """A BUILD ERROR that is this machine's setup and not the C: the compiler sandbox failing mid-run, or the
-    header check refusing a file when the C includes nothing but <stdint.h>, <stddef.h> and <stdbool.h> (on
-    Linux, a distribution's clang can pull the system's /usr/include/stdint.h in; spike/fresh-linux/REPORT.md)."""
+    header check refusing a file when the C includes nothing but <stdint.h>, <stddef.h> and <stdbool.h>. The
+    recompile searches only clang's own header folder (build._header_flags), so that should not happen; if it
+    does, something about this clang install is unusual."""
     if check.done or check.kind != "build error":
         return None
     if "no sandbox for the compiler is available" in check.feedback:
@@ -689,9 +681,9 @@ def build_setup_problem(check: pipeline.Check, c_source: str) -> str | None:
     if _FILE_DIRECTIVE.search(_ALLOWED_INCLUDE.sub("", c_source.replace("\\\n", ""))):
         return None                     # the C itself asks for another file
     return ("drdoom's build setup is wrong on this machine, not your C: the C includes only <stdint.h>, "
-            "<stddef.h> or <stdbool.h>, yet compiling it opened a header outside clang's own (on Linux, clang's "
-            "<stdint.h> can pull in /usr/include/stdint.h: a known drdoom issue, spike/fresh-linux/REPORT.md). "
-            "This is a setup problem: don't change the C for it. Stop and tell the user.")
+            "<stddef.h> or <stdbool.h>, yet compiling it opened a header outside clang's own folder, which "
+            "should not happen with drdoom's header flags. This is a setup problem: don't change the C for it. "
+            "Stop and tell the user.")
 
 
 def _other_binary(out: OutDir, sha: str) -> str | None:
@@ -807,11 +799,15 @@ class Store:
 
     def open(self, binary: str, out_dir: str | None = None, progress: ProgressFn | None = None) -> Session:
         path = Path(binary).expanduser()
-        if not path.is_absolute():
+        relative = not path.is_absolute()
+        if relative:
             path = Path.cwd() / path
         path = path.resolve()
+        if path.is_dir():
+            raise ToolError(f"{path} is a folder, not a binary file: pass the path of the binary itself")
         if not path.is_file():
-            raise ToolError(f"no such file: {path} (pass an absolute path)")
+            raise ToolError(f"no such file: {path}" + (" (a relative path is taken from the server's working "
+                                                       "folder: pass an absolute path)" if relative else ""))
         out = self.out_for(path, out_dir) if out_dir else None
         s = self.sessions.get(path)
         sha = _decompile.sha256_file(path)
@@ -828,7 +824,7 @@ class Store:
                             f"{other[:8]}...), so this binary's results go to {out.path}. Pass out_dir to choose "
                             "another folder.")
         try:
-            out.ensure()                    # refuse a planted symlink before any analysis
+            out.check()                     # refuse a planted symlink before any analysis
         except OutputError as e:
             raise ToolError(str(e)) from None
         try:
@@ -839,6 +835,10 @@ class Store:
             log.info("analyzing %s with Ghidra", path)
             self.analyses[sha] = self.analyze(path, progress)
         funcs = self.analyses[sha]
+        try:
+            out.ensure()                    # made only once the binary has loaded and been analyzed
+        except OutputError as e:
+            raise ToolError(str(e)) from None
         provable = set(pipeline.select(funcs, image, ()))
         order = [e for e in _decompile.call_graph_order(funcs) if e in provable]
         s = Session(path, out, image, sha, funcs, order, self.options, scratch_cap=self.work_cap)
