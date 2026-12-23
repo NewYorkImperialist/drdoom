@@ -470,14 +470,26 @@ class CallEvent:
     stack_at: "z3.BitVecRef | None" = None
     # arm64: x8 at the call (the struct-return pointer, read by a callee that returns a struct through memory),
     # whether the callee is declared sret, and x8's origin as reg_origin gives it. Every callee gets x8, as
-    # every argument register: a declaration that it returns no struct is not trusted (equiv labels it).
+    # every argument register: a declaration that it returns no struct is not trusted (equiv labels it), unless
+    # the callee's own proof bounds what it reads (Signature.trusted).
     # A frame address in x8 is in frame_ptrs under the key SRET_PTR.
     sret_ptr: "z3.BitVecRef | None" = None
     sret_declared: bool = False
+    # A call whose stack arguments no signature fully describes (no signature, a call-site one, a variadic
+    # callee; Part B item 4): the byte offsets from stack_at, past the declared slots, that this version stored
+    # to at a constant offset from the stack pointer, in the run of 8-byte slots that starts at the first
+    # undeclared slot (one empty slot allowed, for alignment padding; at most MAX_STACK_RUN slots). None
+    # otherwise. stack_last: the origin (as reg_origin) of the last argument register; stack_full: the
+    # signature declares every argument register. They say whether the callee can have stack arguments at all
+    # without a struct passed in memory (equiv.Differ).
+    stack_bytes: "frozenset[int] | None" = None
+    stack_last: str = ""
+    stack_full: bool = False
     sret_origin: str = ""
 
 
 ENTRY, CLOBBER, CLOBBER2, RESULT2, SET = "entry", "clobber", "clobber2", "result2", "set"
+MAX_STACK_RUN = 32                  # most undeclared stack-argument slots compared at one call
 SRET_PTR = -1                       # CallEvent.frame_ptrs key of x8 (the arm64 struct-return pointer)
 SRET_REG = {"aarch64": "x8"}        # where the struct-return pointer goes when it isn't an argument register
 
@@ -1219,11 +1231,41 @@ class Executor:
             return hit[1], (hit[2], hit[3])
         return SET, None
 
+    def _stack_run(self, st: State, at: z3.BitVecRef, first: int) -> frozenset[int]:
+        """CallEvent.stack_bytes: the byte offsets from `at` (the first stack-argument slot) this version stored
+        to, at a constant offset from the same base, in the run of 8-byte slots from slot `first` (one empty
+        slot allowed; at most MAX_STACK_RUN). Stores since entry, across calls: a slot stored for an earlier
+        call only adds a comparison."""
+        bid, boff = _split(simplify(at))
+        lo, hi = 8 * first, 8 * (first + MAX_STACK_RUN)
+        stored: set[int] = set()
+        m = st.mem
+        while m is not None:
+            for _, _, (sbase, soff) in m.stores:
+                d = (soff - boff) % 2**64
+                if sbase == bid and lo <= d < hi:
+                    stored.add(d)
+            m = m.prev
+        out: set[int] = set()
+        empty = 0
+        for slot in range(first, first + MAX_STACK_RUN):
+            hit = {d for d in stored if 8 * slot <= d < 8 * slot + 8}
+            if hit:
+                out |= hit
+                empty = 0
+            else:
+                empty += 1
+                if empty > 1:
+                    break
+        return frozenset(out)
+
     def _sret_ptr(self, st: State, sig: Signature | None) -> tuple:
         """(x8, declared sret, origin) at a call to a callee with signature `sig` (None: no signature), arm64 only:
-        any callee may return a struct through x8, whatever its declaration says. (None, False, "") on x86-64."""
+        any callee may return a struct through x8, whatever its declaration says, except one whose own proof
+        bounds what it reads (Signature.trusted) and that is declared to return none. (None, False, "") on
+        x86-64 and for such a callee."""
         reg = SRET_REG.get(self.arch.name)
-        if reg is None:
+        if reg is None or (sig is not None and sig.trusted and not sig.sret):
             return None, False, ""
         return self.reg(st, reg), sig is not None and sig.sret, self._origin(st, reg)[0]
 
@@ -1240,6 +1282,14 @@ class Executor:
         at = sp_call + (self.arch.pointer_bytes if self.arch.call_pushes_return else 0)
         raw = tuple(self.reg(st, n) for n in self.arch.arg_regs)
         al = z3.ZeroExt(56, self.reg(st, "AL")) if self.arch.name == "x86_64" else None
+        stack_bytes, stack_last, stack_full = None, "", False
+        dsig = csig or site
+        if csig is None or csig.variadic:
+            nregs = len(self.arch.arg_regs)
+            first = max(0, len(dsig.arg_bytes) - nregs) if dsig is not None else 0
+            stack_bytes = self._stack_run(st, at, first)
+            stack_last = self._origin(st, self.arch.arg_regs[-1])[0]
+            stack_full = dsig is not None and len(dsig.arg_bytes) >= nregs
         ptrs = self._frame_pointers(st, k, args, x8)
         frame = None
         stored = not ptrs and not st.frame_visible and self._frame_address_stored(st, k, sp_call)
@@ -1254,7 +1304,8 @@ class Executor:
         st.events.append(CallEvent(simplify(target), args, st.mem, frame_ptrs=ptrs, frame=frame,
                                    frame_stored_only=stored, reg_origin=origin, clobbered_by=clobbered_by,
                                    site=site, raw=raw, al=al, stack_at=simplify(at), sret_ptr=x8,
-                                   sret_declared=x8_declared, sret_origin=x8_origin))
+                                   sret_declared=x8_declared, sret_origin=x8_origin, stack_bytes=stack_bytes,
+                                   stack_last=stack_last, stack_full=stack_full))
         if frame is None:
             # The ABI gives the callee its stack-argument slots, and it may overwrite them (review F2-3): the
             # declared ones get what the callee left. Undeclared slots keep their values (an assumption: compiled

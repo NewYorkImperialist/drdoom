@@ -145,6 +145,22 @@ def test_x8_at_a_callee_declared_without_struct_return_is_not_plain_proven():
     assert r.verdict == PROVEN and r.relaxed == [], (r.verdict, r.reason, r.relaxed)
 
 
+def test_x8_at_a_callee_whose_own_proof_bounds_its_reads_is_not_compared():
+    """A trusted callee declared to return no struct: its own proof shows it doesn't depend on x8. No label."""
+    r = check_asm(AARCH64, PTR_A, PTR_B, S(8, [8, 8]), {G: S(8, [], trusted=True)})
+    assert r.verdict == PROVEN and r.relaxed == [], (r.verdict, r.reason, r.relaxed)
+
+
+def test_x8_still_holding_its_entry_value_is_junk():
+    """The original leaves x8 as it came (the caller's junk: this function returns no struct); the rewrite uses
+    it for a temporary. Not compared, no label (A9)."""
+    a = f"{ENTER}; {CALL_G}; mov x0, #0; {LEAVE}"
+    b = f"{ENTER}; mov x8, #5; {CALL_G}; mov x0, #0; {LEAVE}"
+    for callee in ({G: S(8, [])}, {}):
+        r = check_asm(AARCH64, a, b, S(8, []), callee)
+        assert r.verdict == PROVEN and r.relaxed == [], (r.verdict, r.reason, r.relaxed)
+
+
 def test_x8_after_an_earlier_call_is_junk():
     """x8 still holding what the first call left there (A9): not compared, no label."""
     body = f"{ENTER}; {CALL_G}; {CALL_G}; mov x0, #0; {LEAVE}"

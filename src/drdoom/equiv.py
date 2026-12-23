@@ -43,7 +43,14 @@ Assumptions (part of the trusted base, recorded in every certificate):
       sets up every argument after the previous call returns). So such a register is not compared at a call
       whose callee has no signature; the second result register only when both versions pass on what the
       same earlier call left there (if it is part of that call's result, the two are equal: that call's
-      target and inputs are compared).
+      target and inputs are compared). On arm64 the same goes for x8 when it holds what an earlier call left
+      there, or its value at entry in a function not declared to return a struct through x8 (then it is the
+      caller's junk: the original passes no struct-return address on).
+  A10. At a call whose stack arguments no signature fully describes (no signature, a function-pointer type
+      from the recovered C, a variadic callee's extra arguments), the callee reads only stack-argument bytes
+      the original stored at a constant offset from the stack pointer, in the run of 8-byte slots from the
+      first undeclared one (one empty slot allowed, for alignment padding; at most 32 slots). Those bytes are
+      compared (compiled code stores every stack argument it passes, right above the stack pointer).
 Relaxations (only with a label: Result.relaxed names them, the certificate header lists each place):
   "entry": at a call whose callee has no signature, an argument register the original never writes, past
       the function's own declared parameters, is the caller's junk and is not compared (trusts the declared
@@ -54,9 +61,14 @@ Relaxations (only with a label: Result.relaxed names them, the certificate heade
       argument registers past the type's count, and the bits above a narrow argument, are not compared
       (trusts the type). Its stack arguments are compared; its result width is not used.
   "sret": (arm64) a function declared to return a struct through x8 has x0 left out at its return.
-  "x8": (arm64) at a call whose callee is not declared sret (or has no signature), x8 (where a struct-
+  "x8": (arm64) at a call whose callee is not declared sret (or has no signature), and whose own proof doesn't
+      bound what it reads (Signature.trusted), x8 (where a struct-
       returning callee takes its result pointer) is not compared, unless it holds a frame address (then the
-      frame model applies, as for any argument register) or what an earlier call left there (A9).
+      frame model applies, as for any argument register), what an earlier call left there, or its value at
+      entry (A9).
+  "stack": at such a call where the original leaves its last argument register unset (and doesn't pass its
+      own last parameter there), the A10 bytes are not compared: by the registers the callee takes no stack
+      arguments, unless a struct is passed in memory (or, on Apple arm64, the call is variadic).
 Struct returns (Signature.sret): x86-64 compares RAX (the struct's address) and not RDX; at a call to an
 sret callee, arm64 compares x8, and x86-64 compares RDI as the first argument.
 """
@@ -72,7 +84,7 @@ import z3
 
 from drdoom import contract
 from drdoom.arch import Arch
-from drdoom.symex import (BACKSTOP_MS, CLOBBER, CLOBBER2, ENTRY, RESULT2, STACK_FLOOR, Executor, Inputs, LoopFound, PathResult,
+from drdoom.symex import (BACKSTOP_MS, CLOBBER, CLOBBER2, ENTRY, RESULT2, SET, STACK_FLOOR, Executor, Inputs, LoopFound, PathResult,
                           Program, Signature, SRET_PTR, Unsupported, _work, args_by_signature, budget,
                           clear_caches, hit_backstop, site_register_count)
 
@@ -345,8 +357,39 @@ class Differ:
         for i in sorted((set(pa) | set(pb)) - set(range(n)) - {SRET_PTR}):
             out.extend(self._frame_pointer_parts(k, i, pa.get(i), pb.get(i), declared=False))
         out.extend(self._sret_parts(k, ea, eb))
+        out.extend(self._stack_parts(k, ea, eb))
         out.extend(self._frame_parts(k, ea, eb))
         out.append((f"call {k} memory seen by callee", self.mem_differs(ea.mem, eb.mem, self.event_probe(k))))
+        return out
+
+    def _stack_parts(self, k: int, ea, eb) -> list[tuple[str, z3.BoolRef]]:
+        """Stack arguments no signature describes (CallEvent.stack_bytes; assumption A10): the bytes the original
+        stored in the run of slots above the stack pointer at the call, compared 8-byte slot by slot (only the
+        bytes the original stored). Compared outright when the call can have stack arguments by its registers
+        alone: the original sets its last argument register (or passes its own last parameter there), or the
+        callee's signature declares them all. Otherwise only a struct passed in memory (or an Apple arm64
+        variadic call) puts arguments on the stack, and what is there is likely the original's locals: left
+        out with the label "stack". Not when both versions' callee saw the frame (the frame is compared)."""
+        if ea.stack_bytes is None or not ea.stack_bytes or eb.stack_at is None:
+            return []
+        if ea.frame is not None and eb.frame is not None:
+            return []
+        nregs = len(self.arch.arg_regs)
+        full = (ea.stack_full or eb.stack_full or ea.stack_last == SET
+                or (ea.stack_last == ENTRY and (self.sig.variadic or len(self.sig.arg_bytes) >= nregs)))
+        slots: dict[int, int] = {}
+        for d in ea.stack_bytes:
+            slots[d // 8] = slots.get(d // 8, 0) | (0xFF << (8 * (d % 8)))
+        out = []
+        for slot, mask in sorted(slots.items()):
+            x = ea.mem.load(ea.stack_at + 8 * slot, 8) & mask
+            y = eb.mem.load(eb.stack_at + 8 * slot, 8) & mask
+            if full:
+                out.append((f"call {k} stack argument {slot} (undeclared)", x != y))
+            elif not x.eq(y):
+                self.twins.append(Twin("stack", f"call {k}: stack slot {slot} above the stack pointer is not compared "
+                                       f"(the original leaves {self.arch.arg_regs[-1]} unset, so the callee is "
+                                       "assumed to take no stack arguments)", x != y))
         return out
 
     def _sret_parts(self, k: int, ea, eb) -> list[tuple[str, z3.BoolRef]]:
@@ -367,7 +410,9 @@ class Differ:
             return []
         if ea.sret_declared:
             return [(f"call {k} {what}", ea.sret_ptr != eb.sret_ptr)]
-        if ea.sret_origin != CLOBBER and not ea.sret_ptr.eq(eb.sret_ptr):
+        if ea.sret_origin == CLOBBER or (ea.sret_origin == ENTRY and not self.sig.sret):
+            return []                   # A9: what an earlier call left there, or the caller's junk
+        if not ea.sret_ptr.eq(eb.sret_ptr):
             why = ("is not declared to return a struct" if ea.reg_origin is None and ea.site is None
                    else "has no known signature")
             self.twins.append(Twin("x8", f"call {k}: x8 is not compared (the callee {why}, so it is assumed not "
@@ -645,6 +690,8 @@ def _relaxation_labels(arch: Arch, sig: Signature) -> dict[str, str]:
                  "in the recovered C declares, at the declared widths"),
         "sret": "this function returns its struct only through x8 (x0 holds no part of its result)",
         "x8": "callees not declared to return a struct through x8 don't read x8",
+        "stack": ("callees whose arguments fit in the argument registers the original sets up take no stack "
+                  "arguments (no struct passed in memory)"),
     }
 
 

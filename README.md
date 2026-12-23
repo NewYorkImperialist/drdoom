@@ -398,7 +398,18 @@ A proof is only as good as what it rests on. DrDoom assumes:
   argument after the previous call returns). At a call whose callee has no known
   prototype, such registers are not compared; the second result register only when
   both versions pass on what the same earlier call left there (if it is part of
-  that call's result, it is the same in both).
+  that call's result, it is the same in both). On arm64 the same goes for x8 (where
+  a function returning a struct takes the address to fill) when it holds what an
+  earlier call left there, or its value at entry in a function not declared to
+  return a struct.
+- Where no prototype says how many stack arguments a call has (no prototype, a
+  function-pointer type, a variadic callee's extra arguments), the callee reads
+  only stack-argument bytes the original stored at fixed places right above the
+  stack pointer, in one run of 8-byte slots (one empty slot allowed, for alignment
+  padding; at most 32). Those bytes are compared. If the original leaves its last
+  argument register unset, they are left out with a label instead (then only a
+  struct passed in memory, or an Apple arm64 variadic call, puts arguments on the
+  stack).
 
 The proof is about the recovered C **as compiled by clang with the recorded
 flags**. A different compiler, different flags, or undefined behavior that another
