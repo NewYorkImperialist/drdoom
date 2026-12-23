@@ -70,7 +70,8 @@ def run_mid(target: str, extra: str, names: list[str], calls: dict[str, list[str
     img = original(src, target)
     out_dir = Path(tempfile.mkdtemp(prefix="drdoom-m3chain-")) / "out"
     console = Console(record=True, width=200, color_system=None)
-    scribe = FakeScribe({"mid": [answer("mid", MID[target], callees_used=["inner"])]})
+    scribe = FakeScribe({"mid": [answer("mid", MID[target].replace("__attribute__((noinline)) ", ""),
+                                         callees_used=["inner"])]})
     calls = {"mid": ["inner"], "top": ["mid", "other"], **calls}
     pipeline.run(img.path, out_dir, scribe, Output("quiet", console=console, err_console=console),
                  analyze=fake_analyze(img, names, calls=calls, data={}), options=FAST, functions=["mid"])
