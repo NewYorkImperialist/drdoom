@@ -16,6 +16,7 @@ a wrong `void` into a repair, never reject a prototype that the callers' code co
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Callable
 
 import pypcode
 
@@ -139,26 +140,35 @@ def _call_sites(lifter: _Lifter, rng: CodeRange, target: int):
             yield addr, addr + length, tail
 
 
-def return_use(arch: Arch, target: int, functions: dict[int, CodeRange], depth: int = 2) -> ReturnUse:
+def return_use(arch: Arch, target: int, functions: dict[int, CodeRange], depth: int = 2,
+               noreturn: Callable[[int], bool] | None = None) -> ReturnUse:
     """How many bytes of `target`'s return value its direct callers read (scanning all `functions`).
 
     `functions` maps each function entry in the binary to its code. Callers that return the value
-    straight away are followed through their own call sites, up to `depth` levels.
+    straight away are followed through their own call sites, up to `depth` levels. `noreturn(addr)`: the
+    code at addr never returns (noreturn.py). The bytes after a call to such a target are not read: they are
+    not the caller's continuation (often they are the next function's code).
     """
     lifter = _Lifter(arch)
-    return _use(lifter, target, functions, depth, set())
+    return _use(lifter, target, functions, depth, set(), noreturn)
 
 
 def _use(lifter: _Lifter, target: int, functions: dict[int, CodeRange], depth: int,
-         seen: set[int]) -> ReturnUse:
+         seen: set[int], noreturn: Callable[[int], bool] | None = None) -> ReturnUse:
     seen = seen | {target}
     width, sites, readers = 0, 0, []
+    try:
+        ends = bool(noreturn is not None and noreturn(target))
+    except Exception:  # noqa: BLE001 - no answer: it may return
+        ends = False
     for entry, rng in functions.items():
         for site, end, tail in _call_sites(lifter, rng, target):
             sites += 1
+            if ends:
+                continue                           # nothing comes back: the bytes after the call aren't its result
             r = "returned" if tail else lifter.after_call(rng, end)
             if r == "returned" and depth > 0 and entry not in seen:
-                up = _use(lifter, entry, functions, depth - 1, seen)
+                up = _use(lifter, entry, functions, depth - 1, seen, noreturn)
                 r = up.width or "unknown"
             if isinstance(r, int):
                 width = max(width, r)
@@ -361,7 +371,8 @@ class DemandAnalysis:
     """
 
     def __init__(self, arch: Arch, functions: dict[int, CodeRange], open_callers=frozenset(),
-                 interprocedural: bool = True, max_depth: int = MAX_DEPTH):
+                 interprocedural: bool = True, max_depth: int = MAX_DEPTH,
+                 noreturn: Callable[[int], bool] | None = None):
         self.arch = arch
         self.lifter = _Lifter(arch)
         self.regs = self.lifter.ctx.registers
@@ -370,11 +381,15 @@ class DemandAnalysis:
             {e: FULL for e in open_callers}
         self.interprocedural = interprocedural
         self.max_depth = max_depth
+        # `noreturn(addr)`: the code at addr never returns (noreturn.py, from the original's evidence). A call to
+        # it ends the path: the bytes after it are not this function's continuation (often the next function).
+        self.noreturn = noreturn
         self._funcs: dict[int, _Func] = {}
         self._live: dict[tuple[int, int], tuple[dict, dict]] = {}
         self._ret: dict[int, DemandedBits] = {}
         self._entry: dict[int, _St] = {}
         self._busy: set[int] = set()
+        self._nr: dict[int, bool] = {}
         self._ret_vn = self.regs[arch.ret_reg]
         arg = list(arch.arg_regs)
         if arch.name == "x86_64":
@@ -385,10 +400,50 @@ class DemandAnalysis:
 
     # -- queries -----------------------------------------------------------------------------
 
+    def with_open(self, open_callers) -> "DemandAnalysis":
+        """The same analysis with other open callers. What does not depend on them (the lifted code, the
+        liveness of each function for a given demand on its result, the callees' live-in registers) is
+        shared, so asking about several sets of open callers lifts and analyses each function once."""
+        other = DemandAnalysis.__new__(DemandAnalysis)
+        other.__dict__.update(self.__dict__)
+        other.open_callers = dict(open_callers) if isinstance(open_callers, dict) else \
+            {e: FULL for e in open_callers}
+        other._ret = {}
+        other._busy = set()
+        return other
+
+    def callers(self, target: int) -> set[int]:
+        """Entries of the functions with a direct call or tail call to `target`."""
+        return {e for e in self.functions if any(True for _ in self._sites_in(self._func(e), target))}
+
+    def transitive_callers(self, target: int) -> set[int]:
+        """Every function from which a chain of direct calls and tail calls reaches `target`."""
+        out, todo = set(), [target]
+        while todo:
+            for c in self.callers(todo.pop()):
+                if c not in out:
+                    out.add(c)
+                    todo.append(c)
+        out.discard(target)
+        return out
+
+    def never_returns(self, target: int | None) -> bool:
+        if target is None or self.noreturn is None:
+            return False
+        if target not in self._nr:
+            try:
+                self._nr[target] = bool(self.noreturn(target))
+            except Exception:  # noqa: BLE001 - no answer: the call may return
+                self._nr[target] = False
+        return self._nr[target]
+
     def ret_demand(self, target: int, depth: int = 0) -> DemandedBits:
         """Union of the bits of `target`'s return value that its callers demand."""
         if target in self._ret:
             return self._ret[target]
+        if self.never_returns(target):
+            # Nothing comes back from it, so no caller can read a result.
+            return DemandedBits(0, 0, [], False, ["it never returns"])
         if target in self._busy or depth > self.max_depth:
             why = "recursive call chain" if target in self._busy else "call chain too deep"
             return DemandedBits(FULL, FULL, [], True, [why])
@@ -487,6 +542,8 @@ class DemandAnalysis:
         return st
 
     def _tail_state(self, target: int | None) -> _St:
+        if self.never_returns(target):
+            return self._call_demand(target).copy()       # nothing returns to this function's caller
         st = self._exit_state(0).join(self._call_demand(target))
         return st
 
@@ -530,6 +587,10 @@ class DemandAnalysis:
         def at(addr: int) -> _St:
             if f.inside(addr):
                 return states.get(addr, _St())
+            if self.never_returns(f.lo):
+                # No path of a function that never returns runs past its end (noreturn.py counts such a path
+                # as "may return"): what follows its last instruction is a trap's or a noreturn call's.
+                return _St()
             return _St(full=True)                    # falls out of the known code
 
         exit_st = at(nxt)
@@ -570,14 +631,23 @@ class DemandAnalysis:
                     st = self._exit_state(ret_mask)
                     st.add(op.inputs[0], _low(8 * op.inputs[0].size))
                 elif oc == _OP.BRANCHIND:
-                    st = _St(full=True)
+                    if self.never_returns(f.lo):
+                        # In a function that never returns, an indirect jump is a trap (x86 ud2 lifts to one)
+                        # or a tail call to a noreturn import: nothing comes back, so only the arguments the
+                        # callee may read are demanded, as at a call to an unknown target.
+                        st = self._all_args()
+                        st.add(self.regs[self.arch.sp], FULL)
+                    else:
+                        st = _St(full=True)
                 elif oc in (_OP.CALL, _OP.CALLIND):
+                    tgt = op.inputs[0].offset if oc == _OP.CALL and op.inputs[0].space.name == "ram" else None
+                    if self.never_returns(tgt):
+                        nxt_st = _St()                    # the path ends at the call: nothing after it runs
                     if oc == _OP.CALL and j + 1 <= k:
                         after_call = self._ret_mask_of(nxt_st)
                     st = nxt_st.copy()
                     for vn in self._clobber:
                         st.kill(vn)
-                    tgt = op.inputs[0].offset if oc == _OP.CALL and op.inputs[0].space.name == "ram" else None
                     st = st.join(self._call_demand(tgt))
                     for vn in op.inputs:
                         st.add(vn, _low(8 * vn.size))
@@ -627,9 +697,9 @@ class DemandAnalysis:
 
 
 def demanded_bits(arch: Arch, target: int, functions: dict[int, CodeRange], open_callers=frozenset(),
-                  interprocedural: bool = True) -> DemandedBits:
+                  interprocedural: bool = True, noreturn: Callable[[int], bool] | None = None) -> DemandedBits:
     """Bits of `target`'s return register its callers (in `functions`) may depend on; see DemandAnalysis."""
-    return DemandAnalysis(arch, functions, open_callers, interprocedural).ret_demand(target)
+    return DemandAnalysis(arch, functions, open_callers, interprocedural, noreturn=noreturn).ret_demand(target)
 
 
 def address_taken(arch: Arch, functions: dict[int, CodeRange],
@@ -682,3 +752,4 @@ def address_taken(arch: Arch, functions: dict[int, CodeRange],
             if v in entries:
                 found.add(v)
     return found
+

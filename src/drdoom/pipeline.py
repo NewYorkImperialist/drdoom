@@ -41,7 +41,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
-from drdoom import abi_facts, binfmt, build, contract, cproto, equiv, outdir, retuse, verify
+from drdoom import abi_facts, binfmt, build, contract, cproto, equiv, noreturn, outdir, retuse, verify
 from drdoom import decompile as _decompile
 from drdoom import scribe as _scribe
 from drdoom.decompile import DecompiledFunction
@@ -491,9 +491,65 @@ class CheckContext:
         self.abi = self.abi or contract.abi_of(self.image)
 
 
+@dataclass
+class ReturnLabelCheck:
+    """What the original binary's code says about a proof that holds only in the low `width` bytes of the
+    return register (review M3, spike/review/PRECISION2.md problem 1)."""
+    width: int
+    seen: retuse.DemandedBits         # demand from code in the binary only (no unseen callers anywhere)
+    full: retuse.DemandedBits         # demand when every function may also have callers outside the binary
+    chain: list[tuple[int, str]]      # (entry, name): functions whose unseen callers get the extra bytes, because
+                                      # their own result is (computed from) this one's; [] if no such label
+                                      # would be enough
+    # Functions in `chain` whose prototype (Ghidra's) returns more than `width` bytes: then the label would
+    # contradict their own declared type, so it isn't offered. (entry, name, bytes; None: no prototype.)
+    wider: list[tuple[int, str, int | None]] = field(default_factory=list)
+
+    @property
+    def used(self) -> int:
+        """Bytes of the return register code in the binary depends on."""
+        return retuse.mask_width(self.seen.known)
+
+    @property
+    def passed_up(self) -> bool:
+        """More than `width` bytes reach callers outside the binary, and only them."""
+        return self.used <= self.width < retuse.mask_width(self.full.known)
+
+
+def _declared_ret_bytes(f: Any) -> int | None:
+    """Bytes a function's prototype (Ghidra's) returns; None if it has none that parses."""
+    try:
+        return cproto.parse_prototype(cproto.ghidra_to_c(getattr(f, "signature", "") or "")).ret_bytes
+    except (cproto.PrototypeError, ValueError):
+        return None
+
+
+def _never_returns_oracle(image: binfmt.Image, funcs: dict) -> Callable[[int], bool]:
+    """addr -> True when noreturn.py shows, from the original's code or an import's name, that the code at addr
+    never returns (with evidence). Built on first use. Callees that leave by unwinding the stack (C++ throws)
+    count as returning here: their landing pads, not the bytes after the call, run next."""
+    box: list = []
+
+    def oracle(addr: int) -> bool:
+        if not box:
+            try:
+                box.append(noreturn.Analysis(image, noreturn.functions_from_bodies(funcs)))
+            except Exception:  # noqa: BLE001 - no analysis: every call may return, as before
+                box.append(None)
+        if box[0] is None:
+            return False
+        try:
+            d = box[0].decision(addr)
+        except Exception:  # noqa: BLE001
+            return False
+        return d is not None and d.never_returns and not d.unwinds and bool(d.reason)
+    return oracle
+
+
 def return_use_lookup(image: binfmt.Image, funcs: dict) -> Callable[[int], retuse.ReturnUse]:
     """A cached `entry -> ReturnUse` over the analysed functions (each function's contiguous range
-    holding its entry is scanned for call sites)."""
+    holding its entry is scanned for call sites). Calls that never return (noreturn.py) are not scanned
+    past. Also carries `demand(entry)` and `return_label(entry, width)` (ReturnLabelCheck)."""
     ranges: dict[int, retuse.CodeRange] = {}
     for entry, f in funcs.items():
         for lo, hi in getattr(f, "body", ()) or ():
@@ -503,23 +559,62 @@ def return_use_lookup(image: binfmt.Image, funcs: dict) -> Callable[[int], retus
                 except Exception:  # noqa: BLE001 - a range the image can't read is just skipped
                     pass
                 break
+    never_returns = _never_returns_oracle(image, funcs)
     cache: dict[int, retuse.ReturnUse] = {}
 
     def lookup(entry: int) -> retuse.ReturnUse:
         if entry not in cache:
-            cache[entry] = retuse.return_use(image.arch, entry, ranges)
+            cache[entry] = retuse.return_use(image.arch, entry, ranges, noreturn=never_returns)
         return cache[entry]
     analysis: list = []
+
+    def full_analysis() -> retuse.DemandAnalysis:
+        if not analysis:
+            # Every function may have callers outside what was analysed, so a caller's own return value counts
+            # as demanded in full: what a call site demands of the result is then what the caller's code uses.
+            analysis.append(retuse.DemandAnalysis(image.arch, ranges, open_callers=set(ranges),
+                                                  noreturn=never_returns))
+        return analysis[0]
 
     def demand(entry: int) -> retuse.DemandedBits:
         """The bits of entry's return value its known callers depend on (demanded-bits analysis, exact where
         return_use's byte count overestimates: AArch64 callers read w0 and mask it)."""
-        if not analysis:
-            # Every function may have callers outside what was analysed, so a caller's own return value counts
-            # as demanded in full: what a call site demands of the result is then what the caller's code uses.
-            analysis.append(retuse.DemandAnalysis(image.arch, ranges, open_callers=set(ranges)))
-        return analysis[0].ret_demand(entry)
+        return full_analysis().ret_demand(entry)
+
+    labels: dict[tuple[int, int], ReturnLabelCheck] = {}
+
+    def return_label(entry: int, width: int) -> ReturnLabelCheck:
+        """Tell "code in the binary uses more than `width` bytes of entry's result" (seen) apart from "more
+        than `width` bytes are passed up, unchanged, to callers outside the binary" (full only), and name the
+        functions they are passed up through: each transitive caller whose unseen callers alone push the
+        demand past `width`."""
+        if (entry, width) in labels:
+            return labels[(entry, width)]
+        an = full_analysis()
+        seen, full = an.with_open(set()).ret_demand(entry), an.ret_demand(entry)
+        high = ~((1 << (8 * width)) - 1)
+        chain: list[int] = []
+        if full.known & high and not seen.known & high:
+            callers = sorted(an.transitive_callers(entry))
+            chain = [c for c in callers if an.with_open({c}).ret_demand(entry).known & high]
+            # The demand is a union over call sites, so the functions found one at a time account for all of
+            # it. If they don't (a cut-off in the analysis), name every transitive caller: always complete.
+            if (an.with_open(set(chain)).ret_demand(entry).known & high) != (full.known & high):
+                chain = callers
+            # The label says these functions' callers use only the low `width` bytes of their results. That
+            # must be enough: with exactly that, nothing may depend on the bytes past `width` of this result (it
+            # isn't when a caller shifts the value down before returning it). Otherwise there is no label.
+            if an.with_open({c: ~high & retuse.FULL for c in chain}).ret_demand(entry).known & high:
+                chain = []
+        named = sorted(((c, build._printable(getattr(funcs.get(c), "name", "") or f"{c:#x}")[:60])
+                        for c in chain), key=lambda t: (t[1], t[0]))
+        wider = [(c, n, b) for c, n in named for b in [_declared_ret_bytes(funcs.get(c))] if b is None or b > width]
+        labels[(entry, width)] = ReturnLabelCheck(width, seen, full, named, wider)
+        return labels[(entry, width)]
+
     lookup.demand = demand                # type: ignore[attr-defined]
+    lookup.return_label = return_label    # type: ignore[attr-defined]
+    lookup.never_returns = never_returns  # type: ignore[attr-defined]
     return lookup
 
 
@@ -815,24 +910,52 @@ def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Rec
 
 
 def _refuted_return_label(ctx: CheckContext, entry: int, plan: Plan, proof: Proof) -> str:
-    """Review M3: a proof that relies on the declared return type, when the original's known callers depend on
-    more bits of the return register than that type defines. The assumption is checkable and false, so the
-    candidate is rejected (with what to declare) instead of labelled. Kept when no caller is known."""
-    demand = getattr(ctx.return_use, "demand", None)
-    if "ret" not in proof.relaxed or demand is None or proof.res.verdict not in (equiv.PROVEN, equiv.BOUNDED):
+    """Review M3: a proof that relies on the declared return type, checked against the original binary's code.
+
+    - Code in the binary (a caller's stores, compares, arithmetic that reaches one, calls...) depends on more
+      bytes of the return register than the type defines: the assumption is checkable and false, so the
+      candidate is rejected (with what to declare) instead of labelled. The text is returned.
+    - The extra bytes reach only the results of functions whose callers can't be seen (exported, address
+      taken), which return a value computed from this function's result, and their prototypes (Ghidra's)
+      return no more than the declared width: the proof is kept, and `proof` gets one more assumption naming
+      those functions (spike/review/PRECISION2.md, problem 1). The verdict is then never plain PROVEN. If no
+      such assumption would be enough, or it would contradict one of those prototypes, the candidate is
+      rejected.
+    - No caller is known: the label alone states the assumption."""
+    check = getattr(ctx.return_use, "return_label", None)
+    if "ret" not in proof.relaxed or check is None or proof.res.verdict not in (equiv.PROVEN, equiv.BOUNDED):
         return ""
+    w = plan.sig.ret_bytes
     try:
-        d = demand(entry)
+        r = check(entry, w)
     except Exception:  # noqa: BLE001 - the analysis is a check on a label; no answer keeps the label
         return ""
-    used = retuse.mask_width(d.known)
-    if used <= plan.sig.ret_bytes:
-        return ""
-    sites = ", ".join(f"{s.site:#x}" for s in d.sites if s.mask >> (8 * plan.sig.ret_bytes))[:200]
-    return (f"the proof holds only if callers use just {plan.sig.ret_bytes} byte(s) of the return value (return "
-            f"type {plan.ret_type}), but callers in the original binary depend on {used} byte(s) of the return "
-            f"register (call sites: {sites}). Declare a return type of that width (4 bytes: int/uint32_t; "
-            f"8 bytes: long/uint64_t/a pointer) and return the full value.")
+    head = (f"the proof holds only if callers use just {w} byte(s) of the return value (return type "
+            f"{plan.ret_type}), but ")
+    tail = (". Declare a return type of that width (4 bytes: int/uint32_t; 8 bytes: long/uint64_t/a pointer) "
+            "and return the full value.")
+
+    def sites(d: retuse.DemandedBits) -> str:
+        return ", ".join(f"{s.site:#x}" for s in d.sites if s.mask >> (8 * w))[:200]
+    if r.used > w:
+        return (f"{head}code in the original binary uses {r.used} byte(s) of the return register (call sites: "
+                f"{sites(r.seen)}){tail}")
+    if r.passed_up and not r.chain:
+        return (f"{head}callers in the original binary depend on {retuse.mask_width(r.full.known)} byte(s) of the "
+                f"return register (call sites: {sites(r.full)}){tail}")
+    if r.passed_up and r.wider:
+        via = ", ".join(f"{n}, whose prototype returns " + (f"{b} byte(s)" if b is not None else "an unknown type")
+                        for _, n, b in r.wider)[:300]
+        return (f"{head}callers in the original binary depend on {retuse.mask_width(r.full.known)} byte(s) of the "
+                f"return register: the value is part of the result of {via} (call sites: {sites(r.full)}){tail}")
+    if r.passed_up:
+        names = [n for _, n in r.chain]
+        one = len(names) == 1
+        text = (f"callers of {', '.join(names)} use only the low {w} byte(s) of {'its' if one else 'their'} "
+                f"result{'' if one else 's'}, which {'depends' if one else 'depend'} on this function's result")
+        proof.assumes = proof.assumes + [text]
+        proof.header = proof.header + [f"; ASSUMES (not checked): {text}"]
+    return ""
 
 
 def _reject(rep: FunctionReport, rnd: int, problems: list[str], when: str = "compiling") -> Check:
