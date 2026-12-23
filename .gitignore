@@ -25,3 +25,7 @@ drdoom-out/
 # zlib prover survey (downloaded source, outputs)
 spike/zlib/vendor/
 spike/zlib/out/
+
+# liblzma prover survey (downloaded source, outputs)
+spike/lzma/vendor/
+spike/lzma/out/
