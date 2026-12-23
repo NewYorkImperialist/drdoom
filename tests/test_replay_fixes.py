@@ -402,3 +402,30 @@ def test_pinned_byte_above_2_52_that_the_run_reads_stays_inconclusive():
     assert run.emulator_limit is not None, run
     near = _run_x86("  mov eax, dword ptr [rdi]\n  ret\n", {"RDI": hi + 0x40}, overrides={hi: 0x11})
     assert near.emulator_limit is not None, near          # the same page: its bytes can't be trusted either
+
+
+# ----------------------------------------------- vector accesses across a page the emulator maps mid-access
+
+COPY = "void copy_bytes(unsigned char *d, const unsigned char *s, int n) { for (int i = 0; i < n; i++) d[i] = s[i]; }\n"
+
+
+def test_vector_copy_across_pages_runs_to_the_end():
+    """clang's vectorised byte copy on arm64 (ldp/stp q): an access crossing into a page the unmapped-memory
+    hook maps in the middle of the access stopped Unicorn with UC_ERR_WRITE_UNMAPPED, "emulator could not use
+    a page it mapped" (copy_bytes in a real plugin run: 71 of 200 runs). The run goes on, and copies right."""
+    from tests.helpers import _pair, original
+    from drdoom.arch import AARCH64
+    o = original(COPY, "aarch64-elf")
+    p = _pair(o, "copy_bytes", COPY, Signature(0, [8, 8, 4]), {}, [])
+    d0, s0, n = 0x1000_000C_1627, 0x1000_000E_809E, 0x11610
+    regs = {r: 0 for r in AARCH64.seeded}
+    regs.update(sp=0x7100_0000_0000, x0=d0, x1=s0, x2=n, x30=0x5000_0000_0000)
+
+    def mem(a):
+        return (a * 7 + (a >> 8)) & 0xFF
+    run = replay.execute(p.arch, p.segments, p.entry, replay.Scenario(regs, mem, []), {}, set(),
+                         protect=p.code_ranges, fixed=p.fixed, readonly=p.readonly)
+    assert run.error is None and run.emulator_limit is None, run.error
+    assert all(run.writes.get(d0 + i) == mem(s0 + i) for i in range(n))
+    fz = p.fuzz(30)
+    assert fz.ok and replay.LIMIT_MAP not in fz.inconclusive, fz

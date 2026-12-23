@@ -66,6 +66,8 @@ BELOW_SP_JUNK = 256
 MAX_CALLS = 100_000
 # Jumps out of the code to addresses the emulator can't fetch from, finished by hand and resumed (execute).
 MAX_FETCH_RESTARTS = 64
+# Accesses Unicorn refused though on_unmapped mapped their page, resumed at the faulting instruction (execute).
+MAX_ACCESS_RESTARTS = 4096
 
 # Short names for why a run is inconclusive (FuzzReport.inconclusive counts runs per name).
 LIMIT_TOP_PAGE = "x86 top page the emulator can't serve"
@@ -369,6 +371,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     # The last fetch from an unmapped page since a call was handled: when the run then stops with an
     # unmapped-memory error, the emulator could not serve that fetch (see the restarts).
     fetch_failed: list[int | None] = [None]
+    new_page = [False]                          # on_unmapped mapped a page for a load or store since a restart
 
     def on_unmapped(mu_, access, address, size, value, user):
         # An access may wrap around the top of the address space: its last byte is then on page 0.
@@ -386,6 +389,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         try:
             for p in pages:
                 map_page(p, fill=not fetch)     # a fetch outside the code is a call: never executed
+            if not fetch:
+                new_page[0] = True
             return True
         except uc.UcError:
             return False
@@ -738,15 +743,25 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     for n in [n for n in arch.callee_saved if n != arch.sp] + ([arch.link_reg] if arch.link_reg else []):
         entry_saved[n] = mu.reg_read(ids[n])
     start, e = entry, None
-    for restart in range(MAX_FETCH_RESTARTS + 1):
+    access_restarts = 0
+    # After the first access restart, the instructions left to run (counted by a code hook), so restarts never
+    # stretch the run past one more max_insns.
+    steps_left: list[int | None] = [None]
+
+    def count_step(mu_, address, size, user):
+        steps_left[0] -= 1
+        if steps_left[0] <= 0:
+            mu_.emu_stop()
+
+    for restart in range(MAX_FETCH_RESTARTS + MAX_ACCESS_RESTARTS + 1):
         try:
-            mu.emu_start(start, ret_target, count=max_insns)
+            mu.emu_start(start, ret_target, count=max_insns if steps_left[0] is None else max(steps_left[0], 1))
             e = None
             break
         except uc.UcError as err:
             e = err
             pc = mu.reg_read(pc_id)
-            if err.errno in _UNMAPPED_ERRORS and run.error is None and restart < MAX_FETCH_RESTARTS \
+            if err.errno in _UNMAPPED_ERRORS and run.error is None and restart - access_restarts < MAX_FETCH_RESTARTS \
                     and fetch_failed[0] is not None and pc != ret_target \
                     and not any(lo <= pc < hi for lo, hi in code):
                 fetch_failed[0] = None
@@ -756,6 +771,22 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 start, e = mu.reg_read(pc_id), None
                 if run.error is not None or start == ret_target:
                     break
+                continue
+            if err.errno in _UNMAPPED_ERRORS and run.error is None and run.emulator_limit is None \
+                    and fetch_failed[0] is None and new_page[0] and access_restarts < MAX_ACCESS_RESTARTS \
+                    and any(lo <= pc < hi for lo, hi in code):
+                # A load or store that Unicorn refused though on_unmapped mapped its page: one crossing into a
+                # page mapped in the middle of the access (arm64 ldp/stp q in clang's vectorised copies). The
+                # page is there now and the CPU state is the faulting instruction's: run it again (checked
+                # byte for byte, test_vector_copy_across_pages_runs_to_the_end). Mapping the far page from the
+                # read or write hook instead crashes Unicorn.
+                access_restarts += 1
+                new_page[0] = False
+                if steps_left[0] is None:
+                    steps_left[0] = max_insns
+                    for lo, hi in code:
+                        mu.hook_add(uc.UC_HOOK_CODE, count_step, begin=lo, end=hi - 1)
+                start, e = pc, None
                 continue
             break
     if e is not None:
