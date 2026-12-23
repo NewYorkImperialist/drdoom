@@ -14,6 +14,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -38,30 +39,48 @@ PY_MODULES = ("z3", "pypcode", "unicorn", "lief")
 
 
 def package_manager() -> str:
-    """"brew" on macOS, "apt" or "dnf" on Linux when present, else "other": picks the install commands."""
+    """"brew" on macOS; on Linux the first of apt, dnf, pacman, zypper, apk that is present; else "other".
+    It picks the install commands."""
     if sys.platform == "darwin":
         return "brew"
     if sys.platform.startswith("linux"):
-        for pm, tool in (("apt", "apt-get"), ("dnf", "dnf")):
+        for pm, tool in (("apt", "apt-get"), ("dnf", "dnf"), ("pacman", "pacman"), ("zypper", "zypper"),
+                         ("apk", "apk")):
             if shutil.which(tool):
                 return pm
     return "other"
 
 
+def _linux_commands(package: str) -> dict[str, str]:
+    """The install command for `package` with each Linux package manager drdoom knows."""
+    return {"apt": f"sudo apt-get install -y {package}", "dnf": f"sudo dnf install -y {package}",
+            "pacman": f"sudo pacman -S --needed {package}", "zypper": f"sudo zypper install -y {package}",
+            "apk": f"sudo apk add {package}"}
+
+
+_DISTROS = {"apt": "Debian, Ubuntu", "dnf": "Fedora, RHEL", "pacman": "Arch", "zypper": "openSUSE",
+            "apk": "Alpine"}
+
+
+def _every_distro(package: str) -> str:
+    """One line per common distribution, for a Linux whose package manager wasn't recognised."""
+    cmds = _linux_commands(package)
+    width = max(len(c) for c in cmds.values())
+    return "\n".join(f"{cmds[pm]:<{width}}   # {names}" for pm, names in _DISTROS.items())
+
+
 INSTALL = {
-    "clang": {"brew": "brew install llvm", "apt": "sudo apt-get install -y clang",
-              "dnf": "sudo dnf install -y clang",
+    "clang": {"brew": "brew install llvm", **_linux_commands("clang"),
               "other": "install clang from https://releases.llvm.org"},
-    "lld": {"brew": "brew install lld", "apt": "sudo apt-get install -y lld",
-            "dnf": "sudo dnf install -y lld",
+    "lld": {"brew": "brew install lld", **_linux_commands("lld"),
             "other": "install lld (the LLVM linker) from https://releases.llvm.org"},
     "java": {"brew": "brew install --cask temurin@21", "apt": "sudo apt-get install -y openjdk-21-jdk",
-             "dnf": "sudo dnf install -y java-21-openjdk-devel",
+             "dnf": "sudo dnf install -y java-21-openjdk-devel", "pacman": "sudo pacman -S --needed jdk21-openjdk",
+             "zypper": "sudo zypper install -y java-21-openjdk-devel", "apk": "sudo apk add openjdk21",
              "other": "install a JDK 21 from https://adoptium.net, or set JAVA_HOME to one"},
     "bubblewrap": {"brew": "/usr/bin/sandbox-exec is missing: it ships with macOS",
-                   "apt": "sudo apt-get install -y bubblewrap", "dnf": "sudo dnf install -y bubblewrap",
-                   "other": "install bubblewrap (bwrap) from your distribution"},
-    "z3": {"brew": "brew install z3", "apt": "sudo apt-get install -y z3", "dnf": "sudo dnf install -y z3",
+                   **_linux_commands("bubblewrap"), "other": _every_distro("bubblewrap")},
+    "z3": {"brew": "brew install z3", **_linux_commands("z3"),
            "other": "uv run z3 FILE   (the z3 command comes with uv sync)"},
 }
 
@@ -108,14 +127,18 @@ def check_python() -> Check:
                  "" if ok else "uv python install 3.12 && uv sync")
 
 
-def _find_tool(preferred: str, name: str) -> str | None:
-    if os.access(preferred, os.X_OK):
-        return preferred
-    return shutil.which(name)
+def _find_tool(name: str) -> str | None:
+    """The copy of an LLVM tool that the build will run (build.tool: Homebrew's LLVM under /opt/homebrew or
+    /usr/local, else PATH), or None if there is none."""
+    from drdoom import build
+    path = build.tool(name)
+    if os.path.isabs(path):
+        return path if os.access(path, os.X_OK) else None
+    return shutil.which(path)
 
 
 def check_clang() -> Check:
-    path = _find_tool("/opt/homebrew/opt/llvm/bin/clang", "clang")
+    path = _find_tool("clang")
     if not path:
         return Check("clang", False, "not found", install_hint("clang"))
     r = _run([path, "--version"])
@@ -124,7 +147,7 @@ def check_clang() -> Check:
 
 
 def check_lld() -> Check:
-    path = _find_tool("/opt/homebrew/opt/lld/bin/ld.lld", "ld.lld")
+    path = _find_tool("ld.lld")
     if not path:
         return Check("ld.lld", False, "not found", install_hint("lld"))
     return Check("ld.lld", True, path)
@@ -286,6 +309,63 @@ def check_ghidra(found: GhidraFind) -> Check:
                  "# https://github.com/NationalSecurityAgency/ghidra/releases, unzip it, and use --ghidra")
 
 
+def _source_text(source: str | None) -> str:
+    if source == "--ghidra":
+        return "from --ghidra"
+    if source == "download":
+        return "downloaded"
+    if source and source.startswith("/"):
+        return f"found in {source}"
+    return f"found via {source}"
+
+
+@dataclass
+class ConfigUpdate:
+    saved: bool
+    message: str = ""     # what was saved, or why the config was left as it is; "" when nothing to say
+
+
+def remember_ghidra(cfg: _config.Config, found: GhidraFind, explicit: bool) -> ConfigUpdate:
+    """Save the Ghidra that setup found or downloaded as the config's ghidra_dir, so the plugin's MCP server
+    (started by Claude Code, which may not see GHIDRA_INSTALL_DIR) and `drdoom mcp` find it.
+
+    `explicit` (--ghidra) always saves, and the path then counts as the user's. Otherwise only an empty
+    ghidra_dir, or one an earlier setup saved and nobody has edited since, is replaced: a path the user set
+    is never overwritten, even one that is not a Ghidra install."""
+    if found.path is None:
+        return ConfigUpdate(False)
+    new, where = str(found.path), _config.config_path()
+    old = cfg.ghidra_dir
+    old_hit = resolve_ghidra_dir(Path(old)) if old else None
+    same = old_hit is not None and old_hit[0] == found.path
+    by_setup = old is not None and old == cfg.ghidra_dir_saved_by_setup
+    if explicit:
+        if same and cfg.ghidra_dir_saved_by_setup is None:
+            return ConfigUpdate(False)
+        cfg.ghidra_dir, cfg.ghidra_dir_saved_by_setup = new, None
+        _config.save(cfg)
+        return ConfigUpdate(True, f"Saved ghidra_dir = {new} to {where} (from --ghidra).")
+    if same:
+        return ConfigUpdate(False)
+    how = _source_text(found.source)
+    if old is None or by_setup:
+        cfg.ghidra_dir = cfg.ghidra_dir_saved_by_setup = new
+        _config.save(cfg)
+        if old is None:
+            return ConfigUpdate(True, f"Saved ghidra_dir = {new} to {where} ({how}), so the plugin and drdoom mcp "
+                                      "find Ghidra without GHIDRA_INSTALL_DIR.")
+        return ConfigUpdate(True, f"Updated ghidra_dir in {where}: {old} -> {new} ({how}; an earlier drdoom setup "
+                                  "had saved the old one).")
+    msg = f"Kept ghidra_dir = {old} in {where}: you set it, so drdoom setup doesn't change it."
+    if old_hit is None:
+        msg += f" It is not a Ghidra install, so drdoom skips it and uses {new} ({how})."
+    else:
+        msg += (f" This run uses {new} ({how}); the plugin and drdoom mcp use the config's one unless they see "
+                "GHIDRA_INSTALL_DIR.")
+    msg += f" To save {new} instead, run drdoom setup again with --ghidra {shlex.quote(new)}."
+    return ConfigUpdate(False, msg)
+
+
 # -- credentials -------------------------------------------------------------------
 
 
@@ -321,6 +401,31 @@ def check_credentials() -> Check:
 # -- compiler sandbox ----------------------------------------------------------------
 
 
+NO_SANDBOX_EFFECT = ("without one drdoom won't compile: every drdoom_prove in the plugin returns SETUP_ERROR "
+                     "and drdoom prove stops")
+LANDLOCK_EFFECT = ("without it drdoom uses Landlock: the same file rules, but no namespaces, so the compiler can "
+                   "still see which files exist outside its folder (not read them)")
+APPARMOR_FIX = "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"
+
+
+def _bwrap_installed() -> bool:
+    return shutil.which("bwrap") is not None
+
+
+def _sandbox_probe_tool() -> str | None:
+    """The clang the sandbox probe runs (the probe fails without one)."""
+    from drdoom import sandbox
+    return sandbox._probe_tool()
+
+
+def _userns_blocked_by_apparmor() -> bool:
+    """Ubuntu 23.10+ blocks the unprivileged user namespaces bubblewrap needs through AppArmor."""
+    try:
+        return Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").read_text().strip() == "1"
+    except OSError:
+        return False
+
+
 def check_sandbox() -> Check:
     """Whether clang can run in a sandbox here (drdoom refuses to compile without one unless told to)."""
     from drdoom import sandbox
@@ -331,11 +436,43 @@ def check_sandbox() -> Check:
     if kind != sandbox.NONE:
         return Check(name, True, kind)
     tried = ", ".join(sandbox.candidates()) or "none for this OS"
-    note = "drdoom won't compile without one"
-    if sys.platform.startswith("linux"):
-        note += "; if bwrap is installed, unprivileged user namespaces may be disabled"
-    return Check(name, False, f"none works here (tried: {tried}; the probe also needs clang)",
-                 install_hint("bubblewrap"), note=note)
+    if not _sandbox_probe_tool():
+        return Check(name, False, f"not tested: the test compiles with clang, which was not found (tried: {tried})",
+                     install_hint("clang"), note=NO_SANDBOX_EFFECT)
+    if not sys.platform.startswith("linux"):
+        present = sys.platform == "darwin" and os.path.exists("/usr/bin/sandbox-exec")
+        return Check(name, False, f"none works here (tried: {tried}{', which is present but failed' if present else ''})",
+                     "" if present else install_hint("bubblewrap"), note=NO_SANDBOX_EFFECT)
+    if not _bwrap_installed():
+        landlock = "" if sandbox.landlock_abi() else "; Landlock, the fallback, needs Linux 5.13 or newer"
+        return Check(name, False, f"none works here: bubblewrap is not installed{landlock} (tried: {tried})",
+                     install_hint("bubblewrap"), note=NO_SANDBOX_EFFECT)
+    if _userns_blocked_by_apparmor():
+        return Check(name, False, "bubblewrap is installed, but AppArmor blocks the unprivileged user namespaces it "
+                     f"needs, as on Ubuntu 23.10+ (tried: {tried})",
+                     f"{APPARMOR_FIX}\n# or give /usr/bin/bwrap an AppArmor profile with userns (README, Sandbox)",
+                     note=NO_SANDBOX_EFFECT)
+    return Check(name, False, f"none works here: bubblewrap is installed but failed (tried: {tried})", "",
+                 note="unprivileged user namespaces are probably disabled (README, Sandbox); " + NO_SANDBOX_EFFECT)
+
+
+def check_bubblewrap(kind: str) -> Check | None:
+    """On Linux with a working sandbox but no bubblewrap, an optional row suggesting it (Landlock is weaker)."""
+    if not sys.platform.startswith("linux") or _bwrap_installed():
+        return None
+    from drdoom import sandbox
+    if kind != sandbox.LANDLOCK:
+        return None
+    return Check("bubblewrap", False, "not installed", install_hint("bubblewrap"), note=LANDLOCK_EFFECT,
+                 optional=True)
+
+
+def sandbox_checks() -> list[Check]:
+    """The sandbox row, plus the optional bubblewrap suggestion on Linux when only Landlock works."""
+    from drdoom import sandbox
+    main = check_sandbox()
+    extra = check_bubblewrap(sandbox.pick()) if main.ok and not sandbox.opted_out() else None
+    return [main] + ([extra] if extra else [])
 
 
 def _check_credentials() -> Check:
@@ -477,7 +614,7 @@ def run_checks(ghidra_arg: str | None, cfg: _config.Config) -> tuple[list[Check]
     checks.append(check_java())
     found = find_ghidra(ghidra_arg, cfg)
     checks.append(check_ghidra(found))
-    checks.append(check_sandbox())
+    checks += sandbox_checks()
     checks.append(check_credentials())
     checks.append(check_z3_cli())
     return checks, found

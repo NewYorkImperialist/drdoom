@@ -615,8 +615,10 @@ claude plugin install drdoom@drdoom
 clang and lld, and Ghidra with a JDK 21 (see [Prerequisites](#prerequisites); no Claude API key).
 If Ghidra or Java is missing, the first `drdoom_open` stops with a SETUP ERROR that gives the exact
 `drdoom setup` command to paste into a terminal (it runs in the plugin's own environment). It checks
-the toolchain and the compiler sandbox, and offers to download Ghidra. On Linux the compiler sandbox
-needs bubblewrap (`sudo apt-get install -y bubblewrap`). The first start also installs DrDoom's
+the toolchain and the compiler sandbox, and offers to download Ghidra. It saves the Ghidra it finds or
+downloads to DrDoom's config, so the plugin finds it without `GHIDRA_INSTALL_DIR`. On Linux the
+compiler sandbox needs bubblewrap (`sudo apt-get install -y bubblewrap`; `drdoom setup` prints the
+command for your distribution). The first start also installs DrDoom's
 Python packages (1-2 minutes); to avoid a start-up timeout, start Claude Code once with
 `MCP_TIMEOUT=180000 claude`. If it still reports that the server timed out, restart it once; later
 starts are fast.
@@ -663,7 +665,11 @@ uvx --from z3-solver z3 examples/clamp-counterexample/clamp.query.smt2  # sat: t
 - **clang and lld.** macOS: `brew install llvm lld`. Debian/Ubuntu: `sudo apt-get install -y clang lld`.
   Fedora: `sudo dnf install -y clang lld`.
 - **A compiler sandbox.** macOS has one built in (`sandbox-exec`). Linux: bubblewrap
-  (`sudo apt-get install -y bubblewrap` or `sudo dnf install -y bubblewrap`), or Landlock.
+  (Debian/Ubuntu `sudo apt-get install -y bubblewrap`, Fedora `sudo dnf install -y bubblewrap`, Arch
+  `sudo pacman -S --needed bubblewrap`, openSUSE `sudo zypper install -y bubblewrap`, Alpine
+  `sudo apk add bubblewrap`). Without it DrDoom falls back to Landlock (Linux 5.13+), which applies the
+  same file rules but lets the compiler see which files exist outside its folder. With neither,
+  DrDoom doesn't compile at all (see [Sandbox](#sandbox)).
 - **Ghidra with JDK 21.** `drdoom setup` offers to download Ghidra if it's missing. JDK 21:
   macOS `brew install --cask temurin@21`; Debian/Ubuntu `sudo apt-get install -y openjdk-21-jdk`;
   Fedora `sudo dnf install -y java-21-openjdk-devel`.
@@ -685,8 +691,11 @@ uv run drdoom setup            # checks Python, clang, Ghidra + JDK 21, the comp
 uv run drdoom prove <binary>
 ```
 
-`drdoom setup` prints the exact install command for your system (Homebrew, apt or dnf) for
-anything it finds missing. If it can't reach github.com to download Ghidra, download the
+`drdoom setup` prints the exact install command for your system (Homebrew, apt, dnf, pacman, zypper
+or apk) for anything it finds missing. It saves the Ghidra it finds (through `--ghidra`,
+`GHIDRA_INSTALL_DIR` or an earlier download) or downloads as `ghidra_dir` in `~/.drdoom/config.toml`
+(or under `DRDOOM_HOME`), and says so, so the plugin and `drdoom mcp` find Ghidra without
+`GHIDRA_INSTALL_DIR`. A `ghidra_dir` you set yourself is never replaced, except by `--ghidra`. If it can't reach github.com to download Ghidra, download the
 `ghidra_*_PUBLIC_*.zip` from the [releases page](https://github.com/NationalSecurityAgency/ghidra/releases),
 unzip it, and run `uv run drdoom setup --ghidra /path/to/ghidra`.
 

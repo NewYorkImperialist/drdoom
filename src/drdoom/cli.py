@@ -129,33 +129,24 @@ def setup(ctx: click.Context, ghidra_path: Path | None, yes: bool) -> None:
     out.banner()
     if out.normal:
         out.console.print(Text(f"Config: {_config.config_path()}", style="dim"))
-    saved_config = False
 
     checks, found = _setup.run_checks(str(ghidra_path) if ghidra_path else None, cfg)
 
-    if ghidra_path is not None:
-        if found.path:
-            cfg.ghidra_dir = str(found.path)
-            _config.save(cfg)
-            saved_config = True
-    elif found.path is None:
+    if ghidra_path is None and found.path is None:
         got = _offer_ghidra_download(out, yes)
         if got:
-            cfg.ghidra_dir = str(got[0])
-            _config.save(cfg)
-            saved_config = True
             found = _setup.GhidraFind(got[0], got[1], "download", [])
             checks = [_setup.check_ghidra(found) if c.name == "Ghidra" else c for c in checks]
-    elif found.source == "GHIDRA_INSTALL_DIR" and cfg.ghidra_dir != str(found.path):
-        # Save it: the plugin's MCP server is started by Claude Code and may not see this shell's env.
-        cfg.ghidra_dir = str(found.path)
-        _config.save(cfg)
-        saved_config = True
+    # Saved so the plugin's MCP server (started by Claude Code, maybe without this shell's environment) and
+    # `drdoom mcp` find it; a ghidra_dir the user set is never replaced.
+    update = _setup.remember_ghidra(cfg, found, explicit=ghidra_path is not None)
 
     for c in checks:
         _print_check(out, c)
-    if saved_config:
-        out.info(f"Saved ghidra_dir to {_config.config_path()}")
+    if update.message:
+        out.messages.append(update.message)
+        if not out.json:        # not wrapped: it holds paths and a command to copy
+            out.console.print(Text(update.message), soft_wrap=True)
     ok = not _setup.missing(checks)
     _print_fixes(out, checks)
     out.emit_json({
@@ -164,7 +155,8 @@ def setup(ctx: click.Context, ghidra_path: Path | None, yes: bool) -> None:
         "missing": [{"name": c.name, "fix": c.hint.splitlines(), "note": c.note}
                     for c in _setup.missing(checks)],
         "ghidra_dir": str(found.path) if found.path else None,
-        "config_path": str(_config.config_path()), "config_saved": saved_config,
+        "config_path": str(_config.config_path()), "config_saved": update.saved,
+        "config_message": update.message or None,
         "messages": out.messages, "errors": out.errors,
     })
     ctx.exit(0 if ok else 1)

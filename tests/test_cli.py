@@ -497,7 +497,12 @@ def test_sandbox_check_names_bubblewrap(monkeypatch, platform_name, pm, hint):
     monkeypatch.setattr(sandbox, "pick", lambda: sandbox.NONE)
     monkeypatch.setattr(dsetup.sys, "platform", platform_name)
     monkeypatch.setattr(dsetup, "package_manager", lambda: pm)
+    monkeypatch.setattr(dsetup, "_bwrap_installed", lambda: False)
+    monkeypatch.setattr(dsetup, "_sandbox_probe_tool", lambda: "/usr/bin/clang")
     c = dsetup.check_sandbox()
-    assert not c.ok and not c.optional and c.hint == hint and "user namespaces" in c.note
+    assert not c.ok and not c.optional and c.hint == hint and "won't compile" in c.note
+    monkeypatch.setattr(dsetup, "_bwrap_installed", lambda: True)
+    monkeypatch.setattr(dsetup, "_userns_blocked_by_apparmor", lambda: False)
+    assert "user namespaces" in dsetup.check_sandbox().note
     monkeypatch.setattr(sandbox, "pick", lambda: "bwrap")
     assert dsetup.check_sandbox().ok
