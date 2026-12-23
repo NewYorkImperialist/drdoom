@@ -137,7 +137,7 @@ def test_a_download_does_not_replace_a_broken_path_the_user_set(tmp_path, monkey
     config.save(config.Config(ghidra_dir=str(broken)))
     got = make_ghidra(dsetup.managed_ghidra_root(), "12.9")
     monkeypatch.setattr(dsetup, "find_ghidra", lambda *a: dsetup.GhidraFind(None, None, None, ["broken"]))
-    monkeypatch.setattr("drdoom.cli._offer_ghidra_download", lambda out, yes: (got, "12.9"))
+    monkeypatch.setattr("drdoom.cli._offer_ghidra_download", lambda out, yes, **k: (got, "12.9"))
     r = run(["--quiet", "setup", "--yes"])
     assert config.load().ghidra_dir == str(broken)
     assert f"Kept ghidra_dir = {broken}" in r.stdout and "not a Ghidra install" in r.stdout
@@ -147,7 +147,7 @@ def test_a_download_does_not_replace_a_broken_path_the_user_set(tmp_path, monkey
 def test_a_download_is_saved_when_the_config_names_none(monkeypatch, fast_checks):
     got = make_ghidra(dsetup.managed_ghidra_root(), "12.9")
     monkeypatch.setattr(dsetup, "find_ghidra", lambda *a: dsetup.GhidraFind(None, None, None, []))
-    monkeypatch.setattr("drdoom.cli._offer_ghidra_download", lambda out, yes: (got, "12.9"))
+    monkeypatch.setattr("drdoom.cli._offer_ghidra_download", lambda out, yes, **k: (got, "12.9"))
     r = run(["--quiet", "setup", "--yes"])
     assert config.load().ghidra_dir == str(got) and "(downloaded)" in r.stdout
 

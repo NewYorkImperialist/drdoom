@@ -160,8 +160,7 @@ def setup(ctx: click.Context, ghidra_path: Path | None, yes: bool) -> None:
     # No download when the user pointed --ghidra or GHIDRA_INSTALL_DIR somewhere wrong: the message above and the
     # fix list say how to fix it. A wrong ghidra_dir of their own gets the download as the other way out.
     if found.path is None and _setup.wrong_user_ghidra(found) is None:
-        instead = _setup.wrong_config_ghidra(found, cfg) == "user"
-        got = _offer_ghidra_download(out, yes, instead=True) if instead else _offer_ghidra_download(out, yes)
+        got = _offer_ghidra_download(out, yes, instead=_setup.wrong_config_ghidra(found, cfg) == "user")
         if got:
             found = _setup.GhidraFind(got[0], got[1], "download", [])
             checks = [_setup.check_ghidra(found) if c.name == "Ghidra" else c for c in checks]
