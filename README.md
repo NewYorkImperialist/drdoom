@@ -342,7 +342,7 @@ DrDoom reads untrusted binaries and compiles C written by a language model, so:
   but a hostile binary can still try to steer the agent. In Claude Code, keep the
   default permission prompts on for tools other than DrDoom's while it runs.
 - **What the compiler may do.** Only `<stdint.h>`, `<stddef.h>` and `<stdbool.h>` may be
-  included, every preprocessor line is checked, and inline assembly, compiler builtins
+  included, every preprocessor line is checked, and inline assembly, `.incbin`
   and include probes are rejected after preprocessing. clang and lld run with no stdin,
   a time limit and file-size limits. Compiler messages about any file other than the
   C itself are dropped before they reach the agent, and `report.json` keeps only the
