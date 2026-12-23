@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 
 import z3
 
+from drdoom import contract
 from drdoom.arch import Arch
 from drdoom.symex import (BACKSTOP_MS, STACK_FLOOR, Executor, Inputs, LoopFound, PathResult, Program, Signature,
                           Unsupported, _work, budget, clear_caches, hit_backstop)
@@ -59,9 +60,8 @@ LEMMA_RLIMIT = 10_000_000       # one normaliser lemma in check_lemmas
 
 
 def bound_text(k: int) -> str:
-    """What a BOUNDED(k) verdict covers."""
-    return (f"loops unrolled {k} time{'s' if k != 1 else ''}: equal on every input where neither version runs any instruction "
-            f"more than {k + 1} times")
+    """What a BOUNDED(k) verdict covers (contract.bounded_text: one wording everywhere)."""
+    return contract.bounded_text(k)
 
 
 @dataclass
