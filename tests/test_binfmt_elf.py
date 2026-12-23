@@ -450,3 +450,28 @@ def test_macho_high8_rebase_is_resolved():
     im = original("int gv[4] = {1, 2, 3, 4};\nchar *const tagged = (char *)gv + (0x5aUL << 56);\n"
                   "long f(void) { return (long)tagged; }\n", "aarch64-macho")
     assert _known(im, im.symbols["tagged"], 8) == _q((0x5A << 56) | im.symbols["gv"])
+
+
+# --- F5: addresses written as plain numbers (the link-address assumption) ----------------------------------
+
+def test_address_literals_flag_link_addresses_elf():
+    """Recovered C that returns an original address as a number is PROVEN at the link address, but wrong under
+    a load slide. binfmt flags such literals so a proof can say it depends on the link address."""
+    im = binfmt.load(_table_so())
+    t, a = im.symbols["T"], im.symbols["a"]
+    src = (f"long f(void) {{ return {t + 8:#x}; }}  /* {a:#x} in a comment */\n"
+           f"long g(void) {{ return {a}UL; }}\nconst char *s = \"{t:#x}\";\n"
+           "long h(int i) { return i * 3 + 100 + 0xdeadbeefcafe; }\n")
+    hits = binfmt.address_literals(src, im)
+    assert [v for _, v, _ in hits] == [t + 8, a], hits
+
+
+def test_address_literals_flag_link_addresses_macho():
+    if sys.platform != "darwin" or not build.macos_sdk():
+        pytest.skip("Mach-O test builds need macOS (the SDK from xcrun)")
+    im = original("int gv[4];\nint a(int x) { return x + 1; }\nlong h(void) { return (long)&gv[1]; }\n",
+                  "aarch64-macho")
+    hits = binfmt.address_literals(f"long f(void) {{ return {im.symbols['a']:#x}; }}\n"
+                                   f"long h(void) {{ return {im.symbols['gv'] + 4:#x}; }}\n"
+                                   "int k(int x) { return x + 4 + 0x10; }\n", im)
+    assert [v for _, v, _ in hits] == [im.symbols["a"], im.symbols["gv"] + 4], hits

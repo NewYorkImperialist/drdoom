@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bisect
+import re
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -674,6 +675,38 @@ def _load_macho(path: Path, b: lief.MachO.Binary, arch: Arch) -> Image:
     syms = {(s.name[1:] if s.name.startswith("_") else s.name): s.value
             for s in b.symbols if s.name and s.value}
     return Image(path, arch, segs, rodata, funcs, syms, "macho")
+
+
+# Comments, string and character literals (skipped), and integer literals (checked).
+_C_TOKENS = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'"""
+                       r"|\b(0[xX][0-9a-fA-F]+|0[bB][01]+|[0-9]+)[uUlL]*\b", re.S)
+
+
+def address_literals(c_source: str, image: Image) -> list[tuple[str, int, str]]:
+    """Integer literals in C that look like addresses in `image`: [(literal, value, what it points at)].
+
+    A proof runs the original at its link address (README: trusted base), so C that writes such an address
+    as a number can be PROVEN although it is wrong once the loader slides the image (ASLR). Flagged: a value
+    equal to a symbol's address, or one of at least 0x1000 inside a loaded segment (smaller values are
+    ordinary constants far too often; arm64 dylibs start at address 0). A detector, not a proof: an address
+    computed from smaller numbers is not seen."""
+    names = {}
+    for n, a in image.symbols.items():
+        names.setdefault(a, n)
+    hits = []
+    for m in _C_TOKENS.finditer(c_source):
+        lit = m.group(1)
+        if lit is None:
+            continue
+        try:
+            v = int(lit, 0) if lit[:2].lower() in ("0x", "0b") or lit[0] != "0" else int(lit, 8)
+        except ValueError:                  # "08": not valid C either
+            continue
+        if v in names:
+            hits.append((m.group(0), v, names[v]))
+        elif v >= 0x1000 and any(lo <= v < hi for lo, hi in image.ranges()):
+            hits.append((m.group(0), v, f"inside the image's memory at {v:#x}"))
+    return hits
 
 
 def merged_rodata(*images: Image) -> list[tuple[int, bytes]]:
