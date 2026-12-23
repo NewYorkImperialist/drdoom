@@ -449,11 +449,15 @@ class CallEvent:
     #   ENTRY    no byte of it was written since entry: the caller's value, a parameter or the caller's junk;
     #   CLOBBER  exactly what an earlier call left in a register that never carries a result (assumption A9);
     #   CLOBBER2 the same for the second result register, after a callee whose untrusted signature gives a
-    #            result of at most 8 bytes (leaving it out trusts that declaration: labelled);
+    #            result of at most 8 bytes or returns its struct through memory (leaving it out trusts that
+    #            declaration: labelled, unless the other version passes on what the same call left there);
+    #   RESULT2  the same for the second result register, after a callee with no signature or with only a
+    #            call-site one (it may hold part of that callee's result: left out only when the other version
+    #            passes on what the same call left there);
     #   SET      anything else.
     # Only the original's entries matter (equiv.Differ): they say what the callee can rely on.
     reg_origin: tuple[str, ...] | None = None
-    # Of a CLOBBER/CLOBBER2 register: {argument register index: (index of the call that left it, target)}.
+    # Of a CLOBBER/CLOBBER2/RESULT2 register: {argument register index: (index of the call that left it, target)}.
     clobbered_by: dict = field(default_factory=dict)
     # A call through a function pointer whose type the recovered C gives (Part B item 2, Executor.site_sigs):
     # that Signature; args were read by it. None otherwise.
@@ -464,9 +468,18 @@ class CallEvent:
     raw: tuple = ()
     al: "z3.BitVecRef | None" = None
     stack_at: "z3.BitVecRef | None" = None
+    # arm64: x8 at the call (the struct-return pointer, read by a callee that returns a struct through memory),
+    # whether the callee is declared sret, and x8's origin as reg_origin gives it. Every callee gets x8, as
+    # every argument register: a declaration that it returns no struct is not trusted (equiv labels it).
+    # A frame address in x8 is in frame_ptrs under the key SRET_PTR.
+    sret_ptr: "z3.BitVecRef | None" = None
+    sret_declared: bool = False
+    sret_origin: str = ""
 
 
-ENTRY, CLOBBER, CLOBBER2, SET = "entry", "clobber", "clobber2", "set"
+ENTRY, CLOBBER, CLOBBER2, RESULT2, SET = "entry", "clobber", "clobber2", "result2", "set"
+SRET_PTR = -1                       # CallEvent.frame_ptrs key of x8 (the arm64 struct-return pointer)
+SRET_REG = {"aarch64": "x8"}        # where the struct-return pointer goes when it isn't an argument register
 
 
 @dataclass
@@ -505,7 +518,7 @@ class State:
     # accesses are kept off the slots the function restores a register from (A7; _save_slot_facts).
     tainted_access: tuple = ()
     entry_regs_at: dict = field(default_factory=dict)
-    # What the last call left in each argument register: {register: (value, CLOBBER / CLOBBER2 / SET, call
+    # What the last call left in each argument register: {register: (value, CLOBBER / CLOBBER2 / RESULT2 / SET, call
     # index, target)} (CallEvent.reg_origin).
     clobbers: dict = field(default_factory=dict)
 
@@ -539,6 +552,11 @@ class Signature:
     #     (zero when not known), zero above. A proof that needs it says so in its label.
     #   trusted: the signature of a recovered callee whose own proof (PROVEN or BOUNDED, labelled or not)
     #     bounds what the original reads to these arguments.
+    # A struct returned through a hidden pointer (Part B item 4; ret_bytes is its size): x86-64 passes the
+    # pointer in RDI (the first argument register, counted in arg_bytes) and hands it back in RAX; AAPCS64
+    # passes it in x8 (not an argument register: not in arg_bytes) and leaves x0 undefined. No second result
+    # register.
+    sret: bool = False
     ret_abi: int = field(default=0, compare=False)
     ret_ext: str = field(default="", compare=False)
     ret_junk: bool = field(default=False, compare=False)
@@ -1185,17 +1203,29 @@ class Executor:
             return None, {}
         out, by = [], {}
         for i, name in enumerate(self.arch.arg_regs):
-            vn = self.regs[name]
-            if not any(o in st.regs for o in range(vn.offset, vn.offset + vn.size)):
-                out.append(ENTRY)
-                continue
-            hit = st.clobbers.get(name)
-            if hit is not None and hit[1] != SET and self.reg(st, name).get_id() == hit[0].get_id():
-                out.append(hit[1])
-                by[i] = (hit[2], hit[3])
-            else:
-                out.append(SET)
+            kind, who = self._origin(st, name)
+            out.append(kind)
+            if who is not None:
+                by[i] = who
         return tuple(out), by
+
+    def _origin(self, st: State, name: str) -> tuple[str, tuple | None]:
+        """(ENTRY / CLOBBER / CLOBBER2 / RESULT2 / SET, (call index, target) of the call that left it) for register `name`."""
+        vn = self.regs[name]
+        if not any(o in st.regs for o in range(vn.offset, vn.offset + vn.size)):
+            return ENTRY, None
+        hit = st.clobbers.get(name)
+        if hit is not None and hit[1] != SET and self.reg(st, name).get_id() == hit[0].get_id():
+            return hit[1], (hit[2], hit[3])
+        return SET, None
+
+    def _sret_ptr(self, st: State, sig: Signature | None) -> tuple:
+        """(x8, declared sret, origin) at a call to a callee with signature `sig` (None: no signature), arm64 only:
+        any callee may return a struct through x8, whatever its declaration says. (None, False, "") on x86-64."""
+        reg = SRET_REG.get(self.arch.name)
+        if reg is None:
+            return None, False, ""
+        return self.reg(st, reg), sig is not None and sig.sret, self._origin(st, reg)[0]
 
     def _call(self, st: State, target: z3.BitVecRef, site: Signature | None = None) -> None:
         k = len(st.events)
@@ -1205,11 +1235,12 @@ class Executor:
         args = self._call_args(st, target, site)
         self._check_call(st, t, k, args, site=site)
         origin, clobbered_by = self._reg_origins(st, csig or site)
+        x8, x8_declared, x8_origin = self._sret_ptr(st, csig or site)
         sp_call = self.reg(st, self.arch.sp)
         at = sp_call + (self.arch.pointer_bytes if self.arch.call_pushes_return else 0)
         raw = tuple(self.reg(st, n) for n in self.arch.arg_regs)
         al = z3.ZeroExt(56, self.reg(st, "AL")) if self.arch.name == "x86_64" else None
-        ptrs = self._frame_pointers(st, k, args)
+        ptrs = self._frame_pointers(st, k, args, x8)
         frame = None
         stored = not ptrs and not st.frame_visible and self._frame_address_stored(st, k, sp_call)
         if ptrs or st.frame_visible or stored:
@@ -1222,7 +1253,8 @@ class Executor:
             st.frame_visible = True
         st.events.append(CallEvent(simplify(target), args, st.mem, frame_ptrs=ptrs, frame=frame,
                                    frame_stored_only=stored, reg_origin=origin, clobbered_by=clobbered_by,
-                                   site=site, raw=raw, al=al, stack_at=simplify(at)))
+                                   site=site, raw=raw, al=al, stack_at=simplify(at), sret_ptr=x8,
+                                   sret_declared=x8_declared, sret_origin=x8_origin))
         if frame is None:
             # The ABI gives the callee its stack-argument slots, and it may overwrite them (review F2-3): the
             # declared ones get what the callee left. Undeclared slots keep their values (an assumption: compiled
@@ -1246,17 +1278,29 @@ class Executor:
             vn = self.regs[name]
             v = z3.BitVec(f"{self.tag}_clobber{k}_{name}", vn.size * 8)
             self.set_reg(st, name, v)
-            if name in self.arch.arg_regs:
+            if name in self.arch.arg_regs or name == SRET_REG.get(self.arch.name):
                 kind = CLOBBER
                 if name == self.arch.ret_reg2:
                     # May hold the second half of the callee's result unless its signature says it has none.
-                    kind = SET if rsig is None or rsig.ret_bytes > 8 else CLOBBER2
+                    # SET: a declared 16-byte result, modelled below (shared by both versions).
+                    if sig is not None and sig.ret_bytes > 8 and not sig.sret:
+                        kind = SET
+                    elif rsig is None or (rsig.ret_bytes > 8 and not rsig.sret):
+                        kind = RESULT2
+                    else:
+                        kind = CLOBBER2
                 st.clobbers[name] = (v, kind, k, t)
         for name in self.arch.flags:
             self.set_reg(st, name, z3.BitVec(f"{self.tag}_clobber{k}_{name}", 8))
         for name in self.arch.vector_caller_saved:
             vn = self.regs[name]
             self.set_reg(st, name, z3.BitVec(f"{self.tag}_clobber{k}_{name}", vn.size * 8))
+        if sig is not None and sig.sret:
+            # x86-64 hands the pointer back in RAX (a function of the compared RDI: shared); arm64 leaves x0
+            # undefined (it keeps this version's clobber value). Nothing in the second result register.
+            if self.arch.name == "x86_64":
+                self.set_reg(st, self.arch.ret_reg, self.inputs.call_result(k))
+            return
         ret = self.inputs.call_result(k)
         if sig is not None and 0 < sig.ret_bytes < 8:
             ret = callee_result(ret, sig.ret_bytes, sig, z3.BitVec(f"{self.tag}_call{k}_ret_junk", 64), sig.ret_abi)
@@ -1292,6 +1336,9 @@ class Executor:
         if tail:
             nregs = len(self.arch.arg_regs)
             vals = [self.reg(st, r) for r in self.arch.arg_regs] + list(args[nregs:])
+            x8 = self._sret_ptr(st, callee or site)[0]
+            if x8 is not None:
+                vals.append(x8)             # reported as the last index
             for i, v in enumerate(vals):
                 if self._may_point_into_frame(st, v):
                     raise Unsupported(f"tail call {k} passes argument {i}, a pointer into this function's own "
@@ -1304,16 +1351,19 @@ class Executor:
                                   "to memory the callee can read (e.g. a global); the prover does not model "
                                   "what the callee does with it yet")
 
-    def _frame_pointers(self, st: State, k: int, args: list[z3.BitVecRef]) -> dict[int, int]:
+    def _frame_pointers(self, st: State, k: int, args: list[z3.BitVecRef],
+                        x8: z3.BitVecRef | None = None) -> dict[int, int]:
         """{argument index: c} for the arguments of call k that are the entry stack pointer plus a constant c
         inside the stack window: pointers to this function's locals. Every argument register counts, at full
         width whatever the prototype says (a guessed or K&R prototype can hide one; review R8), then the
         stack-passed arguments. A value that may point into the frame at an offset that isn't a constant is
         not modelled: Unsupported."""
         nregs = len(self.arch.arg_regs)
-        vals = [self.reg(st, r) for r in self.arch.arg_regs] + list(args[nregs:])
+        vals = list(enumerate([self.reg(st, r) for r in self.arch.arg_regs] + list(args[nregs:])))
+        if x8 is not None:                  # arm64: the struct-return pointer (Part B item 4)
+            vals.append((SRET_PTR, x8))
         out = {}
-        for i, v in enumerate(vals):
+        for i, v in vals:
             if not self._carries_sp(v):
                 continue
             c = self._frame_offset(st, v)
@@ -1553,8 +1603,11 @@ class Executor:
         args = self._call_args(st, target)
         t = simplify(target)
         self._check_call(st, t, len(st.events), args, tail=True)
-        origin, clobbered_by = self._reg_origins(st, self._callee_sig(t))
-        st.events.append(CallEvent(t, args, st.mem, tail=True, reg_origin=origin, clobbered_by=clobbered_by))
+        csig = self._callee_sig(t)
+        origin, clobbered_by = self._reg_origins(st, csig)
+        x8, x8_declared, x8_origin = self._sret_ptr(st, csig)
+        st.events.append(CallEvent(t, args, st.mem, tail=True, reg_origin=origin, clobbered_by=clobbered_by,
+                                   sret_ptr=x8, sret_declared=x8_declared, sret_origin=x8_origin))
         return self._exit(st, "tailcall", None)
 
 

@@ -44,8 +44,9 @@ H_DEF = "__attribute__((noinline)) long h(long a) { __asm__ volatile(\"\" ::: \"
 H_DECL = "long h(long);\n"
 # Identical C: after h returns, the argument registers the callback doesn't take hold what h left there,
 # different unknowns in the two versions. Compared, they made this pair a counterexample.
-AFTER_1 = "long f(struct S *s, long a) { long t = h(a); return s->fn(t) + 1; }\n"
-AFTER_3 = "long f(struct S *s, long a) { long t = h(a); return s->fn3(t, a, a) + 1; }\n"
+# (The callback is loaded before h runs: loading it after h's memory effect makes a much slower query.)
+AFTER_1 = "long f(struct S *s, long a) { cb1 g = s->fn; long t = h(a); return g(t) + 1; }\n"
+AFTER_3 = "long f(struct S *s, long a) { cb3 g = s->fn3; long t = h(a); return g(t, a, a) + 1; }\n"
 
 
 @targets
@@ -59,7 +60,7 @@ def test_junk_left_by_an_earlier_call_is_not_compared(target):
 
 @targets
 def test_argument_set_up_after_an_earlier_call_is_compared(target):
-    bad = AFTER_3.replace("s->fn3(t, a, a)", "s->fn3(t, a + 1, a)")
+    bad = AFTER_3.replace("g(t, a, a)", "g(t, a + 1, a)")
     r = run(target, CB + H_DEF + AFTER_3, CB + H_DECL + bad, S(8, [8, 8]), {"h": S(8, [8])})
     assert r.verdict == COUNTEREXAMPLE and "call 1 argument 1" in r.reason, (r.verdict, r.reason)
 
@@ -67,11 +68,23 @@ def test_argument_set_up_after_an_earlier_call_is_compared(target):
 @targets
 @pytest.mark.parametrize("trusted", [False, True])
 def test_second_result_register_after_a_callee_is_left_out_with_a_label(target, trusted):
-    """RDX / x1 after h: leaving it out trusts h's declared return type (8 bytes), which nothing checks (h's own
-    proof, `trusted`, bounds what h reads, not what it leaves in RDX / x1)."""
-    r = run(target, CB + H_DEF + AFTER_1, CB + H_DECL + AFTER_1, S(8, [8, 8]), {"h": S(8, [8], trusted=trusted)})
+    """RDX / x1 after h, in the original only (the rewrite passes 5 there): leaving it out trusts h's declared
+    return type (8 bytes), which nothing checks (h's own proof, `trusted`, bounds what h reads, not what it
+    leaves in RDX / x1)."""
+    rec = AFTER_1.replace("g(t)", "((cb3)g)(t, 5, 5)")
+    r = run(target, CB + H_DEF + AFTER_1, CB + H_DECL + rec, S(8, [8, 8]), {"h": S(8, [8], trusted=trusted)})
     assert r.verdict == PROVEN, (r.verdict, r.reason)
     assert any("8 bytes" in x for x in r.relaxed), r.relaxed
+
+
+@targets
+@pytest.mark.parametrize("declared", [True, False], ids=["declared", "no-signature"])
+def test_second_result_register_left_by_the_same_call_in_both_is_not_compared(target, declared):
+    """Both versions pass on RDX / x1 as h left it: part of h's result (then equal: h's target and inputs are
+    compared) or junk (A9). No label, whatever h's signature says, and with none."""
+    callees = {"h": S(8, [8]) if declared else None}
+    r = run(target, CB + H_DEF + AFTER_1, CB + H_DECL + AFTER_1, S(8, [8, 8]), callees)
+    assert r.verdict == PROVEN and r.relaxed == [], (r.verdict, r.reason, r.relaxed)
 
 
 # The original forwards the second half of h's 16-byte result to the callback untouched (x1 on arm64, RDX on
@@ -80,15 +93,15 @@ P16 = "struct P { long a, b; };\n"
 P_DEF = P16 + ("__attribute__((noinline)) struct P h(long x) "
                "{ __asm__ volatile(\"\" ::: \"memory\"); struct P p = { x, x * 3 }; return p; }\n")
 P_DECL = P16 + "struct P h(long);\n"
-FWD = {"aarch64-elf": ("s->fn2(p.a, p.b)", "s->fn2(p.a, 0)"),
-       "x86_64-elf": ("s->fn3(p.a, 0, p.b)", "s->fn3(p.a, 0, 0)")}
+FWD = {"aarch64-elf": ("g2(p.a, p.b)", "g2(p.a, 0)"),
+       "x86_64-elf": ("g3(p.a, 0, p.b)", "g3(p.a, 0, 0)")}
 CB23 = ("typedef long (*cb2)(long, long);\ntypedef long (*cb3)(long, long, long);\n"
         "struct S { cb2 fn2; cb3 fn3; };\n")
 
 
 def fwd_pair(target):
     good, bad = FWD[target]
-    body = "long f(struct S *s, long a) {{ struct P p = h(a); return {} + 1; }}\n"
+    body = "long f(struct S *s, long a) {{ cb2 g2 = s->fn2; cb3 g3 = s->fn3; struct P p = h(a); return {} + 1; }}\n"
     return CB23 + P_DEF + body.format(good), CB23 + P_DECL + body.format(bad)
 
 
@@ -162,7 +175,8 @@ def test_untouched_register_of_a_variadic_function_is_compared(target):
     r = run(target, a, b, S(8, [8, 8, 8], variadic=True))
     if target == "x86_64-elf":
         assert r.verdict == COUNTEREXAMPLE, (r.verdict, r.reason)
-    assert r.relaxed == [], r.relaxed
+    # (arm64: the rewrite keeps a temporary in x8, which needs the "x8" label; that's a different rule.)
+    assert not any("declared parameter" in x for x in r.relaxed), r.relaxed
 
 
 @targets

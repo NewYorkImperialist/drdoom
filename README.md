@@ -319,7 +319,14 @@ match:
   say) has every argument register compared, except junk the calling convention
   says it can't use (see the trusted base) and, with a label, a register the
   original never writes past the function's own declared parameters, or the second
-  result register after a callee declared to return at most 8 bytes;
+  result register after a callee declared to return at most 8 bytes. On arm64
+  every callee is also given x8 (where a function returning a struct takes the
+  address to fill): compared for a callee declared to return a struct, otherwise
+  left out with a label (a frame address in it counts as one in any argument
+  register). A function returning a struct through memory
+  (x86-64 RDI, arm64 x8) is compared by that memory and, on x86-64, by RAX, which
+  must hand the address back; on arm64 x0 is undefined and is left out with a
+  label;
 - what a callee returns is the same in both versions only in the bits its ABI makes
   it define (the declared width; Apple arm64: 32 bits for char and short). The bits
   above are unknown and may differ between the versions. If a proof needs them to
@@ -387,9 +394,11 @@ A proof is only as good as what it rests on. DrDoom assumes:
   (compiled code never does).
 - The original follows the calling convention at its calls: it passes no callee an
   argument in a caller-saved register that still holds what an earlier call left
-  there, unless that register can carry part of the earlier call's result (compiled
-  code sets up every argument after the previous call returns). At a call whose
-  callee has no known prototype, such registers are not compared.
+  there, unless it is part of that call's result (compiled code sets up every
+  argument after the previous call returns). At a call whose callee has no known
+  prototype, such registers are not compared; the second result register only when
+  both versions pass on what the same earlier call left there (if it is part of
+  that call's result, it is the same in both).
 
 The proof is about the recovered C **as compiled by clang with the recorded
 flags**. A different compiler, different flags, or undefined behavior that another
