@@ -23,7 +23,7 @@ Look at a real one: `examples/clamp/clamp.smt2`, or run `drdoom` and open one. T
 
 1. **Comment header.**
    - `A = original <name> @ <address> (<n> bytes), B = recovered <name> @ <address> (<n> bytes)`: the two versions and the sizes of their code.
-   - What `unsat` means, "under the assumptions in drdoom/equiv.py" (A1-A8, see [trusted-base.md](trusted-base.md)).
+   - What `unsat` means, "under the assumptions in drdoom/equiv.py" (A1-A11, see [trusted-base.md](trusted-base.md)).
    - `Asked of z3 <version> with a work budget of 1,000,000,000 rlimit units`.
    - For `BOUNDED`: `BOUNDED: ` followed by the bound text (`proven for every input on which each loop runs at most K iterations ...`) and `Paths past that bound are left out, so unsat covers exactly the inputs within it.`
    - A note that the arithmetic is normalised, and where the lemmas are.
@@ -94,15 +94,24 @@ Some assumptions are written as `(assert ...)` lines near the top. You can recog
 | `in_DF = 0` | x86 direction flag is clear |
 | `(select mem0 <address>) = <byte>` | Read-only data holds what the files say |
 
-Not visible as separate lines: the callee model (A4: each call's result and memory effect are fresh values shared by both versions, keyed by the call's index), A6 (pointers not computed from the stack pointer don't point into the frame, added to the path conditions inside the big assertion), A7 (what a callee that can reach the frame may change) and A8 (callees may overwrite their declared stack-argument slots). They are in the structure of the formula.
+Not visible as separate lines, because they are in the structure of the formula:
+
+- A4, the callee model: each call's result and memory effect are fresh values shared by both versions, keyed by the call's index;
+- A6: the original's accesses through pointers not made from the stack pointer don't touch the frame. These facts are added to the path conditions inside the big assertion, one per access;
+- A7: what a callee that can reach the frame may change, and where the address it returns may point;
+- A8: callees may overwrite their declared stack-argument slots;
+- A9: memory never faults, so a load is just a `select` on the memory array;
+- A10 and A11: which argument registers and stack bytes are compared at each call. A comparison that is left out on a declaration's word is not in the formula at all; the `ASSUMES` lines below name each one.
 
 ### `ASSUMES` lines
 
-A labelled proof (`PROVEN (assumes ...)`, `BOUNDED (K=..., assumes ...)`) has one header line per assumption, for example:
+A labelled proof (`PROVEN (assumes ...)`, `BOUNDED (K=..., assumes ...)`) has one header line per assumption and per place, for example:
 
 ```
 ; ASSUMES (not checked): callers use only bits 0..7 of x0 (return type uint8_t)
 ; ASSUMES (not checked): g returns 1 byte(s): bits 8..63 of RAX are zero after the call
+; ASSUMES (not checked): call 1: RCX still holds its value at entry and is past this function's 2 declared parameter(s), so the callee (no known signature) is assumed not to read it
+; ASSUMES (not checked): callers of deflateInit_ use only the low 4 byte(s) of its result, which depends on this function's result
 ```
 
-Read each as: this proof is conditional on a fact about callers or callees that the solver was not asked to prove. The formula in the file is the proof at the declared widths; the full-width query, which failed, is not included.
+Read each as: this proof holds only if this fact about callers or callees is true, and the solver was not asked to prove it. The formula in the file is the proof with those comparisons left out (or at the declared widths); the full query, which failed, is not included. What each kind of label means is in [trusted-base.md](trusted-base.md#labelled-assumptions). The per-pair file `<name>.pairs.smt2` carries the same lines.
