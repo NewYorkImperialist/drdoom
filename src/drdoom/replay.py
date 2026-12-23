@@ -274,7 +274,6 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         mu.ctl_set_cpu_model(A64.UC_CPU_ARM64_MAX)
     else:
         mu = uc.Uc(uc.UC_ARCH_X86, uc.UC_MODE_64)
-    x86 = arch.name != "aarch64"
     ids = _reg_ids(arch)
     mapped: set[int] = set()
 
@@ -295,8 +294,16 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             map_page(p, fill=fixed is None)
         mu.mem_write(addr, data)
 
+    x86 = arch.name != "aarch64"
+    # x86: bytes pinned at or above 2^52 (a solver model lists every entry of its memory array, read or not).
+    # The CPU only reaches their 52-bit cut, so they aren't written; a run that touches the cut page of one is
+    # inconclusive (full_address), one that never does is unaffected.
+    high_pins: dict[int, int] = {}              # cut page -> a pinned full address there
     for addr, val in sc.overrides.items():
         if any(lo <= addr < hi for lo, hi in protect):
+            continue
+        if x86 and addr >> 52:
+            high_pins.setdefault((addr & MASK52) >> 12, addr)
             continue
         map_page(addr & ~(PAGE - 1))
         mu.mem_write(addr, bytes([val & 0xFF]))
@@ -307,14 +314,6 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     def limit(kind: str, text: str) -> None:
         if run.emulator_limit is None:
             run.emulator_limit, run.limit_kind = text, kind
-
-    if x86:
-        # The CPU reads the 52-bit cut of an address, never the full address these bytes were written at, so
-        # the run would read other values and still look conclusive (mutation test, replay_high_addr.py).
-        high = next((a for a in sc.overrides if a >= 1 << 52), None)
-        if high is not None:
-            limit(LIMIT_HIGH, f"the scenario pins memory at {high:#x}, above the 52-bit addresses the "
-                              "x86-64 emulator can reach")
 
     sp0 = sc.regs[arch.sp]
     win_lo = sp0 - STACK_MAX
@@ -405,6 +404,14 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     def full_address(mu_, address: int, size: int, what: str) -> int:
         """The full address of an x86 access the hook sees at `address` (its 52-bit cut), worked out from the
         instruction's registers; marks the run when the access aliases (see alias_pages)."""
+        last = address + size - 1
+        if high_pins:
+            pin = high_pins.get(address >> 12, high_pins.get(last >> 12))
+            if pin is not None:
+                # The CPU reads the 52-bit cut, never the full address the bytes were pinned at, so the run
+                # would read other values and still look conclusive (mutation test, replay_high_addr.py).
+                limit(LIMIT_HIGH, f"the scenario pins memory at {pin:#x}, above the 52-bit addresses the x86-64 "
+                                  f"emulator can reach, and a {what} at {address:#x} reaches its cut page")
         pc = mu_.reg_read(X86.UC_X86_REG_RIP)
         fulls = _x86_access_addresses(mu_, pc)
         full = next((f for f in fulls if f & MASK52 == address), None)
@@ -418,7 +425,6 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             return address
         if run.emulator_limit is not None:
             return full
-        last = address + size - 1
         for cut, fp in ((address >> 12, full >> 12), (last >> 12, ((full + size - 1) & MASK64) >> 12)):
             if alias_pages.setdefault(cut, fp) != fp:
                 other = alias_pages[cut]

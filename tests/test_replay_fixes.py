@@ -375,3 +375,30 @@ def test_float_argument_the_original_never_sets_is_not_compared():
               "  pop rbx\n  ret\n")
     r = fz(sets_one, times3, args=((0, 8),))
     assert not r.ok and "calls" in r.failure[0], r
+
+
+# ------------------------------------------- counterexample replay (test_outparams B3_escape_later, main 04c0261)
+
+def test_escape_later_counterexample_replays():
+    """int v = 0; reg(&v); trigger(); return v: the second callee, which sees the frame only because the first
+    kept &v, writes v. The model the solver picked in the full suite (call 1 writes sp0-4 = 253) must replay,
+    also when the model's memory array pins bytes neither version reads: above 2^52 or on the x86 top page."""
+    from drdoom import equiv
+    from tests.test_outparams import _case
+    _, p, _, _ = _case("B3_escape_later", "x86_64-elf")
+    regs = {r: 0 for r in X86_64.seeded}
+    regs.update(RAX=8, RSP=0x7058_0000_0008)
+    for mem in ({}, {0x0010_0000_0000_0040: 7}, {0xFFFF_FFFF_FFFF_FFF0: 7}, {0x8000_0000_0000_0000: 1}):
+        cx = equiv.Counterexample(dict(regs), 0, dict(mem), {0: 0, 1: 0}, ["return value"], {0: 0, 1: 0},
+                                  {0: {-8: 0}, 1: {-4: 253}})
+        rr = p.replay_report(cx)
+        assert rr.conclusive and rr.diffs and rr.diffs[0] == "return value: original 0xfd, recovered 0x0", \
+            (mem, rr)
+
+
+def test_pinned_byte_above_2_52_that_the_run_reads_stays_inconclusive():
+    hi = 0x0010_0000_0000_0100
+    run = _run_x86("  mov eax, dword ptr [rdi]\n  ret\n", {"RDI": hi}, overrides={hi: 0x11})
+    assert run.emulator_limit is not None, run
+    near = _run_x86("  mov eax, dword ptr [rdi]\n  ret\n", {"RDI": hi + 0x40}, overrides={hi: 0x11})
+    assert near.emulator_limit is not None, near          # the same page: its bytes can't be trusted either
