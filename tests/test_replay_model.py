@@ -339,3 +339,54 @@ def test_call_before_a_trap_in_one_version_only():
     regs.update(RSP=0x7100_0000_0008, RDI=0)
     diffs, conclusive = p.run(replay.Scenario(regs, lambda a: 0, []))
     assert conclusive and diffs and diffs[0].startswith("calls"), diffs
+
+
+# ------------------------------------------- the prover's callee model after the F2/U3 hole fixes (main 537e275)
+
+def test_frame_address_stored_in_the_frame_makes_it_visible():
+    """A frame address kept in the live frame lets the callee reach the frame, even with no pointer
+    argument (review F2-1): it may change x, so returning the constant x had before the call is wrong."""
+    a = f"  sub rsp, 24\n  mov dword ptr [rsp], 0\n  mov qword ptr [rsp+8], rsp\n{CALL_H}" \
+        "  mov eax, dword ptr [rsp]\n  add rsp, 24\n  ret\n"
+    b = f"  sub rsp, 24\n  mov dword ptr [rsp], 0\n  mov qword ptr [rsp+8], rsp\n{CALL_H}" \
+        "  xor eax, eax\n  add rsp, 24\n  ret\n"
+    fz = pair(a, b, Signature(4, []), {H: Signature(0, [])}).fuzz(20)
+    assert not fz.ok and "return value" in fz.failure[0], fz
+
+
+def test_callee_writes_the_whole_object_it_is_given():
+    """struct { int a, b; } s = {1, 2}; h(&s); return s.b: the callee may change s.b, not only the first 4
+    bytes at the pointer."""
+    def ver(tail):
+        return (f"  sub rsp, 24\n  mov dword ptr [rsp], 1\n  mov dword ptr [rsp+4], 2\n  mov rdi, rsp\n{CALL_H}"
+                f"{tail}  add rsp, 24\n  ret\n")
+    p = pair(ver("  mov eax, dword ptr [rsp+4]\n"), ver("  mov eax, 2\n"), Signature(4, []), {H: Signature(0, [8])})
+    fz = p.fuzz(20)
+    assert not fz.ok and "return value" in fz.failure[0], fz
+
+
+def test_callee_may_overwrite_its_stack_arguments():
+    """The ABI gives a callee its stack-argument slots (review F2-3): reading the 7th argument's slot back
+    after the call is not the value stored there before."""
+    sig7 = Signature(0, [8] * 7)
+
+    def ver(tail):
+        return (f"  sub rsp, 24\n  mov qword ptr [rsp], 5\n{CALL_H}{tail}  add rsp, 24\n  ret\n")
+    p = pair(ver("  mov rax, qword ptr [rsp]\n"), ver("  mov eax, 5\n"), Signature(8, []), {H: sig7})
+    fz = p.fuzz(20)
+    assert not fz.ok and "return value" in fz.failure[0], fz
+
+
+def test_narrow_callee_result_upper_bits():
+    """Policy U3 strict (Signature.ret_junk): only the ABI-defined low bytes of a narrow result are shared;
+    the bits above differ per version. The declared model zero-extends (or sign-extends, ret_ext)."""
+    full = f"  push rbx\n{CALL_H}  pop rbx\n  ret\n"                       # returns all of h's rax
+    zext = f"  push rbx\n{CALL_H}  mov eax, eax\n  pop rbx\n  ret\n"
+    strict = Signature(4, [], ret_junk=True)
+    fz = pair(full, zext, Signature(8, []), {H: strict}).fuzz(20)
+    assert not fz.ok and "return value" in fz.failure[0], fz
+    assert pair(zext, zext, Signature(8, []), {H: strict}).fuzz(50).ok
+    assert pair(full, zext, Signature(8, []), {H: Signature(4, [])}).fuzz(50).ok
+    sext = Signature(1, [], ret_abi=4, ret_ext="sext")
+    movsx = f"  push rbx\n{CALL_H}  movsx eax, al\n  mov eax, eax\n  pop rbx\n  ret\n"
+    assert pair(full, movsx, Signature(8, []), {H: sext}).fuzz(50).ok
