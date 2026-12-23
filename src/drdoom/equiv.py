@@ -2,10 +2,13 @@
 
 Claim checked: for every entry state allowed by the assumptions below, both functions produce the same
 observable behaviour:
-  * the same sequence of calls (target, arguments at the callee's declared widths, and every byte of memory
-    the callee can see outside the caller's stack window),
+  * the same sequence of calls (target, arguments at the widths the callee's Signature gives, every byte of
+    memory the callee can see outside the caller's stack window, and the part of the frame it can reach),
   * the same exit kind (return or tail call) and return target,
-  * the same return value at the declared return width,
+  * the same return value at the width the function's Signature gives,
+(The pipeline's strict pass, policy U3, gives every argument register and stack slot 8 bytes and the whole
+return register; a narrow callee result is then shared only in the bytes the ABI makes the callee define,
+see symex.Signature.)
   * the same values in every callee-saved register (and the stack pointer),
   * the same contents of every memory byte outside the caller's stack window.
 
@@ -15,8 +18,24 @@ Assumptions (part of the trusted base, recorded in every certificate):
       [sp - stack_max, sp) does not overlap either binary image.
   A3. No integer argument register points into the stack window (callers don't pass pointers into a
       callee's future frame), nor, on x86-64, at the return address the call pushed.
-  A4. Callees behave as functions of what they can observe (same inputs -> same results).
+  A4. Callees behave as functions of what they can observe (same inputs -> same results). Of a callee's
+      result register, only the bytes its Signature says the callee defines are such a function; the bits
+      above are separate unknowns per version, unless the Signature trusts the declared type (a proof that
+      needs that is labelled by the pipeline).
   A5. (x86-64) The direction flag is clear at entry.
+  A6. Addresses not computed from the entry stack pointer (pointers loaded from memory or returned by callees,
+      plus offsets) don't point into the function's stack window, unless a callee that was given a pointer
+      into the frame produced them.
+  A7. A callee that may reach the caller's frame (a frame address is in an argument register, a declared
+      stack argument, or anywhere in the live frame, at this call or an earlier one) may read and write
+      every byte of the live frame, from its stack pointer at the call up to the caller's entry stack
+      pointer, saved-register slots included, and leaves the same bytes there in both versions. It doesn't
+      write the caller's return address or anything above the entry stack pointer. Frame addresses it
+      hands back don't point at that return address (x86-64) or at a slot the caller saved a register in
+      (one holding the register's entry value at the call, from which the register is restored at exit).
+  A8. A callee may overwrite the stack-argument slots its signature declares (the ABI gives them to it);
+      the caller doesn't read back undeclared outgoing stack-argument slots after a call (compiled code
+      never reads its outgoing argument area back).
 """
 
 from __future__ import annotations
@@ -28,9 +47,10 @@ from dataclasses import dataclass, field
 
 import z3
 
+from drdoom import contract
 from drdoom.arch import Arch
-from drdoom.symex import (STACK_FLOOR, Executor, Inputs, LoopFound, PathResult, Program, Signature,
-                          Unsupported)
+from drdoom.symex import (BACKSTOP_MS, STACK_FLOOR, Executor, Inputs, LoopFound, PathResult, Program, Signature,
+                          Unsupported, _work, budget, clear_caches, hit_backstop)
 
 STACK_LO = STACK_FLOOR
 STACK_HI = 0x7FFF_FFFF_0000
@@ -42,11 +62,18 @@ PROVEN, BOUNDED, COUNTEREXAMPLE, UNKNOWN, UNSUPPORTED, LOOP = (
 DEFAULT_LOOP_BOUND = 8
 MAX_LOOP_PAIRS = 1024           # path pairs (A x B) allowed before a loop proof retries with a smaller bound
 
+# Work budgets (z3 rlimit units, see symex.FEASIBLE_RLIMIT; about 5M units per CPU second on an M1), so a
+# verdict does not depend on machine load. Margins over the largest use measured on the prover tests
+# (spike/rd18/PROVER-SPEED.md): final query 5x (x86 copy_bytes, ~186M), cut 400x, the rest 2x-100x.
+MAIN_RLIMIT = 1_000_000_000     # the equivalence query (~200 CPU s on an idle M1); `rlimit` overrides it
+CUT_RLIMIT = 50_000_000         # can any input reach a cut path (unknown: the verdict stays BOUNDED)
+FRIENDLY_RLIMIT = 50_000_000    # a nicer counterexample (used up: the plain model is reported)
+LEMMA_RLIMIT = 10_000_000       # one normaliser lemma in check_lemmas
+
 
 def bound_text(k: int) -> str:
-    """What a BOUNDED(k) verdict covers."""
-    return (f"loops unrolled {k} time{'s' if k != 1 else ''}: equal on every input where neither version runs any instruction "
-            f"more than {k + 1} times")
+    """What a BOUNDED(k) verdict covers (contract.bounded_text: one wording everywhere)."""
+    return contract.bounded_text(k)
 
 
 @dataclass
@@ -65,6 +92,8 @@ class Counterexample:
     call_results: dict[int, int]
     differs: list[str]
     call_results_hi: dict[int, int] = field(default_factory=dict)   # second return register, 16-byte results
+    # What callee k left in the caller's frame: {k: {offset from the entry stack pointer: byte}} (F2).
+    frame_out: dict[int, dict[int, int]] = field(default_factory=dict)
 
 
 @dataclass
@@ -80,7 +109,12 @@ class Result:
     # Together with smt2 they make the proof checkable without trusting drdoom (see lemma_certificate).
     original_smt2: str | None = None
     lemmas_smt2: str | None = None
+    # PROVEN one path pair at a time (the whole query ran out of budget): one block per pair, see check_pairs.
+    pairs_smt2: str | None = None
     assumptions: list[str] = field(default_factory=list)
+    # Some solver call stopped at the wall-clock backstop instead of its work budget: the outcome may depend on
+    # machine load (the reason says so when it decided the verdict). Never set when budgets decide.
+    backstop: bool = False
 
 
 def assumptions(arch: Arch, inputs: Inputs) -> list[z3.BoolRef]:
@@ -88,7 +122,28 @@ def assumptions(arch: Arch, inputs: Inputs) -> list[z3.BoolRef]:
 
     A6, addresses not computed from the entry stack pointer stay out of the frame, is added per memory
     access by the executor (symex.Executor._assume_outside_frame), since it constrains values the function
-    loads or receives from callees, not only its inputs."""
+    loads or receives from callees, not only its inputs. It is not applied to what a callee that was given a
+    pointer into the frame returned or left in memory: such a callee may hand back addresses in the frame.
+
+    A7, out-parameters and local buffers (symex.Executor._frame_pointers, _frame_address_stored,
+    spike/rd2/CALLEE-MODELS.md, the "frame" policy). The frame model is used for a callee when a frame address
+    is in any argument register (at full width), in a stack argument its signature declares, or in any byte
+    of the live frame (an undeclared stack argument, a field of an object it reaches), or when an earlier
+    callee could reach the frame (it may have kept the pointer). Such a callee
+      * may read and write every byte of the caller's live frame, from the stack pointer at the call to the
+        entry stack pointer, the slots holding saved callee-saved registers and the link register included.
+        Those bytes are compared at the call (relative to the entry stack pointer, so both versions must lay
+        out their frames alike there; if they don't, the verdict is UNSUPPORTED), and what the callee leaves
+        there is the same in both versions. Both versions share sp0, so the callee gets the same frame
+        addresses in both;
+      * doesn't write the caller's return address (x86-64: the slot at the entry stack pointer) or anything
+        above the entry stack pointer;
+      * doesn't hand back (as its result or in memory) the address of that return address (x86-64), nor of
+        a slot where the caller saved a register: one that held the entry value of a callee-saved or link
+        register R at the first such call and that R is restored from at the exit (symex
+        _save_slot_facts). Found by how the slot is used, not by its content alone, so a C local holding
+        such a value (`__builtin_frame_address(1)`) is not one.
+    Nothing here trusts the recovered C."""
     sp0 = inputs.sp0
     a = [
         (sp0 & (arch.stack_align - 1)) == arch.sp_mod_at_entry,
@@ -104,6 +159,11 @@ def assumptions(arch: Arch, inputs: Inputs) -> list[z3.BoolRef]:
         a.append(inputs.named["DF"] == 0)
     a.extend(inputs.facts)              # initial memory holds both binaries' read-only data
     return a
+
+
+# Parts of a difference that mean "the two frames are laid out differently where a callee can see them": the
+# frame model can't compare those, so the verdict is UNSUPPORTED rather than a counterexample.
+LAYOUT = "[frame layout] "
 
 
 def _width(v: z3.BitVecRef, nbytes: int) -> z3.BitVecRef:
@@ -153,9 +213,59 @@ class Differ:
         if ea.tail != eb.tail:
             return [(f"call {k} tail-call mismatch", z3.BoolVal(True))]
         out = [(f"call {k} target", ea.target != eb.target)]
+        pa, pb = ea.frame_ptrs, eb.frame_ptrs
+        n = min(len(ea.args), len(eb.args))
         for i, (x, y) in enumerate(zip(ea.args, eb.args)):
-            out.append((f"call {k} argument {i}", x != y))
+            if i in pa or i in pb:
+                out.extend(self._frame_pointer_parts(k, i, pa.get(i), pb.get(i), declared=True))
+            else:
+                out.append((f"call {k} argument {i}", x != y))
+        for i in sorted((set(pa) | set(pb)) - set(range(n))):
+            out.extend(self._frame_pointer_parts(k, i, pa.get(i), pb.get(i), declared=False))
+        out.extend(self._frame_parts(k, ea, eb))
         out.append((f"call {k} memory seen by callee", self.mem_differs(ea.mem, eb.mem, self.event_probe(k))))
+        return out
+
+    @staticmethod
+    def _frame_pointer_parts(k: int, i: int, ca: int | None, cb: int | None,
+                             declared: bool) -> list[tuple[str, z3.BoolRef]]:
+        """Argument i of call k points into the frame (at offset ca / cb from the entry stack pointer) in at
+        least one version. Raw frame addresses are not compared, their places in the frame are."""
+        if ca is not None and cb is not None:
+            if ca == cb:
+                return []
+            return [(LAYOUT + f"call {k} argument {i} points to entry sp{ca:+d} vs sp{cb:+d}", z3.BoolVal(True))]
+        # A frame pointer in one version only: a difference for a declared argument; in a register the
+        # prototype doesn't declare, the callee may never look at it.
+        tag = "" if declared else LAYOUT
+        return [(tag + f"call {k} argument {i}: a pointer into the stack frame in one version only", z3.BoolVal(True))]
+
+    @staticmethod
+    def _frame_parts(k: int, ea, eb) -> list[tuple[str, z3.BoolRef]]:
+        """The live frame callee k can see (F2): its bytes, relative to the entry stack pointer."""
+        fa, fb = ea.frame, eb.frame
+        if fa is None and fb is None:
+            return []
+        if fa is None or fb is None:
+            # Visible in one version only because that version keeps a frame address in its frame (a spill,
+            # a local holding &other): a layout difference, unless the address is passed as an argument.
+            only = (ea if fa is not None else eb).frame_stored_only
+            return [((LAYOUT if only else "") + f"call {k}: the callee can see the stack frame in one version only",
+                     z3.BoolVal(True))]
+        if fa[0] != fb[0]:
+            return [(LAYOUT + f"call {k}: the callee sees stack frames of different sizes ({-fa[0]} vs "
+                     f"{-fb[0]} bytes)", z3.BoolVal(True))]
+        if fa[2] != fb[2]:
+            return [(LAYOUT + f"call {k}: the two versions keep saved registers in different frame slots",
+                     z3.BoolVal(True))]
+        out = []
+        for x, va, vb in zip(range(fa[0], 0), fa[1], fb[1]):
+            if not va.eq(vb):
+                # A byte holding an entry callee-saved register in both versions (found by content): the
+                # versions save registers in a different order (review F2-5a). Not a counterexample replay
+                # could show, so a layout difference.
+                tag = LAYOUT if x in fa[2] else ""
+                out.append((tag + f"call {k} stack frame byte at entry sp{x:+d}", va != vb))
         return out
 
     def _parts(self, pa: PathResult, pb: PathResult) -> list[tuple[str, z3.BoolRef]]:
@@ -196,44 +306,73 @@ def _crash_calls(faults) -> z3.BitVecRef:
 def check(arch: Arch, a: Version, b: Version, sig: Signature,
           callee_sigs: dict[int, Signature] | None = None,
           rodata: list[tuple[int, bytes]] | None = None,
-          timeout_ms: int = 60000, loop_bound: int = DEFAULT_LOOP_BOUND,
-          readonly: list[tuple[int, int]] | None = None) -> Result:
+          timeout_ms: int | None = None, loop_bound: int = DEFAULT_LOOP_BOUND,
+          readonly: list[tuple[int, int]] | None = None, rlimit: int = MAIN_RLIMIT) -> Result:
     """PROVEN, BOUNDED (loops: proven for inputs within the loop bound), COUNTEREXAMPLE, UNKNOWN,
     UNSUPPORTED, or LOOP (only with loop_bound=0).
 
     readonly: [lo, hi) ranges where a store crashes (read-only data and code); default: the rodata ranges.
+    rlimit: the final query's work budget in z3 resource units (UNKNOWN when used up). timeout_ms: the
+    wall-clock backstop for each solver call (default BACKSTOP_MS, far off); every check has a work budget,
+    so the verdict does not depend on machine load unless the backstop fires, which the reason then says.
 
     With loops, each version is unrolled until some instruction would run more than K+1 times; paths that
     go further are cut. Paths partition the inputs, so asking for a difference among the complete paths
-    only is asking about exactly the inputs on which both versions stay within the bound. If the path
-    count explodes (or the pairs pass MAX_LOOP_PAIRS), K is halved and the check retried (down to 1); the verdict names the K used."""
+    only is asking about exactly the inputs on which both versions stay within the bound. K is the largest of
+    loop_bound, loop_bound/2, ..., 1 whose path count does not explode (nor the pairs pass MAX_LOOP_PAIRS);
+    the verdict names the K used."""
+    clear_caches()              # each proof builds its terms in the same order, whatever came before
+    try:
+        return _check(arch, a, b, sig, callee_sigs, rodata, timeout_ms, loop_bound, readonly, rlimit)
+    finally:
+        clear_caches()
+
+
+def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, rodata, timeout_ms: int | None,
+           loop_bound: int, readonly, rlimit: int) -> Result:
     t0 = time.monotonic()
     if sig.has_float:
         return Result(UNSUPPORTED, "the prototype has floating-point or vector values, which the prover "
                       "does not compare yet", seconds=0.0)
     inputs = Inputs(arch, rodata or [], readonly=readonly)
     assume = assumptions(arch, inputs)
-    k = loop_bound
-    while True:
+    # The bounds are tried bottom-up (1, 2, 4, ..., loop_bound) and the first one that is too big ends the
+    # search. Path counts only grow with K: a path either finishes within K, and then exists unchanged at
+    # every larger K, or is cut and continues there. So a bound above a too-big one is too big as well and
+    # this picks the K that trying loop_bound first and halving would pick, without exploring the bounds it
+    # throws away (95% of copy_bytes' symbolic execution, spike/rd18/PROVER-SPEED.md). The choice of K
+    # never affects soundness: the claim states the K it holds for.
+    rungs = [loop_bound]
+    while rungs[-1] > 1:
+        rungs.append(rungs[-1] // 2)
+    chosen, rung_backstop = None, False
+    for k in reversed(rungs):
         two = sig.ret_bytes > 8
         ex_a = Executor(Program(arch, a.code, a.base), inputs, "A", callee_sigs, assume=assume, loop_bound=k,
                         ret_two_regs=two)
         ex_b = Executor(Program(arch, b.code, b.base), inputs, "B", callee_sigs, assume=assume, loop_bound=k,
                         ret_two_regs=two)
         try:
-            paths_a = ex_a.run()
-            paths_b = ex_b.run()
-            if k > 1 and (ex_a.cuts or ex_b.cuts) and len(paths_a) * len(paths_b) > MAX_LOOP_PAIRS:
-                k //= 2                 # the query would be too big for the solver: unroll less
-                continue
-            break
+            try:
+                paths_a = ex_a.run()
+                paths_b = ex_b.run()
+            finally:
+                rung_backstop = rung_backstop or ex_a.backstop or ex_b.backstop
         except LoopFound as e:
             return Result(LOOP, str(e), seconds=time.monotonic() - t0)
         except Unsupported as e:
-            if k > 1 and (ex_a.looped or ex_b.looped) and ("paths" in str(e) or "step limit" in str(e)):
-                k //= 2
-                continue
-            return Result(UNSUPPORTED, str(e), seconds=time.monotonic() - t0)
+            if chosen is not None and (ex_a.looped or ex_b.looped) and ("paths" in str(e) or "step limit" in str(e)):
+                break                   # too big: the previous bound is the answer
+            return Result(UNSUPPORTED, str(e), seconds=time.monotonic() - t0, backstop=rung_backstop)
+        if not ex_a.cuts and not ex_b.cuts:
+            chosen = (k, ex_a, ex_b, paths_a, paths_b)
+            break                       # nothing reached the bound: every larger K explores these same paths
+        if len(paths_a) * len(paths_b) > MAX_LOOP_PAIRS:
+            if chosen is None:          # already at the smallest bound: the query is asked anyway
+                chosen = (k, ex_a, ex_b, paths_a, paths_b)
+            break                       # the query would be too big for the solver: unroll less
+        chosen = (k, ex_a, ex_b, paths_a, paths_b)
+    k, ex_a, ex_b, paths_a, paths_b = chosen
     cuts = ex_a.cuts + ex_b.cuts
     if not paths_a or not paths_b:
         return Result(UNKNOWN, f"every path of {'A' if not paths_a else 'B'} runs past the loop bound ({k})",
@@ -250,46 +389,182 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
 
     query = [*assume, z3.Or(*disjuncts) if len(disjuncts) > 1 else disjuncts[0]]
     norm, normalised = _normalise(query)
-    s = z3.Solver()
-    s.set("timeout", timeout_ms)
+    s = budget(z3.Solver(), rlimit, timeout_ms)
     s.add(*(normalised or query))
     note = k if cuts else None
-    smt2 = _certificate(s, arch, a, b, normalised is not None, note)
-    res = s.check()
+    smt2 = _certificate(s, arch, a, b, normalised is not None, note, rlimit)
+    t1 = time.monotonic()
+    res = _main_check(s)
+    main_secs = time.monotonic() - t1
     used_norm = normalised is not None
     if res == z3.sat and normalised is not None and not _satisfies(s.model(), query):
         # Can't happen if the normaliser is right (its rewrites are identities); never trust it over the
         # original query.
-        s = z3.Solver()
-        s.set("timeout", timeout_ms)
+        s = budget(z3.Solver(), rlimit, timeout_ms)
         s.add(*query)
-        smt2 = _certificate(s, arch, a, b, False, note)
+        smt2 = _certificate(s, arch, a, b, False, note, rlimit)
         used_norm = False
-        res = s.check()
+        t1 = time.monotonic()
+        res = _main_check(s)
+        main_secs = time.monotonic() - t1
+    backstop = rung_backstop
+    pairs_smt2, split_why = None, ""
+    q = normalised if used_norm else query
+    main_backstop = res == z3.unknown and hit_backstop(s, main_secs, timeout_ms)
+    if (res == z3.unknown and not main_backstop and len(disjuncts) > 1 and z3.is_or(q[-1])
+            and q[-1].num_args() == len(disjuncts)):
+        # The whole query ran out of budget: ask it one path pair at a time (spike/rd12/SOLVERS.md).
+        split = _per_pair(q[:-1], list(q[-1].children()), query, disjuncts, rlimit, timeout_ms)
+        if split.result == z3.unsat:
+            res = z3.unsat
+            pairs_smt2 = pairs_certificate(smt2, q[:-1], list(q[-1].children()),
+                                           f"{a.label} vs {b.label} ({arch.name})")
+        elif split.result == z3.sat:
+            res, s = z3.sat, split.solver
+        else:
+            split_why = split.why
+            backstop = backstop or split.backstop
     secs = time.monotonic() - t0
     paths = (len(paths_a), len(paths_b))
     if res == z3.unsat:
         extra = {}
         verdict, reason, bound = PROVEN, "", None
-        if cuts and _feasible(assume, cuts, timeout_ms):
-            verdict, reason, bound = BOUNDED, bound_text(k), k
+        if cuts:
+            reach, cut_backstop = _feasible(assume, cuts, timeout_ms)
+            backstop = backstop or cut_backstop
+            if reach:
+                verdict, reason, bound = BOUNDED, bound_text(k), k
         if used_norm and norm is not None:
             o = z3.Solver()
             o.add(*query)
-            extra = dict(original_smt2=_certificate(o, arch, a, b, False, note),
+            extra = dict(original_smt2=_certificate(o, arch, a, b, False, note, rlimit),
                          lemmas_smt2=lemma_certificate(norm, f"{a.label} vs {b.label} ({arch.name})"))
-        return Result(verdict, reason, paths=paths, seconds=secs, smt2=smt2,
-                      assumptions=_assumption_text(arch), bound=bound, **extra)
+        return Result(verdict, reason, paths=paths, seconds=secs, smt2=smt2, pairs_smt2=pairs_smt2,
+                      assumptions=_assumption_text(arch), bound=bound, backstop=backstop, **extra)
     if res == z3.unknown:
-        return Result(UNKNOWN, s.reason_unknown(), paths=paths, seconds=secs, smt2=smt2)
-    m = _friendly_model(s, arch, inputs)
-    differs = []
+        if main_backstop:
+            return Result(UNKNOWN, backstop_text(timeout_ms), paths=paths, seconds=secs, smt2=smt2, backstop=True)
+        why = s.reason_unknown()
+        if "resource" in why or why == "canceled" or split_why:     # canceled: see symex.hit_backstop
+            why = f"the solver used up its work budget ({rlimit:,} z3 rlimit units) on the equivalence query"
+        if split_why:
+            why += f"; {split_why}"
+        return Result(UNKNOWN, why, paths=paths, seconds=secs, smt2=smt2, backstop=backstop)
+    m = _friendly_model(s, arch, inputs, sig, rlimit, _keep_saved(inputs, paths_a))
+    differs, events = [], []
     for pa, pb, parts in explain:
         if z3.is_true(m.eval(z3.And(*pa.cond, *pb.cond), model_completion=True)):
             differs = [name for name, c in parts if z3.is_true(m.eval(c, model_completion=True))]
+            events = pa.events
             break
+    layout = [name[len(LAYOUT):] for name in differs if name.startswith(LAYOUT)]
+    if layout:
+        return Result(UNSUPPORTED, "a callee can see this function's stack frame, and the two versions lay it "
+                      "out differently there (the prover needs the same layout): " + ", ".join(layout),
+                      paths=paths, seconds=secs, backstop=backstop)
     return Result(COUNTEREXAMPLE, ", ".join(differs), paths=paths, seconds=secs, smt2=smt2,
-                  counterexample=_extract(m, inputs, differs, query))
+                  counterexample=_extract(m, inputs, differs, query, events), backstop=backstop)
+
+
+def _main_check(s: z3.Solver):
+    """The whole equivalence query's check (a seam for tests)."""
+    return s.check()
+
+
+def _pair_check(s: z3.Solver):
+    """One path pair's check when the query is split (a seam for tests)."""
+    return s.check()
+
+
+@dataclass
+class _PairSplit:
+    result: object                      # z3.unsat (every pair), z3.sat (solver holds the model) or z3.unknown
+    solver: z3.Solver | None = None
+    why: str = ""
+    backstop: bool = False
+
+
+def _per_pair(assume: list[z3.BoolRef], pairs: list[z3.BoolRef], query: list[z3.BoolRef],
+              original_pairs: list[z3.BoolRef], rlimit: int, timeout_ms: int | None) -> _PairSplit:
+    """assume AND (pairs[0] OR ...), asked one pair at a time: unsat iff every pair is unsat. Each pair gets a
+    fresh solver (z3's incremental mode can be far slower on hard bit-vector queries, spike/rd18), and all
+    pairs together get one more budget of rlimit units, spent in order, so the outcome is reproducible.
+    pairs may be normalised; a model is only trusted if it satisfies the original query (else that pair is
+    asked again in its original form for a counterexample, and the pair is never counted as proven)."""
+    left, undecided, backstop = rlimit, 0, False
+
+    def ask(fa, fd):
+        nonlocal left
+        s = budget(z3.Solver(), left, timeout_ms)
+        s.add(*fa, fd)
+        w0, t1 = _work(s), time.monotonic()
+        r = _pair_check(s)
+        left -= max(_work(s) - w0, 1)
+        return r, s, r == z3.unknown and hit_backstop(s, time.monotonic() - t1, timeout_ms)
+
+    for i, d in enumerate(pairs):
+        if left <= 0:
+            undecided += len(pairs) - i
+            break
+        r, s, bs = ask(assume, d)
+        if r == z3.unsat:
+            continue
+        if r == z3.sat:
+            if _satisfies(s.model(), query):
+                return _PairSplit(z3.sat, s)
+            if not d.eq(original_pairs[i]) and left > 0:     # can't happen if the normaliser is right
+                r, s, bs = ask(query[:-1], original_pairs[i])
+                if r == z3.sat and _satisfies(s.model(), query):
+                    return _PairSplit(z3.sat, s)
+        undecided += 1
+        backstop = backstop or bs
+    if not undecided:
+        return _PairSplit(z3.unsat)
+    return _PairSplit(z3.unknown, why=f"asked one path pair at a time, {undecided} of {len(pairs)} pairs stayed "
+                  "undecided", backstop=backstop)
+
+
+def pairs_certificate(main_smt2: str, assume: list[z3.BoolRef], pairs: list[z3.BoolRef], about: str) -> str:
+    """The split proof: the shared declarations and assumptions once, then one (push)/(pop) block per path
+    pair. Each (check-sat) must answer unsat; the pairs are, in order, the arguments of the final `or` in the
+    main certificate, so together they cover it. check_pairs re-checks the blocks one by one in fresh solvers
+    (z3's incremental mode can be slow on these); any SMT-LIB solver can also run the file as it is."""
+    decls = [ln for ln in main_smt2.splitlines() if ln.startswith(("(declare-fun", "(declare-const",
+                                                                  "(declare-sort", "(define-sort"))]
+    lines = [
+        f"; drdoom per-pair certificate for {about}",
+        f"; {len(pairs)} path pairs. The main certificate (<name>.smt2) asks assumptions AND (pair 0 OR ... OR",
+        "; pair n-1); the whole query ran out of its work budget, so each pair was asked on its own. Every",
+        "; block below must answer unsat: an OR is unsat exactly when each of its parts is.",
+        f"; Asked of z3 {z3.get_version_string()}.",
+        "(set-logic QF_ABV)",
+        *decls,
+        *[f"(assert {f.sexpr()})" for f in assume],
+    ]
+    for i, d in enumerate(pairs):
+        lines += [f"; pair {i}", "(push 1)", f"(assert {d.sexpr()})", "(check-sat)", "(pop 1)"]
+    return "\n".join(lines) + "\n"
+
+
+def check_pairs(text: str, rlimit: int = MAIN_RLIMIT, timeout_ms: int | None = None) -> tuple[int, list[str]]:
+    """Re-check a per-pair certificate: each block in a fresh solver with the shared prelude. Returns (pairs
+    checked, the ones not unsat, each named with its answer)."""
+    head, _, _ = text.partition("\n; pair 0\n")
+    prelude = "\n".join(ln for ln in head.splitlines() if not ln.startswith("(set-logic"))
+    blocks = re.findall(r"; pair (\d+)\n\(push 1\)\n(.*?)\n\(check-sat\)\n\(pop 1\)", text, re.S)
+    bad = []
+    for i, body in blocks:
+        s = budget(z3.Solver(), rlimit, timeout_ms)
+        s.from_string(prelude + "\n" + body)
+        r = s.check()
+        if r != z3.unsat:
+            bad.append(f"pair {i} ({r})")
+    return len(blocks), bad
+
+
+def backstop_text(timeout_ms: int | None) -> str:
+    return (f"the wall-clock backstop ({(timeout_ms or BACKSTOP_MS) / 1000:g} s) stopped the solver before its "
+            "work budget ran out: this answer depends on machine load and is not reproducible")
 
 
 def _assumption_text(arch: Arch) -> list[str]:
@@ -297,30 +572,64 @@ def _assumption_text(arch: Arch) -> list[str]:
     return [ln for ln in lines if arch.name == "x86_64" or "x86-64" not in ln]
 
 
-def _friendly_model(s: z3.Solver, arch: Arch, inputs: Inputs) -> z3.ModelRef:
+def _keep_saved(inputs: Inputs, paths: list[PathResult]) -> list[z3.BoolRef]:
+    """Preferences for _friendly_model: callees that saw the frame leave the bytes holding saved registers as
+    they were. The model lets a callee change them (A7 no longer excludes them), but such a counterexample
+    can't be replayed."""
+    out = []
+    for p in paths:
+        keep, saved = [], frozenset()
+        for k, ev in enumerate(p.events):
+            if ev.frame:
+                lo, before, now = ev.frame
+                saved = saved | now        # after the first such call the slots hold that callee's output
+                keep += [z3.Select(inputs.frame_out(k), z3.BitVecVal(x, 64)) == before[x - lo]
+                         for x in sorted(saved) if x >= lo]
+        if keep:
+            out.append(z3.Implies(z3.And(*p.cond), z3.And(*keep)))
+    return out
+
+
+def _friendly_model(s: z3.Solver, arch: Arch, inputs: Inputs, sig: Signature | None = None,
+                   rlimit: int = MAIN_RLIMIT, keep: list[z3.BoolRef] | None = None) -> z3.ModelRef:
     """A model of the (sat) query, preferring argument values below 2**47 if there is one. Same claim,
-    but a counterexample the emulator can replay: x86-64 Unicorn truncates non-canonical addresses."""
+    but a counterexample the emulator can replay: x86-64 Unicorn truncates non-canonical addresses.
+    Arguments declared 4 bytes or narrower are preferred below 2**32 first: their upper half is junk the
+    function shouldn't use, and a difference hidden there may be invisible to a real callee in replay.
+    Optional, so each try gets its own small budget (FRIENDLY_RLIMIT); when that runs out the plain model
+    is used."""
     m = s.model()
     named = {k.lower(): v for k, v in inputs.named.items()}
-    low = [z3.ULT(named[r.lower()], 1 << 47) for r in arch.arg_regs if r.lower() in named]
-    if not low:
-        return m
-    s.push()
-    s.add(*low)
+    regs = [r for r in arch.arg_regs if r.lower() in named]
+    low = [z3.ULT(named[r.lower()], 1 << 47) for r in regs]
+    narrow = [z3.ULT(named[r.lower()], 1 << 32) for r, n in zip(regs, sig.arg_bytes if sig else []) if n <= 4]
+    s.set("rlimit", FRIENDLY_RLIMIT)
     try:
-        if s.check() == z3.sat:
-            m = s.model()
+        tries = ([*low, *narrow, *keep], [*low, *keep], keep) if keep else ()
+        for prefs in (*tries, [*low, *narrow], low):
+            if not prefs:
+                continue
+            s.push()
+            s.add(*prefs)
+            try:
+                if s.check() == z3.sat:
+                    return s.model()
+            finally:
+                s.pop()
     finally:
-        s.pop()
+        s.set("rlimit", max(1, min(rlimit, 2**32 - 1)))
     return m
 
 
-def _feasible(assume: list[z3.BoolRef], cuts: list[list[z3.BoolRef]], timeout_ms: int) -> bool:
-    """Can any input reach a cut path? (unknown counts as yes: the claim then stays BOUNDED)."""
-    s = z3.Solver()
-    s.set("timeout", min(timeout_ms, 20000))
+def _feasible(assume: list[z3.BoolRef], cuts: list[list[z3.BoolRef]],
+              timeout_ms: int | None = None) -> tuple[bool, bool]:
+    """(can any input reach a cut path?, the answer came from the wall-clock backstop). Unknown counts as
+    yes: the claim then stays BOUNDED."""
+    s = budget(z3.Solver(), CUT_RLIMIT, timeout_ms)
     s.add(*assume, z3.Or(*[z3.And(*c) for c in cuts]))
-    return s.check() != z3.unsat
+    t0 = time.monotonic()
+    r = s.check()
+    return r != z3.unsat, r == z3.unknown and hit_backstop(s, time.monotonic() - t0, timeout_ms)
 
 
 def _satisfies(m: z3.ModelRef, fs: list[z3.BoolRef]) -> bool:
@@ -328,12 +637,14 @@ def _satisfies(m: z3.ModelRef, fs: list[z3.BoolRef]) -> bool:
 
 
 def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: bool,
-                 bound: int | None = None) -> str:
+                 bound: int | None = None, rlimit: int = MAIN_RLIMIT) -> str:
     header = [
         f"; drdoom equivalence certificate ({arch.name})",
         f"; A = {a.label} @ {a.base:#x} ({len(a.code)} bytes), B = {b.label} @ {b.base:#x} ({len(b.code)} bytes)",
         "; The query asks for an entry state where A and B behave differently.",
         "; unsat = no such state exists = equivalent (under the assumptions in drdoom/equiv.py).",
+        f"; Asked of z3 {z3.get_version_string()} with a work budget of {rlimit:,} rlimit units (counts differ "
+        "between z3 versions).",
     ]
     if bound is not None:
         header += [f"; BOUNDED: {bound_text(bound)}.",
@@ -359,7 +670,7 @@ def _decode_array(expr) -> tuple[int, dict[int, int]]:
 
 
 def _mem_reads(fs: list[z3.ExprRef], mem0: z3.ArrayRef) -> list[z3.ExprRef]:
-    """Every address the formulas read from initial memory."""
+    """Every address the formulas read from the array mem0 (initial memory, or another array)."""
     seen: set[int] = set()
     out: list[z3.ExprRef] = []
     todo = list(fs)
@@ -374,7 +685,8 @@ def _mem_reads(fs: list[z3.ExprRef], mem0: z3.ArrayRef) -> list[z3.ExprRef]:
     return out
 
 
-def _extract(m: z3.ModelRef, inputs: Inputs, differs: list[str], query: list[z3.BoolRef]) -> Counterexample:
+def _extract(m: z3.ModelRef, inputs: Inputs, differs: list[str], query: list[z3.BoolRef],
+             events=()) -> Counterexample:
     regs = {name: m.eval(bv, model_completion=True).as_long() for name, bv in inputs.named.items()}
     default, mem = 0, {}
     interp = m.eval(inputs.mem0_raw, model_completion=True)
@@ -389,7 +701,23 @@ def _extract(m: z3.ModelRef, inputs: Inputs, differs: list[str], query: list[z3.
         mem.setdefault(a, m.eval(z3.Select(inputs.mem0_raw, a), model_completion=True).as_long())
     calls = {k: m.eval(v, model_completion=True).as_long() for k, v in inputs._call_results.items()}
     calls_hi = {k: m.eval(v, model_completion=True).as_long() for k, v in inputs._call_results_hi.items()}
-    return Counterexample(regs, default, mem, calls, differs, calls_hi)
+    # What callees left in the frame (on the model's pair of paths, as the first version saw it): only the
+    # bytes they changed. Writing the others back is pointless, and wrong where replay stands in for a value
+    # the model chose, such as a saved return address the CPU can't jump to.
+    frame_out: dict[int, dict[int, int]] = {}
+    saved: frozenset = frozenset()
+    for k, ev in enumerate(events):
+        if not ev.frame:
+            continue
+        lo, before, now = ev.frame
+        saved = saved | now                # slots that held saved registers at an earlier call too
+        for x, old in zip(range(lo, 0), before):
+            if x in saved:
+                continue
+            v = m.eval(z3.Select(inputs.frame_out(k), z3.BitVecVal(x, 64)), model_completion=True).as_long()
+            if m.eval(old, model_completion=True).as_long() != v:
+                frame_out.setdefault(k, {})[x] = v
+    return Counterexample(regs, default, mem, calls, differs, calls_hi, frame_out)
 
 
 # --------------------------------------------------------------------------- linear normalisation
@@ -951,15 +1279,14 @@ def lemma_certificate(n: _Normaliser, about: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def check_lemmas(text: str, timeout_ms: int = 10000) -> tuple[int, list[str]]:
+def check_lemmas(text: str, timeout_ms: int | None = None, rlimit: int = LEMMA_RLIMIT) -> tuple[int, list[str]]:
     """Re-check a lemma certificate block by block; returns (lemmas checked, the ones not unsat, each named
-    with its answer: "... (sat)" is a refuted lemma, "... (unknown)" one the solver could not decide in
-    timeout_ms)."""
+    with its answer: "... (sat)" is a refuted lemma, "... (unknown)" one the solver could not decide within
+    its work budget of rlimit units; timeout_ms is only a wall-clock backstop)."""
     blocks = re.findall(r"; lemma: (.*?)\n\(push 1\)\n(.*?)\n\(pop 1\)", text, re.S)
     bad = []
     for name, body in blocks:
-        s = z3.Solver()
-        s.set("timeout", timeout_ms)
+        s = budget(z3.Solver(), rlimit, timeout_ms)
         s.from_string(body)
         r = s.check()
         if r != z3.unsat:

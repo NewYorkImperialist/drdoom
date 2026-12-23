@@ -7,21 +7,32 @@ For each function, callees first (so callers see their callees' recovered names 
   3. Recompile pinned to the original's addresses; a build error -> repair with the compiler log.
   4. `equiv.check` against the original bytes.
        COUNTEREXAMPLE: replay it concretely, send the replayed difference back -> repair.
+       The function's signature and its calls' come from clang's IR of the C (abi_facts), and the prototype
+       field must agree with the definition. Values the prover can't compare yet (floats, structs through a
+       hidden pointer or on the stack, ...) make it UNSUPPORTED.
+       Policy U3: the whole return register (and every register argument of a call) is compared first; a
+       difference only in bits the declared types call junk is proven again at those widths, and the verdict
+       becomes PROVEN_ASSUMING / BOUNDED_ASSUMING with a label ("PROVEN (assumes return type int)").
        PROVEN: fuzz both versions; any difference is a prover bug, reported as PROVER_BUG (never PROVEN).
        BOUNDED (loops, proven up to the loop bound): fuzz too; a difference is past the bound -> repair.
-       UNKNOWN / UNSUPPORTED / LOOP: differential fuzzing -> TESTED (a difference -> repair).
+       BOUNDED: a difference inside the loop bound is a prover bug, reported as PROVER_BUG.
+       UNKNOWN / UNSUPPORTED / LOOP: differential fuzzing -> TESTED with at least verify.MIN_CONCLUSIVE
+       conclusive runs, else UNKNOWN (a difference -> repair).
   At most `Options.max_repairs` repair rounds per function.
 
-Verdicts: PROVEN, BOUNDED, TESTED, UNKNOWN (no proof and fuzzing inconclusive), COUNTEREXAMPLE (gave up with a
-known difference), FAILED (never built, or an API/schema error), REFUSED (Claude declined), PROVER_BUG.
+Verdicts: PROVEN, PROVEN_ASSUMING, BOUNDED, BOUNDED_ASSUMING, TESTED, UNKNOWN (no proof and fuzzing
+inconclusive), COUNTEREXAMPLE (gave up with a known difference), FAILED (never built, or an API/schema error),
+REFUSED (Claude declined), PROVER_BUG.
 
 Outputs in `out_dir` (an `outdir.OutDir`: no writes through symlinks, atomic replace): `<name>.c` per
-accepted function (PROVEN, BOUNDED, TESTED, UNKNOWN), `attempts/<name>.c` for the rest, a `<name>.smt2`
-certificate per PROVEN or BOUNDED function, and `report.json`.
+accepted function (PROVEN, BOUNDED, their _ASSUMING forms, TESTED), `attempts/<name>.c` for the rest (UNKNOWN
+included: nothing about it was checked), a `<name>.smt2` certificate per proven function (with `; ASSUMES` lines
+for a labelled one), and `report.json` (with the compiler and flags the proofs are about: `build_record`).
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 import tempfile
@@ -30,7 +41,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
-from drdoom import binfmt, build, contract, cproto, equiv, outdir, retuse, verify
+from drdoom import abi_facts, binfmt, build, contract, cproto, equiv, outdir, retuse, verify
 from drdoom import decompile as _decompile
 from drdoom import scribe as _scribe
 from drdoom.decompile import DecompiledFunction
@@ -42,9 +53,16 @@ from drdoom.symex import Signature
 
 PROVEN, BOUNDED, TESTED, UNKNOWN, COUNTEREXAMPLE, FAILED, REFUSED, PROVER_BUG = (
     "PROVEN", "BOUNDED", "TESTED", "UNKNOWN", "COUNTEREXAMPLE", "FAILED", "REFUSED", "PROVER_BUG")
-VERDICTS = (PROVEN, BOUNDED, TESTED, UNKNOWN, COUNTEREXAMPLE, FAILED, REFUSED, PROVER_BUG)
+# Proven only at the declared width of the return value or of callee arguments (policy U3): the verdict
+# carries a label naming the type it relies on (FunctionReport.label, .assumes). Never plain PROVEN.
+PROVEN_ASSUMING, BOUNDED_ASSUMING = contract.PROVEN_ASSUMING, contract.BOUNDED_ASSUMING
+VERDICTS = (PROVEN, PROVEN_ASSUMING, BOUNDED, BOUNDED_ASSUMING, TESTED, UNKNOWN, COUNTEREXAMPLE, FAILED,
+            REFUSED, PROVER_BUG)
 MAX_C_SOURCE = 256 << 10        # characters of C for one function's translation unit
-ACCEPTED = (PROVEN, BOUNDED, TESTED, UNKNOWN)    # written as <name>.c; anything else goes to attempts/
+# <name>.c; anything else goes to attempts/. UNKNOWN (no proof, too few conclusive test runs) is not accepted: nothing about
+# it was checked, so it must not sit next to the proven files.
+ACCEPTED = (PROVEN, PROVEN_ASSUMING, BOUNDED, BOUNDED_ASSUMING, TESTED)
+CERTIFIED = (PROVEN, PROVEN_ASSUMING, BOUNDED, BOUNDED_ASSUMING)                  # come with a certificate
 ATTEMPTS = "attempts"
 
 
@@ -64,7 +82,9 @@ class ScribeLike(Protocol):
 @dataclass
 class Options:
     max_repairs: int = 3
-    timeout_ms: int = 60000           # solver timeout per equivalence check
+    # Wall-clock backstop per solver call (None: equiv.BACKSTOP_MS, far off). Verdicts come from work budgets
+    # (equiv.MAIN_RLIMIT and friends), so they do not depend on machine load unless this fires.
+    timeout_ms: int | None = None
     fuzz_proven: int = 200            # random runs cross-checking a PROVEN verdict
     fuzz_tested: int = 500            # random runs of differential testing when there is no proof
     loop_bound: int = equiv.DEFAULT_LOOP_BOUND   # K for BOUNDED proofs of loops (0: loop-free only)
@@ -86,8 +106,10 @@ class FunctionReport:
     orig_name: str
     name: str = ""
     prototype: str = ""
-    signature: dict | None = None     # the widths the proof is about (from the recovered prototype)
+    signature: dict | None = None     # declared widths, from clang's IR of the C (abi_facts), not the prototype text
     verdict: str = FAILED
+    label: str = ""                   # PROVEN_ASSUMING / BOUNDED_ASSUMING: e.g. "PROVEN (assumes return type int)"
+    assumes: list[str] = field(default_factory=list)   # the declared types such a verdict relies on
     detail: str = ""
     attempts: int = 0                 # scribe answers received (1 + repairs)
     repairs: int = 0
@@ -99,9 +121,11 @@ class FunctionReport:
     fuzz: dict | None = None
     c_file: str | None = None
     certificate: str | None = None
-    # PROVEN via the normaliser: {".original.smt2": ..., ".lemmas.smt2": ...} (text, then file paths)
+    # PROVEN via the normaliser: {".original.smt2": ..., ".lemmas.smt2": ...} (text, then file paths); proven
+    # one path pair at a time: also ".pairs.smt2"
     certificate_extra: dict[str, str] = field(default_factory=dict)
     notes: str = ""
+    abi: dict | None = None           # ABI facts of the C: the function and every call, indirect ones too
     rounds: list[Round] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -110,7 +134,7 @@ class FunctionReport:
         return d
 
 
-CERT_SUFFIXES = (".smt2", ".original.smt2", ".lemmas.smt2")
+CERT_SUFFIXES = (".smt2", ".original.smt2", ".lemmas.smt2", ".pairs.smt2")
 
 
 def certificate_extra(res: equiv.Result) -> dict[str, str]:
@@ -119,28 +143,126 @@ def certificate_extra(res: equiv.Result) -> dict[str, str]:
         out[".original.smt2"] = res.original_smt2
     if res.lemmas_smt2:
         out[".lemmas.smt2"] = res.lemmas_smt2
+    if res.pairs_smt2:                # proven one path pair at a time (equiv.check_pairs re-checks it)
+        out[".pairs.smt2"] = res.pairs_smt2
     return out
 
 
-def write_certificate(rep: FunctionReport, out: OutDir, stem: str) -> Path:
-    """Write rep's certificate to <stem>.smt2 in `out` and its companions next to it; keep the paths in rep."""
-    cert = out.write_text(f"{stem}.smt2", rep.certificate)
+def build_record(arch=None, abi: str = "") -> dict[str, Any]:
+    """What a proof is about besides the C: drdoom's version, the clang that compiled it (its version line) and
+    the exact front-end flags, the loop bound, and the compiler sandbox. Goes into report.json and the
+    certificates (README: "The compiler flags are recorded, because the proof is about this exact build")."""
+    from drdoom import __version__, sandbox
+    rec: dict[str, Any] = {"drdoom_version": __version__, "clang": _clang_version()}
+    if arch is not None:
+        try:
+            rec["cflags"] = build.frontend_flags(arch, abi)[1:]
+        except ValueError:
+            pass
+    rec["sandbox"] = sandbox.describe()
+    return rec
+
+
+_CLANG_VERSION: dict[str, str] = {}
+
+
+def _clang_version() -> str:
+    import subprocess
+    cc = build.clang()
+    if cc not in _CLANG_VERSION:
+        try:   # `--version` reads no input: no sandbox needed
+            p = subprocess.run([cc, "--version"], capture_output=True, text=True, timeout=20,
+                               stdin=subprocess.DEVNULL, check=False)
+            line = p.stdout.splitlines()[0].strip() if p.returncode == 0 and p.stdout else ""
+        except (OSError, subprocess.SubprocessError):
+            line = ""
+        _CLANG_VERSION[cc] = build._printable(line)[:200] or f"{cc} (version unknown)"
+    return _CLANG_VERSION[cc]
+
+
+def _with_build_lines(smt2: str, record: dict[str, Any] | None) -> str:
+    """The certificate with `; recompiled with: ...` and `; drdoom <version>` after its comment header."""
+    if not record or not smt2:
+        return smt2
+    lines = smt2.split("\n")
+    i = next((k for k, ln in enumerate(lines) if not ln.startswith(";")), len(lines))
+    flags = " ".join(record.get("cflags") or [])
+    add = [f"; recompiled with: {record.get('clang', '?')}" + (f", flags: {flags}" if flags else ""),
+           f"; drdoom {record.get('drdoom_version', '?')}, compiler sandbox: {record.get('sandbox', '?')}"]
+    return "\n".join(lines[:i] + add + lines[i:])
+
+
+def write_certificate(rep: FunctionReport, out: OutDir, stem: str, record: dict[str, Any] | None = None) -> Path:
+    """Write rep's certificate to <stem>.smt2 in `out` and its companions next to it; keep the paths in rep.
+    `record` (`build_record`): the build the proof is about, written into each file's header."""
+    cert = out.write_text(f"{stem}.smt2", _with_build_lines(rep.certificate, record))
     rep.certificate = str(cert)
     for suffix in CERT_SUFFIXES[1:]:
         text = rep.certificate_extra.get(suffix)
         if text is None:
             out.unlink(stem + suffix)
         else:
-            rep.certificate_extra[suffix] = str(out.write_text(stem + suffix, text))
+            rep.certificate_extra[suffix] = str(out.write_text(stem + suffix, _with_build_lines(text, record)))
     return cert
 
 
-def c_header(verdict: str, name: str, orig_name: str, entry: int) -> str:
-    """The first line of a saved .c file. Names come from the agent and the binary: nothing in them may end
-    the comment early or break the line."""
-    def safe(s: str) -> str:
-        return build._printable(s).replace("\n", " ").replace("*/", "* /")[:200]
-    return f"/* drdoom: {verdict}. {safe(name)} recovered from {safe(orig_name)} @ {entry:#x} */\n"
+def verdict_text(rep: FunctionReport) -> str:
+    """The verdict as people are shown it, with what it depends on: "PROVEN", "BOUNDED (K=8)",
+    "PROVEN (assumes return type int)", "BOUNDED (K=8, assumes ...)", "TESTED (no proof; 130/500 random runs
+    completed and agree)", "UNKNOWN (not checked)", "UNKNOWN (too few test runs: 10/500 completed, 50 needed)"."""
+    v, k = rep.verdict, (rep.prover or {}).get("bound")
+    assumes = "; ".join(rep.assumes)
+    if v in (BOUNDED, BOUNDED_ASSUMING):
+        inner = ", ".join(p for p in (f"K={k}" if k is not None else "",
+                                      f"assumes {assumes}" if assumes else "") if p)
+        return f"BOUNDED ({inner})" if inner else BOUNDED
+    if v == PROVEN_ASSUMING:
+        return f"PROVEN (assumes {assumes})" if assumes else (rep.label or v)
+    if v == TESTED:
+        fz = rep.fuzz or {}
+        if isinstance(fz.get("runs"), int) and isinstance(fz.get("conclusive"), int):
+            return f"TESTED (no proof; {fz['conclusive']}/{fz['runs']} random runs completed and agree)"
+        return "TESTED (no proof)"
+    if v == UNKNOWN:
+        fz = rep.fuzz or {}
+        c, r = fz.get("conclusive"), fz.get("runs")
+        if isinstance(c, int) and isinstance(r, int) and c > 0:
+            need = fz.get("min_conclusive") if isinstance(fz.get("min_conclusive"), int) else verify.MIN_CONCLUSIVE
+            return f"UNKNOWN (too few test runs: {c}/{r} completed, {need} needed)"
+        return "UNKNOWN (not checked)"
+    return v
+
+
+_ASSUMED = "and only if callers and callees use values as the named declared types say"
+_HEADER_MEANING = {
+    PROVEN: "equal to the machine code on every input, under drdoom's stated assumptions",
+    PROVEN_ASSUMING: "equal to the machine code on every input, " + _ASSUMED,
+    TESTED: "no proof; random testing found no difference",
+    UNKNOWN: "not checked: no proof, and too few random test runs completed to call it tested",
+    PROVER_BUG: "a drdoom bug: the prover said PROVEN but testing found a difference; nothing is proven",
+    COUNTEREXAMPLE: "an attempt, not a result: it differs from the machine code",
+}
+
+
+def c_header(verdict: str, name: str, orig_name: str, entry: int, rep: FunctionReport | None = None,
+             stem: str | None = None) -> str:
+    """The first line of a saved .c file: the verdict with its loop bound or assumption and what it means.
+    Names come from the agent and the binary: nothing in them may end the comment early or break the line."""
+    def safe(s: str, n: int = 200) -> str:
+        return build._printable(s).replace("\n", " ").replace("*/", "* /")[:n]
+    shown = verdict_text(rep) if rep is not None else verdict
+    if verdict in (BOUNDED, BOUNDED_ASSUMING):
+        k = (rep.prover or {}).get("bound") if rep is not None else None
+        meaning = (contract.bounded_text(k) if isinstance(k, int) else
+                   "proven only for inputs whose loops stay within the loop bound")
+        if verdict == BOUNDED_ASSUMING:
+            meaning += ", " + _ASSUMED
+    else:
+        meaning = _HEADER_MEANING.get(verdict, "an attempt, not a result: it did not pass drdoom's checks")
+    if stem and verdict in CERTIFIED:
+        meaning += f"; certificate {stem}.smt2"
+    return (f"/* drdoom: {safe(shown, 300)}: {meaning}. {safe(name)} recovered from {safe(orig_name)} "
+            f"@ {entry:#x}. */\n")
 
 
 @dataclass
@@ -172,10 +294,12 @@ class RunReport:
                 t[k] = t.get(k, 0) + v
         return t
 
+    build: dict[str, Any] = field(default_factory=dict)   # build_record(): compiler, flags, sandbox, loop bound
+
     def to_dict(self) -> dict[str, Any]:
         return {"binary": self.binary, "arch": self.arch, "model": self.model, "effort": self.effort,
                 "out_dir": self.out_dir, "seconds": round(self.seconds, 2), "counts": self.counts,
-                "cost_usd": self.cost_usd, "tokens": self.tokens,
+                "cost_usd": self.cost_usd, "tokens": self.tokens, **self.build,
                 "functions": [f.to_dict() for f in self.functions]}
 
 
@@ -292,7 +416,7 @@ def describe_inputs(arch, sig: Signature, regs: dict[str, int], mem: Callable[[i
     return lines
 
 
-def counterexample_feedback(pair: verify.Pair, res: equiv.Result, diffs: list[str]) -> str:
+def counterexample_feedback(pair: verify.Pair, res: equiv.Result, rr: verify.ReplayReport) -> str:
     cx = res.counterexample
     # Read-only data bytes are facts the solver had to keep; list only the bytes it chose.
     facts = [(a, a + len(d)) for im in (pair.original, pair.rec.image) for a, d in im.rodata]
@@ -306,18 +430,27 @@ def counterexample_feedback(pair: verify.Pair, res: equiv.Result, diffs: list[st
              "compiled C behave differently.",
              f"differs in: {res.reason or 'unspecified'}"]
     lines += describe_inputs(pair.arch, pair.sig, cx.regs, mem, calls, explicit)
-    if diffs:
+    if rr.diffs:
         lines.append("concrete replay of these inputs (original = the binary, recovered = your C):")
-        lines += [f"  {d}" for d in diffs]
+        lines += [f"  {d}" for d in rr.diffs]
+    elif not rr.conclusive:
+        lines.append(f"(the emulator couldn't run these inputs ({rr.reason or 'no reason given'}); trust the "
+                     "prover's list above)")
     else:
-        lines.append("(these inputs did not reproduce in the emulator; trust the prover's list above)")
+        lines.append("(these inputs ran and both versions agreed: the difference is in something the emulator "
+                     "doesn't model; trust the prover's list above)")
     return "\n".join(lines)
 
 
 def fuzz_feedback(pair: verify.Pair, fz: verify.FuzzReport, prover: equiv.Result) -> str:
     sc = fz.scenario
     if prover.verdict == equiv.BOUNDED:
-        why = (f"the proof only covers loops up to {prover.bound} iterations, and these inputs go further")
+        why = f"the proof covers only inputs on which each loop runs at most {prover.bound} iterations"
+        if fz.max_visits is not None:
+            why += (f", and these inputs go past the bound (an instruction ran {fz.max_visits[0]} times in the "
+                    f"original, {fz.max_visits[1]} in your C)")
+        else:
+            why += ", and these inputs count as past the bound (drdoom could not count their iterations)"
     else:
         why = f"the prover gave no proof: {prover.verdict}" + (f", {prover.reason}" if prover.reason else "")
     lines = [f"COUNTEREXAMPLE from random testing ({why}): on these inputs the original machine "
@@ -372,13 +505,25 @@ def return_use_lookup(image: binfmt.Image, funcs: dict) -> Callable[[int], retus
         if entry not in cache:
             cache[entry] = retuse.return_use(image.arch, entry, ranges)
         return cache[entry]
+    analysis: list = []
+
+    def demand(entry: int) -> retuse.DemandedBits:
+        """The bits of entry's return value its known callers depend on (demanded-bits analysis, exact where
+        return_use's byte count overestimates: AArch64 callers read w0 and mask it)."""
+        if not analysis:
+            # Every function may have callers outside what was analysed, so a caller's own return value counts
+            # as demanded in full: what a call site demands of the result is then what the caller's code uses.
+            analysis.append(retuse.DemandAnalysis(image.arch, ranges, open_callers=set(ranges)))
+        return analysis[0].ret_demand(entry)
+    lookup.demand = demand                # type: ignore[attr-defined]
     return lookup
 
 
 @dataclass
 class Check:
-    """One candidate's outcome. `done`: `rep.verdict` is final (PROVEN, TESTED, UNKNOWN or PROVER_BUG);
-    otherwise `kind` names the problem and `feedback` is the repair text the scribe gets."""
+    """One candidate's outcome. `done`: `rep.verdict` is final (PROVEN, PROVEN_ASSUMING, BOUNDED,
+    BOUNDED_ASSUMING, TESTED, UNKNOWN or PROVER_BUG); otherwise `kind` names the problem and `feedback` is the
+    repair text the scribe gets."""
     done: bool
     kind: str = ""                    # "lint" | "build error" | "counterexample"
     feedback: str = ""
@@ -386,39 +531,323 @@ class Check:
     build_log: str = ""
 
 
+def signature_dict(sig: Signature) -> dict:
+    d: dict[str, Any] = {"ret_bytes": sig.ret_bytes, "arg_bytes": list(sig.arg_bytes)}
+    if sig.variadic:
+        d["variadic"] = True
+    if sig.has_float:
+        d["has_float"] = True
+    if sig.ret_ext:
+        d["ret_ext"] = sig.ret_ext
+    return d
+
+
+def signature_from_dict(d: Any) -> Signature | None:
+    """The Signature `signature_dict` wrote, or None if `d` isn't one (an older or malformed report)."""
+    if not isinstance(d, dict):
+        return None
+    ret, args = d.get("ret_bytes"), d.get("arg_bytes")
+    if (not isinstance(ret, int) or isinstance(ret, bool) or not 0 <= ret <= 16 or not isinstance(args, list)
+            or len(args) > 64 or not all(isinstance(a, int) and not isinstance(a, bool) and 0 < a <= 8 for a in args)):
+        return None
+    ext = d.get("ret_ext") if d.get("ret_ext") in ("sext", "zext") else ""
+    return Signature(ret, list(args), variadic=d.get("variadic") is True, has_float=d.get("has_float") is True,
+                     ret_ext=ext)
+
+
+def callee_signature(rep: FunctionReport) -> Signature | None:
+    """What callers of this function compare at their calls: the signature its C compiled to (from the IR
+    facts); the prototype text only when the C never got that far (it did not build)."""
+    sig = signature_from_dict(rep.signature)
+    if sig is not None:
+        return sig
+    try:
+        return cproto.parse_prototype(rep.prototype)
+    except cproto.PrototypeError:
+        return None
+
+
+def caller_signature(rep: FunctionReport) -> Signature | None:
+    """The signature callers compare their calls to this function at: only when its own proof (PROVEN or
+    BOUNDED, labelled or not) bounds what the original reads (review M2), and then marked trusted. Otherwise
+    None, and callers keep Ghidra's prototype."""
+    if rep.verdict not in CERTIFIED:
+        return None
+    sig = callee_signature(rep)
+    return None if sig is None else dataclasses.replace(sig, trusted=True)
+
+
+@dataclass
+class Plan:
+    """What the prover compares for one candidate, from clang's IR of its C (`abi_facts`)."""
+    sig: Signature                    # the declared widths (rep.signature; the U3 fallback for the return)
+    strict_sig: Signature             # the same, with the whole return register compared (U3: tried first)
+    callees: dict[int, Signature]     # each callee at its declared argument widths (the U3 fallback)
+    # Tried first: every argument at 8 bytes (all argument registers, unless the callee's own proof bounds
+    # what it reads), and a narrow result's unused bits as separate unknowns per version.
+    strict_callees: dict[int, Signature]
+    narrow: dict[int, list[int]]      # callee -> arguments (registers, then stack slots) declared below 8 bytes
+    names: dict[int, str]             # callee address -> name in the C
+    ret_type: str                     # the declared return type, as C text (for the label)
+    reasons: list[str]                # why the prover can't compare this exactly (any reason: not PROVEN)
+    nargs: dict[int, int] = field(default_factory=dict)       # callee -> argument registers it declares, when
+                                                              # the strict pass compares all of them (H3)
+    narrow_ret: list[int] = field(default_factory=list)       # callees whose declared result leaves bits unused
+
+
+def _ret_type_text(prototype: str) -> str:
+    try:
+        ret = cproto.split_prototype(prototype)[0]
+    except cproto.PrototypeError:
+        return "?"
+    ret = re.sub(r"\b(?:static|inline|__inline|__inline__|extern|_Noreturn|register)\b", " ", ret)
+    ret = " ".join(ret.split()) or "int"
+    return build._printable(ret)[:60]
+
+
+def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[str, int],
+              known: dict[int, Signature], prototype: str, original_prototype: str = "") -> Plan:
+    """The function's Signature and its callees' from the facts of its C. A callee's known signature (its
+    own C when it was recovered, else Ghidra's prototype) is merged with every call to it in this C, so the
+    C can't narrow what is compared by declaring the callee differently."""
+    arch, abi = ctx.image.arch, ctx.abi
+    nregs = len(arch.arg_regs)
+    own, reasons = abi_facts.signature(facts.definition, arch, abi)
+    sites: dict[int, list[Signature]] = {}
+    for c in facts.calls:
+        s, why = abi_facts.signature(c, arch, abi)
+        reasons += why
+        if c.callee is not None and c.callee in pinned:
+            sites.setdefault(pinned[c.callee], []).append(s)
+    if original_prototype:
+        # Ghidra's view of the original machine code: a float there that the C doesn't have (a `void f(void)`
+        # for a function returning double) would otherwise go unseen, since the prover compares no vector
+        # registers. Only ever makes the result more conservative.
+        try:
+            if cproto.parse_prototype(cproto.ghidra_to_c(original_prototype)).has_float:
+                reasons.append("Ghidra's analysis of the original machine code gives this function floating-point "
+                               "or vector values, which the prover does not compare yet")
+        except cproto.PrototypeError:
+            pass
+    names = {a: n for n, a in pinned.items()}
+    callees, strict, narrow, nargs, narrow_ret = {}, {}, {}, {}, []
+    for addr in sorted(set(known) | set(sites)):
+        m = abi_facts.merge(([known[addr]] if addr in known else []) + sites.get(addr, []))
+        trusted = addr in known and known[addr].trusted
+        # The ABI's widening of char/short (contract.arg_bytes) holds for stack slots as for registers (M1).
+        typed = [contract.arg_bytes(w, abi) for w in m.arg_bytes]
+        # The result: the bytes the ABI makes the callee define (Apple arm64 extends char/short to 4).
+        ret_abi = contract.ret_bytes(m.ret_bytes, abi) if 0 < m.ret_bytes < 8 else 0
+        callees[addr] = dataclasses.replace(m, arg_bytes=typed, ret_abi=ret_abi, ret_junk=False)
+        # Strict pass (U3, review H3/M1): every argument at 8 bytes, stack slots included, and every argument
+        # register unless the callee's own proof bounds what it reads (a prototype from Ghidra or from an
+        # unproven C may miss parameters).
+        full = [8] * len(typed)
+        nreg = min(len(typed), nregs)
+        if not trusted and not m.variadic and nreg < nregs and len(typed) <= nregs:
+            full = [8] * nregs
+            nargs[addr] = nreg
+        strict[addr] = dataclasses.replace(m, arg_bytes=full, ret_abi=ret_abi, ret_junk=True)
+        low = [i for i, w in enumerate(typed) if w < 8]
+        if low:
+            narrow[addr] = low
+        if 0 < m.ret_bytes < 8 and max(ret_abi, m.ret_bytes) < 8 or 8 < m.ret_bytes < 16:
+            narrow_ret.append(addr)
+    sig = dataclasses.replace(own, ret_bytes=contract.ret_bytes(own.ret_bytes, abi))
+    strict_sig = dataclasses.replace(own, ret_bytes=contract.strict_ret_bytes(own.ret_bytes))
+    return Plan(sig, strict_sig, callees, strict, narrow, names, _ret_type_text(prototype),
+                list(dict.fromkeys(reasons)), nargs, narrow_ret)
+
+
+# Parts of a counterexample a declared type can excuse: the return value, and arguments of calls.
+_RET_PARTS = ("return value", "return value (second register)")
+_ARG_PART = re.compile(r"call \d+ argument \d+")
+
+
+def _relaxable(reason: str) -> set[str] | None:
+    """{"ret", "args"}: what a counterexample differs in, if every part is a return value or a call argument;
+    None if anything else differs (then no declared type excuses it)."""
+    cats = set()
+    for part in (p.strip() for p in reason.split(", ")):
+        if part in _RET_PARTS:
+            cats.add("ret")
+        elif _ARG_PART.fullmatch(part):
+            cats.add("args")
+        else:
+            return None
+    return cats or None
+
+
+def _assumptions(plan: Plan, relaxed: set[str], arch) -> tuple[list[str], list[str]]:
+    """(label texts, certificate header lines) for the relaxations a proof used."""
+    labels, lines = [], []
+    nregs = len(arch.arg_regs)
+
+    def name(a: int) -> str:
+        return build._printable(plan.names.get(a, f"{a:#x}"))[:60]
+
+    if "ret" in relaxed:
+        labels.append(f"return type {plan.ret_type}")
+        lines.append(f"callers use only {contract.bits_text(plan.sig.ret_bytes, (arch.ret_reg, arch.ret_reg2))} "
+                     f"(return type {plan.ret_type})")
+    if "args" in relaxed:
+        who = sorted(name(a) for a in set(plan.narrow) | set(plan.nargs))
+        labels.append("argument types of " + ", ".join(who))
+        for a in sorted(set(plan.narrow) | set(plan.nargs)):
+            if a in plan.nargs:
+                lines.append(f"{name(a)} reads no argument register past its {plan.nargs[a]} declared "
+                             f"({', '.join(arch.arg_regs[plan.nargs[a]:])})")
+            for i in plan.narrow.get(a, []):
+                w = plan.callees[a].arg_bytes[i]
+                where = arch.arg_regs[i] if i < nregs else f"stack slot {i - nregs}"
+                lines.append(f"{name(a)} uses only bits 0..{8 * w - 1} of argument {i} ({where})")
+    if "cret" in relaxed:
+        labels.append("result types of " + ", ".join(sorted(name(a) for a in plan.narrow_ret)))
+        for a in plan.narrow_ret:
+            c = plan.callees[a]
+            if c.ret_bytes > 8:
+                lines.append(f"{name(a)} returns {c.ret_bytes} bytes: bits {8 * (c.ret_bytes - 8)}..63 of "
+                             f"{arch.ret_reg2} are zero after the call")
+                continue
+            abi = max(c.ret_abi, c.ret_bytes)
+            ext = (f", bits {8 * c.ret_bytes}..{8 * abi - 1} its {'sign' if c.ret_ext == 'sext' else 'zero'} "
+                   "extension" if abi > c.ret_bytes else "")
+            lines.append(f"{name(a)} returns {c.ret_bytes} byte(s){ext}: bits {8 * abi}..63 of {arch.ret_reg} "
+                         "are zero after the call")
+    return labels, [f"; ASSUMES (not checked): {ln}" for ln in lines]
+
+
+def _with_header(smt2: str | None, lines: list[str]) -> str | None:
+    if not smt2 or not lines:
+        return smt2
+    first, nl, rest = smt2.partition("\n")
+    return first + nl + "\n".join(lines) + "\n" + rest
+
+
+@dataclass
+class Proof:
+    """The outcome of the U3 proving step."""
+    res: equiv.Result
+    pair: verify.Pair                 # the comparison `res` is about (replay and fuzz use it)
+    assumes: list[str] = field(default_factory=list)
+    header: list[str] = field(default_factory=list)
+    full: equiv.Result | None = None  # the full-width attempt, when a declared width was tried after it
+    relaxed: set = field(default_factory=set)   # what the proof relies on: "ret", "args", "cret"
+
+
+def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Recompiled, plan: Plan,
+             name: str) -> Proof:
+    """Policy U3 (spike/RETURN-WIDTH-PLAN.md), at the pipeline level: prove with the whole return register, every
+    argument of a direct call at 8 bytes (every argument register for a callee whose own proof doesn't bound
+    what it reads), and the unused bits of a callee's narrow result as separate unknowns per version
+    (RETURN-WIDTH.md 5(d)). If that gives a counterexample, and the declared types say the differing bits may
+    differ (a return value, call arguments, or failing those, callee results), prove again trusting those
+    types. A proof then holds only under them, and says so."""
+    opt = ctx.options
+
+    def callees(args: bool, cret: bool) -> dict[int, Signature]:
+        base = plan.callees if args else plan.strict_callees
+        return {a: (dataclasses.replace(s, ret_junk=not cret) if s.ret_junk == cret else s) for a, s in base.items()}
+
+    def pair(ret: bool, args: bool, cret: bool | None = None) -> verify.Pair:
+        return verify.Pair(ctx.image, rep.entry, code, rec, plan.sig if ret else plan.strict_sig,
+                           callees(args, args if cret is None else cret), name)
+
+    def attempt(relaxed: set) -> tuple[verify.Pair, equiv.Result]:
+        p = pair("ret" in relaxed, "args" in relaxed, "cret" in relaxed)
+        return p, p.prove(opt.timeout_ms, opt.loop_bound)
+
+    p1 = pair(False, False)
+    r1 = p1.prove(opt.timeout_ms, opt.loop_bound)
+    if r1.verdict in (equiv.PROVEN, equiv.BOUNDED, equiv.COUNTEREXAMPLE):
+        if r1.verdict != equiv.COUNTEREXAMPLE:
+            return Proof(r1, p1)
+    else:                             # no proof: test at the declared widths, as before U3
+        return Proof(r1, pair(True, True))
+    can = {"ret": plan.sig.ret_bytes != plan.strict_sig.ret_bytes, "args": bool(plan.narrow or plan.nargs),
+           "cret": bool(plan.narrow_ret)}
+
+    def grow(reason: str, relaxed: set) -> set | None:
+        # The parts named first; callee results (which show up wherever the result flows) only after.
+        more = _relaxable(reason)
+        if more and not more <= relaxed and all(can[c] for c in more):
+            return relaxed | more
+        if can["cret"] and "cret" not in relaxed:
+            return relaxed | {"cret"}
+        return None
+
+    relaxed = grow(r1.reason, set())
+    if relaxed is None:
+        return Proof(r1, p1)
+    while True:
+        p, r = attempt(relaxed)
+        if r.verdict in (equiv.PROVEN, equiv.BOUNDED):
+            # Drop what the proof turns out not to need, so the label names only real assumptions.
+            for c in sorted(relaxed):
+                if len(relaxed) == 1:
+                    break
+                p2, r2 = attempt(relaxed - {c})
+                if r2.verdict == r.verdict:
+                    relaxed, p, r = relaxed - {c}, p2, r2
+            labels, header = _assumptions(plan, relaxed, ctx.image.arch)
+            return Proof(r, p, labels, header, r1, set(relaxed))
+        if r.verdict == equiv.COUNTEREXAMPLE:
+            bigger = grow(r.reason, relaxed)
+            if bigger is not None:
+                relaxed = bigger
+                continue
+            return Proof(r, p, full=r1)   # differs even where the declared types count
+        return Proof(r, pair(True, True), full=r1)
+
+
+def _refuted_return_label(ctx: CheckContext, entry: int, plan: Plan, proof: Proof) -> str:
+    """Review M3: a proof that relies on the declared return type, when the original's known callers depend on
+    more bits of the return register than that type defines. The assumption is checkable and false, so the
+    candidate is rejected (with what to declare) instead of labelled. Kept when no caller is known."""
+    demand = getattr(ctx.return_use, "demand", None)
+    if "ret" not in proof.relaxed or demand is None or proof.res.verdict not in (equiv.PROVEN, equiv.BOUNDED):
+        return ""
+    try:
+        d = demand(entry)
+    except Exception:  # noqa: BLE001 - the analysis is a check on a label; no answer keeps the label
+        return ""
+    used = retuse.mask_width(d.known)
+    if used <= plan.sig.ret_bytes:
+        return ""
+    sites = ", ".join(f"{s.site:#x}" for s in d.sites if s.mask >> (8 * plan.sig.ret_bytes))[:200]
+    return (f"the proof holds only if callers use just {plan.sig.ret_bytes} byte(s) of the return value (return "
+            f"type {plan.ret_type}), but callers in the original binary depend on {used} byte(s) of the return "
+            f"register (call sites: {sites}). Declare a return type of that width (4 bytes: int/uint32_t; "
+            f"8 bytes: long/uint64_t/a pointer) and return the full value.")
+
+
+def _reject(rep: FunctionReport, rnd: int, problems: list[str], when: str = "compiling") -> Check:
+    text = "\n".join(f"- {p}" for p in problems)
+    rep.rounds.append(Round(rnd, "lint", "rejected", text))
+    return Check(False, "lint", f"drdoom's checks rejected the result before {when}:\n" + text, lint=problems)
+
+
 def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: ScribeRequest,
                     result: ScribeResult, code: bytes, callee_sigs: dict[int, Signature],
-                    event: Callable[[str], Any] = lambda _e: None) -> Check:
-    """Lint, recompile, prove, then replay the counterexample or fuzz, for one candidate `result`.
-    Fills in `rep` (signature, prover, counterexample, fuzz, rounds, and on success verdict, detail and
-    the certificate text). `event` receives persona events."""
+                    event: Callable[[str], Any] = lambda _e: None, original_prototype: str = "",
+                    phase: Callable[[str], Any] = lambda _p: None) -> Check:
+    """Lint, recompile, read the C's ABI facts from clang's IR, prove (policy U3), then replay the
+    counterexample or fuzz, for one candidate `result`. Fills in `rep` (signature, abi, prover,
+    counterexample, fuzz, rounds, and on success verdict, label, assumes, detail and the certificate text).
+    `callee_sigs`: what is known about each callee (its own recovered C's signature, else Ghidra's prototype);
+    `original_prototype`: Ghidra's prototype of the original function. `event` receives persona events;
+    `phase` is told "compile", "prove" and "fuzz" as each starts (MCP progress)."""
     problems = lint(request, result)
     if problems:
-        text = "\n".join(f"- {p}" for p in problems)
-        rep.rounds.append(Round(rnd, "lint", "rejected", text))
-        return Check(False, "lint", "drdoom's checks rejected the result before compiling:\n" + text,
-                     lint=problems)
-    sig = cproto.parse_prototype(result.prototype)
-    rep.signature = {"ret_bytes": sig.ret_bytes, "arg_bytes": list(sig.arg_bytes)}
-    if sig.ret_bytes == 0 and ctx.return_use is not None:
-        # A `void` prototype means the return value is never compared, so a rewrite that drops the
-        # result could be proven. Reject it when callers in the original read the return register.
-        use = ctx.return_use(rep.entry)
-        if use.width:
-            sites = ", ".join(f"{a:#x}" for a in use.readers[:5])
-            text = (f"the prototype returns void, but callers in the original binary read {use.width} "
-                    f"byte(s) of the return register after calling this function (call sites: {sites}). "
-                    f"The function returns a value: declare a return type of that width "
-                    f"(4 bytes: int/uint32_t; 8 bytes: long/uint64_t/a pointer) and return it.")
-            rep.rounds.append(Round(rnd, "lint", "rejected", text))
-            return Check(False, "lint", "drdoom's checks rejected the result before compiling:\n- " + text,
-                         lint=[text])
+        return _reject(rep, rnd, problems)
     pinned = {c.name: c.address for c in request.callees}
     pinned.update(result.pinned(request))
     unsupported = ""
+    work = ctx.work / f"{rep.entry:x}-{rnd}"
+    phase("compile")
     try:
         rec = build.recompile(result.c_source, result.name, ctx.image.arch, pinned,
-                              workdir=ctx.work / f"{rep.entry:x}-{rnd}", base=ctx.base, abi=ctx.abi)
+                              workdir=work, base=ctx.base, abi=ctx.abi)
     except build.Unsupported as e:
         # Built, but not the way the original's ABI lays these arguments out: no proof, testing only.
         rec, unsupported = e.rec, e.reason
@@ -427,26 +856,68 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
         rep.rounds.append(Round(rnd, "build", "build error", f"{e.msg}\n{build.summarize_log(e.log)}".strip()))
         return Check(False, "build error", f"BUILD ERROR: {e.msg}.\n{e.log}".strip(),
                      build_log=f"{e.msg}\n{e.log}".strip())
-    pair = verify.Pair(ctx.image, rep.entry, code, rec, sig, callee_sigs, result.name)
-    if unsupported:
-        res = equiv.Result(equiv.UNSUPPORTED, unsupported)
+
+    # What the prover compares comes from clang's IR of this C, never from the prototype text; the prototype
+    # field (what callers will be shown) must say the same as the definition.
+    try:
+        facts = abi_facts.facts_of(result.c_source, result.name, ctx.image.arch, ctx.abi, result.prototype,
+                                   workdir=work / "facts")
+    except build.BuildError as e:
+        log = build.summarize_log(e.log)
+        return _reject(rep, rnd, [f"the prototype field {result.prototype!r} does not compile as a declaration "
+                                  f"after your C (it must use only types the C defines): {log}"], "proving")
+    except (abi_facts.FactsError, cproto.PrototypeError) as e:
+        return _reject(rep, rnd, [f"could not read the function's ABI from the compiled C: {e}"], "proving")
+    wrong = abi_facts.mismatches(facts.claimed, facts.definition)
+    if wrong:
+        return _reject(rep, rnd, wrong + ["make the prototype field the exact head of the definition in c_source"],
+                       "proving")
+    plan = make_plan(ctx, facts, pinned, callee_sigs, result.prototype, original_prototype)
+    rep.signature = signature_dict(plan.sig)
+    rep.abi = abi_facts.summary(facts, plan.reasons)
+    if facts.definition.ret.cls == "none" and ctx.return_use is not None:
+        # A `void` function's return register is compared only under U3's first attempt, and a labelled proof
+        # may drop it. Reject void when callers in the original read the return register.
+        use = ctx.return_use(rep.entry)
+        if use.width:
+            sites = ", ".join(f"{a:#x}" for a in use.readers[:5])
+            return _reject(rep, rnd, [
+                f"the prototype returns void, but callers in the original binary read {use.width} "
+                f"byte(s) of the return register after calling this function (call sites: {sites}). "
+                f"The function returns a value: declare a return type of that width "
+                f"(4 bytes: int/uint32_t; 8 bytes: long/uint64_t/a pointer) and return it."], "proving")
+
+    phase("prove")
+    if unsupported or plan.reasons:
+        # No proof: differential testing only, with callees compared as before (their known signatures). A
+        # layout the prover can't model is one the emulator's comparison can't read either.
+        res = equiv.Result(equiv.UNSUPPORTED, unsupported or "; ".join(plan.reasons))
+        proof = Proof(res, verify.Pair(ctx.image, rep.entry, code, rec, plan.sig, callee_sigs, result.name))
     else:
-        res = pair.prove(ctx.options.timeout_ms, ctx.options.loop_bound)
+        proof = prove_u3(ctx, rep, code, rec, plan, result.name)
+        refuted = _refuted_return_label(ctx, rep.entry, plan, proof)
+        if refuted:
+            return _reject(rep, rnd, [refuted], "accepting the proof")
+    res, pair = proof.res, proof.pair
     rep.prover = _prover_dict(res)
+    if proof.full is not None:
+        rep.prover["full_width"] = {"verdict": proof.full.verdict, "reason": proof.full.reason}
 
     if res.verdict == equiv.COUNTEREXAMPLE:
         event(Events.counterexample)
-        diffs = pair.replay(res.counterexample)
-        rep.counterexample = {"source": "prover", "differs": res.reason, "replayed": bool(diffs),
-                              "replay": diffs}
+        rr = pair.replay_report(res.counterexample)
+        rep.counterexample = {"source": "prover", "differs": res.reason, "replayed": bool(rr.diffs),
+                              "replay": rr.diffs, "replay_conclusive": rr.conclusive, "replay_reason": rr.reason}
         rep.rounds.append(Round(rnd, "prove", equiv.COUNTEREXAMPLE, res.reason))
-        return Check(False, "counterexample", counterexample_feedback(pair, res, diffs))
+        return Check(False, "counterexample", counterexample_feedback(pair, res, rr))
 
     if res.verdict in (equiv.PROVEN, equiv.BOUNDED):
+        phase("fuzz")
         fz = pair.fuzz(ctx.options.fuzz_proven)
         rep.fuzz = fz.to_dict()
-        if not fz.ok and res.verdict == equiv.BOUNDED:
-            # Inputs past the loop bound are outside the proof, so a difference there is a real one.
+        if not fz.ok and res.verdict == equiv.BOUNDED and not fz.within_bound(res.bound):
+            # Inputs past the loop bound are outside the proof, so a difference there is a real one. (One whose
+            # iteration count wasn't measured is treated the same: it can't be placed inside the bound.)
             event(Events.counterexample)
             rep.counterexample = {"source": "fuzz", "differs": "; ".join(fz.failure), "replayed": True,
                                   "replay": fz.failure}
@@ -454,22 +925,40 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
             return Check(False, "counterexample", fuzz_feedback(pair, fz, res))
         if not fz.ok:
             rep.verdict = PROVER_BUG
-            rep.detail = ("the prover said PROVEN but random testing found a difference: "
-                          + "; ".join(fz.failure))
+            if res.verdict == equiv.BOUNDED:
+                rep.detail = (f"the prover said BOUNDED (K={res.bound}) but random testing found a difference "
+                              f"inside the loop bound (no instruction ran more than {max(fz.max_visits)} times; "
+                              f"the proof covers up to {res.bound + 1}): " + "; ".join(fz.failure))
+            else:
+                rep.detail = ("the prover said PROVEN but random testing found a difference: "
+                              + "; ".join(fz.failure))
             rep.rounds.append(Round(rnd, "fuzz", PROVER_BUG, rep.detail))
             return Check(True)
-        rep.verdict, rep.counterexample = res.verdict, None
-        rep.certificate = res.smt2
+        verdict = res.verdict
+        if proof.assumes:
+            verdict = PROVEN_ASSUMING if res.verdict == equiv.PROVEN else BOUNDED_ASSUMING
+            rep.prover["verdict"] = verdict
+            rep.prover["assumes"] = list(proof.assumes)
+        rep.verdict, rep.counterexample = verdict, None
+        rep.assumes = list(proof.assumes)
+        rep.label = contract.label(verdict, proof.assumes) if proof.assumes else ""
+        rep.certificate = _with_header(res.smt2, proof.header)
         rep.certificate_extra = certificate_extra(res)
-        rep.detail = (f"{res.reason}; " if res.verdict == equiv.BOUNDED else "") + \
-            f"{fz.runs} random runs agree" + (f", {rnd} repair(s)" if rnd else "")
-        rep.rounds.append(Round(rnd, "prove", res.verdict))
+        if ".original.smt2" in rep.certificate_extra:
+            rep.certificate_extra[".original.smt2"] = _with_header(rep.certificate_extra[".original.smt2"],
+                                                                   proof.header)
+        rep.detail = (f"assumes {'; '.join(proof.assumes)}; " if proof.assumes else "") + \
+            (f"{contract.bounded_text(res.bound)}; " if res.verdict == equiv.BOUNDED else "") + \
+            f"{fz.conclusive} of {fz.runs} random runs ran to completion and agree" + \
+            (f", {rnd} repair(s)" if rnd else "")
+        rep.rounds.append(Round(rnd, "prove", verdict))
         return Check(True)
 
     # UNKNOWN (e.g. solver timeout), UNSUPPORTED, LOOP: no proof; fall back to differential testing.
     if res.verdict == equiv.UNKNOWN:
         event(Events.solver_timeout)
     rep.rounds.append(Round(rnd, "prove", res.verdict, res.reason))
+    phase("fuzz")
     fz = pair.fuzz(ctx.options.fuzz_tested)
     rep.fuzz = fz.to_dict()
     if not fz.ok:
@@ -480,11 +969,21 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
         return Check(False, "counterexample", fuzz_feedback(pair, fz, res))
     why = f"prover {res.verdict}" + (f" ({res.reason})" if res.reason else "")
     rep.counterexample = None
-    if fz.conclusive:
-        rep.verdict, rep.detail = TESTED, f"{why}; {fz.conclusive}/{fz.runs} random runs agree"
+    agree = f"{fz.conclusive} of {fz.runs} random runs ran to completion and agree"
+    if fz.enough:
+        rep.verdict, rep.detail = TESTED, f"{why}; {agree}"
     else:
-        rep.verdict, rep.detail = UNKNOWN, f"{why}; every random run faulted, nothing tested"
+        rep.verdict, rep.detail = UNKNOWN, (f"{why}; {agree}; at least {verify.MIN_CONCLUSIVE} are needed"
+                                            + inconclusive_text(fz.inconclusive))
     return Check(True)
+
+
+def inconclusive_text(inconclusive: dict[str, int]) -> str:
+    """"; the other runs said nothing: <reason> (<runs>), ..." from FuzzReport.inconclusive, most runs first."""
+    if not inconclusive:
+        return ""
+    parts = sorted(inconclusive.items(), key=lambda kv: -kv[1])
+    return "; the other runs said nothing: " + ", ".join(f"{why} ({n})" for why, n in parts)
 
 
 # ------------------------------------------------------------------------------------- the run
@@ -532,6 +1031,8 @@ class Pipeline:
                 "(0 = no limit).")
         report = RunReport(str(self.binary), image.arch.name, getattr(self.scribe, "model", ""),
                            getattr(self.scribe, "effort", None), str(self.out_dir))
+        self.record = build_record(image.arch, contract.abi_of(image))
+        report.build = {**self.record, "loop_bound": self.opt.loop_bound}
         with tempfile.TemporaryDirectory(prefix="drdoom-work-") as work:
             self.work = Path(work)
             for i, entry in enumerate(order, 1):
@@ -561,9 +1062,9 @@ class Pipeline:
         return report
 
     def _persona_for(self, rep: FunctionReport) -> None:
-        if rep.verdict == PROVEN:
+        if rep.verdict in (PROVEN, PROVEN_ASSUMING):
             self.out.persona(Events.proven)
-        elif rep.verdict == BOUNDED:
+        elif rep.verdict in (BOUNDED, BOUNDED_ASSUMING):
             self.out.persona(Events.bounded)
         elif rep.verdict == TESTED:
             self.out.persona(Events.tested)
@@ -650,21 +1151,26 @@ class Pipeline:
             self._ret_use = return_use_lookup(self.image, self.funcs)
         ctx = CheckContext(self.image, self.base, self.work, self.opt, self._ret_use,
                            contract.abi_of(self.image))
-        c = check_candidate(ctx, rep, rnd, request, result, code, callee_sigs, event=self.out.persona)
+        f = self.funcs.get(rep.entry)
+        c = check_candidate(ctx, rep, rnd, request, result, code, callee_sigs, event=self.out.persona,
+                            original_prototype=getattr(f, "signature", "") or "")
         return c.done, c.kind, c.feedback
 
     def _save(self, rep: FunctionReport, f: DecompiledFunction, result: ScribeResult) -> None:
         stem = self._file_stem(result.name or f.name, f.entry)
-        header = c_header(rep.verdict, result.name, f.name, f.entry)
+        header = c_header(rep.verdict, result.name, f.name, f.entry, rep, stem)
         sub = None if rep.verdict in ACCEPTED else ATTEMPTS
         rep.c_file = str(self.outdir.write_text(f"{stem}.c", header + result.c_source.rstrip() + "\n", sub=sub))
         if rep.certificate:
-            cert = write_certificate(rep, self.outdir, stem)
+            cert = write_certificate(rep, self.outdir, stem, getattr(self, "record", None))
             rep.detail = f"certificate {cert.name}; {rep.detail}"
-        # Callers get this function's recovered name and prototype, even when it isn't proven.
+        # Callers get this function's recovered name and prototype, even when it isn't proven; they compare
+        # their calls to it at the signature its C compiled to only when it is proven (caller_signature).
         try:
             if cproto.prototype_name(result.prototype) == result.name:
-                self.sigs[f.entry] = cproto.parse_prototype(result.prototype)
+                sig = caller_signature(rep)
+                if sig is not None:
+                    self.sigs[f.entry] = sig
                 self.recovered[f.entry] = (result.name, result.prototype)
         except cproto.PrototypeError:
             pass

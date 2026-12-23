@@ -8,14 +8,22 @@ Soundness notes (the trusted base, see equiv.py for the assumptions):
   * Memory is total: every address holds a byte; faults are not modelled.
   * Callees are unknown: a call is an observable event, and what it returns is a fresh value shared by both
     versions (sound because a call whose inputs differ already counts as a behavioural difference).
+  * A callee overwrites the bytes below the stack pointer at the call (its own frame): fresh per version.
+  * A callee given a pointer into this function's frame (in any argument register, a declared stack argument,
+    or stored anywhere in the live frame) can read and write the whole live frame, from the stack pointer at
+    the call up to the entry stack pointer, saved-register slots included (the "frame" model of
+    spike/rd2/CALLEE-MODELS.md): the bytes it can see are compared, and what it leaves there is shared by
+    both versions. That needs the two frames laid out alike where the callee looks.
 """
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 
 import pypcode
 import z3
+from z3 import z3core as _z3c
 
 from drdoom import sleigh_fixes
 from drdoom.arch import Arch
@@ -132,6 +140,8 @@ class Inputs:
         self._call_results: dict[int, z3.BitVecRef] = {}
         self._call_results_hi: dict[int, z3.BitVecRef] = {}
         self._call_mems: dict[int, z3.ArrayRef] = {}
+        self._frame_outs: dict[int, z3.ArrayRef] = {}
+        self._args_outs: dict[int, z3.ArrayRef] = {}
 
     def reg_byte(self, off: int) -> z3.BitVecRef:
         if off in self._byte_owner:
@@ -156,6 +166,20 @@ class Inputs:
         if k not in self._call_mems:
             self._call_mems[k] = z3.Array(f"call{k}_mem", BV64, z3.BitVecSort(8))
         return self._call_mems[k]
+
+    def frame_out(self, k: int) -> z3.ArrayRef:
+        """What callee k left in the caller's frame, indexed by offset from the entry stack pointer. Shared by
+        both versions; used only when the callee could see the frame (a pointer into it was passed)."""
+        if k not in self._frame_outs:
+            self._frame_outs[k] = z3.Array(f"call{k}_frame_out", BV64, z3.BitVecSort(8))
+        return self._frame_outs[k]
+
+    def args_out(self, k: int) -> z3.ArrayRef:
+        """What callee k left in its declared stack-argument slots (the ABI gives them to the callee), indexed
+        by offset from the first slot. Shared by both versions: the callee's inputs are compared."""
+        if k not in self._args_outs:
+            self._args_outs[k] = z3.Array(f"call{k}_stack_args_out", BV64, z3.BitVecSort(8))
+        return self._args_outs[k]
 
     def in_stack_window(self, a: z3.BitVecRef) -> z3.BoolRef:
         return z3.And(z3.ULE(self.sp0 - self.stack_max, a), z3.ULT(a, self.sp0))
@@ -182,7 +206,50 @@ def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return [(lo, hi) for lo, hi in out]
 
 
+# --------------------------------------------------------------------------- term caches
+# Most of symbolic execution is z3's Python wrapper creating objects (spike/rd18/PROVER-SPEED.md), so the
+# hottest pure functions are memoised. Each cache keeps its inputs alive, so an id is never reused while its
+# entry exists; z3 hash-conses terms, so equal terms share an id. They only skip work: every term is the one
+# the plain call would build. equiv.check clears them per proof, so a proof builds its terms in the same
+# order whatever the process proved before (term order can change how much work the solver needs).
+_SIMPLIFY: dict[int, tuple] = {}
+_JOIN: dict[tuple, tuple] = {}
+_CACHE_MAX = 500_000
+
+
+def clear_caches() -> None:
+    _SIMPLIFY.clear()
+    _JOIN.clear()
+
+
+def simplify(e: z3.ExprRef) -> z3.ExprRef:
+    """simplify(e), memoised by term."""
+    k = e.get_id()
+    hit = _SIMPLIFY.get(k)
+    if hit is not None:
+        return hit[1]
+    out = z3.simplify(e)
+    if len(_SIMPLIFY) >= _CACHE_MAX:
+        _SIMPLIFY.clear()
+    _SIMPLIFY[k] = (e, out)
+    return out
+
+
 def join_bytes(parts: list[z3.BitVecRef]) -> z3.BitVecRef:
+    """_join_bytes(parts), memoised on the identity of the part objects: a register's byte list holds the
+    same objects until the next write, and registers are read far more often than written."""
+    key = tuple(map(id, parts))
+    hit = _JOIN.get(key)
+    if hit is not None:
+        return hit[1]
+    out = _join_bytes(parts)
+    if len(_JOIN) >= _CACHE_MAX:
+        _JOIN.clear()
+    _JOIN[key] = (tuple(parts), out)
+    return out
+
+
+def _join_bytes(parts: list[z3.BitVecRef]) -> z3.BitVecRef:
     """Concatenate little-endian bytes, merging adjacent extracts of one value back into that value.
 
     z3.simplify would turn concat(extract(63,8,x+5), extract(7,0,x+5)) into concat(extract(63,8,x+5),
@@ -208,8 +275,8 @@ def join_bytes(parts: list[z3.BitVecRef]) -> z3.BitVecRef:
         else:
             pieces.append(z3.Extract(hi, lo, src))
     if len(pieces) == 1:
-        return pieces[0] if not z3.is_app_of(pieces[0], z3.Z3_OP_EXTRACT) else z3.simplify(pieces[0])
-    return z3.simplify(z3.Concat(*reversed(pieces)))
+        return pieces[0] if not z3.is_app_of(pieces[0], z3.Z3_OP_EXTRACT) else simplify(pieces[0])
+    return simplify(z3.Concat(*reversed(pieces)))
 
 
 # --------------------------------------------------------------------------- memory
@@ -217,41 +284,81 @@ def join_bytes(parts: list[z3.BitVecRef]) -> z3.BitVecRef:
 class Memory:
     """Byte memory: a base (initial memory or the world after a call) plus the stores made since.
 
-    After a call, bytes in the caller's stack window keep their pre-call values; every other byte comes from
-    the callee's (unknown, shared) memory effect. Values are looked up lazily so no lambdas are needed.
+    After a call (prev = the memory the callee saw), a byte in the caller's stack window is
+      * below the stack pointer at the call: fresh, separately in each version. The callee's own frame
+        overwrote it (review P1; e.g. an x86 red-zone value kept across a call is gone);
+      * in the live frame [frame_lo, 0) (offsets from the entry stack pointer), when the callee could see the
+        frame (F2): what the callee left there, shared by both versions, saved-register slots included (a
+        version that restores a register from a slot the other doesn't use is still caught, since both
+        restore from the same shared bytes);
+      * in the callee's declared stack-argument slots, when it could not see the frame: what the callee left
+        there, shared by both versions (the ABI gives those slots to the callee; review F2-3);
+      * anywhere else in the window: its pre-call value.
+    Every byte outside the window comes from the callee's (unknown, shared) memory effect. Values are looked
+    up lazily so no lambdas are needed.
     """
 
     def __init__(self, inputs: Inputs, base: z3.ArrayRef | None = None,
-                 prev: "Memory | None" = None, stores: tuple = ()):
+                 prev: "Memory | None" = None, stores: tuple = (), below: tuple | None = None,
+                 frame: tuple | None = None, argout: tuple | None = None):
         self.inputs = inputs
         self.base = inputs.mem0 if base is None else base
         self.prev = prev                     # pre-call memory when base is a call's memory effect
         self.stores = stores                 # ((addr, byte, split addr), ...) newest last
+        self.below = below                   # after a call: (stack pointer at the call, this version's fresh bytes)
+        self.frame = frame                   # after a call that saw the frame: (frame_lo, outputs)
+        self.argout = argout                 # after a call with stack arguments: (first slot, bytes, outputs)
+        # byte() memo: simplified address id -> (address, value). Every field above is fixed when the Memory is
+        # made (store and after_call build new ones), so byte(a) depends on a alone.
+        self._bytes: dict[int, tuple] = {}
 
     def store(self, addr: z3.BitVecRef, value: z3.BitVecRef, nbytes: int) -> "Memory":
         new = list(self.stores)
         for i in range(nbytes):
-            a = z3.simplify(addr + i)
+            a = simplify(addr + i)
             new.append((a, z3.Extract(8 * i + 7, 8 * i, value) if nbytes > 1 else value, _split(a)))
-        return Memory(self.inputs, self.base, self.prev, tuple(new))
+        return Memory(self.inputs, self.base, self.prev, tuple(new), self.below, self.frame, self.argout)
 
-    def after_call(self, k: int) -> "Memory":
-        return Memory(self.inputs, self.inputs.call_mem(k), self, ())
+    def after_call(self, k: int, sp_call: z3.BitVecRef, tag: str, frame_lo: int | None = None,
+                   args_at: z3.BitVecRef | None = None, args_bytes: int = 0) -> "Memory":
+        """The memory after call k, made by version `tag` with the stack pointer sp_call at the call.
+        frame_lo: the callee could see the live frame [frame_lo, 0) (offsets from the entry stack pointer).
+        args_at, args_bytes: the callee's declared stack-argument slots (used when it could not see the frame)."""
+        below = (simplify(sp_call), z3.Array(f"{tag}_call{k}_below", BV64, z3.BitVecSort(8)))
+        frame = None if frame_lo is None else (frame_lo, self.inputs.frame_out(k))
+        argout = None
+        if frame is None and args_bytes > 0 and args_at is not None:
+            at = simplify(args_at)
+            argout = (at, sp_offset(at, self.inputs.sp0), args_bytes, self.inputs.args_out(k))
+        return Memory(self.inputs, self.inputs.call_mem(k), self, (), below, frame, argout)
 
     def byte(self, a: z3.BitVecRef) -> z3.BitVecRef:
-        a = z3.simplify(a)
+        a = simplify(a)
+        hit = self._bytes.get(a.get_id())    # a Memory never changes: same address, same byte
+        if hit is not None:
+            return hit[1]
         concrete = a.as_long() if z3.is_bv_value(a) else None
         base, off = _split(a)
         # Store-chain lookup: nest Ifs oldest -> newest so the newest store is outermost. Two addresses
         # with the same symbolic base (or both constant) are equal exactly when their offsets are.
-        fallback = self._base_byte(a, concrete)
-        expr = fallback
+        # If(a == sa, sv, expr) is built through the C API: the same terms z3.If and == make (the operands
+        # already have equal sorts, 64-bit addresses and 8-bit bytes), without the wrapper's checks. Python
+        # evaluates `a == sa` as sa.__eq__(a) when sa is a numeral and a is not (BitVecNumRef subclasses
+        # BitVecRef), so the operands are swapped then, as z3.If(a == sa, ...) would have them.
+        expr = self._base_byte(a, concrete)
+        ctx = a.ctx
+        cref, aa = ctx.ref(), a.as_ast()
         for sa, sv, (sbase, soff) in self.stores:     # oldest first, so the newest ends up outermost
             if sbase == base:
                 if soff == off:
                     expr = sv
                 continue
-            expr = z3.If(a == sa, sv, expr)
+            if sbase is None:                         # (base is not None here: they differ)
+                c = z3.BoolRef(_z3c.Z3_mk_eq(cref, sa.as_ast(), aa), ctx)
+            else:
+                c = z3.BoolRef(_z3c.Z3_mk_eq(cref, aa, sa.as_ast()), ctx)
+            expr = z3.BitVecRef(_z3c.Z3_mk_ite(cref, c.as_ast(), sv.as_ast(), expr.as_ast()), ctx)
+        self._bytes[a.get_id()] = (a, expr)
         return expr
 
     def _base_byte(self, a: z3.BitVecRef, concrete: int | None) -> z3.BitVecRef:
@@ -261,12 +368,48 @@ class Memory:
                 if v is not None:
                     return z3.BitVecVal(v, 8)
             return z3.Select(self.base, a)
-        inside = self.inputs.in_stack_window(a)
-        return z3.If(inside, self.prev.byte(a), z3.Select(self.base, a))
+        inp = self.inputs
+        sp_call, fresh = self.below
+        off, call_off = sp_offset(a, inp.sp0), sp_offset(sp_call, inp.sp0)
+        if off is not None and call_off is not None:
+            # Both are the entry stack pointer plus a small constant: decided here (no wrap-around under A2).
+            if not -inp.stack_max <= off < 0:
+                return z3.Select(self.base, a)
+            if off < call_off:
+                return z3.Select(fresh, a)
+            if self.frame is not None and off >= self.frame[0]:
+                return z3.Select(self.frame[1], z3.BitVecVal(off, 64))
+            if self.argout is not None and self.argout[1] is not None:
+                rel = off - self.argout[1]
+                if 0 <= rel < self.argout[2]:
+                    return z3.Select(self.argout[3], z3.BitVecVal(rel, 64))
+                return self.prev.byte(a)
+            if self.argout is None:
+                return self.prev.byte(a)
+        expr = z3.If(inp.in_stack_window(a), self.prev.byte(a), z3.Select(self.base, a))
+        if self.frame is not None:
+            d = simplify(a - inp.sp0)
+            seen = z3.And(d >= self.frame[0], d < 0)
+            expr = z3.If(seen, z3.Select(self.frame[1], d), expr)
+        if self.argout is not None:
+            rel = simplify(a - self.argout[0])
+            expr = z3.If(z3.ULT(rel, self.argout[2]), z3.Select(self.argout[3], rel), expr)
+        below = z3.And(z3.ULE(inp.sp0 - inp.stack_max, a), z3.ULT(a, sp_call))
+        return z3.If(below, z3.Select(fresh, a), expr)
 
     def load(self, a: z3.BitVecRef, nbytes: int) -> z3.BitVecRef:
         parts = [self.byte(a + i) for i in range(nbytes)]
         return join_bytes(parts)
+
+
+def sp_offset(a: z3.BitVecRef, sp0: z3.BitVecRef) -> int | None:
+    """c when a is syntactically sp0 + c (or sp0) for a constant |c| < 2**32, else None. Under A2 such an
+    address never wraps around, so comparisons between them can be decided on c."""
+    base, off = _split(simplify(a))
+    if base != sp0.get_id():
+        return None
+    off = off - 2**64 if off >= 2**63 else off
+    return off if abs(off) < 2**32 else None
 
 
 def _split(a: z3.BitVecRef) -> tuple[int | None, int]:
@@ -290,6 +433,17 @@ class CallEvent:
     args: list[z3.BitVecRef]
     mem: Memory                     # memory the callee can see
     tail: bool = False
+    # Arguments that point into this function's frame: {argument index: offset from the entry stack
+    # pointer}. Indices count the argument registers (all of them, at full width), then the stack slots.
+    frame_ptrs: dict[int, int] = field(default_factory=dict)
+    # When the callee can see the frame (F2): (frame_lo, the bytes at offsets frame_lo..-1 at the call, the
+    # offsets of the bytes that hold an entry callee-saved register or the link register). The callee may
+    # change every byte, those included; the offsets only tell the comparison which differences are a
+    # register-save layout difference (UNSUPPORTED) rather than a counterexample.
+    frame: tuple[int, tuple, frozenset] | None = None
+    # The frame is visible only because a frame address is stored in it (no argument points into it and no
+    # earlier callee saw it): review F2-1.
+    frame_stored_only: bool = False
 
 
 @dataclass
@@ -319,11 +473,21 @@ class State:
     visited: dict[int, int]             # instruction address -> times entered on this path
     cut: bool = False                   # went past the loop bound: this path is left out of the proof
     ro_faults: list[tuple[z3.BoolRef, int]] = field(default_factory=list)   # as PathResult
+    frame_visible: bool = False         # a callee was given a pointer into the frame (it may have kept it)
+    # Ids of terms that may hold an address in this function's frame although they are not computed from
+    # the entry stack pointer: what a callee that could see the frame returned or left in memory.
+    tainted: frozenset = frozenset()
+    # Accesses (address, bytes) through such values, and, at the first call that saw the frame, the frame bytes
+    # holding an entry callee-saved or link register ({offset: (register id, byte index)}). At the exit, the
+    # accesses are kept off the slots the function restores a register from (A7; _save_slot_facts).
+    tainted_access: tuple = ()
+    entry_regs_at: dict = field(default_factory=dict)
 
     def fork(self) -> "State":
         return State(dict(self.regs), dict(self.uniq), self.mem, self.addr, self.idx,
                      list(self.cond), list(self.events), list(self.trace), dict(self.visited),
-                     ro_faults=list(self.ro_faults))
+                     ro_faults=list(self.ro_faults), frame_visible=self.frame_visible, tainted=self.tainted,
+                     tainted_access=self.tainted_access, entry_regs_at=self.entry_regs_at)
 
 
 @dataclass
@@ -336,17 +500,87 @@ class Signature:
     # A float, double or vector parameter or return value. Their values live in vector registers, which the
     # prover does not compare yet, so a function (or callee) with one is not proven (tested instead).
     has_float: bool = False
+    # As a callee's signature: how its result register is modelled when ret_bytes leaves part of it unused
+    # (0 < ret_bytes < 8, or 8 < ret_bytes < 16 for the second register; policy U3, review H1/H2).
+    #   ret_abi: bytes of the result register the ABI makes the callee define (Apple arm64: 4 for a char or
+    #     short result, which the callee extends); 0 = ret_bytes.
+    #   ret_ext: "sext" / "zext": how the callee extends the low ret_bytes up to ret_abi (the IR's signext /
+    #     zeroext); "" = not known.
+    #   ret_junk: the strict model. The low ret_abi bytes are one unknown shared by both versions (not trusted
+    #     to be the declared extension), and the bits above are separate unknowns in each version. False: the
+    #     declared model, which trusts the prototype: the low ret_bytes extended to ret_abi as ret_ext says
+    #     (zero when not known), zero above. A proof that needs it says so in its label.
+    #   trusted: the signature of a recovered callee whose own proof (PROVEN or BOUNDED, labelled or not)
+    #     bounds what the original reads to these arguments.
+    ret_abi: int = field(default=0, compare=False)
+    ret_ext: str = field(default="", compare=False)
+    ret_junk: bool = field(default=False, compare=False)
+    trusted: bool = field(default=False, compare=False)
+
+
+def callee_result(v: z3.BitVecRef, nbytes: int, sig: Signature, junk: z3.BitVecRef | None,
+                  abi: int = 0) -> z3.BitVecRef:
+    """A callee's 64-bit result register from the shared unknown v, for a result of `nbytes` (< 8) bytes:
+    the strict model (sig.ret_junk; `junk` is this version's unknown for the bits above `abi` bytes) or the
+    declared one (see Signature)."""
+    abi = max(abi, nbytes)
+    if sig.ret_junk:
+        defined = z3.Extract(8 * abi - 1, 0, v)
+        return defined if abi >= 8 else z3.Concat(z3.Extract(63 - 8 * abi, 0, junk), defined)
+    low = z3.Extract(8 * nbytes - 1, 0, v)
+    if abi > nbytes:
+        low = (z3.SignExt if sig.ret_ext == "sext" else z3.ZeroExt)(8 * (abi - nbytes), low)
+    return z3.ZeroExt(64 - 8 * abi, low) if abi < 8 else low
 
 
 # --------------------------------------------------------------------------- executor
 
-# Solver budgets inside symbolic execution are counted in z3 resource units, not seconds, so the same
-# function explores the same paths on a fast or a busy machine. (With a 2 s timeout, load turned answers into
-# "unknown", both sides of a branch were kept, and loop proofs could blow up.) Measured on the loop tests:
-# the hardest feasibility check used ~130k units. The wall-clock limit is only a backstop.
+# Solver budgets are counted in z3 resource units ("rlimit"), not seconds, so the same function explores
+# the same paths, and gets the same verdict, on a fast or a busy machine. (With a 2 s timeout, load turned
+# answers into "unknown", both sides of a branch were kept, and loop proofs could blow up.) Measured on the
+# x86-64 prover tests (spike/rd18/PROVER-SPEED.md, about 5M units per CPU second on an M1): the hardest
+# feasibility check used ~110k units, the hardest jump-table enumeration ~108k. Counts are reproducible for a
+# fixed z3 build in a fresh process; other z3 versions can need several times more or less.
+# The wall-clock limit is only a far-off backstop for a solver that stops counting; when it fires the answer
+# depends on load, and equiv reports it as such.
 FEASIBLE_RLIMIT = 2_000_000
+# All branch-pruning checks of one executor run together (~40 CPU s on an M1). Past it the run stops asking
+# and keeps both sides of every branch, as an unknown answer does: loop-heavy functions (zlib longest_match:
+# 317 of 325 checks used up their 2M) then fail fast, and the same way every time, instead of grinding on.
+FEASIBLE_TOTAL_RLIMIT = 200_000_000
 ENUM_RLIMIT = 10_000_000
-BACKSTOP_MS = 60_000
+BACKSTOP_MS = 30 * 60_000
+
+
+def budget(s: z3.Solver, rlimit: int, backstop_ms: int | None = None) -> z3.Solver:
+    """Give solver s a work budget of `rlimit` units per check (z3 counts it from the start of each check)
+    and the wall-clock backstop. z3 takes both as unsigned 32-bit numbers."""
+    s.set("rlimit", max(1, min(int(rlimit), 2**32 - 1)))
+    s.set("timeout", max(1, min(int(backstop_ms or BACKSTOP_MS), 2**32 - 1)))
+    return s
+
+
+def _work(s: z3.Solver) -> int:
+    """z3's resource counter (shared by every solver of the context): the difference around a check is the
+    work that check did."""
+    try:
+        return int(s.statistics().get_key_value("rlimit count"))
+    except (z3.Z3Exception, KeyError):
+        return 0
+
+
+def hit_backstop(s: z3.Solver, seconds: float, backstop_ms: int | None = None) -> bool:
+    """Whether s's last `unknown`, after a check that took `seconds`, came from the wall clock (not
+    reproducible) rather than its work budget. z3 says `timeout` for the wall clock, but `canceled` both for
+    it and, sometimes, for a used-up budget: then only a check that ran about as long as the backstop counts."""
+    try:
+        why = s.reason_unknown()
+    except z3.Z3Exception:
+        return False
+    return why == "timeout" or (why == "canceled" and seconds * 1000 >= 0.95 * (backstop_ms or BACKSTOP_MS))
+
+# The largest live frame a callee may see (F2): every byte of it is compared at the call.
+MAX_VISIBLE_FRAME = 4096
 
 
 def _may_carry_sp(e: z3.ExprRef, sp0: z3.ExprRef, limit: int = 20000) -> bool:
@@ -376,6 +610,53 @@ def _may_carry_sp(e: z3.ExprRef, sp0: z3.ExprRef, limit: int = 20000) -> bool:
     return False
 
 
+def _leaf_ids(e: z3.ExprRef, limit: int = 20000) -> frozenset | None:
+    """Ids of the constants and arrays e's value is built from (as _may_carry_sp walks it: array reads are
+    leaves, if-then-else conditions are skipped). None if e is too big to tell."""
+    seen, todo, out = set(), [e], set()
+    while todo:
+        x = todo.pop()
+        xid = x.get_id()
+        if xid in seen:
+            continue
+        seen.add(xid)
+        if len(seen) > limit:
+            return None
+        if z3.is_select(x):
+            out.add(x.arg(0).get_id())
+            continue
+        if z3.is_app_of(x, z3.Z3_OP_ITE):
+            todo.extend((x.arg(1), x.arg(2)))
+            continue
+        if x.num_args() == 0:
+            out.add(xid)
+            continue
+        todo.extend(x.children())
+    return frozenset(out)
+
+
+def _frame_reads(e: z3.ExprRef, arrays: set[int], limit: int = 20000) -> set[int] | None:
+    """Offsets x with Select(A, x) in e for a constant x and A one of `arrays` (callee frame outputs); None
+    if e is too big to look through."""
+    out: set[int] = set()
+    seen: set[int] = set()
+    todo = [e]
+    while todo:
+        t = todo.pop()
+        i = t.get_id()
+        if i in seen:
+            continue
+        seen.add(i)
+        if len(seen) > limit:
+            return None
+        if z3.is_select(t) and t.arg(0).get_id() in arrays and z3.is_bv_value(t.arg(1)):
+            c = t.arg(1).as_long()
+            out.add(c - 2**64 if c >= 2**63 else c)
+            continue
+        todo.extend(t.children())
+    return out
+
+
 def _enum_check(s: z3.Solver):
     """Solver check for jump-table enumeration (a seam for tests that inject `unknown`)."""
     return s.check()
@@ -398,6 +679,10 @@ class Executor:
         self.cuts: list[list[z3.BoolRef]] = []
         self.looped = False             # some path entered an instruction twice
         self._solver: z3.Solver | None = None
+        self.backstop = False           # a check hit the wall-clock backstop (equiv reports it)
+        self.feasible_units = 0         # z3 work spent on feasibility checks in this run
+        self.feasible_checks = 0
+        self.feasible_capped = False    # FEASIBLE_TOTAL_RLIMIT ran out: later pruning checks were skipped
         self.assume = assume or []
         self.arch = program.arch
         self.inputs = inputs
@@ -406,6 +691,7 @@ class Executor:
         self.callee_sigs = callee_sigs or {}
         self.max_paths = max_paths
         self.max_steps = max_steps
+        self._undefined = 0             # undefined values made so far (sleigh_fixes.UNDEFINED)
 
     # ---- varnode access
     def _space(self, vn) -> str:
@@ -431,7 +717,7 @@ class Executor:
         raise Unsupported(f"varnode in space {space}")
 
     def write(self, st: State, vn, value: z3.BitVecRef) -> None:
-        value = z3.simplify(value)
+        value = simplify(value)
         assert value.size() == vn.size * 8, (value.size(), vn.size)
         space = self._space(vn)
         if space == "register":
@@ -461,6 +747,8 @@ class Executor:
     def run(self) -> list[PathResult]:
         self._extra_exits: list[PathResult] = []
         self._carry_cache: dict[int, tuple[z3.ExprRef, bool]] = {}
+        self._leaf_cache: dict[int, tuple[z3.ExprRef, frozenset | None]] = {}
+        self._saved_ids: set[int] | None = None
         self._q_bases: set[int] | None = None
         self._sp_base = self.inputs.sp0.get_id()
         entry = self.p.base
@@ -474,11 +762,11 @@ class Executor:
                 if st.cut:
                     self.cuts.append(list(st.cond))
                     if len(done) + len(self.cuts) > self.max_paths:
-                        raise Unsupported(f"more than {self.max_paths} paths")
+                        raise self._too_big(f"more than {self.max_paths} paths")
                     break
                 steps += 1
                 if steps > self.max_steps:
-                    raise Unsupported("step limit reached")
+                    raise self._too_big("step limit reached")
                 insn = self.p.insn(st.addr)
                 if st.idx >= len(insn.ops):           # fall through to the next instruction
                     self._goto(st, insn.addr + insn.length)
@@ -495,14 +783,20 @@ class Executor:
                 if kind == "exit":
                     done.append(payload)
                     if len(done) > self.max_paths:
-                        raise Unsupported(f"more than {self.max_paths} paths")
+                        raise self._too_big(f"more than {self.max_paths} paths")
                     break
                 if kind == "goto":
                     continue
         done.extend(self._extra_exits)
         if len(done) > self.max_paths:
-            raise Unsupported(f"more than {self.max_paths} paths")
+            raise self._too_big(f"more than {self.max_paths} paths")
         return done
+
+    def _too_big(self, what: str) -> Unsupported:
+        if self.feasible_capped:
+            what += (f" (branch pruning stopped after its work budget of {FEASIBLE_TOTAL_RLIMIT:,} z3 units, "
+                     f"{self.feasible_checks} checks)")
+        return Unsupported(what)
 
     def _goto(self, st: State, addr: int) -> None:
         n = st.visited.get(addr, 0)
@@ -529,11 +823,11 @@ class Executor:
             self.write(st, out, r(0))
         elif o == OP.LOAD:
             addr = self._addr64(r(1))
-            self._assume_outside_frame(st, addr)
+            self._assume_outside_frame(st, addr, out.size)
             self.write(st, out, st.mem.load(addr, out.size))
         elif o == OP.STORE:
             addr = self._addr64(r(1))
-            self._assume_outside_frame(st, addr)
+            self._assume_outside_frame(st, addr, ins[2].size)
             self._readonly_store(st, addr, ins[2].size)
             st.mem = st.mem.store(addr, r(2), ins[2].size)
         elif o in _BINOPS:
@@ -609,6 +903,12 @@ class Executor:
             self._call(st, self._addr64(r(0)))
         elif o == OP.CALLOTHER:
             name = ins[0].getUserDefinedOpName() if hasattr(ins[0], "getUserDefinedOpName") else "?"
+            if name == sleigh_fixes.UNDEFINED and out is not None:
+                # A result the CPU leaves undefined (sleigh_fixes): fresh for every execution, and separate in
+                # each version, so nothing proven can depend on it.
+                self._undefined += 1
+                self.write(st, out, z3.BitVec(f"{self.tag}_undefined{self._undefined}_{insn.addr:x}", out.size * 8))
+                return None
             impl = USEROPS.get(name)
             if impl is None or out is None:
                 raise Unsupported(f"CALLOTHER {name} at {insn.addr:#x} ({self.p.disasm(insn.addr)})")
@@ -633,7 +933,7 @@ class Executor:
         else:
             q = a / b
             overflow = z3.SignExt(n, z3.Extract(n - 1, 0, q)) != q
-        cond = z3.simplify(z3.Or(b == 0, overflow))
+        cond = simplify(z3.Or(b == 0, overflow))
         if z3.is_false(cond):
             return
         fault = st.fork()
@@ -676,7 +976,7 @@ class Executor:
         return ("exit", self._tailcall(st, z3.BitVecVal(addr, 64)))
 
     def _cbranch(self, st: State, insn: Insn, op):
-        cond = z3.simplify(self.read(st, op.inputs[1]) != 0)
+        cond = simplify(self.read(st, op.inputs[1]) != 0)
         if z3.is_true(cond):
             return self._branch(st, insn, op, op.inputs[0])
         if z3.is_false(cond):
@@ -686,9 +986,9 @@ class Executor:
         if self.looped and self.loop_bound:
             # Inside loops, unrolling multiplies paths that can't happen (e.g. a vector loop entered for
             # n < 4): drop a side the path condition rules out. Unknown keeps both sides.
-            if not self._feasible(st, cond):
+            if not self._feasible(st, cond, optional=True):
                 return None
-            if not self._feasible(st, z3.Not(cond)):
+            if not self._feasible(st, z3.Not(cond), optional=True):
                 return self._branch(st, insn, op, op.inputs[0])
         taken = st.fork()
         taken.cond.append(cond)
@@ -733,21 +1033,38 @@ class Executor:
         st.idx = len(insn.ops) - 1                          # the caller's +1 falls through to the next insn
         return None
 
-    def _feasible(self, st: State, extra: z3.BoolRef) -> bool:
+    def _path_solver(self) -> z3.Solver:
         if self._solver is None:
-            self._solver = z3.Solver()
-            self._solver.set("rlimit", FEASIBLE_RLIMIT)
-            self._solver.set("timeout", BACKSTOP_MS)
+            self._solver = budget(z3.Solver(), FEASIBLE_RLIMIT)
             self._solver.add(*self.assume)
-        s = self._solver
+        return self._solver
+
+    def _path_check(self, s: z3.Solver):
+        """s.check() on the path solver, counted against this run's feasibility work (FEASIBLE_TOTAL_RLIMIT)."""
+        r0, t0 = _work(s), time.monotonic()
+        r = s.check()
+        self.feasible_units += _work(s) - r0
+        self.feasible_checks += 1
+        if r == z3.unknown and hit_backstop(s, time.monotonic() - t0):
+            self.backstop = True        # unknown is handled soundly, but this run's outcome depends on load
+        return r
+
+    def _feasible(self, st: State, extra: z3.BoolRef, optional: bool = False) -> bool:
+        """Can this path continue with `extra`? (unknown: yes.) An optional check (branch pruning, where
+        "yes" only keeps a path) is skipped, answering yes, once this run's checks have used up
+        FEASIBLE_TOTAL_RLIMIT; the others (where "yes" refuses the proof) are always asked."""
+        if optional and self.feasible_units >= FEASIBLE_TOTAL_RLIMIT:
+            self.feasible_capped = True
+            return True
+        s = self._path_solver()
         s.push()
         s.add(*st.cond, extra)
-        r = s.check()
+        r = self._path_check(s)
         s.pop()
         return r != z3.unsat
 
     def _indirect(self, st: State, insn: Insn, target: z3.BitVecRef, tail: bool):
-        target = z3.simplify(self._addr64(target))
+        target = simplify(self._addr64(target))
         if z3.is_bv_value(target):
             addr = target.as_long()
             if self.p.contains(addr):
@@ -755,20 +1072,22 @@ class Executor:
                 return ("goto", None)
             return ("exit", self._tailcall(st, target))
         # Jump table: enumerate the feasible targets under the path condition.
-        s = z3.Solver()
-        s.set("rlimit", ENUM_RLIMIT)
-        s.set("timeout", BACKSTOP_MS)
+        s = budget(z3.Solver(), ENUM_RLIMIT)
         s.add(*st.cond)
         s.add(self._assumptions_for_enum())
         targets = []
         while len(targets) < 512:
+            t0 = time.monotonic()
             res = _enum_check(s)
+            secs = time.monotonic() - t0
             if res == z3.unsat:
                 break
             if res != z3.sat:
                 # Stopping here would drop the remaining targets, and the inputs reaching them, from the
                 # proof: the paths would no longer cover every input.
-                raise Unsupported(f"jump-table targets at {insn.addr:#x}: the solver gave up ({res})")
+                why = ("the wall-clock backstop fired: depends on machine load, not reproducible"
+                       if hit_backstop(s, secs) else f"{res}, work budget {ENUM_RLIMIT:,} units")
+                raise Unsupported(f"jump-table targets at {insn.addr:#x}: the solver gave up ({why})")
             v = s.model().eval(target, model_completion=True).as_long()
             targets.append(v)
             s.add(target != v)
@@ -792,8 +1111,8 @@ class Executor:
 
     def _call_args(self, st: State, target: z3.BitVecRef) -> list[z3.BitVecRef]:
         sig = None
-        if z3.is_bv_value(z3.simplify(target)):
-            sig = self.callee_sigs.get(z3.simplify(target).as_long())
+        if z3.is_bv_value(simplify(target)):
+            sig = self.callee_sigs.get(simplify(target).as_long())
         args = []
         regs = self.arch.arg_regs
         sizes = sig.arg_bytes if sig else [8] * len(regs)
@@ -819,11 +1138,39 @@ class Executor:
 
     def _call(self, st: State, target: z3.BitVecRef) -> None:
         k = len(st.events)
-        t = z3.simplify(target)
+        t = simplify(target)
         args = self._call_args(st, target)
         self._check_call(st, t, k, args)
-        st.events.append(CallEvent(z3.simplify(target), args, st.mem))
-        st.mem = st.mem.after_call(k)
+        sp_call = self.reg(st, self.arch.sp)
+        ptrs = self._frame_pointers(st, k, args)
+        frame = None
+        stored = not ptrs and not st.frame_visible and self._frame_address_stored(st, k, sp_call)
+        if ptrs or st.frame_visible or stored:
+            frame = self._visible_frame(st, k, sp_call, ptrs)
+            if not st.frame_visible:
+                ids = self._saved_ids
+                st.entry_regs_at = {x: (b.arg(0).get_id(), b.params()[1] // 8)
+                                    for x, b in zip(range(frame[0], 0), frame[1])
+                                    if z3.is_app_of(b, z3.Z3_OP_EXTRACT) and b.arg(0).get_id() in ids}
+            st.frame_visible = True
+        st.events.append(CallEvent(simplify(target), args, st.mem, frame_ptrs=ptrs, frame=frame,
+                                   frame_stored_only=stored))
+        if frame is None:
+            # The ABI gives the callee its stack-argument slots, and it may overwrite them (review F2-3): the
+            # declared ones get what the callee left. Undeclared slots keep their values (an assumption: compiled
+            # code never reads its outgoing argument area back after a call).
+            nregs = len(self.arch.arg_regs)
+            csig = self.callee_sigs.get(t.as_long()) if z3.is_bv_value(t) else None
+            nstack = max(0, len(csig.arg_bytes) - nregs) if csig is not None else 0
+            at = sp_call + (self.arch.pointer_bytes if self.arch.call_pushes_return else 0)
+            st.mem = st.mem.after_call(k, sp_call, self.tag, args_at=at, args_bytes=8 * nstack)
+        else:
+            st.mem = st.mem.after_call(k, sp_call, self.tag, frame[0])
+        if frame is not None:
+            # This callee could see the frame, so what it returns or leaves in memory may be an address in it.
+            inp = self.inputs
+            st.tainted = st.tainted | {x.get_id() for x in (inp.call_mem(k), inp.frame_out(k), inp.call_result(k),
+                                                            inp.call_result_hi(k))}
         sp = self.arch.sp
         if self.arch.call_pushes_return:          # the callee's `ret` pops what `call` pushed
             self.set_reg(st, sp, self.reg(st, sp) + 8)
@@ -835,35 +1182,43 @@ class Executor:
         for name in self.arch.vector_caller_saved:
             vn = self.regs[name]
             self.set_reg(st, name, z3.BitVec(f"{self.tag}_clobber{k}_{name}", vn.size * 8))
-        sig = self.callee_sigs.get(z3.simplify(target).as_long()) if z3.is_bv_value(z3.simplify(target)) else None
+        sig = self.callee_sigs.get(simplify(target).as_long()) if z3.is_bv_value(simplify(target)) else None
         ret = self.inputs.call_result(k)
         if sig is not None and 0 < sig.ret_bytes < 8:
-            ret = z3.ZeroExt(64 - sig.ret_bytes * 8, z3.Extract(sig.ret_bytes * 8 - 1, 0, ret))
+            ret = callee_result(ret, sig.ret_bytes, sig, z3.BitVec(f"{self.tag}_call{k}_ret_junk", 64), sig.ret_abi)
         self.set_reg(st, self.arch.ret_reg, ret)
         if sig is not None and sig.ret_bytes > 8 and self.arch.ret_reg2:
             hi, n = self.inputs.call_result_hi(k), sig.ret_bytes - 8
-            self.set_reg(st, self.arch.ret_reg2, z3.ZeroExt(64 - n * 8, z3.Extract(n * 8 - 1, 0, hi)) if n < 8 else hi)
+            if n < 8:
+                hi = callee_result(hi, n, sig, z3.BitVec(f"{self.tag}_call{k}_ret_hi_junk", 64))
+            self.set_reg(st, self.arch.ret_reg2, hi)
 
-    def _check_call(self, st: State, t: z3.BitVecRef, k: int, args: list[z3.BitVecRef]) -> None:
+    def _check_call(self, st: State, t: z3.BitVecRef, k: int, args: list[z3.BitVecRef],
+                    tail: bool = False) -> None:
         """Refuse calls the prover can't compare soundly (shared by calls, indirect calls and tail calls).
 
         - A callee with floating-point or vector values (SOUNDNESS-AUDIT F5).
-        - A pointer into this function's own frame that the callee can reach: in any argument register
-          (checked at full width whatever the prototype says, since a guessed or K&R prototype can hide
-          one), in a stack-passed argument, or stored to memory outside the frame (e.g. a global). The
-          callee could read or write this function's locals through it; the two versions lay out their
-          frames differently and the frame is not compared (F2; review R3, R8)."""
+        - At a tail call, a pointer into this function's own frame in any argument (registers at full
+          width, stack slots): the frame is gone once the callee runs. (At other calls, _frame_pointers
+          handles such arguments with the frame model.)
+        - A pointer into this function's own frame stored to memory outside the frame (e.g. a global): the
+          callee would reach the frame without being passed a pointer to it (review R3)."""
         callee = self.callee_sigs.get(t.as_long()) if z3.is_bv_value(t) else None
         if callee is not None and callee.has_float:
             raise Unsupported(f"call to {t.as_long():#x} passes or returns floating-point values, "
                               "which the prover does not compare yet")
-        nregs = len(self.arch.arg_regs)
-        vals = [self.reg(st, r) for r in self.arch.arg_regs] + list(args[nregs:])
-        for i, v in enumerate(vals):
-            if self._may_point_into_frame(st, v):
-                raise Unsupported(f"call {k} passes argument {i}, a pointer into this function's own stack "
-                                  "frame (an out-parameter or local buffer); the prover does not model what "
-                                  "the callee does with it yet")
+        if tail and st.frame_visible:
+            # An earlier callee could reach the frame and may have kept a pointer into it (or handed one back,
+            # which may be among the arguments): the tail call frees the frame (review F2-4).
+            raise Unsupported(f"tail call {k} after a callee that could reach this function's stack frame (it "
+                              "may hold a pointer into the frame, which the tail call leaves dangling)")
+        if tail:
+            nregs = len(self.arch.arg_regs)
+            vals = [self.reg(st, r) for r in self.arch.arg_regs] + list(args[nregs:])
+            for i, v in enumerate(vals):
+                if self._may_point_into_frame(st, v):
+                    raise Unsupported(f"tail call {k} passes argument {i}, a pointer into this function's own "
+                                      "stack frame, which is gone once the callee runs")
         for sa, sv, _ in st.mem.stores:
             if not self._carries_sp(sv):
                 continue
@@ -871,6 +1226,143 @@ class Executor:
                 raise Unsupported(f"before call {k} a pointer into this function's own stack frame is stored "
                                   "to memory the callee can read (e.g. a global); the prover does not model "
                                   "what the callee does with it yet")
+
+    def _frame_pointers(self, st: State, k: int, args: list[z3.BitVecRef]) -> dict[int, int]:
+        """{argument index: c} for the arguments of call k that are the entry stack pointer plus a constant c
+        inside the stack window: pointers to this function's locals. Every argument register counts, at full
+        width whatever the prototype says (a guessed or K&R prototype can hide one; review R8), then the
+        stack-passed arguments. A value that may point into the frame at an offset that isn't a constant is
+        not modelled: Unsupported."""
+        nregs = len(self.arch.arg_regs)
+        vals = [self.reg(st, r) for r in self.arch.arg_regs] + list(args[nregs:])
+        out = {}
+        for i, v in enumerate(vals):
+            if not self._carries_sp(v):
+                continue
+            c = self._frame_offset(st, v)
+            if c is None:
+                if self._may_point_into_frame(st, v):
+                    raise Unsupported(f"call {k} passes argument {i}, a pointer into this function's own stack "
+                                      "frame at an offset the prover can't pin down; the prover does not model "
+                                      "that yet")
+                continue
+            if -self.inputs.stack_max <= c < 0:
+                out[i] = c
+        return out
+
+    def _frame_address_stored(self, st: State, k: int, sp_call: z3.BitVecRef) -> bool:
+        """Whether a byte of the live frame, from the stack pointer at call k (above the pushed return address
+        on x86-64) up to the entry stack pointer, may hold an address in this function's frame (review F2-1).
+
+        Such a byte is readable by the callee whatever its prototype says: it may sit in a stack-argument
+        slot the prototype doesn't declare (a fallback or Ghidra signature with too few parameters, a 7th+
+        variadic argument), or inside an object the callee reaches. So the callee may reach the frame, and
+        the frame model has to be used. Conservative: a frame address kept in a local that nothing passes
+        also counts."""
+        sp0 = self.inputs.sp0
+        lo = None
+        m = st.mem
+        while m is not None:
+            for sa, sv, (sbase, soff) in m.stores:
+                if not self._carries_sp(sv):
+                    continue
+                if lo is None:
+                    call_off = sp_offset(sp_call, sp0)
+                    if call_off is None:
+                        call_off = self._frame_offset(st, sp_call)
+                        if call_off is None:
+                            return True        # _visible_frame refuses it
+                    lo = call_off + (self.arch.pointer_bytes if self.arch.call_pushes_return else 0)
+                c = sp_offset(sa, sp0)
+                if c is None:
+                    return True                # a store this function can't place: assume it is in the frame
+                if lo <= c < 0 and self._carries_sp(st.mem.byte(sp0 + c)):
+                    return True
+            m = m.prev
+        return False
+
+    def _frame_offset(self, st: State, v: z3.BitVecRef) -> int | None:
+        """c if v equals sp0 + c for one constant c on this path (syntactically, or by the solver: e.g.
+        `orr x1, x19, #4` on an aligned frame address), else None."""
+        d = simplify(v - self.inputs.sp0)
+        if not z3.is_bv_value(d):
+            s = self._path_solver()
+            s.push()
+            try:
+                s.add(*st.cond)
+                if self._path_check(s) != z3.sat:      # always asked: None can refuse the proof
+                    return None
+                c0 = s.model().eval(d, model_completion=True)
+                s.add(d != c0)
+                if self._path_check(s) != z3.unsat:
+                    return None
+                d = c0
+            finally:
+                s.pop()
+        c = d.as_long()
+        return c - 2**64 if c >= 2**63 else c
+
+    def _visible_frame(self, st: State, k: int, sp_call: z3.BitVecRef,
+                       ptrs: dict[int, int]) -> tuple[int, tuple, frozenset]:
+        """(frame_lo, bytes, saved): the live frame callee k can see, from the stack pointer at the call
+        (above the pushed return address on x86-64) up to the entry stack pointer; its bytes now; and the
+        offsets of the bytes that hold the entry values of callee-saved registers or the link register.
+        Those offsets are found by content, so a C local holding such a value (`__builtin_frame_address(1)`)
+        is among them (review F2-2): they only classify differences (equiv.Differ), and the callee may
+        write them like any other frame byte."""
+        call_off = sp_offset(sp_call, self.inputs.sp0)
+        if call_off is None:
+            call_off = self._frame_offset(st, sp_call)
+            if call_off is None:
+                raise Unsupported(f"at call {k}, which can see this function's stack frame, the stack pointer "
+                                  "is not a constant offset from its entry value")
+        lo = call_off + (self.arch.pointer_bytes if self.arch.call_pushes_return else 0)
+        for i, c in ptrs.items():
+            if c < lo:
+                raise Unsupported(f"call {k} passes argument {i}, a pointer below the stack pointer")
+        if -lo > MAX_VISIBLE_FRAME:
+            raise Unsupported(f"call {k} can see a {-lo}-byte stack frame (the prover compares at most "
+                              f"{MAX_VISIBLE_FRAME})")
+        if lo >= 0:
+            return 0, (), frozenset()
+        self._check_frame_escapes(st, k, lo)
+        sp0 = self.inputs.sp0
+        before = tuple(st.mem.byte(sp0 + x) for x in range(lo, 0))
+        if self._saved_ids is None:
+            names = [n for n in self.arch.callee_saved if n != self.arch.sp] + [self.arch.link_reg]
+            self._saved_ids = {self.inputs.named[n].get_id() for n in names if n in self.inputs.named}
+        saved = frozenset(x for x, b in zip(range(lo, 0), before)
+                          if z3.is_app_of(b, z3.Z3_OP_EXTRACT) and b.arg(0).get_id() in self._saved_ids)
+        return lo, before, saved
+
+    def _check_frame_escapes(self, st: State, k: int, lo: int) -> None:
+        """A callee that can see the frame reads every byte of it, including any frame address stored there
+        (`r.out = &v; submit(&r);`). That is fine while the address points into the part it can see, which
+        both versions must lay out alike anyway; one this function can't place, or one below the stack
+        pointer, is not modelled."""
+        m = st.mem
+        while m is not None:
+            for _, sv, _ in m.stores:
+                if not self._carries_sp(sv):
+                    continue
+                src = sv.arg(0) if z3.is_app_of(sv, z3.Z3_OP_EXTRACT) else sv
+                c = sp_offset(src, self.inputs.sp0)
+                if c is None or c < lo:
+                    raise Unsupported(f"before call {k}, a pointer into this function's own stack frame that the "
+                                      "prover can't place is stored where the callee can read it")
+            m = m.prev
+
+    def _may_hold_frame_address(self, st: State, e: z3.BitVecRef) -> bool:
+        """Whether e may be an address in this function's frame although it isn't computed from the entry
+        stack pointer: it is built from what a callee that could see the frame returned or left in memory."""
+        if not st.tainted:
+            return False
+        key = e.get_id()
+        hit = self._leaf_cache.get(key)
+        if hit is None:
+            hit = (e, _leaf_ids(e))
+            self._leaf_cache[key] = hit
+        return hit[1] is None or bool(hit[1] & st.tainted)
 
     def _carries_sp(self, e: z3.BitVecRef) -> bool:
         key = e.get_id()
@@ -880,12 +1372,21 @@ class Executor:
             self._carry_cache[key] = hit
         return hit[1]
 
-    def _assume_outside_frame(self, st: State, addr: z3.BitVecRef) -> None:
+    def _assume_outside_frame(self, st: State, addr: z3.BitVecRef, n: int = 1) -> None:
         """Assumption A6: an address not computed from the entry stack pointer (a pointer argument, a
         pointer loaded from memory or returned by a callee, plus any offset) does not point into this
         function's stack window, nor (x86-64) at the return address its call pushed. Without it the
-        solver can aim e.g. strm->state at the function's own spill slots, which no real caller can do."""
+        solver can aim e.g. strm->state at the function's own spill slots, which no real caller can do.
+
+        Not for values a callee that could see the frame handed back: those may be frame addresses (A7), though
+        not (x86-64) of the return address this function's call pushed (this n-byte access stays off it)."""
         if z3.is_bv_value(addr) or self._carries_sp(addr):
+            return
+        if self._may_hold_frame_address(st, addr):
+            st.tainted_access = st.tainted_access + ((addr, n),)
+            if self.arch.call_pushes_return:
+                sp0 = self.inputs.sp0
+                st.cond.append(z3.Not(z3.And(z3.ULT(addr, sp0 + self.arch.pointer_bytes), z3.ULT(sp0, addr + n))))
             return
         c = z3.Not(self.inputs.in_stack_window(addr))
         if self.arch.call_pushes_return:
@@ -912,7 +1413,7 @@ class Executor:
             off = off - 2**64 if off >= 2**63 else off
             if abs(off) < 2**32:        # sp + small constant: above every range (assumption A2)
                 return
-        hit = z3.simplify(z3.Or(*[z3.ULT(addr - start, size) for start, size in spans]))
+        hit = simplify(z3.Or(*[z3.ULT(addr - start, size) for start, size in spans]))
         if not z3.is_false(hit):
             st.ro_faults.append((hit, len(st.events)))
 
@@ -930,14 +1431,45 @@ class Executor:
         return {n: self.reg(st, n) for n in sorted(names)}
 
     def _exit(self, st: State, kind: str, ret_target: z3.BitVecRef | None) -> PathResult:
-        return PathResult(list(st.cond), kind, self._observed_regs(st),
-                          None if ret_target is None else z3.simplify(self._addr64(ret_target)),
-                          st.mem, list(st.events), list(st.trace), list(st.ro_faults))
+        regs = self._observed_regs(st)
+        target = None if ret_target is None else simplify(self._addr64(ret_target))
+        cond = list(st.cond) + self._save_slot_facts(st, kind, regs, target)
+        return PathResult(cond, kind, regs, target, st.mem, list(st.events), list(st.trace), list(st.ro_faults))
+
+    def _save_slot_facts(self, st: State, kind: str, regs: dict, target) -> list[z3.BoolRef]:
+        """A7 for addresses a callee that saw the frame handed back: they don't point at a slot where this
+        function saved a register. A slot counts as one only if, at the first call that saw the frame, it held
+        the entry value of a callee-saved or link register R, and R's value at this exit (the return target
+        for the link register) is read back from it. A C local that merely holds such a value (a
+        `__builtin_frame_address(1)`, review F2-2) is not restored into R, so accesses may still reach it."""
+        if not st.tainted_access or not st.entry_regs_at or kind != "return":
+            return []
+        outs = {self.inputs.frame_out(k).get_id() for k, ev in enumerate(st.events) if ev.frame}
+        finals = dict(regs)
+        if self.arch.link_reg and target is not None:
+            finals[self.arch.link_reg] = target
+        slots = []
+        for name, v in finals.items():
+            r = self.inputs.named.get(name)
+            if r is None:
+                continue
+            read = _frame_reads(v, outs)
+            if read is None:
+                continue
+            rid = r.get_id()
+            slots += [(x, x + 1) for x in read if st.entry_regs_at.get(x, (None,))[0] == rid]
+        if not slots:
+            return []
+        sp0, out = self.inputs.sp0, []
+        for addr, n in st.tainted_access:
+            for lo, hi in _merge_ranges(slots):
+                out.append(z3.Not(z3.And(z3.ULT(addr, sp0 + hi), z3.ULT(sp0 + lo, addr + n))))
+        return out
 
     def _tailcall(self, st: State, target: z3.BitVecRef) -> PathResult:
         args = self._call_args(st, target)
-        self._check_call(st, z3.simplify(target), len(st.events), args)
-        st.events.append(CallEvent(z3.simplify(target), args, st.mem, tail=True))
+        self._check_call(st, simplify(target), len(st.events), args, tail=True)
+        st.events.append(CallEvent(simplify(target), args, st.mem, tail=True))
         return self._exit(st, "tailcall", None)
 
 

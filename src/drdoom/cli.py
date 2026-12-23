@@ -9,22 +9,29 @@ from rich.text import Text
 
 from drdoom import __version__
 from drdoom import config as _config
+from drdoom import sandbox as _sandbox
 from drdoom import setup as _setup
 from drdoom.persona import Events, Output
 
 NOT_WIRED = "conquer (whole-program mode) is not wired yet"
+NO_SANDBOX_HELP = ("Run clang and lld without the OS sandbox (macOS sandbox-exec, Linux bubblewrap or "
+                   "Landlock). Without it a hostile binary may make the compiler read your files: use it "
+                   "only for binaries you trust. Same as DRDOOM_NO_SANDBOX=1.")
 
 
 @click.group(context_settings={"help_option_names": ["-h", "--help"]})
 @click.option("--quiet", is_flag=True, help="Verdict lines only: no banner, no persona lines.")
 @click.option("--json", "json_mode", is_flag=True,
               help="Print one JSON document at the end and nothing else.")
+@click.option("--no-sandbox", "no_sandbox", is_flag=True, help=NO_SANDBOX_HELP)
 @click.version_option(__version__, "-V", "--version", prog_name="drdoom")
 @click.pass_context
-def main(ctx: click.Context, quiet: bool, json_mode: bool) -> None:
+def main(ctx: click.Context, quiet: bool, json_mode: bool, no_sandbox: bool) -> None:
     """drdoom: decompile with an LLM, then prove the C equals the machine code."""
     if quiet and json_mode:
         raise click.UsageError("--quiet and --json are mutually exclusive")
+    if no_sandbox:
+        _sandbox.allow_unsandboxed()
     ctx.obj = Output("json" if json_mode else "quiet" if quiet else "normal")
 
 
@@ -149,14 +156,6 @@ def setup(ctx: click.Context, ghidra_path: Path | None, yes: bool) -> None:
         _print_check(out, c)
     if saved_config:
         out.info(f"Saved ghidra_dir to {_config.config_path()}")
-    by_name = {c.name: c for c in checks}
-    if not by_name["Ghidra"].ok:
-        out.persona(Events.missing_ghidra)
-    if not by_name["JDK 21+"].ok:
-        out.persona(Events.missing_java)
-    if not by_name["Claude credentials"].ok:
-        out.persona(Events.missing_credentials)
-
     ok = not _setup.missing(checks)
     _print_fixes(out, checks)
     out.emit_json({
@@ -205,6 +204,14 @@ def _make_analyzer(cfg: _config.Config, out: Output):
         raise _Abort("pyghidra is not installed: run `uv sync --extra ghidra`")
     return partial(decompile.analyze, ghidra_dir=found.path,
                    project_dir=_config.ghidra_project_root())
+
+
+def _check_sandbox() -> str:
+    """The compiler sandbox this run will use; stops the run when there is none and no --no-sandbox."""
+    try:
+        return _sandbox.current()
+    except _sandbox.SandboxUnavailable as e:
+        raise _Abort(str(e)) from e
 
 
 def _check_credentials(out: Output) -> None:
@@ -256,11 +263,13 @@ def prove(ctx: click.Context, binary: Path, functions: tuple[str, ...],
         except Exception as e:  # noqa: BLE001 - lief raises many kinds
             out.persona(Events.bad_binary)
             raise _Abort(f"could not read {binary}: {e}") from e
+        doc["sandbox"] = _check_sandbox()
         _check_credentials(out)
         scribe = _make_scribe(model, cfg.effort)
         analyze = _make_analyzer(cfg, out)
         report = pipeline.run(binary, out_dir, scribe, out, functions=functions, analyze=analyze,
                               options=options)
+        doc["sandbox"] = _sandbox.describe()
         doc.update(status="ok", report=report.to_dict(), summary={
             "counts": report.counts, "cost_usd": report.cost_usd, "tokens": report.tokens})
         if any(f.verdict == pipeline.PROVER_BUG for f in report.functions):
@@ -295,12 +304,22 @@ def conquer(ctx: click.Context, binary: Path) -> None:
 @click.option("--out-root", "out_root", type=click.Path(file_okay=False, path_type=Path),
               help="Directory all outputs go under (default: ./drdoom-out). Tool calls can only pick a "
                    "folder inside it.")
-def mcp_command(ghidra_path: Path | None, out_root: Path | None) -> None:
+@click.option("--no-sandbox", "no_sandbox", is_flag=True, help=NO_SANDBOX_HELP)
+def mcp_command(ghidra_path: Path | None, out_root: Path | None, no_sandbox: bool) -> None:
     """Serve drdoom's tools over MCP (stdio) for Claude Code, Codex, Cursor or any MCP client.
 
     The client's agent writes the C; drdoom analyzes, checks and proves it. No API key needed.
     Logs go to stderr; stdout carries only the MCP protocol."""
     from drdoom import mcp_server
+    if no_sandbox:
+        _sandbox.allow_unsandboxed()
+    try:
+        _sandbox.current()
+    except _sandbox.SandboxUnavailable as e:
+        # The server still starts, so the agent can analyze; every compile reports this same error.
+        click.echo(f"drdoom: {e}", err=True)
+    if _sandbox.opted_out():
+        click.echo("drdoom: compiling without a sandbox (--no-sandbox)", err=True)
     mcp_server.main(ghidra_dir=str(ghidra_path) if ghidra_path else None,
                     out_root=str(out_root) if out_root else None)
 

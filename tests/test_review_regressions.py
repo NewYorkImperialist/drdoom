@@ -131,3 +131,45 @@ def test_l3_tzcnt_memory_operand_uses_closed_form():
     b = bytes.fromhex("8b07" "f30fbcc0" "8b0e" "f30fbcc9" "01c8" "c3")  # same via registers
     r = _check(X86_64, a, b, S(4, [8, 8]))
     assert r.verdict == PROVEN, (r.verdict, r.reason)
+
+
+# R10: `bsf`/`bsr r32` with a zero source keep the low half of the destination, but bits 63:32 differ
+# between CPUs (Intel and Unicorn clear them, Rosetta 2 keeps them). The upper half is undefined: code that
+# depends on it must not be proven; code that uses only the low 32 bits still is.
+MOV_RAX_M1 = "48c7c0ffffffff"                                          # mov rax, -1
+BIT_SCAN_32 = {"bsf": "0fbcc7", "bsr": "0fbdc7"}                       # bsf/bsr eax, edi
+
+
+@pytest.mark.parametrize("op", list(BIT_SCAN_32))
+def test_r10_bit_scan_zero_source_upper_half_is_not_proven(op):
+    a = bytes.fromhex(MOV_RAX_M1 + BIT_SCAN_32[op] + "c3")
+    b = bytes.fromhex(MOV_RAX_M1 + "85ff" + "7403" + BIT_SCAN_32[op] + "c3")   # test edi, edi; jz past the scan
+    r = _check(X86_64, a, b, S(8, [4]))
+    assert r.verdict != PROVEN, (r.verdict, r.reason)
+
+
+@pytest.mark.parametrize("op", list(BIT_SCAN_32))
+def test_r10_bit_scan_zero_source_low_half_still_proven(op):
+    a = bytes.fromhex(MOV_RAX_M1 + BIT_SCAN_32[op] + "c3")
+    b = bytes.fromhex(MOV_RAX_M1 + "85ff" + "7403" + BIT_SCAN_32[op] + "c3")
+    r = _check(X86_64, a, b, S(4, [4]))
+    assert r.verdict == PROVEN, (r.verdict, r.reason)
+
+
+
+# P1: bytes below the stack pointer at a call belong to the callee's frame, which overwrites them. A keeps a
+# value in the red zone across a call (hardware: it comes back as callee junk); B keeps it in a callee-saved
+# register; C spills it above the stack pointer, where the callee can't reach it.
+P1_A = "48897c24f0" "49bb0000200000000000" "41ffd3" "488b4424f0" "c3"     # mov [rsp-16], rdi; ...; mov rax, [rsp-16]
+P1_B = "53" "4889fb" "49bb0000200000000000" "41ffd3" "4889d8" "5b" "c3"   # push rbx; mov rbx, rdi; ...; mov rax, rbx
+P1_C = ("4883ec18" "48897c2408" "49bb0000200000000000" "41ffd3" "488b442408" "4883c418" "c3")
+
+
+def test_p1_red_zone_across_call_is_not_proven():
+    r = _check(X86_64, bytes.fromhex(P1_A), bytes.fromhex(P1_B), S(8, [8]))
+    assert r.verdict != PROVEN, (r.verdict, r.reason)
+
+
+def test_p1_spill_above_stack_pointer_still_proven():
+    r = _check(X86_64, bytes.fromhex(P1_C), bytes.fromhex(P1_B), S(8, [8]))
+    assert r.verdict == PROVEN, (r.verdict, r.reason)

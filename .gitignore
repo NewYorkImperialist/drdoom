@@ -28,3 +28,7 @@ spike/zlib/out/
 
 # Agent worktrees
 .claude/
+# liblzma prover survey (downloaded source, outputs)
+spike/lzma/vendor/
+spike/lzma/out/
+spike/mutation/out/
