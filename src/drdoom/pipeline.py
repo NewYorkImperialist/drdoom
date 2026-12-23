@@ -137,14 +137,16 @@ class FunctionReport:
 CERT_SUFFIXES = (".smt2", ".original.smt2", ".lemmas.smt2", ".pairs.smt2")
 
 
-def certificate_extra(res: equiv.Result) -> dict[str, str]:
+def certificate_extra(res: equiv.Result, header: list[str] = ()) -> dict[str, str]:
+    """The certificate's companions. `header`: the proof's `; ASSUMES` lines, for the ones that state the
+    same claim as the main certificate (the original's run, the per-pair split)."""
     out = {}
     if res.original_smt2:
-        out[".original.smt2"] = res.original_smt2
+        out[".original.smt2"] = _with_header(res.original_smt2, list(header))
     if res.lemmas_smt2:
         out[".lemmas.smt2"] = res.lemmas_smt2
     if res.pairs_smt2:                # proven one path pair at a time (equiv.check_pairs re-checks it)
-        out[".pairs.smt2"] = res.pairs_smt2
+        out[".pairs.smt2"] = _with_header(res.pairs_smt2, list(header))
     return out
 
 
@@ -956,10 +958,7 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
         rep.assumes = list(proof.assumes)
         rep.label = contract.label(verdict, proof.assumes) if proof.assumes else ""
         rep.certificate = _with_header(res.smt2, proof.header)
-        rep.certificate_extra = certificate_extra(res)
-        if ".original.smt2" in rep.certificate_extra:
-            rep.certificate_extra[".original.smt2"] = _with_header(rep.certificate_extra[".original.smt2"],
-                                                                   proof.header)
+        rep.certificate_extra = certificate_extra(res, proof.header)
         rep.detail = (f"assumes {'; '.join(proof.assumes)}; " if proof.assumes else "") + \
             (f"{contract.bounded_text(res.bound)}; " if res.verdict == equiv.BOUNDED else "") + \
             f"{fz.conclusive} of {fz.runs} random runs ran to completion and agree" + \
