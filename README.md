@@ -385,6 +385,14 @@ A proof is only as good as what it rests on. DrDoom assumes:
 - A callee may overwrite the stack slots of the arguments its prototype declares.
   The caller doesn't read its other outgoing stack-argument slots back after a call
   (compiled code never does).
+- Memory is always there: a load through any pointer returns a value, and a store through
+  any pointer succeeds. Nothing faults except the two crashes described under
+  [What "equivalent" means](#what-equivalent-means): an x86 divide error and a store into
+  read-only data or code. So if one version reads through a bad pointer (NULL, say)
+  where the other doesn't, the two can still be PROVEN equal, although on real hardware
+  the first one crashes there. Differential testing doesn't catch it either, because the
+  emulator maps memory wherever the function looks. Labelling such proofs "assumes valid
+  pointers", or turning them into counterexamples, is planned (`spike/rd-memfault/DESIGN.md`).
 
 The proof is about the recovered C **as compiled by clang with the recorded
 flags**. A different compiler, different flags, or undefined behavior that another
