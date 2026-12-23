@@ -17,7 +17,7 @@ without an API key.
 | [`str_len`](str_len/) | BOUNDED, K = 8 (x86-64) | `z3 examples/str_len/str_len.smt2` | `unsat` |
 | [`clamp-counterexample`](clamp-counterexample/) | COUNTEREXAMPLE (x86-64) | `z3 examples/clamp-counterexample/clamp.query.smt2` | `sat` |
 
-No z3 installed? After `uv sync`, use `uv run z3 ...`. Without cloning the Python
+No z3 installed? After `uv sync --extra ghidra`, use `uv run z3 ...`. Without cloning the Python
 dependencies, `uvx --from z3-solver z3 ...` works too. `brew install z3` and
 `apt install z3` also work.
 
