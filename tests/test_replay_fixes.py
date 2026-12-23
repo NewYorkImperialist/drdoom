@@ -353,3 +353,25 @@ def test_pointer_call_returning_two_registers():
         assert fz.ok and fz.enough, fz
     wrong = pair(call_a, "  push rbx\n  call rdi\n  inc rdx\n  pop rbx\n  ret\n", Signature(16, [8])).fuzz(30)
     assert not wrong.ok and "second register" in wrong.failure[0], wrong
+
+
+def test_float_argument_the_original_never_sets_is_not_compared():
+    """The original compiler knew h ignores its second double and left xmm1 as it was (W8c: a struct member the
+    callee never reads); the recovered C sets it. Not a difference. The other way round it is: the recovered
+    version doesn't pass what the original does. A float argument of the function itself, passed on
+    unchanged, is still compared."""
+    sets_both = f"  push rbx\n  movapd xmm1, xmm0\n{CALL_H}  pop rbx\n  ret\n"
+    sets_one = f"  push rbx\n  nop\n{CALL_H}  pop rbx\n  ret\n"
+    hs = {H: Signature(0, [], has_float=True)}
+
+    def fz(a, b, **layout):
+        return _with_floats(pair(a, b, Signature(0, [], has_float=True), hs),
+                            callee_args={H: ((0, 8), (1, 8))}, **layout).fuzz(60)
+    r = fz(sets_one, sets_both)
+    assert r.ok and r.enough, r
+    r = fz(sets_both, sets_one)
+    assert not r.ok and "calls" in r.failure[0], r
+    times3 = (f"  push rbx\n  movabs rax, {THREE:#x}\n  movq xmm2, rax\n  mulsd xmm0, xmm2\n{CALL_H}"
+              "  pop rbx\n  ret\n")
+    r = fz(sets_one, times3, args=((0, 8),))
+    assert not r.ok and "calls" in r.failure[0], r

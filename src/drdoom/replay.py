@@ -194,6 +194,10 @@ class FloatLayout:
     blind: str = ""                             # a float value that is left uncompared (then no TESTED), or ""
 
 
+# A float argument of a call that the function never set (FloatLayout.callee_args, execute).
+UNSET = ("unset",)
+
+
 # x86 MXCSR at every run's start: all exceptions masked, round to nearest (the float plan's assumption A8;
 # Unicorn starts it at 0). arm64 FPCR's default, 0, is already right.
 MXCSR_DEFAULT = 0x1F80
@@ -210,11 +214,12 @@ def _reg_ids(arch: Arch) -> dict[str, int]:
     return {n: getattr(X86, f"UC_X86_REG_{n}") for n in names}
 
 
-def _vector_ids(arch: Arch) -> list[int]:
-    """The caller-saved vector registers (arch.vector_caller_saved), at the 128 bits Unicorn writes."""
+def _vector_ids(arch: Arch) -> list[tuple[int, int]]:
+    """(number, Unicorn id) of the caller-saved vector registers (arch.vector_caller_saved), at the 128 bits
+    Unicorn writes."""
     if arch.name == "aarch64":
-        return [getattr(A64, f"UC_ARM64_REG_Q{n[1:]}") for n in arch.vector_caller_saved]
-    return [getattr(X86, f"UC_X86_REG_XMM{n[3:]}") for n in arch.vector_caller_saved]
+        return [(int(n[1:]), getattr(A64, f"UC_ARM64_REG_Q{n[1:]}")) for n in arch.vector_caller_saved]
+    return [(int(n[3:]), getattr(X86, f"UC_X86_REG_XMM{n[3:]}")) for n in arch.vector_caller_saved]
 
 
 def _vector_id(arch: Arch, n: int) -> int:
@@ -486,6 +491,11 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                     full_address(mu_, address, size, "load") and None)
 
     frame_seen = [False]                        # a callee was given a pointer into the frame (prover: F2)
+    # {vector register: (the value the emulator last put there, whether it means anything to the function)}:
+    # an entry value means something only in a float argument register (FloatLayout.args).
+    vset: dict[int, tuple[int, bool]] = {
+        r: (v & (2**128 - 1), floats is not None and any(r == a for a, _ in floats.args))
+        for r, v in sc.vregs.items()}
     entry_saved: dict[str, int] = {}            # entry values of callee-saved registers and the link register
     # Stack bytes holding a saved register: written by an 8-byte store of a callee-saved (or the link)
     # register while it still held its entry value (symex._visible_frame: no C object, so a callee that sees
@@ -587,8 +597,10 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         else:
             mu_.reg_write(A64.UC_ARM64_REG_NZCV, junk_rng.getrandbits(4) << 28)
         vec = random.Random(f"vec:{sc.call_seed}:{kk}")
-        for rid in _vector_ids(arch):
-            mu_.reg_write(rid, float_value(vec))
+        for n, rid in _vector_ids(arch):
+            v = float_value(vec)
+            mu_.reg_write(rid, v)
+            vset[n] = (v, n < 2)                # xmm0/xmm1 (v0/v1) may be the callee's float result
         sp = mu_.reg_read(ids[arch.sp])
         lo = max(sp - BELOW_SP_JUNK, win_lo)
         if lo < sp:
@@ -625,8 +637,13 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 args += (word & ((1 << (8 * n)) - 1),)
                 full.append(word if n == 8 else 0)
         if floats is not None and address in floats.callee_args:
-            args += tuple(mu_.reg_read(_vector_id(arch, r)) & ((1 << (8 * n)) - 1)
-                          for r, n in floats.callee_args[address])
+            for r, n in floats.callee_args[address]:
+                m = (1 << (8 * n)) - 1
+                v = mu_.reg_read(_vector_id(arch, r)) & m
+                last, meaningful = vset.get(r, (None, True))
+                # Still the value the emulator put there, which means nothing to the function: it never set
+                # this argument (UNSET; compare() trusts an original that leaves one unset).
+                args += (UNSET if not meaningful and last is not None and v == last & m else v,)
         kk = k[0]
         run.events.append((address, args))
         run.seen.append(dict(own))
@@ -1087,7 +1104,7 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
                 va, vb = a.vregs.get(r, 0) & MASK64, b.vregs.get(r, 0) & MASK64
                 if va != vb:
                     diffs.append(f"callee-saved d{r}: {va:#x} vs {vb:#x}")
-    if _events_by_place(a) != _events_by_place(b):
+    if _events_unset_like(_events_by_place(a), _events_by_place(b)) != _events_by_place(a):
         diffs.append(f"calls: original {[(hex(t), args) for t, args in a.events]}, "
                      f"recovered {[(hex(t), args) for t, args in b.events]}")
     else:
@@ -1103,6 +1120,17 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
             diffs.append(f"memory at {addr:#x}: original {va:#04x}, recovered {vb:#04x}")
             break
     return diffs
+
+
+def _events_unset_like(ea: list, eb: list) -> list:
+    """eb with UNSET wherever ea (the original) has it: an argument register the original never set is one
+    the callee doesn't read (the compiler knew it, e.g. a struct member the callee ignores)."""
+    out = []
+    for (ta, aa), (tb, ab) in zip(ea, eb):
+        if UNSET in aa and len(aa) == len(ab):
+            ab = tuple(UNSET if x == UNSET else y for x, y in zip(aa, ab))
+        out.append((tb, ab))
+    return out + eb[len(ea):]
 
 
 def _events_by_place(run: Run) -> list:
