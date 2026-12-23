@@ -32,3 +32,5 @@ spike/zlib/out/
 spike/lzma/vendor/
 spike/lzma/out/
 spike/mutation/out/
+spike/review/identical-vendor/
+spike/review/identical-out/
