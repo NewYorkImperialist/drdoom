@@ -529,6 +529,8 @@ class PathResult:
     # The last `facts` entries of cond are A7 facts about what callees returned (Executor._handed_back_facts),
     # not conditions this path's own code tests.
     facts: int = 0
+    # (address, bytes) of every load and store on this path (replayable.prefer: where a model may point).
+    accesses: list[tuple[z3.BitVecRef, int]] = field(default_factory=list)
 
 
 @dataclass
@@ -558,13 +560,14 @@ class State:
     # What the last call left in each argument register: {register: (value, CLOBBER / CLOBBER2 / RESULT2 / SET, call
     # index, target)} (CallEvent.reg_origin).
     clobbers: dict = field(default_factory=dict)
+    accesses: list = field(default_factory=list)    # as PathResult.accesses
 
     def fork(self) -> "State":
         return State(dict(self.regs), dict(self.uniq), self.mem, self.addr, self.idx,
                      list(self.cond), list(self.events), list(self.trace), dict(self.visited),
                      ro_faults=list(self.ro_faults), frame_visible=self.frame_visible, tainted=self.tainted,
                      entry_regs_at=self.entry_regs_at, exact_access=self.exact_access,
-                     clobbers=dict(self.clobbers))
+                     clobbers=dict(self.clobbers), accesses=list(self.accesses))
 
 
 @dataclass
@@ -950,10 +953,12 @@ class Executor:
             self.write(st, out, r(0))
         elif o == OP.LOAD:
             addr = self._addr64(r(1))
+            st.accesses.append((addr, out.size))
             self._assume_outside_frame(st, addr, out.size)
             self.write(st, out, st.mem.load(addr, out.size))
         elif o == OP.STORE:
             addr = self._addr64(r(1))
+            st.accesses.append((addr, ins[2].size))
             self._assume_outside_frame(st, addr, ins[2].size)
             self._readonly_store(st, addr, ins[2].size)
             st.mem = st.mem.store(addr, r(2), ins[2].size)
@@ -1710,7 +1715,7 @@ class Executor:
         target = None if ret_target is None else simplify(self._addr64(ret_target))
         facts = self._handed_back_facts(st, kind, regs, target)
         return PathResult(list(st.cond) + facts, kind, regs, target, st.mem, list(st.events), list(st.trace),
-                          list(st.ro_faults), facts=len(facts))
+                          list(st.ro_faults), facts=len(facts), accesses=st.accesses)
 
     def _handed_back_facts(self, st: State, kind: str, regs: dict, target) -> list[z3.BoolRef]:
         """A7 for the address a callee that saw the frame returns (its result register, and the second one):

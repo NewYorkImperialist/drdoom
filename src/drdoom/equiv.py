@@ -112,11 +112,12 @@ from dataclasses import dataclass, field
 
 import z3
 
-from drdoom import contract
+from drdoom import contract, replayable
 from drdoom.arch import Arch
 from drdoom.symex import (BACKSTOP_MS, CLOBBER, CLOBBER2, ENTRY, RESULT2, SET, SRET_PTR, STACK_FLOOR, STATIC_CHAIN,
                           STATIC_CHAIN_REG, Executor, Inputs, LoopFound, PathResult, Program, Signature, Unsupported,
-                          _work, args_by_signature, budget, clear_caches, hit_backstop, site_register_count)
+                          _merge_ranges, _work, args_by_signature, budget, clear_caches, hit_backstop,
+                          site_register_count)
 
 STACK_LO = STACK_FLOOR
 STACK_HI = 0x7FFF_FFFF_0000
@@ -855,20 +856,36 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         if split_why:
             why += f"; {split_why}"
         return Result(UNKNOWN, why, paths=paths, seconds=secs, smt2=smt2, backstop=backstop)
-    m = _friendly_model(s, arch, inputs, sig, rlimit, _keep_saved(inputs, paths_a))
-    differs, events = [], []
-    for pa, pb, parts in explain:
-        if z3.is_true(m.eval(z3.And(*pa.cond, *pb.cond), model_completion=True)):
-            differs = [name for name, c in parts if z3.is_true(m.eval(c, model_completion=True))]
-            events = pa.events
-            break
+    keep = _keep_saved(inputs, paths_a)
+    m = _friendly_model(s, arch, inputs, sig, rlimit, keep)
+    differs, events = _explain(m, explain)
     layout = [name[len(LAYOUT):] for name in differs if name.startswith(LAYOUT)]
     if layout:
         return Result(UNSUPPORTED, "a callee can see this function's stack frame, and the two versions lay it "
                       "out differently there (the prover needs the same layout): " + ", ".join(layout),
                       paths=paths, seconds=secs, backstop=backstop)
-    return Result(COUNTEREXAMPLE, ", ".join(differs), paths=paths, seconds=secs, smt2=smt2,
+    # The verdict is settled above, from the model as before. Now only choose which counterexample to report:
+    # one the emulator can run (replayable.py). The new model is taken only if it satisfies the original query
+    # and still names a difference of the same sort (no frame-layout one); otherwise the one above stays.
+    images = [(v.base, v.base + len(v.code)) for v in (a, b)] + [(x, x + len(d)) for x, d in rodata or []]
+    declared = dict(zip(arch.arg_regs, sig.arg_bytes))
+    args = [(inputs.named[r], declared.get(r, 8)) for r in arch.arg_regs if r in inputs.named]
+    better = replayable.prefer(s, m, paths_a + paths_b, inputs.sp0, _merge_ranges(images + list(readonly or [])),
+                               args, keep)
+    if better is not m and _satisfies(better, query):
+        d2, e2 = _explain(better, explain)
+        if d2 and not any(name.startswith(LAYOUT) for name in d2):
+            m, differs, events = better, d2, e2
+    return Result(COUNTEREXAMPLE, ", ".join(differs), paths=paths, seconds=time.monotonic() - t0, smt2=smt2,
                   counterexample=_extract(m, inputs, differs, query, events), backstop=backstop)
+
+
+def _explain(m: z3.ModelRef, explain: list) -> tuple[list[str], list]:
+    """(what differs, the original's calls) on the pair of paths the model takes."""
+    for pa, pb, parts in explain:
+        if z3.is_true(m.eval(z3.And(*pa.cond, *pb.cond), model_completion=True)):
+            return [name for name, c in parts if z3.is_true(m.eval(c, model_completion=True))], pa.events
+    return [], []
 
 
 def _relaxation_labels(arch: Arch, sig: Signature) -> dict[str, str]:
