@@ -305,11 +305,16 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     # Bytes outside the window whose current value is one this function wrote (what a callee sees of it).
     own: dict[int, int] = {}
     k = [0]
+    # The last fetch from an unmapped page since a call was handled: when the run then stops with an
+    # unmapped-memory error, the emulator could not serve that fetch (see the restarts).
+    fetch_failed: list[int | None] = [None]
 
     def on_unmapped(mu_, access, address, size, value, user):
         # An access may wrap around the top of the address space: its last byte is then on page 0.
         pages = {address & ~(PAGE - 1), ((address + size - 1) & MASK64) & ~(PAGE - 1)}
         fetch = access == uc.UC_MEM_FETCH_UNMAPPED
+        if fetch:
+            fetch_failed[0] = address
         if x86 and X86_TOP_ALIAS in pages and not fetch:
             limit(LIMIT_TOP_PAGE, f"access at {address:#x} is in the page Unicorn can't serve reliably "
                                   "(x86-64 top of memory)")
@@ -348,7 +353,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         if win_lo <= address < sp0:
             saved_bytes.difference_update(range(address, address + size))
             if size == 8 and value in entry_saved.values():
-                code_ = bytes(mu_.mem_read(mu_.reg_read(pc_id), 16))
+                code_ = _insn_bytes(mu_, mu_.reg_read(pc_id))
                 if any(entry_saved.get(r) == value for r in _store_sources(arch.sleigh, mu_.reg_read(pc_id), code_)):
                     saved_bytes.update(range(address, address + 8))
         g = k[0]
@@ -411,6 +416,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         lo = mu_.reg_read(ids[arch.sp]) + (8 if arch.call_pushes_return else 0) - sp0
         lo = max(lo, -STACK_MAX)
         if lo < 0:
+            for p in range((sp0 + lo) & ~(PAGE - 1), sp0, PAGE):
+                map_page(p)                     # frame bytes nothing has touched yet
             data = bytes(mu_.mem_read(sp0 + lo, -lo))
             saved = frozenset(a - sp0 for a in saved_bytes if lo <= a - sp0 < 0)
             run.frames[kk] = (lo, data, saved, dict(ptrs))
@@ -454,6 +461,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 cur[b] = k[0]
 
     def on_callee(mu_, address, size, user):
+        fetch_failed[0] = None
         if address == ret_target:               # returned (emu_start stops here too)
             mu_.emu_stop()
             return
@@ -566,7 +574,9 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             e = err
             pc = mu.reg_read(pc_id)
             if err.errno in _UNMAPPED_ERRORS and run.error is None and restart < MAX_FETCH_RESTARTS \
-                    and pc != ret_target and not any(lo <= pc < hi for lo, hi in code):
+                    and fetch_failed[0] is not None and pc != ret_target \
+                    and not any(lo <= pc < hi for lo, hi in code):
+                fetch_failed[0] = None
                 # A jump out of the code to an address the emulator can't fetch from (the x86 top page):
                 # still a call, and the target is never executed. Finish it as the code hook would, go on.
                 on_callee(mu, pc, 0, None)
@@ -619,6 +629,18 @@ _UNMAPPED_ERRORS = {uc.UC_ERR_MAP, uc.UC_ERR_READ_UNMAPPED, uc.UC_ERR_WRITE_UNMA
                     uc.UC_ERR_FETCH_UNMAPPED}
 
 
+def _insn_bytes(mu, pc: int) -> bytes:
+    """Up to 16 bytes of code at pc, stopping at an unmapped page."""
+    try:
+        return bytes(mu.mem_read(pc, 16))
+    except uc.UcError:
+        n = PAGE - (pc & (PAGE - 1))
+        try:
+            return bytes(mu.mem_read(pc, min(n, 16)))
+        except uc.UcError:
+            return b""
+
+
 _PCODE: dict[str, object] = {}
 _ADDR_PROGRAMS: dict[tuple[int, bytes], list | None] = {}
 
@@ -637,7 +659,7 @@ def _x86_reg_id(name: str) -> int | None:
 def _x86_access_addresses(mu, pc: int) -> list[int]:
     """The full 64-bit addresses of the loads and stores of the x86-64 instruction at pc, computed from its
     P-code and the current registers. Empty when the address can't be worked out (an op not handled here)."""
-    code = bytes(mu.mem_read(pc, 16))
+    code = _insn_bytes(mu, pc)
     key = (pc, code)
     prog = _ADDR_PROGRAMS.get(key, ())
     if prog == ():
