@@ -225,8 +225,10 @@ def test_f8_e9b_with_apple_width_signature(e9b):
     assert r.verdict == PROVEN and not fuzz_fail, (r.verdict, r.reason, fuzz_fail)
 
 
+# g reads every argument: one that ignores a..h lets the compiler leave them unset in the original, which the
+# rewrite's zeros then differ from at the call.
 E2C = ("__attribute__((noinline)) int g(int a, int b, int c, int d, int e, int f, int g, int h, int j, int k)"
-       " { return j * 100 + k; }\nint f(int x) { return g(0, 0, 0, 0, 0, 0, 0, 0, x, x + 1); }\n")
+       " { return a + b + c + d + e + f + g + h + j * 100 + k; }\nint f(int x) { return g(0, 0, 0, 0, 0, 0, 0, 0, x, x + 1); }\n")
 E2C_REC = "int g(int, int, int, int, int, int, int, int, int, int);\nint f(int x) { return g(0,0,0,0,0,0,0,0,x,x+1); }\n"
 E3_REC = "long g(const char *fmt, ...);\nlong f(const char *s, long x) { return g(s, x) + 1; }\n"
 
@@ -253,6 +255,8 @@ def test_f8_e2c_pipeline_tests_instead_of_proving(tmp_path, monkeypatch):
                           analyze=fake_analyze(orig, ["g", "f"], calls={"f": ["g"]}, data={}),
                           options=pipeline.Options(timeout_ms=30000, fuzz_proven=20, fuzz_tested=60))
     (f,) = [r for r in report.functions if r.orig_name == "f"]
-    assert f.verdict == pipeline.TESTED, (f.verdict, f.detail)
+    # Tested, but the stack arguments (Apple packs them at 4 bytes) are never compared: no TESTED (review E4).
+    assert f.verdict == pipeline.UNKNOWN, (f.verdict, f.detail)
+    assert "the call to g passes stack arguments in a layout random testing doesn't read" in f.detail, f.detail
     assert f.prover["verdict"] == equiv.UNSUPPORTED
     assert build.APPLE_STACK_ARGS in f.detail

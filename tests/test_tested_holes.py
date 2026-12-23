@@ -181,3 +181,26 @@ def test_e3_known_float_prototype_the_c_drops_is_blind():
     p = P(FloatLayout(call_sites={0x1000: (Signature(8, [8], has_float=True),)}),
           {0x1000: Signature(8, [8], has_float=True)})
     assert p.float_blind == ""
+
+
+# -- E4: stack arguments of a call through a function pointer --------------------------------------------------
+
+FP9 = "typedef long (*fp9)(long,long,long,long,long,long,long,long,long);\n"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_e4_stack_argument_through_a_function_pointer_is_not_tested(target, tmp_path):
+    f = check(target, FP9 + "long f(fp9 g, long x) { return g(1,2,3,4,5,6,7,8,x); }\n",
+              FP9 + "long f(fp9 g, long x) { return g(1,2,3,4,5,6,7,8,x + 1); }\n", [], tmp_path)
+    assert f.verdict == pipeline.UNKNOWN, (f.verdict, f.detail)
+    assert "a call through a function pointer passes arguments on the stack, which are not compared" in f.detail
+
+
+def test_e4_float_layout_names_stack_arguments_it_cannot_read():
+    from drdoom import abi_facts, verify
+    from drdoom.arch import X86_64
+    calls = FP9 + "long f(fp9 g, long x) { return g(1,2,3,4,5,6,7,8,x); }\n"
+    regs = "typedef long (*fp2)(long,long);\nlong f(fp2 g, long x) { return g(1, x); }\n"
+    for src, blind in ((calls, True), (regs, False)):
+        ff = abi_facts.facts_of(src, "f", X86_64, "sysv")
+        assert bool(verify.float_layout(ff, X86_64, {}).blind) == blind, src
