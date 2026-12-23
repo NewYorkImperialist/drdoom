@@ -7,6 +7,7 @@ point it at a temp dir so they never touch the real one).
 from __future__ import annotations
 
 import os
+import secrets
 import tomllib
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -23,6 +24,32 @@ def home() -> Path:
 
 def config_path() -> Path:
     return home() / "config.toml"
+
+
+def report_key() -> bytes:
+    """This machine's key for signing the MCP server's report.json (created on first use, mode 0600).
+
+    A report.json is only restored if it carries a valid signature, so one planted in the output
+    directory (by an archive, say) can't set verdicts, names or prototypes."""
+    path = home() / "report.key"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, os.O_RDONLY | nofollow)
+    except FileNotFoundError:
+        key = secrets.token_bytes(32)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+        except FileExistsError:          # another process made it first
+            return report_key()
+        with os.fdopen(fd, "wb") as f:
+            f.write(key)
+        return key
+    with os.fdopen(fd, "rb") as f:
+        key = f.read(64)
+    if len(key) < 32:
+        raise RuntimeError(f"{path} is damaged: delete it (earlier report.json files will then not be restored)")
+    return key
 
 
 def _ghidra_ok(p: Path) -> bool:

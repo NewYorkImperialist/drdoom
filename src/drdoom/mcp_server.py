@@ -21,6 +21,8 @@ thread), so `main()` runs the MCP event loop on a background thread and keeps th
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -122,6 +124,7 @@ class FunctionState:
     attempts: int = 0                      #   | rejected | prover_bug
     feedback: str = ""                     # the last attempt's repair feedback ("" if it passed)
     stem: str | None = None                # file stem of <stem>.c / <stem>.smt2 in out_dir
+    restored: bool = False                 # rep came from report.json, not checked in this session
 
 
 @dataclass
@@ -189,7 +192,7 @@ class Session:
         rec = self.pipe.recovered.get(e)
         return {"entry": f"{e:#x}", "ghidra_name": f.name, "size": size, "status": st.status,
                 "attempts": st.attempts, "name": rec[0] if rec else None,
-                "prototype": rec[1] if rec else None}
+                "prototype": rec[1] if rec else None, "restored": st.restored}
 
     # -- one function ----------------------------------------------------------------------
 
@@ -232,7 +235,7 @@ class Session:
         if keep_old:
             old.rounds = rep.rounds          # the history still records the attempt
         else:
-            st.rep = rep
+            st.rep, st.restored = rep, False
             st.status = (rep.verdict.lower() if check.done
                          else _STATUS_OF_KIND.get(check.kind, "failed"))
             self._save(e, rep, cand)
@@ -287,35 +290,56 @@ class Session:
         return d
 
     def write_report(self) -> Path:
-        return self.out.write_text("report.json", json.dumps(self.report_dict(), indent=2, default=str) + "\n")
+        doc = sign_report(self.report_dict())
+        return self.out.write_text("report.json", json.dumps(doc, indent=2) + "\n")
 
     def restore(self) -> int:
-        """Pick up an earlier server's results for the same bytes from report.json; returns how many."""
+        """Pick up an earlier server's results for the same bytes from report.json; returns how many.
+
+        Only a report signed with this machine's key (`config.report_key`) is used, and even then every
+        field is checked: paths are recomputed, verdicts set the status, and a name or prototype that
+        isn't a plain identifier / plain C is not shown to callers. Restored results are marked."""
+        self.restore_note = ""
         raw = self.out.read_text("report.json")
+        if raw is None:
+            return 0
         try:
-            doc = json.loads(raw) if raw is not None else None
+            doc = json.loads(raw)
         except ValueError:
+            doc = None
+        if not isinstance(doc, dict) or doc.get("sha256") != self.sha256 or doc.get("source") != "drdoom mcp":
             return 0
-        if not isinstance(doc, dict):
+        if not _signed(doc):
+            self.restore_note = ("Ignored report.json in the output folder: it was not written by drdoom on "
+                                 "this machine (no valid signature), so none of its verdicts or names were used.")
+            log.warning("ignored unsigned or modified %s", self.out.file("report.json"))
             return 0
-        if doc.get("sha256") != self.sha256 or doc.get("source") != "drdoom mcp":
-            return 0
+        status = doc.get("status") if isinstance(doc.get("status"), dict) else {}
+        functions = doc.get("functions") if isinstance(doc.get("functions"), list) else []
         n = 0
-        status = doc.get("status", {})
-        for d in doc.get("functions", []):
-            try:
-                e = int(d["entry"], 16)
-                if e not in self.states:
-                    continue
-                d = dict(d, entry=e, rounds=[Round(**r) for r in d.get("rounds", [])])
-                rep = FunctionReport(**d)
-            except (KeyError, TypeError, ValueError):
+        for d in functions:
+            rep = _restored_report(d)
+            if rep is None or rep.entry not in self.states:
                 continue
-            st = self.states[e]
-            st.rep, st.attempts = rep, rep.attempts
-            st.status = status.get(f"{e:#x}", rep.verdict.lower())
-            st.stem = Path(rep.c_file).stem if rep.c_file else None
-            if rep.verdict != PROVER_BUG and rep.name:
+            e, st = rep.entry, self.states[rep.entry]
+            st.rep, st.attempts, st.restored = rep, rep.attempts, True
+            if rep.verdict in FINAL:
+                st.status = rep.verdict.lower()
+            else:
+                old = status.get(f"{e:#x}")
+                st.status = old if old in _NONFINAL_STATUS else "failed"
+            stem = Path(rep.c_file).stem if rep.c_file else None
+            st.stem = stem if stem and _STEM_OK.fullmatch(stem) else None
+            accepted = rep.verdict in pipeline.ACCEPTED
+            rep.c_file = (str(self.out.file(f"{st.stem}.c", None if accepted else pipeline.ATTEMPTS))
+                          if st.stem else None)
+            if rep.certificate and st.stem and rep.verdict in (PROVEN, BOUNDED):
+                rep.certificate = str(self.out.file(f"{st.stem}.smt2"))
+                rep.certificate_extra = {k: str(self.out.file(st.stem + k)) for k in rep.certificate_extra
+                                         if k in pipeline.CERT_SUFFIXES[1:]}
+            else:
+                rep.certificate, rep.certificate_extra = None, {}
+            if rep.verdict != PROVER_BUG and _NAME_OK.fullmatch(rep.name) and _plain_prototype(rep.prototype):
                 try:
                     if cproto.prototype_name(rep.prototype) == rep.name:
                         self.pipe.sigs[e] = cproto.parse_prototype(rep.prototype)
@@ -324,6 +348,74 @@ class Session:
                     pass
             n += 1
         return n
+
+
+# -------------------------------------------------------------------------- report.json signing
+
+_NAME_OK = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+_STEM_OK = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,100}")
+_NONFINAL_STATUS = {"counterexample", "build_error", "rejected", "failed", "prover_bug"}
+_NONE = type(None)
+# Every FunctionReport field but `entry`, with the JSON types report.json may hold for it.
+_REPORT_FIELDS: dict[str, Any] = {
+    "orig_name": str, "name": str, "prototype": str, "signature": (dict, _NONE), "verdict": str,
+    "detail": str, "attempts": int, "repairs": int, "model": str, "cost_usd": (int, float), "tokens": dict,
+    "prover": (dict, _NONE), "counterexample": (dict, _NONE), "fuzz": (dict, _NONE), "c_file": (str, _NONE),
+    "certificate": (str, _NONE), "certificate_extra": dict, "notes": str, "rounds": list}
+_ROUND_FIELDS = {"round": int, "stage": str, "outcome": str, "detail": str}
+
+
+def _canonical(doc: dict) -> bytes:
+    body = {k: v for k, v in doc.items() if k != "signature"}
+    return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+
+
+def sign_report(doc: dict) -> dict:
+    """`doc` in the form it is read back in (JSON types only), with an HMAC over everything else."""
+    doc = json.loads(json.dumps(doc, default=str))
+    mac = hmac.new(_config.report_key(), _canonical(doc), hashlib.sha256).hexdigest()
+    doc["signature"] = f"hmac-sha256:{mac}"
+    return doc
+
+
+def _signed(doc: dict) -> bool:
+    sig = doc.get("signature")
+    if not isinstance(sig, str):
+        return False
+    mac = hmac.new(_config.report_key(), _canonical(doc), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, f"hmac-sha256:{mac}")
+
+
+def _plain_prototype(p: str) -> bool:
+    """One line of plain C: printable ASCII, no comments or preprocessor text to carry other words."""
+    return (0 < len(p) <= 1000 and all(" " <= ch <= "~" for ch in p)
+            and not any(t in p for t in ("/*", "*/", "//", "#", "\\")))
+
+
+def _restored_report(d: Any) -> FunctionReport | None:
+    """A FunctionReport from one report.json entry, or None if any field has the wrong shape."""
+    if not isinstance(d, dict) or "orig_name" not in d or set(d) - set(_REPORT_FIELDS) - {"entry"}:
+        return None
+    entry = d.get("entry")
+    if not isinstance(entry, str) or not re.fullmatch(r"0x[0-9a-f]{1,16}", entry):
+        return None
+    for k, t in _REPORT_FIELDS.items():
+        if k in d and (not isinstance(d[k], t) or (t is int and isinstance(d[k], bool))):
+            return None
+    if d.get("verdict", FAILED) not in pipeline.VERDICTS or not 0 <= d.get("attempts", 0) <= 10_000:
+        return None
+    if not all(isinstance(k, str) and isinstance(v, int) for k, v in d.get("tokens", {}).items()):
+        return None
+    if not all(isinstance(k, str) and isinstance(v, str) for k, v in d.get("certificate_extra", {}).items()):
+        return None
+    rounds = []
+    for r in d.get("rounds", []):
+        if (not isinstance(r, dict) or set(r) - set(_ROUND_FIELDS) or "round" not in r or "stage" not in r
+                or "outcome" not in r or any(not isinstance(r[k], t) for k, t in _ROUND_FIELDS.items() if k in r)):
+            return None
+        rounds.append(Round(**r))
+    fields = {k: v for k, v in d.items() if k not in ("entry", "rounds")}
+    return FunctionReport(entry=int(entry, 16), rounds=rounds, **fields)
 
 
 class MainThread:
@@ -454,7 +546,8 @@ def _table(s: Session) -> str:
         r = s.function_row(e)
         tries = f" ({r['attempts']}x)" if r["attempts"] > 1 else ""
         lines.append(f"{i:>3}  {r['entry']:<12} {r['ghidra_name'][:22]:<22} {r['size']:>5}  "
-                     f"{(r['status'] + tries):<14} {r['name'] or ''}")
+                     f"{(r['status'] + tries):<14} {r['name'] or ''}"
+                     + (" (restored, not re-checked)" if r["restored"] else ""))
     return "\n".join(lines)
 
 
@@ -504,8 +597,15 @@ def create_server(store: Store | None = None) -> MCPServer:
             s = store.open(binary, out_dir)
             counts = _counts(s)
             nxt = s.next_todo()
+            notes = [getattr(s, "restore_note", "")]
+            restored = sum(st.restored for st in s.states.values())
+            if restored:
+                notes.append(f"{restored} result(s) marked restored were read back from report.json (signed by "
+                             "drdoom on this machine); they were not re-checked in this session. Resubmit a "
+                             "function to check it again.")
+            note = "".join(f"{n}\n" for n in notes if n)
             text = (f"{s.binary} ({s.image.arch.name}): {len(s.order)} functions, callees first. "
-                    f"Output: {s.out_dir}\n{_counts_line(counts)}\n\n{_table(s)}\n\n"
+                    f"Output: {s.out_dir}\n{_counts_line(counts)}\n{note}\n{_table(s)}\n\n"
                     + (f"Next: drdoom_function(binary, \"{nxt:#x}\")." if nxt is not None else
                        "Every function is done; drdoom_status for the report."))
             return _result(text, {"binary": str(s.binary), "arch": s.image.arch.name,
@@ -532,8 +632,9 @@ def create_server(store: Store | None = None) -> MCPServer:
             head = [f"function {e:#x} {s.funcs[e].name}: {pos} of {len(s.order)} in call-graph order; "
                     f"status {st.status}" + (f" after {st.attempts} attempt(s)" if st.attempts else "")]
             if st.status in ("proven", "tested", "unknown") and st.rep:
-                head.append(f"Already {st.rep.verdict} as {st.rep.prototype}. Resubmitting is allowed; a "
-                            "weaker result will not replace it.")
+                head.append(f"Already {st.rep.verdict} as {st.rep.prototype}"
+                            + (" (restored from report.json, not re-checked)" if st.restored else "")
+                            + ". Resubmitting is allowed; a weaker result will not replace it.")
             elif st.feedback:
                 first = st.feedback.splitlines()[0]
                 head.append(f"Last attempt ({st.rep.name if st.rep else '?'}): {first}")
