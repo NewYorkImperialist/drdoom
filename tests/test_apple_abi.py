@@ -251,7 +251,7 @@ def test_f8_e2c_pipeline_tests_instead_of_proving(tmp_path, monkeypatch):
     out = Output("quiet", console=console, err_console=console)
     report = pipeline.run(orig.path, tmp_path / "out", scribe, out, functions=["f"],
                           analyze=fake_analyze(orig, ["g", "f"], calls={"f": ["g"]}, data={}),
-                          options=pipeline.Options(timeout_ms=30000, fuzz_proven=20, fuzz_tested=30))
+                          options=pipeline.Options(timeout_ms=30000, fuzz_proven=20, fuzz_tested=60))
     (f,) = [r for r in report.functions if r.orig_name == "f"]
     assert f.verdict == pipeline.TESTED, (f.verdict, f.detail)
     assert f.prover["verdict"] == equiv.UNSUPPORTED
