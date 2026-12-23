@@ -2,10 +2,13 @@
 
 Claim checked: for every entry state allowed by the assumptions below, both functions produce the same
 observable behaviour:
-  * the same sequence of calls (target, arguments at the callee's declared widths, and every byte of memory
-    the callee can see outside the caller's stack window),
+  * the same sequence of calls (target, arguments at the widths the callee's Signature gives, every byte of
+    memory the callee can see outside the caller's stack window, and the part of the frame it can reach),
   * the same exit kind (return or tail call) and return target,
-  * the same return value at the declared return width,
+  * the same return value at the width the function's Signature gives,
+(The pipeline's strict pass, policy U3, gives every argument register and stack slot 8 bytes and the whole
+return register; a narrow callee result is then shared only in the bytes the ABI makes the callee define,
+see symex.Signature.)
   * the same values in every callee-saved register (and the stack pointer),
   * the same contents of every memory byte outside the caller's stack window.
 
@@ -15,7 +18,10 @@ Assumptions (part of the trusted base, recorded in every certificate):
       [sp - stack_max, sp) does not overlap either binary image.
   A3. No integer argument register points into the stack window (callers don't pass pointers into a
       callee's future frame), nor, on x86-64, at the return address the call pushed.
-  A4. Callees behave as functions of what they can observe (same inputs -> same results).
+  A4. Callees behave as functions of what they can observe (same inputs -> same results). Of a callee's
+      result register, only the bytes its Signature says the callee defines are such a function; the bits
+      above are separate unknowns per version, unless the Signature trusts the declared type (a proof that
+      needs that is labelled by the pipeline).
   A5. (x86-64) The direction flag is clear at entry.
   A6. Addresses not computed from the entry stack pointer (pointers loaded from memory or returned by callees,
       plus offsets) don't point into the function's stack window, unless a callee that was given a pointer
