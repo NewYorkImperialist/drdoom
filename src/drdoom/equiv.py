@@ -702,7 +702,7 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
           rodata: list[tuple[int, bytes]] | None = None,
           timeout_ms: int | None = None, loop_bound: int = DEFAULT_LOOP_BOUND,
           readonly: list[tuple[int, int]] | None = None, rlimit: int = MAIN_RLIMIT,
-          site_sigs: dict[int, Signature] | None = None) -> Result:
+          site_sigs: dict[int, Signature] | None = None, call_refusal=None) -> Result:
     """PROVEN, BOUNDED (loops: proven for inputs within the loop bound), COUNTEREXAMPLE, UNKNOWN,
     UNSUPPORTED, or LOOP (only with loop_bound=0).
 
@@ -710,6 +710,9 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     recovered C} (Part B item 2). The original's call at the same index is read the same way. The type is
     not trusted: what it leaves out (registers past its count, the bits above a narrow argument) is labelled
     (Result.relaxed) when the proof needs it, and it never narrows the callee's result.
+
+    call_refusal: direct call target -> why a call to it can't be modelled, or None (verify.Pair: functions
+    that return twice, callees that break the calling convention): such a call makes the verdict UNSUPPORTED.
 
     readonly: [lo, hi) ranges where a store crashes (read-only data and code); default: the rodata ranges.
     rlimit: the final query's work budget in z3 resource units (UNKNOWN when used up). timeout_ms: the
@@ -723,13 +726,14 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     the verdict names the K used."""
     clear_caches()              # each proof builds its terms in the same order, whatever came before
     try:
-        return _check(arch, a, b, sig, callee_sigs, rodata, timeout_ms, loop_bound, readonly, rlimit, site_sigs)
+        return _check(arch, a, b, sig, callee_sigs, rodata, timeout_ms, loop_bound, readonly, rlimit, site_sigs,
+                      call_refusal)
     finally:
         clear_caches()
 
 
 def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, rodata, timeout_ms: int | None,
-           loop_bound: int, readonly, rlimit: int, site_sigs=None) -> Result:
+           loop_bound: int, readonly, rlimit: int, site_sigs=None, call_refusal=None) -> Result:
     t0 = time.monotonic()
     if sig.has_float:
         return Result(UNSUPPORTED, "the prototype has floating-point or vector values, which the prover "
@@ -749,9 +753,9 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     for k in reversed(rungs):
         two = sig.ret_bytes > 8 and not sig.sret
         ex_a = Executor(Program(arch, a.code, a.base), inputs, "A", callee_sigs, assume=assume, loop_bound=k,
-                        ret_two_regs=two)
+                        ret_two_regs=two, call_refusal=call_refusal)
         ex_b = Executor(Program(arch, b.code, b.base), inputs, "B", callee_sigs, assume=assume, loop_bound=k,
-                        ret_two_regs=two, site_sigs=site_sigs)
+                        ret_two_regs=two, site_sigs=site_sigs, call_refusal=call_refusal)
         try:
             try:
                 paths_a = ex_a.run()

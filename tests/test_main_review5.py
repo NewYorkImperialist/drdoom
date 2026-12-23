@@ -109,14 +109,12 @@ def _check_sj(target, name, returns_twice):
                  globals_=["jb"])
 
 
-@pytest.mark.xfail(strict=True, reason="review5 F2: the second return of setjmp (after a longjmp) is not modelled")
 @pytest.mark.parametrize("target", ALL)
 def test_f2_setjmp_returning_twice_is_not_proven(target):
     r = _prove_sj(target, "setjmp", True)
     assert not certified(r), (r.verdict, r.relaxed, r.reason)
 
 
-@pytest.mark.xfail(strict=True, reason="review5 F2: the pipeline certifies a function that calls setjmp")
 @pytest.mark.parametrize("target", ALL)
 def test_f2_setjmp_returning_twice_is_not_certified_by_the_pipeline(target):
     rep, _ = _check_sj(target, "setjmp", True)

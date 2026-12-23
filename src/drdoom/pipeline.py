@@ -728,6 +728,12 @@ def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[st
     nregs = len(arch.arg_regs)
     own, reasons = abi_facts.signature(facts.definition, arch, abi)
     sites: dict[int, list[Signature]] = {}
+    # Calls that return twice, by name (the C's, or the original's callee): refused, as abi_facts refuses a
+    # call the IR marks returns_twice.
+    twice = sorted({n for n in [*(abi_facts.returns_twice_name(c.callee) for c in facts.calls),
+                                *map(abi_facts.returns_twice_name, pinned)] if n})
+    if twice:
+        reasons.append(abi_facts.RETURNS_TWICE_TEXT.format(who="the call to " + ", ".join(twice)))
     for c in facts.calls:
         s, why = abi_facts.signature(c, arch, abi)
         reasons += why

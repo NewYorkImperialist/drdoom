@@ -789,7 +789,8 @@ class Executor:
                  callee_sigs: dict[int, Signature] | None = None,
                  max_paths: int = 256, max_steps: int = 20000,
                  assume: list[z3.BoolRef] | None = None, loop_bound: int = 0, ret_two_regs: bool = False,
-                 site_sigs: dict[int, Signature] | None = None):
+                 site_sigs: dict[int, Signature] | None = None,
+                 call_refusal: "Callable[[int], str | None] | None" = None):
         """loop_bound K: each path may enter an instruction at most K+1 times. A path that would go past
         that is cut (its condition goes to `cuts`, and the proof leaves those inputs out). K = 0 means
         loop-free only: the first back edge raises LoopFound.
@@ -816,6 +817,9 @@ class Executor:
         self.regs = inputs.regs
         self.callee_sigs = callee_sigs or {}
         self.site_sigs = site_sigs or {}
+        # A direct call target -> why the prover can't model a call to it (None: it can): a function that
+        # returns twice (setjmp), a callee that breaks the calling convention (verify.Pair.call_refusal).
+        self.call_refusal = call_refusal
         self.max_paths = max_paths
         self.max_steps = max_steps
         self._undefined = 0             # undefined values made so far (sleigh_fixes.UNDEFINED)
@@ -1442,12 +1446,17 @@ class Executor:
                     tail: bool = False, site: Signature | None = None) -> None:
         """Refuse calls the prover can't compare soundly (shared by calls, indirect calls and tail calls).
 
+        - A direct call that call_refusal refuses (setjmp-like, or a callee breaking the convention).
         - A callee with floating-point or vector values (SOUNDNESS-AUDIT F5).
         - At a tail call, a pointer into this function's own frame in any argument (registers at full
           width, stack slots): the frame is gone once the callee runs. (At other calls, _frame_pointers
           handles such arguments with the frame model.)
         - A pointer into this function's own frame stored to memory outside the frame (e.g. a global): the
           callee would reach the frame without being passed a pointer to it (review R3)."""
+        if self.call_refusal is not None and z3.is_bv_value(t):
+            why = self.call_refusal(t.as_long())
+            if why:
+                raise Unsupported(f"call {k} to {t.as_long():#x}: {why}")
         callee = self.callee_sigs.get(t.as_long()) if z3.is_bv_value(t) else None
         if callee is not None and callee.has_float:
             raise Unsupported(f"call to {t.as_long():#x} passes or returns floating-point values, "

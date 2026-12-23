@@ -20,7 +20,7 @@ import dataclasses
 import random
 from dataclasses import dataclass, field
 
-from drdoom import binfmt, build, equiv, replay
+from drdoom import abi_facts, binfmt, build, equiv, replay
 from drdoom.arch import Arch
 from drdoom.symex import Signature
 
@@ -173,6 +173,24 @@ class Pair:
         self.readonly = ([(a, a + len(d)) for im in images for a, d in im.rodata if d]
                          + [(s.addr, s.addr + len(s.data)) for im in images for s in im.segments
                             if not s.writable])
+        self._refusals: dict[int, str | None] = {}
+        self._names: dict[int, list[str]] | None = None
+
+    def call_refusal(self, addr: int) -> str | None:
+        """Why the prover can't model a direct call to `addr` in the original binary, or None (equiv.check's
+        call_refusal): a function that returns twice, named by a symbol at that address (setjmp: main review 5,
+        F2)."""
+        if addr not in self._refusals:
+            if self._names is None:
+                self._names = {}
+                for n, a in self.original.symbols.items():
+                    self._names.setdefault(a, []).append(n)
+            why = None
+            twice = sorted({t for n in self._names.get(addr, []) if (t := abi_facts.returns_twice_name(n))})
+            if twice:
+                why = abi_facts.RETURNS_TWICE_TEXT.format(who=f"{twice[0]}")
+            self._refusals[addr] = why
+        return self._refusals[addr]
 
     def prove(self, timeout_ms: int | None = None, loop_bound: int = equiv.DEFAULT_LOOP_BOUND,
               rlimit: int = equiv.MAIN_RLIMIT) -> equiv.Result:
@@ -184,6 +202,7 @@ class Pair:
             self.sig, self.callee_sigs,
             rodata=binfmt.merged_rodata(self.original, self.rec.image),
             timeout_ms=timeout_ms, loop_bound=loop_bound, readonly=self.readonly, rlimit=rlimit,
+            call_refusal=self.call_refusal,
         )
 
     def run(self, sc: replay.Scenario) -> tuple[list[str], bool]:

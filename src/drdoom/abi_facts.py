@@ -28,7 +28,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from drdoom import build, cproto
+from drdoom import build, cproto, noreturn
 from drdoom.arch import Arch
 from drdoom.contract import APPLE_ARM64
 from drdoom.symex import Signature
@@ -218,6 +218,7 @@ class IRFunc:
     varargs: bool
     is_def: bool
     body: list[str] = field(default_factory=list)
+    groups: tuple[str, ...] = ()     # the attribute groups (`#1`) after the parameter list
 
 
 @dataclass
@@ -228,6 +229,7 @@ class IRCall:
     params: list[IRParam]
     varargs: bool            # the call's function type ends in `...`
     fixed: int               # IR parameters before the `...`
+    groups: tuple[str, ...] = ()     # the call site's attribute groups (`#3`)
 
 
 _CALL_HEAD = re.compile(r"\s*(?:%" + _NAME + r"\s*=\s*)?(?:tail |musttail |notail )?call\b")
@@ -237,11 +239,27 @@ class IRModule:
     def __init__(self, text: str):
         self.types: dict[str, Ty | None] = {}
         self.funcs: dict[str, IRFunc] = {}
+        self.attr_groups: dict[str, str] = {}       # "#3" -> "nobuiltin returns_twice ..."
         self._parse(text)
+
+    def has_attr(self, groups, word: str) -> bool:
+        return any(re.search(r"(?<![\w\"])" + re.escape(word) + r"(?![\w\"])", self.attr_groups.get(g, ""))
+                   for g in groups)
+
+    def returns_twice(self, c: "IRCall") -> bool:
+        """A call that may return twice (setjmp, vfork, ...): its call site or its callee's declaration says
+        `returns_twice` (clang knows the C library's names)."""
+        decl = self.funcs.get(c.callee) if c.callee else None
+        return self.has_attr(c.groups, "returns_twice") or (decl is not None and
+                                                           self.has_attr(decl.groups, "returns_twice"))
 
     def _parse(self, text: str) -> None:
         cur: IRFunc | None = None
         for line in text.splitlines():
+            g = re.match(r"attributes (#\d+) = \{(.*)\}\s*$", line)
+            if g:
+                self.attr_groups[g.group(1)] = g.group(2)
+                continue
             m = re.match(r"%(" + _NAME + r") = type (.*)$", line)
             if m:
                 body = m.group(2).strip()
@@ -268,13 +286,16 @@ class IRModule:
         i = _skip_attrs(line, head)
         ret, _ = parse_type(line, i)
         open_at = m.end() - 1
+        close = _balanced(line, open_at)
         params, varargs = [], False
-        for p in _split_top(line[open_at + 1:_balanced(line, open_at)]):
+        for p in _split_top(line[open_at + 1:close]):
             if p == "...":
                 varargs = True
             else:
                 params.append(_parse_param(p))
-        return IRFunc(m.group(1).strip('"'), ret, _ret_attrs(line[head:i]), params, varargs, is_def)
+        groups = tuple(re.findall(r"#\d+", line[close + 1:].split("{")[0]))
+        return IRFunc(m.group(1).strip('"'), ret, _ret_attrs(line[head:i]), params, varargs, is_def,
+                      groups=groups)
 
     def calls(self, f: IRFunc) -> list[IRCall]:
         out = []
@@ -300,11 +321,13 @@ class IRModule:
                 raise FactsError(f"cannot parse IR call {line.strip()[:120]!r}")
             callee = cm.group(1)
             i = _skip_ws(line, i + cm.end())
-            args = [_parse_param(a) for a in _split_top(line[i + 1:_balanced(line, i)])]
+            close = _balanced(line, i)
+            args = [_parse_param(a) for a in _split_top(line[i + 1:close])]
+            groups = tuple(re.findall(r"#\d+", line[close + 1:]))
             name = callee[1:].strip('"') if callee.startswith("@") else None
             if name and name.startswith("llvm."):
                 continue                                        # intrinsics (lifetime markers, struct copies)
-            out.append(IRCall(name, ret, ret_attrs, args, varargs, len(args) if fixed is None else fixed))
+            out.append(IRCall(name, ret, ret_attrs, args, varargs, len(args) if fixed is None else fixed, groups))
         return out
 
     def retval_type(self, f: IRFunc) -> Ty | None:
@@ -419,6 +442,7 @@ class AbiFacts:
     sets_al: bool                # x86-64: AL carries the vector-register count (variadic or unprototyped)
     stack_bytes: int = 0
     notes: list[str] = field(default_factory=list)
+    returns_twice: bool = False  # a call the IR marks `returns_twice` (setjmp, vfork, ...)
 
     @property
     def has_float(self) -> bool:
@@ -662,6 +686,7 @@ def analyze_ir(ir: str, func: str, arch: Arch, abi: str = "", claimed: str | Non
             fa.notes.append("callee declared without a prototype (K&R): the arguments are those of this call")
         if c.callee is None:
             fa.notes.append("indirect call: the ABI comes from the function-pointer type at this call")
+        fa.returns_twice = m.returns_twice(c)
         calls.append(fa)
     cl = None
     if claimed is not None:
@@ -746,6 +771,24 @@ def mismatches(claimed: AbiFacts, actual: AbiFacts) -> list[str]:
 
 # --------------------------------------------------------------------------- onto the prover's Signature
 
+# A call that returns twice (setjmp): after a longjmp, control comes back from it a second time, with this
+# function's frame as the longjmp left it. symex models one return only (spike/noreturn/DESIGN.md, "setjmp").
+RETURNS_TWICE_TEXT = ("{who} may return twice (setjmp, sigsetjmp, vfork, getcontext): its second return, after "
+                      "a longjmp, is a path the prover does not model")
+
+
+def returns_twice_name(name: str | None) -> str | None:
+    """The C library name of a function that returns twice (noreturn.RETURNS_TWICE) that `name` spells, in
+    its Mach-O (`_setjmp`), versioned ELF (`setjmp@GLIBC_2.2.5`) or stub (`setjmp@plt`) form too."""
+    if not name:
+        return None
+    base = name.split("@")[0]
+    for cand in (base, base[1:] if base.startswith("_") else None):
+        if cand and cand in noreturn.RETURNS_TWICE:
+            return cand
+    return None
+
+
 def _gpr_index(arch: Arch, loc: str) -> int | None:
     names = [r.upper() for r in arch.arg_regs]
     return names.index(loc.upper()) if loc.upper() in names else None
@@ -760,6 +803,8 @@ def signature(f: AbiFacts, arch: Arch, abi: str = "") -> tuple[Signature, list[s
     who = ("the function" if f.role == "definition" else
            "a call through a function pointer" if f.indirect else f"the call to {f.callee}")
     reasons: list[str] = []
+    if f.returns_twice:
+        reasons.append(RETURNS_TWICE_TEXT.format(who=who))
     r = f.ret
     if r.cls == "none":
         ret_bytes = 0
