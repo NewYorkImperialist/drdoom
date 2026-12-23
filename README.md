@@ -313,7 +313,10 @@ A proof is only as good as what it rests on. DrDoom assumes:
 - The stack pointer is ABI-aligned on entry, and the stack frame does not overlap
   the binary's own memory.
 - Pointer arguments do not point into the callee's own stack frame, or (on x86-64)
-  at the return address its call pushed.
+  at the return address its call pushed. The same holds for every address the
+  function did not compute from its own stack pointer: pointers loaded from memory
+  or returned by callees, plus any offset from them. (No real caller can hand a
+  function a pointer into a stack frame that does not exist yet.)
 - Callees are unknown functions of what they can observe: their results depend only
   on their arguments and the memory visible to them.
 

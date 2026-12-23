@@ -326,8 +326,13 @@ ENUM_RLIMIT = 10_000_000
 BACKSTOP_MS = 60_000
 
 
-def _mentions_sp_or_memory(e: z3.ExprRef, sp0: z3.ExprRef, limit: int = 20000) -> bool:
-    """Whether e contains sp0 or a memory read (an array select); True if e is too big to tell."""
+def _may_carry_sp(e: z3.ExprRef, sp0: z3.ExprRef, limit: int = 20000) -> bool:
+    """Whether the value e may be computed from the entry stack pointer: sp0 occurs in a value position.
+
+    The conditions of If terms (store-chain address comparisons) are skipped: they choose which value
+    is read, not what it is built from. Reads of memory at entry or after a call (array selects) are
+    leaves: by assumption A6 (equiv.assumptions) such memory holds no pointers into this function's
+    frame. True if e is too big to tell."""
     seen, todo = set(), [e]
     while todo:
         x = todo.pop()
@@ -337,8 +342,13 @@ def _mentions_sp_or_memory(e: z3.ExprRef, sp0: z3.ExprRef, limit: int = 20000) -
         seen.add(xid)
         if len(seen) > limit:
             return True
-        if x.eq(sp0) or z3.is_select(x):
+        if x.eq(sp0):
             return True
+        if z3.is_select(x):
+            continue
+        if z3.is_app_of(x, z3.Z3_OP_ITE):
+            todo.extend((x.arg(1), x.arg(2)))
+            continue
         todo.extend(x.children())
     return False
 
@@ -425,6 +435,8 @@ class Executor:
     # ---- driver
     def run(self) -> list[PathResult]:
         self._extra_exits: list[PathResult] = []
+        self._carry_cache: dict[int, tuple[z3.ExprRef, bool]] = {}
+        self._q_bases: set[int] | None = None
         entry = self.p.base
         st0 = State({}, {}, Memory(self.inputs), entry, 0, [], [], [entry], {entry: 1})
         work = [st0]
@@ -491,9 +503,11 @@ class Executor:
             self.write(st, out, r(0))
         elif o == OP.LOAD:
             addr = self._addr64(r(1))
+            self._assume_outside_frame(st, addr)
             self.write(st, out, st.mem.load(addr, out.size))
         elif o == OP.STORE:
             addr = self._addr64(r(1))
+            self._assume_outside_frame(st, addr)
             st.mem = st.mem.store(addr, r(2), ins[2].size)
         elif o in _BINOPS:
             a, b = r(0), r(1)
@@ -573,6 +587,7 @@ class Executor:
                 raise Unsupported(f"CALLOTHER {name} at {insn.addr:#x} ({self.p.disasm(insn.addr)})")
             args = [r(i) for i in range(1, len(ins))]
             self.write(st, out, impl(out.size, *args))
+            self._zero_vector_upper(st, out)
         elif o.name.startswith("FLOAT_"):
             raise Unsupported(f"floating point ({o.name}) at {insn.addr:#x}")
         else:
@@ -598,6 +613,18 @@ class Executor:
         fault.cond.append(cond)
         self._extra_exits.append(self._exit(fault, "fault", None))
         st.cond.append(z3.Not(cond))
+
+    def _zero_vector_upper(self, st: State, out) -> None:
+        """arm64: a write to a B/H/S/D vector register zeroes the rest of the 128-bit Q register. SLEIGH
+        lifts the 64-bit and scalar forms of the user ops as `d0 = NEON_...(...)`, which writes only the
+        low bytes (review R9)."""
+        if self.arch.name != "aarch64" or self._space(out) != "register" or out.size >= 16:
+            return
+        if self._q_bases is None:
+            self._q_bases = {self.regs[f"q{i}"].offset for i in range(32) if f"q{i}" in self.regs}
+        if out.offset in self._q_bases:
+            for i in range(out.offset + out.size, out.offset + 16):
+                st.regs[i] = z3.BitVecVal(0, 8)
 
     def _addr64(self, v: z3.BitVecRef) -> z3.BitVecRef:
         return v if v.size() == 64 else z3.ZeroExt(64 - v.size(), v)
@@ -766,19 +793,8 @@ class Executor:
     def _call(self, st: State, target: z3.BitVecRef) -> None:
         k = len(st.events)
         t = z3.simplify(target)
-        callee = self.callee_sigs.get(t.as_long()) if z3.is_bv_value(t) else None
-        if callee is not None and callee.has_float:
-            raise Unsupported(f"call to {t.as_long():#x} passes or returns floating-point values, "
-                              "which the prover does not compare yet")
         args = self._call_args(st, target)
-        for i, v in enumerate(args):
-            if self._may_point_into_frame(st, v):
-                # The callee could read or write this function's locals through it (an out-parameter or a
-                # local buffer). The two versions lay out their frames differently and the frame is not
-                # compared, so neither direction would be checked (SOUNDNESS-AUDIT F2).
-                raise Unsupported(f"call {k} passes argument {i}, a pointer into this function's own stack "
-                                  "frame (an out-parameter or local buffer); the prover does not model what "
-                                  "the callee does with it yet")
+        self._check_call(st, t, k, args)
         st.events.append(CallEvent(z3.simplify(target), args, st.mem))
         st.mem = st.mem.after_call(k)
         sp = self.arch.sp
@@ -801,10 +817,59 @@ class Executor:
             hi, n = self.inputs.call_result_hi(k), sig.ret_bytes - 8
             self.set_reg(st, self.arch.ret_reg2, z3.ZeroExt(64 - n * 8, z3.Extract(n * 8 - 1, 0, hi)) if n < 8 else hi)
 
+    def _check_call(self, st: State, t: z3.BitVecRef, k: int, args: list[z3.BitVecRef]) -> None:
+        """Refuse calls the prover can't compare soundly (shared by calls, indirect calls and tail calls).
+
+        - A callee with floating-point or vector values (SOUNDNESS-AUDIT F5).
+        - A pointer into this function's own frame that the callee can reach: in any argument register
+          (checked at full width whatever the prototype says, since a guessed or K&R prototype can hide
+          one), in a stack-passed argument, or stored to memory outside the frame (e.g. a global). The
+          callee could read or write this function's locals through it; the two versions lay out their
+          frames differently and the frame is not compared (F2; review R3, R8)."""
+        callee = self.callee_sigs.get(t.as_long()) if z3.is_bv_value(t) else None
+        if callee is not None and callee.has_float:
+            raise Unsupported(f"call to {t.as_long():#x} passes or returns floating-point values, "
+                              "which the prover does not compare yet")
+        nregs = len(self.arch.arg_regs)
+        vals = [self.reg(st, r) for r in self.arch.arg_regs] + list(args[nregs:])
+        for i, v in enumerate(vals):
+            if self._may_point_into_frame(st, v):
+                raise Unsupported(f"call {k} passes argument {i}, a pointer into this function's own stack "
+                                  "frame (an out-parameter or local buffer); the prover does not model what "
+                                  "the callee does with it yet")
+        for sa, sv, _ in st.mem.stores:
+            if not self._carries_sp(sv):
+                continue
+            if not self._carries_sp(sa) or self._feasible(st, z3.Not(self.inputs.in_stack_window(sa))):
+                raise Unsupported(f"before call {k} a pointer into this function's own stack frame is stored "
+                                  "to memory the callee can read (e.g. a global); the prover does not model "
+                                  "what the callee does with it yet")
+
+    def _carries_sp(self, e: z3.BitVecRef) -> bool:
+        key = e.get_id()
+        hit = self._carry_cache.get(key)
+        if hit is None:
+            hit = (e, _may_carry_sp(e, self.inputs.sp0))   # keep e alive so its id stays unique
+            self._carry_cache[key] = hit
+        return hit[1]
+
+    def _assume_outside_frame(self, st: State, addr: z3.BitVecRef) -> None:
+        """Assumption A6: an address not computed from the entry stack pointer (a pointer argument, a
+        pointer loaded from memory or returned by a callee, plus any offset) does not point into this
+        function's stack window, nor (x86-64) at the return address its call pushed. Without it the
+        solver can aim e.g. strm->state at the function's own spill slots, which no real caller can do."""
+        if z3.is_bv_value(addr) or self._carries_sp(addr):
+            return
+        c = z3.Not(self.inputs.in_stack_window(addr))
+        if self.arch.call_pushes_return:
+            sp0 = self.inputs.sp0
+            c = z3.And(c, z3.Not(z3.And(z3.UGE(addr, sp0), z3.ULT(addr, sp0 + self.arch.pointer_bytes))))
+        st.cond.append(c)
+
     def _may_point_into_frame(self, st: State, v: z3.BitVecRef) -> bool:
-        """Whether v could be an address in this function's stack window on this path. Values that are
-        built from neither the entry stack pointer nor memory can't be, which skips the solver."""
-        if not _mentions_sp_or_memory(v, self.inputs.sp0):
+        """Whether v could be an address in this function's stack window on this path. Values not
+        computed from the entry stack pointer can't be (assumption A6), which skips the solver."""
+        if not self._carries_sp(v):
             return False
         return self._feasible(st, self.inputs.in_stack_window(v))
 
@@ -820,7 +885,9 @@ class Executor:
                           st.mem, list(st.events), list(st.trace))
 
     def _tailcall(self, st: State, target: z3.BitVecRef) -> PathResult:
-        st.events.append(CallEvent(z3.simplify(target), self._call_args(st, target), st.mem, tail=True))
+        args = self._call_args(st, target)
+        self._check_call(st, z3.simplify(target), len(st.events), args)
+        st.events.append(CallEvent(z3.simplify(target), args, st.mem, tail=True))
         return self._exit(st, "tailcall", None)
 
 
@@ -933,10 +1000,12 @@ def _sat_narrow_signed(x: z3.BitVecRef) -> z3.BitVecRef:
 def _neon_uqxtn(upper: bool):
     """UQXTN Vd.<Tb>, Vn.<Ta>: each source element (esize bytes) narrowed to half its width with unsigned
     saturation. UQXTN2 writes the narrowed elements to the upper half and keeps the lower half of Vd."""
-    def impl(out_bytes: int, dest: z3.BitVecRef, src: z3.BitVecRef, esize: z3.BitVecRef) -> z3.BitVecRef:
-        narrowed = [_sat_narrow_unsigned(x) for x in _lanes(src, esize.as_long())]
+    def impl(out_bytes: int, dest: z3.BitVecRef, src: z3.BitVecRef, esize: z3.BitVecRef | None = None) -> z3.BitVecRef:
+        # The scalar form (UQXTN Bd, Hn) has no element-size operand: the source is one element.
+        e = esize.as_long() if esize is not None else src.size() // 8
+        narrowed = [_sat_narrow_unsigned(x) for x in _lanes(src, e)]
         if upper:
-            narrowed = _lanes(z3.Extract(dest.size() // 2 - 1, 0, dest), esize.as_long() // 2) + narrowed
+            narrowed = _lanes(z3.Extract(dest.size() // 2 - 1, 0, dest), e // 2) + narrowed
         return _join_lanes(narrowed, out_bytes, "NEON_uqxtn2" if upper else "NEON_uqxtn")
     return impl
 

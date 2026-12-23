@@ -83,6 +83,11 @@ class Result:
 
 
 def assumptions(arch: Arch, inputs: Inputs) -> list[z3.BoolRef]:
+    """Facts about the inputs every proof rests on (README, "Trusted base and assumptions").
+
+    A6, addresses not computed from the entry stack pointer stay out of the frame, is added per memory
+    access by the executor (symex.Executor._assume_outside_frame), since it constrains values the function
+    loads or receives from callees, not only its inputs."""
     sp0 = inputs.sp0
     a = [
         (sp0 & (arch.stack_align - 1)) == arch.sp_mod_at_entry,

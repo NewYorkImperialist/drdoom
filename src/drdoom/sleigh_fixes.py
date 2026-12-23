@@ -161,9 +161,13 @@ def _bit_scan(ops: list, mnem: str) -> list:
         return ops
     tail = ops[back[0] + 1:]
     if mnem == "tzcnt":
-        if len(ops) < 2 or ops[1].opcode != OP.COPY:
+        # `counter = 0; [tmp = *addr;] v = src; <loop>`: a memory operand adds a LOAD before the copy.
+        j = 1
+        while j < len(ops) and ops[j].opcode == OP.LOAD:
+            j += 1
+        if j >= len(ops) or ops[j].opcode != OP.COPY:
             return ops
-        src, prefix = ops[1].inputs[0], []
+        src, prefix = ops[j].inputs[0], ops[1:j]
     else:
         k = next((i for i, o in enumerate(ops) if o.opcode == OP.CBRANCH), None)
         test = next((o for o in ops[:k] if o.opcode == OP.INT_EQUAL and o.inputs[1].space.name == "const"
@@ -182,7 +186,7 @@ def _bit_scan(ops: list, mnem: str) -> list:
         calc = [Op(OP.INT_SUB, (src, _const(1, w)), t1), Op(OP.INT_NEGATE, (src,), t2),
                 Op(OP.INT_AND, (t2, t1), t3), Op(OP.POPCOUNT, (t3,), counter)]
     if mnem == "tzcnt":
-        return calc + tail
+        return prefix + calc + tail
     k = len(prefix)
     end = k + 1 + len(calc) + len(tail)
     skip = Op(OP.CBRANCH, (_const(end - k, ops[k].inputs[0].size),) + tuple(ops[k].inputs[1:]), None)
