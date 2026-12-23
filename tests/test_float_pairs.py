@@ -224,7 +224,9 @@ def test_float_pair(name, target):
     else:
         assert res.verdict in (equiv.PROVEN, equiv.UNKNOWN), (res.verdict, res.reason)
         if res.verdict == equiv.PROVEN:
-            assert not res.relaxed, res.relaxed
+            # The only label a G pair may need: the versions ran different float operations, whose exception
+            # flags are not compared (A12, "fpflags"; the native run below compares results, not flags).
+            assert not [a for a in res.relaxed if "exception flags" not in a], res.relaxed
             if (name, target) in _NO_NATIVE:
                 return
             why = realrun.native_differs(pair, proto, edge_inputs(proto, name), decls)

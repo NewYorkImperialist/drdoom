@@ -703,6 +703,9 @@ class Plan:
     nargs: dict[int, int] = field(default_factory=dict)       # callee -> argument registers it declares, when
                                                               # the strict pass compares all of them (H3)
     narrow_ret: list[int] = field(default_factory=list)       # callees whose declared result leaves bits unused
+    # callee -> its float/double arguments, (vector register index, declared bytes): the strict pass compares
+    # the whole 16-byte register (the declaration may be too narrow: a double declared float).
+    fnarrow: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
 
 
 def _ret_type_text(prototype: str) -> str:
@@ -715,6 +718,22 @@ def _ret_type_text(prototype: str) -> str:
     return build._printable(ret)[:60]
 
 
+# <fenv.h>: functions that read (or set) the floating-point exception flags or the mode. The prover compares
+# no flags (A12, the "fpflags" label), so a call to one of these is refused, by the name in the C or the
+# original's callee name.
+FENV_FUNCTIONS = frozenset({
+    "fetestexcept", "feclearexcept", "feraiseexcept", "fegetexceptflag", "fesetexceptflag", "fegetenv",
+    "fesetenv", "feholdexcept", "feupdateenv", "fegetround", "fesetround", "feenableexcept", "fedisableexcept",
+    "fegetexcept", "fetestexceptflag", "fegetmode", "fesetmode", "fesetexcept"})
+
+
+def _fenv_name(name: str | None) -> str | None:
+    if not name:
+        return None
+    base = name.split("@")[0].lstrip("_")
+    return base if base in FENV_FUNCTIONS else None
+
+
 def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[str, int],
               known: dict[int, Signature], prototype: str, original_prototype: str = "") -> Plan:
     """The function's Signature and its callees' from the facts of its C. A callee's known signature (its
@@ -724,6 +743,10 @@ def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[st
     nregs = len(arch.arg_regs)
     own, reasons = abi_facts.signature(facts.definition, arch, abi)
     sites: dict[int, list[Signature]] = {}
+    fenv = sorted({f for f in [*(_fenv_name(c.callee) for c in facts.calls), *map(_fenv_name, pinned)] if f})
+    if fenv:
+        reasons.append(f"calls {', '.join(fenv)}, which reads or sets the floating-point exception flags or mode "
+                       "(the prover assumes the default mode and compares no flags, A12)")
     for c in facts.calls:
         s, why = abi_facts.signature(c, arch, abi)
         reasons += why
@@ -743,7 +766,7 @@ def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[st
         except cproto.PrototypeError:
             pass
     names = {a: n for n, a in pinned.items()}
-    callees, strict, narrow, nargs, narrow_ret = {}, {}, {}, {}, []
+    callees, strict, narrow, nargs, narrow_ret, fnarrow = {}, {}, {}, {}, [], {}
     for addr in sorted(set(known) | set(sites)):
         m = abi_facts.merge(([known[addr]] if addr in known else []) + sites.get(addr, []))
         trusted = addr in known and known[addr].trusted
@@ -760,21 +783,32 @@ def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[st
         if not trusted and not m.variadic and nreg < nregs and len(typed) <= nregs:
             full = [8] * nregs
             nargs[addr] = nreg
-        strict[addr] = dataclasses.replace(m, arg_bytes=full, ret_abi=ret_abi, ret_junk=True)
+        # Float and double arguments at the whole vector register, as integer ones at 8 bytes (review round 3:
+        # a callee declared to take a float may read the double the original passes).
+        strict[addr] = dataclasses.replace(m, arg_bytes=full, ret_abi=ret_abi, ret_junk=True,
+                                           float_args=tuple((i, 16) for i, _ in m.float_args))
+        if m.float_args:
+            fnarrow[addr] = list(m.float_args)
         low = [i for i, w in enumerate(typed) if w < 8]
         if low:
             narrow[addr] = low
         if 0 < m.ret_bytes < 8 and max(ret_abi, m.ret_bytes) < 8 or 8 < m.ret_bytes < 16:
             narrow_ret.append(addr)
     sig = dataclasses.replace(own, ret_bytes=contract.ret_bytes(own.ret_bytes, abi))
-    strict_sig = dataclasses.replace(own, ret_bytes=contract.strict_ret_bytes(own.ret_bytes))
+    # The strict return: the whole first result register, and the whole of each vector register that carries
+    # part of a float result (a function declared float may return a double). A function declared to return
+    # no float has its vector result registers left out, as RDX / x1 past an 8-byte integer (A13; Ghidra's
+    # prototype of the original, when there is one, must agree: original_prototype above).
+    fret = tuple((i, 16) for i, _ in own.float_ret)
+    strict_sig = dataclasses.replace(own, ret_bytes=contract.strict_ret_bytes(own.ret_bytes), float_ret=fret)
     return Plan(sig, strict_sig, callees, strict, narrow, names, _ret_type_text(prototype),
-                list(dict.fromkeys(reasons)), nargs, narrow_ret)
+                list(dict.fromkeys(reasons)), nargs, narrow_ret, fnarrow)
 
 
 # Parts of a counterexample a declared type can excuse: the return value, and arguments of calls.
 _RET_PARTS = ("return value", "return value (second register)")
-_ARG_PART = re.compile(r"call \d+ argument \d+")
+_ARG_PART = re.compile(r"call \d+ argument \d+|call \d+ floating-point argument in \w+")
+_FRET_PART = re.compile(r"floating-point return value \(\w+\)")
 
 
 def _relaxable(reason: str) -> set[str] | None:
@@ -782,7 +816,7 @@ def _relaxable(reason: str) -> set[str] | None:
     None if anything else differs (then no declared type excuses it)."""
     cats = set()
     for part in (p.strip() for p in reason.split(", ")):
-        if part in _RET_PARTS:
+        if part in _RET_PARTS or _FRET_PART.fullmatch(part):
             cats.add("ret")
         elif _ARG_PART.fullmatch(part):
             cats.add("args")
@@ -801,11 +835,16 @@ def _assumptions(plan: Plan, relaxed: set[str], arch) -> tuple[list[str], list[s
 
     if "ret" in relaxed:
         labels.append(f"return type {plan.ret_type}")
-        lines.append(f"callers use only {contract.bits_text(plan.sig.ret_bytes, (arch.ret_reg, arch.ret_reg2))} "
-                     f"(return type {plan.ret_type})")
+        fl = "".join(f", bits 0..{8 * w - 1} of {arch.vector_ret_regs[i]}" for i, w in plan.sig.float_ret)
+        lines.append(f"callers use only {contract.bits_text(plan.sig.ret_bytes, (arch.ret_reg, arch.ret_reg2))}"
+                     f"{fl} (return type {plan.ret_type})")
     if "args" in relaxed:
-        who = sorted(name(a) for a in set(plan.narrow) | set(plan.nargs))
+        who = sorted(name(a) for a in set(plan.narrow) | set(plan.nargs) | set(plan.fnarrow))
         labels.append("argument types of " + ", ".join(who))
+        for a in sorted(set(plan.fnarrow)):
+            for i, w in plan.fnarrow[a]:
+                lines.append(f"{name(a)} uses only bits 0..{8 * w - 1} of {arch.vector_arg_regs[i]} (a "
+                             f"{'float' if w == 4 else 'double'} argument)")
         for a in sorted(set(plan.narrow) | set(plan.nargs)):
             if a in plan.nargs:
                 lines.append(f"{name(a)} reads no argument register past its {plan.nargs[a]} declared "
@@ -877,7 +916,8 @@ def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Rec
             return Proof(r1, p1)
     else:                             # no proof: test at the declared widths, as before U3
         return Proof(r1, pair(True, True))
-    can = {"ret": plan.sig.ret_bytes != plan.strict_sig.ret_bytes, "args": bool(plan.narrow or plan.nargs),
+    can = {"ret": plan.sig.ret_bytes != plan.strict_sig.ret_bytes or plan.sig.float_ret != plan.strict_sig.float_ret,
+           "args": bool(plan.narrow or plan.nargs or plan.fnarrow),
            "cret": bool(plan.narrow_ret)}
 
     def grow(reason: str, relaxed: set) -> set | None:

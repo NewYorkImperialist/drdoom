@@ -74,7 +74,10 @@ Assumptions (part of the trusted base, recorded in every certificate):
       nearest, ties to even, no flush-to-zero or denormals-are-zero, exceptions masked (MXCSR = 0x1F80 on
       x86-64; FPCR = 0 on arm64, so default-NaN and alternate handling are off). Code the proof covers that
       writes the control register, or reads the exception flags, is refused; a callee that changes the mode
-      (fesetround) is outside this assumption. The exception flags are not compared. The bits of a NaN result
+      (fesetround) is outside this assumption. The exception flags are not compared: a callee, or this
+      function's caller, is assumed not to read them where the versions ran different floating-point operations
+      before (labelled "fpflags"); the pipeline refuses calls to the C library's flag functions (<fenv.h>). The
+      bits of a NaN result
       follow drdoom/floatsem.py's rules (the first NaN operand quieted, else the default NaN, on x86-64 SSE;
       the first signalling then the first quiet NaN on arm64), measured on an Apple M1 (arm64) and under
       Rosetta 2 (x86-64).
@@ -82,8 +85,8 @@ Assumptions (part of the trusted base, recorded in every certificate):
       or double argument or result in the low 4 or 8 bytes of its register (arguments XMM0-7 / v0-v7, results
       XMM0-1 / v0-v3), the rest of the register junk that the receiver doesn't read. A callee reads a vector
       argument register only where its signature declares a float or double (else it is compared, or left
-      out with the label "fargs"), or XMM i of an x86-64 variadic call when AL > i (compared). A caller of
-      this function reads its vector result registers only as its declared return type says (declared void,
+      out with the label "fargs"), or the whole of XMM i at an x86-64 variadic call when AL > i (compared). A
+      caller of this function reads its vector result registers only as its declared return type says (declared void,
       they are left out with the label "fret"). A callee's float result is a function of what it
       can observe (A4; with no signature, the low 8 bytes of each vector result register are its result), and the rest of every caller-saved vector register is junk after a call; arm64
       callees preserve d8-d15 (the low 8 bytes of v8-v15), and so must this function (compared at exit).
@@ -122,6 +125,9 @@ Relaxations (only with a label: Result.relaxed names them, the certificate heade
       function's own floating-point parameter) is not compared (A13; trusts the declaration).
   "fret": at the return of a function declared void, the vector result registers (XMM0-1, v0-v3) are not
       compared (A13; trusts the declaration).
+  "fpflags": at a call, or at the return, where the versions ran different floating-point operations before
+      it (State.fops: the same instruction on the same operands raises the same flags), the exception flags
+      are not compared (A12): the callee, or the caller, is assumed not to read them.
 Struct returns (Signature.sret): x86-64 compares RAX (the struct's address) and not RDX; at a call to an
 sret callee, arm64 compares x8, and x86-64 compares RDI as the first argument.
 """
@@ -507,6 +513,7 @@ class Differ:
         return xa != xb
 
     def _event_parts(self, k: int, ea, eb) -> list[tuple[str, z3.BoolRef]]:
+        self._flag_parts(f"call {k}", ea.fops, eb.fops)
         if ea.tail != eb.tail:
             return [(f"call {k} tail-call mismatch", z3.BoolVal(True))]
         out = [(f"call {k} target", ea.target != eb.target)]
@@ -582,11 +589,11 @@ class Differ:
     def _float_arg_parts(self, k: int, ea, eb) -> list[tuple[str, z3.BoolRef]]:
         """The vector argument registers at call k (spike/floats/PLAN.md section 7, assumption A13). Compared:
         each float or double argument either version's signature for the callee declares, in the low 4 or 8
-        bytes of its register (the rest is junk under both ABIs); for an x86-64 variadic callee, XMM i (low 8
-        bytes) when i < AL. The others the callee may still read if its signature is wrong: compared only with
-        the label "fargs", like an argument register past a declared count, unless the original passes on
-        what an earlier call left there (junk, A10: labelled "clobber" if those calls may have left it as it
-        was). At a call whose callee has no signature, every vector argument register the original writes,
+        bytes of its register (the rest is junk under both ABIs); for an x86-64 variadic callee, every XMM i
+        whole (va_arg of a vector type reads all 16 bytes) when i < AL. The others the callee may still read
+        if its signature is wrong: compared only with the label "fargs", like an argument register past a
+        declared count, unless the original passes on what an earlier call left there (junk, A10: labelled
+        "clobber" if those calls may have left it as it was). At a call whose callee has no signature, every vector argument register the original writes,
         and one holding this function's own floating-point parameter, is compared at its full 16 bytes."""
         regs = self.arch.vector_arg_regs
         if not regs or not ea.vraw or not eb.vraw:
@@ -601,14 +608,15 @@ class Differ:
             if i in decl:
                 w = decl[i]
                 out.append((f"call {k} floating-point argument in {name}", _width(xa, w) != _width(xb, w)))
-                continue
-            if xa.eq(xb):
-                continue
             if ea.fvariadic or eb.fvariadic:
-                al = ea.al if ea.al is not None else eb.al
-                differs = _width(xa, 8) != _width(xb, 8)
-                out.append((f"call {k} {name} (read by a variadic callee when AL > {i})",
-                            differs if al is None else z3.And(z3.UGT(al, i), differs)))
+                # The callee's va_arg may take a vector from XMM i (all 16 bytes), whatever the call site's
+                # argument types say (a named parameter too, kept simple: only ever more is compared).
+                if not xa.eq(xb):
+                    al = ea.al if ea.al is not None else eb.al
+                    out.append((f"call {k} {name} (all 16 bytes: read by a variadic callee when AL > {i})",
+                                xa != xb if al is None else z3.And(z3.UGT(al, i), xa != xb)))
+                continue
+            if i in decl or xa.eq(xb):
                 continue
             o = ea.vorigin[i]
             if o == FRESULT:
@@ -640,13 +648,25 @@ class Differ:
             self.twins.append(Twin("fargs", f"call {k}: {name} is not compared ({why})", xa != xb))
         return out
 
+    def _flag_parts(self, where: str, fa: frozenset, fb: frozenset) -> None:
+        """The floating-point exception flags at a call or at the return (A12): sticky, so the same set of
+        operations (symex.FloatOp: instruction, operands) since entry leaves the same flags, given the same
+        flags at entry and the same callees before (compared). Where the sets differ they are not compared:
+        the label "fpflags" (the condition is the pair of paths itself)."""
+        if fa != fb:
+            only = "the original" if fa > fb else "the rewrite" if fb > fa else "each version"
+            self.twins.append(Twin("fpflags", f"{where}: the floating-point exception flags are not compared "
+                                   f"({only} ran floating-point operations the other did not, before it)",
+                                   z3.BoolVal(True)))
+
     def _float_return_parts(self, pa: PathResult, pb: PathResult) -> list[tuple[str, z3.BoolRef]]:
         """The function's floating-point result (Signature.float_ret), in the low 4 or 8 bytes of each declared
         register. A function declared to return something (a float, an integer, a struct) has its result where
         that type puts it: the other vector result registers are not compared (A13: callers read the declared
         parts only, as RDX / x1 past a declared 8-byte integer result). A function declared void has XMM0-1 /
         v0-v3 left out only with the label "fret" (as its RAX / x0 is in the pipeline's strict pass), unless
-        both versions return what the same call left there."""
+        both versions return what the same call left there (junk; the label "clobber" if the calls may have
+        left the register as it was before them, A10)."""
         out = []
         decl = dict(self.sig.float_ret)
         for i, name in enumerate(self.arch.vector_ret_regs):
@@ -658,9 +678,17 @@ class Differ:
             if decl or self.sig.ret_bytes or self.sig.sret or xa.eq(xb):
                 continue
             oa, ob = pa.vorigin.get(name), pb.vorigin.get(name)
-            if oa is not None and ob is not None and oa[0] == ob[0] and oa[0] in (CLOBBER, FRESULT) \
-                    and oa[1] == ob[1]:
-                continue                # both return what the same call left there: junk to any caller
+            if oa is not None and ob is not None and oa[0] in (CLOBBER, FRESULT) and ob[0] in (CLOBBER, FRESULT) \
+                    and oa[1] is not None and ob[1] is not None and oa[1][0] == ob[1][0]:
+                # Both return what the same call left there: junk to any caller (A10), unless that call and the
+                # ones since left the register as it was before them (_kept): then the earlier values return.
+                cond = self._kept_differs(oa[1][2], ob[1][2], xb)
+                if cond is not None:
+                    self.twins.append(Twin("clobber", f"{name} is not compared at the return (the function is "
+                                           f"declared void, and both versions return what call {oa[1][0]} left "
+                                           "there; the calls since the original last set it are assumed to have "
+                                           "changed it)", cond))
+                continue
             self.twins.append(Twin("fret", f"{name} is not compared at the return (the function is declared void)",
                                    xa != xb))
         return out
@@ -787,6 +815,7 @@ class Differ:
         for k, (ea, eb) in enumerate(zip(pa.events, pb.events)):
             out.extend(self._event_parts(k, ea, eb))
         if pa.kind == "return":
+            self._flag_parts("the return", pa.fops, pb.fops)
             out.append(("return address", pa.ret_target != pb.ret_target))
             r = self.arch.ret_reg
             if self.sig.sret and self.arch.name == "x86_64":
@@ -1022,10 +1051,16 @@ def _relaxation_labels(arch: Arch, sig: Signature) -> dict[str, str]:
         "fargs": ("callees read no vector register as a floating-point argument unless their signature declares "
                   "a float or double there (a callee with no known signature: none the original leaves as it was "
                   "at entry, unless it holds this function's own floating-point parameter)"),
-        "fret": ("callers read no floating-point value from this function's vector result registers (XMM0-1, "
-                 "v0-v3): it is declared void"),
+        "fret": ("callers read no floating-point value from this function's vector result registers ("
+                 + ("XMM0-1" if arch.name == "x86_64" else "v0-v3") + "): it is declared void"),
+        "fpflags": ("callees, and this function's callers, don't read the floating-point exception flags ("
+                    + ("MXCSR" if arch.name == "x86_64" else "FPSR") + " status bits) where the two versions "
+                    "ran different floating-point operations before (wrong for code that tests the flags, as "
+                    "fetestexcept does)"),
         "result": (f"callees write their result to {arch.ret_reg}"
                    + (f" (and {arch.ret_reg2}, for a 16-byte result)" if arch.ret_reg2 else "")
+                   + (" or, for a floating-point result, to " + ("XMM0-1" if arch.name == "x86_64" else "v0-v3")
+                      if arch.vector_ret_regs else "")
                    + " rather than leave the value it held before the call (wrong for a callee that returns "
                    "nothing, if the compiler kept a value there across the call, as GCC's -fipa-ra does)"),
     }
@@ -1206,8 +1241,8 @@ def backstop_text(timeout_ms: int | None) -> str:
 _X86_ONLY_CLAUSES = (", nor, on x86-64, at the return address the call pushed", "that return address (x86-64) or at ",
                      " or that return address", ", nor (x86-64) the return address its call pushed",
                      "MXCSR = 0x1F80 on x86-64; ", "the first NaN operand quieted, else the default NaN, on x86-64 "
-                     "SSE; ", " and under Rosetta 2 (x86-64)", ", or XMM i of an x86-64 variadic call when AL > i "
-                     "(compared)", "XMM0-7 / ", "XMM0-1 / ", "XMM0-1, ")
+                     "SSE; ", " and under Rosetta 2 (x86-64)", ", or the whole of XMM i at an x86-64 variadic call "
+                     "when AL > i (compared)", "XMM0-7 / ", "XMM0-1 / ", "XMM0-1, ")
 # Text in A12 and A13 that applies only to arm64, left out of x86-64 certificates.
 _ARM64_ONLY_CLAUSES = ("; FPCR = 0 on arm64, so default-NaN and alternate handling are off", "; the first signalling "
                        "then the first quiet NaN on arm64", "on an Apple M1 (arm64) and ", " / v0-v7", " / v0-v3",

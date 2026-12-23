@@ -163,7 +163,12 @@ def mul2_proof():
 
 def test_float_certificate_reparses_and_rechecks(mul2_proof):
     r = mul2_proof
-    assert r.verdict == PROVEN and not r.relaxed, (r.verdict, r.reason, r.relaxed)
+    # x*2.0 and x+x are different operations: the flags they raise are not compared (A12), and the proof
+    # says so (its label, and where: at the return).
+    assert r.verdict == PROVEN and len(r.relaxed) == 1 and "exception flags" in r.relaxed[0], \
+        (r.verdict, r.reason, r.relaxed)
+    assert any(d.startswith("the return: the floating-point exception flags") for d in r.relaxed_detail), \
+        r.relaxed_detail
     assert "(set-logic QF_ABVFP)" in r.smt2 and "A12" in r.smt2
     for text in (r.smt2, r.original_smt2):
         if not text:

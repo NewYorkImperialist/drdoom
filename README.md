@@ -348,7 +348,13 @@ match:
   equal. A vector register no prototype declares a float in is compared at a call
   whose callee has no known prototype (when the original writes it or it holds a
   floating-point parameter) and otherwise left out with a label; so are the vector
-  result registers of a function declared `void`. Floating-point
+  result registers of a function declared `void`. As with integer widths, the
+  whole vector register is compared first; a proof that needs the declared float
+  or double width (a callee declared to take a float, a function declared to
+  return one) is labelled, e.g. PROVEN (assumes argument types of g). At an x86-64
+  variadic call each XMM i with AL > i is compared whole (a `va_arg` of a vector
+  type reads all 16 bytes). A call to a `<fenv.h>` function (`fetestexcept`,
+  `fesetround`, ...) is not supported. Floating-point
   SIMD (vector) code, `long double`, x87 code, half precision, `__float128`, complex types and code
   that changes the rounding mode are not supported;
 - what a callee returns is the same in both versions only in the bits its ABI makes
@@ -480,14 +486,17 @@ A proof is only as good as what it rests on. DrDoom assumes:
   masked (x86-64 MXCSR = 0x1F80; arm64 FPCR = 0). Code that writes the control
   register or reads the exception flags is not proven; a callee that changes the
   rounding mode (`fesetround`) breaks this assumption unseen. The exception flags
-  are not compared. NaN results follow each chip's rules as measured on an Apple M1
+  are not compared: where the two versions ran different floating-point operations
+  before a call or the return, the proof is labelled (assumes callees, and this
+  function's callers, don't read the floating-point exception flags). NaN results
+  follow each chip's rules as measured on an Apple M1
   and under Rosetta 2 (x86-64: the first NaN operand, quieted; arm64: the first
   signalling NaN, then the first quiet one).
 - Floating-point values cross calls as the C calling convention says: in the low 4
   or 8 bytes of the vector argument and result registers, the rest of each register
   junk the receiver doesn't read; a callee reads a vector register as an argument
   only where its prototype declares a float or double (or, for an x86-64 variadic
-  callee, XMM i when AL > i); callers read a function's vector result registers only
+  callee, the whole of XMM i when AL > i, compared); callers read a function's vector result registers only
   as its return type says; after a call, every caller-saved vector register holds
   junk except the callee's declared float result (with no known prototype, the low 8
   bytes of each vector result register), and on arm64 d8-d15 are preserved.

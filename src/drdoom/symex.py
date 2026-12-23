@@ -60,6 +60,7 @@ class Program:
         self.base = base
         self.ctx = pypcode.Context(arch.sleigh)
         self._cache: dict[int, Insn] = {}
+        self._mnems: dict[int, str] = {}
 
     def contains(self, addr: int) -> bool:
         return self.base <= addr < self.base + len(self.code)
@@ -83,6 +84,12 @@ class Program:
                     body = sleigh_fixes.patch(self.arch.name, ins.mnem, ins.body, body, self.ctx.registers)
             self._cache[addr] = Insn(addr, length, body)
         return self._cache[addr]
+
+    def mnem(self, addr: int) -> str:
+        if addr not in self._mnems:
+            d = self.ctx.disassemble(self.code, addr, offset=addr - self.base, max_instructions=1)
+            self._mnems[addr] = d.instructions[0].mnem.lower() if d.instructions else "?"
+        return self._mnems[addr]
 
     def disasm(self, addr: int) -> str:
         d = self.ctx.disassemble(self.code, addr, offset=addr - self.base, max_instructions=1)
@@ -529,6 +536,9 @@ class CallEvent:
     fdecl: tuple = ()
     fsig: bool = False
     fvariadic: bool = False
+    # The floating-point operations this version ran before the call (State.fops): the exception flags the
+    # callee can read are the caller's flags at entry plus what those operations and earlier callees raised.
+    fops: frozenset = frozenset()
 
 
 ENTRY, CLOBBER, CLOBBER2, RESULT2, SET = "entry", "clobber", "clobber2", "result2", "set"
@@ -560,9 +570,36 @@ class PathResult:
     # The last `facts` entries of cond are A7 facts about what callees returned (Executor._handed_back_facts),
     # not conditions this path's own code tests.
     facts: int = 0
-    # At the exit, where each vector result register's value comes from: {register: (ENTRY / CLOBBER / SET,
-    # index of the call that left it or None)} (equiv.Differ: a value a callee left there is junk).
+    # At the exit, where each vector result register's value comes from: {register: (ENTRY / CLOBBER / FRESULT /
+    # SET, (call index, target, chain) as CallEvent.clobbered_by, or None)} (equiv.Differ: a value a callee left
+    # there is junk, unless that callee kept it: the "clobber" label).
     vorigin: dict = field(default_factory=dict)
+    fops: frozenset = frozenset()       # State.fops at the exit (CallEvent.fops)
+
+
+class FloatOp:
+    """A floating-point operation as it bears on the exception flags (State.fops): the instruction's mnemonic,
+    the P-code op, its result size and its operand terms. Two equal ones raise the same flags (the flags are
+    a function of the operation and its operands under A12's fixed mode); equality is on the operands' z3 ids
+    (hash-consed: the same term in both versions), and the terms are kept so that no id is reused."""
+    __slots__ = ("key", "terms")
+
+    def __init__(self, mnem: str, name: str, size: int, terms: list) -> None:
+        self.terms = tuple(terms)
+        self.key = (mnem, name, size, tuple(t.get_id() for t in self.terms))
+
+    def __eq__(self, other) -> bool:
+        return isinstance(other, FloatOp) and self.key == other.key
+
+    def __hash__(self) -> int:
+        return hash(self.key)
+
+    def __repr__(self) -> str:
+        return f"FloatOp{self.key[:3]}"
+
+
+# P-code float ops that never raise an exception flag (they only touch the sign bit).
+_NO_FLAGS = frozenset({OP.FLOAT_NEG, OP.FLOAT_ABS})
 
 
 @dataclass
@@ -592,13 +629,16 @@ class State:
     # What the last call left in each argument register: {register: (value, CLOBBER / CLOBBER2 / RESULT2 / SET, call
     # index, target)} (CallEvent.reg_origin).
     clobbers: dict = field(default_factory=dict)
+    # Every floating-point operation that may raise an exception flag run so far on this path (FloatOp; the
+    # flags are sticky, so a set: equiv.Differ labels "fpflags" where the versions' sets differ).
+    fops: frozenset = frozenset()
 
     def fork(self) -> "State":
         return State(dict(self.regs), dict(self.uniq), self.mem, self.addr, self.idx,
                      list(self.cond), list(self.events), list(self.trace), dict(self.visited),
                      ro_faults=list(self.ro_faults), frame_visible=self.frame_visible, tainted=self.tainted,
                      entry_regs_at=self.entry_regs_at, exact_access=self.exact_access,
-                     clobbers=dict(self.clobbers))
+                     clobbers=dict(self.clobbers), fops=self.fops)
 
 
 @dataclass
@@ -1088,6 +1128,7 @@ class Executor:
                 return None
             if name == floatsem.FMA and out is not None and len(ins) == 4:
                 self.float_ops += 1
+                st.fops = st.fops | {FloatOp(self.p.mnem(insn.addr), name, out.size, [r(1), r(2), r(3)])}
                 try:
                     v = floatsem.fma(self.arch.name, r(1), r(2), r(3), out.size)
                 except floatsem.FloatUnsupported as e:
@@ -1103,6 +1144,9 @@ class Executor:
             self._zero_vector_upper(st, out)
         elif o in floatsem.FLOAT_OPS and out is not None:
             self.float_ops += 1
+            if o not in _NO_FLAGS:
+                st.fops = st.fops | {FloatOp(self.p.mnem(insn.addr), o.name, out.size,
+                                             [r(i) for i in range(len(ins))])}
             try:
                 v = floatsem.op(self.arch.name, o, [r(i) for i in range(len(ins))], out.size,
                                 lambda n: self._undefined_value(insn, n))
@@ -1455,7 +1499,8 @@ class Executor:
                                    frame_stored_only=stored, reg_origin=origin, clobbered_by=clobbered_by,
                                    site=site, raw=raw, al=al, stack_at=simplify(at), sret_ptr=x8,
                                    sret_declared=x8_declared, sret_origin=x8_origin, stack_bytes=stack_bytes,
-                                   stack_last=stack_last, stack_full=stack_full, sret_by=x8_by, sig=csig, **vec))
+                                   stack_last=stack_last, stack_full=stack_full, sret_by=x8_by, sig=csig,
+                                   fops=st.fops, **vec))
         if frame is None:
             # The ABI gives the callee its stack-argument slots, and it may overwrite them (review F2-3): the
             # declared ones get what the callee left. Undeclared slots keep their values (an assumption: compiled
@@ -1836,9 +1881,9 @@ class Executor:
         vorigin = {}
         for name in self.arch.vector_ret_regs:
             how, who = self._origin(st, name)
-            vorigin[name] = (how, who[0] if who is not None else None)
+            vorigin[name] = (how, who)
         return PathResult(list(st.cond) + facts, kind, regs, target, st.mem, list(st.events), list(st.trace),
-                          list(st.ro_faults), facts=len(facts), vorigin=vorigin)
+                          list(st.ro_faults), facts=len(facts), vorigin=vorigin, fops=st.fops)
 
     def _handed_back_facts(self, st: State, kind: str, regs: dict, target) -> list[z3.BoolRef]:
         """A7 for the address a callee that saw the frame returns (its result register, and the second one):
@@ -1902,7 +1947,7 @@ class Executor:
         x8, x8_declared, x8_origin, x8_by = self._sret_ptr(st, csig)
         st.events.append(CallEvent(t, args, st.mem, tail=True, reg_origin=origin, clobbered_by=clobbered_by,
                                    sret_ptr=x8, sret_declared=x8_declared, sret_origin=x8_origin, sret_by=x8_by,
-                                   sig=csig, **self._vector_args(st, csig)))
+                                   sig=csig, fops=st.fops, **self._vector_args(st, csig)))
         return self._exit(st, "tailcall", None)
 
 
