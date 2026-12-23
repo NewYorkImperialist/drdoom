@@ -71,7 +71,7 @@ def by_name(report):
     ("size_t g(const char *s, size_t n, int (*cb)(int, long), ...)", Signature(8, [8, 8, 8], variadic=True)),
     ("void h(void)", Signature(0, [])),
     ("_Bool k(uint8_t a, int8_t b, uint16_t c, long long d, enum mode m)", Signature(1, [1, 1, 2, 8, 4])),
-    ("struct pair make(struct pair p, my_handle_t h, int a[4])", Signature(8, [8, 8, 8])),
+    ("struct pair make(struct pair p, my_handle_t h, int a[4])", Signature(16, [8, 8, 8])),
     ("double mix(double a, int b, float c, int d)", Signature(8, [4, 4], has_float=True)),
     ("static inline const unsigned int *__attribute__((noinline)) p(void)", Signature(8, [])),
     ("undefined4 FUN_00401000(undefined8 param_1, uint param_2, byte param_3)", Signature(4, [8, 4, 1])),

@@ -126,6 +126,7 @@ class Inputs:
         self.facts = [z3.Select(self.mem0_raw, z3.BitVecVal(addr + i, 64)) == z3.BitVecVal(byte, 8)
                       for addr, data in rodata for i, byte in enumerate(data)]
         self._call_results: dict[int, z3.BitVecRef] = {}
+        self._call_results_hi: dict[int, z3.BitVecRef] = {}
         self._call_mems: dict[int, z3.ArrayRef] = {}
 
     def reg_byte(self, off: int) -> z3.BitVecRef:
@@ -140,6 +141,12 @@ class Inputs:
         if k not in self._call_results:
             self._call_results[k] = z3.BitVec(f"call{k}_ret", 64)
         return self._call_results[k]
+
+    def call_result_hi(self, k: int) -> z3.BitVecRef:
+        """The second return register of call k, for callees returning 9-16 bytes."""
+        if k not in self._call_results_hi:
+            self._call_results_hi[k] = z3.BitVec(f"call{k}_ret_hi", 64)
+        return self._call_results_hi[k]
 
     def call_mem(self, k: int) -> z3.ArrayRef:
         if k not in self._call_mems:
@@ -298,7 +305,7 @@ class State:
 
 @dataclass
 class Signature:
-    ret_bytes: int = 8                         # 0 = void
+    ret_bytes: int = 8                         # 0 = void; 9-16 = two registers (RAX:RDX, x0:x1)
     arg_bytes: list[int] = field(default_factory=list)
     # A callee declared with `...`: every argument register past the named ones may carry a value, so all
     # are compared at 8 bytes (plus AL, the vector-register count, on x86-64).
@@ -718,9 +725,12 @@ class Executor:
         if sig is not None and 0 < sig.ret_bytes < 8:
             ret = z3.ZeroExt(64 - sig.ret_bytes * 8, z3.Extract(sig.ret_bytes * 8 - 1, 0, ret))
         self.set_reg(st, self.arch.ret_reg, ret)
+        if sig is not None and sig.ret_bytes > 8 and self.arch.ret_reg2:
+            hi, n = self.inputs.call_result_hi(k), sig.ret_bytes - 8
+            self.set_reg(st, self.arch.ret_reg2, z3.ZeroExt(64 - n * 8, z3.Extract(n * 8 - 1, 0, hi)) if n < 8 else hi)
 
     def _observed_regs(self, st: State) -> dict[str, z3.BitVecRef]:
-        names = set(self.arch.callee_saved) | {self.arch.ret_reg}
+        names = set(self.arch.callee_saved) | {self.arch.ret_reg} | ({self.arch.ret_reg2} - {""})
         return {n: self.reg(st, n) for n in sorted(names)}
 
     def _exit(self, st: State, kind: str, ret_target: z3.BitVecRef | None) -> PathResult:

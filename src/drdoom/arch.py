@@ -26,6 +26,7 @@ class Arch:
     extra_cflags: tuple[str, ...] = field(default_factory=tuple)
     # Vector/FP registers a call may change (each gets a fresh per-version value after a call).
     vector_caller_saved: tuple[str, ...] = field(default_factory=tuple)
+    ret_reg2: str = ""               # second half of a 9-16 byte return value
 
 
 _X = tuple(f"x{i}" for i in range(31))
@@ -51,6 +52,7 @@ AARCH64 = Arch(
     extra_cflags=("-fsigned-char", "-ffixed-x18"),
     # v0-v7 and v16-v31 are caller-saved; v8-v15 keep only their low 64 bits (d8-d15) across calls.
     vector_caller_saved=tuple(f"q{i}" for i in (*range(8), *range(16, 32))),
+    ret_reg2="x1",
 )
 
 _X86_GPR = ("RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "RSP",
@@ -74,6 +76,7 @@ X86_64 = Arch(
     clang_target_elf="x86_64-linux-gnu",
     extra_cflags=(),
     vector_caller_saved=tuple(f"ZMM{i}" for i in range(16)),   # SysV: every vector register
+    ret_reg2="RDX",
 )
 
 ARCHES = {a.name: a for a in (AARCH64, X86_64)}

@@ -108,3 +108,31 @@ def test_f5_float_values_are_not_proven(case, target):
     r = prove(orig, "f", bad, cproto.parse_prototype(proto), callee_sigs, list(callees))
     assert r.verdict != PROVEN, (r.verdict, r.reason)
 
+
+@pytest.mark.parametrize("target", ["aarch64-macho", "x86_64-elf"])
+def test_f6_second_return_register_is_compared(target):
+    """F6: a 16-byte return comes back in RAX:RDX / x0:x1; only the first half was compared."""
+    src = "struct P { long a, b; };\nstruct P f(long x) { struct P p = { x, x }; return p; }\n"
+    orig = original(src, target)
+    bad = "struct P { long a, b; };\nstruct P f(long x) { struct P p = { x, x + 1 }; return p; }\n"
+    r, diffs, _ = prove_and_replay(orig, "f", bad, S(16, [8]), {}, [], fuzz=0)
+    assert r.verdict == COUNTEREXAMPLE and diffs, (r.verdict, r.reason, diffs)
+    r, _, fuzz_fail = prove_and_replay(orig, "f", src, S(16, [8]), {}, [], fuzz=100)
+    assert r.verdict == PROVEN and not fuzz_fail, (r.verdict, r.reason, fuzz_fail)
+
+
+@pytest.mark.parametrize("target", ["aarch64-macho", "x86_64-elf"])
+def test_f6_callee_second_half_is_shared(target):
+    """F6, caller side: a callee's 16-byte result must be the same in both versions, both halves."""
+    src = ("typedef struct { long a, b; } P;\n__attribute__((noinline)) P g(long x) { P p = { x, x * 3 }; return p; }\n"
+           "long f(long x) { P p = g(x); return p.b; }\n")
+    orig = original(src, target)
+    callee = {orig.symbols["g"]: S(16, [8])}
+    decl = "typedef struct { long a, b; } P;\nP g(long x);\n"
+    good = decl + "long f(long x) { P p = g(x); return p.b; }\n"
+    r, _, fuzz_fail = prove_and_replay(orig, "f", good, S(8, [8]), callee, ["g"], fuzz=100)
+    assert r.verdict == PROVEN and not fuzz_fail, (r.verdict, r.reason, fuzz_fail)
+    bad = decl + "long f(long x) { P p = g(x); return p.a + 1; }\n"     # (p.a alone compiles to a tail call)
+    r, diffs, _ = prove_and_replay(orig, "f", bad, S(8, [8]), callee, ["g"], fuzz=0)
+    assert r.verdict == COUNTEREXAMPLE and diffs, (r.verdict, r.reason, diffs)
+

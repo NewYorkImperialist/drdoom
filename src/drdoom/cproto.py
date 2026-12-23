@@ -111,8 +111,13 @@ def type_bytes(text: str, *, is_return: bool = False) -> int:
         return UNKNOWN
     if words == ["void"]:
         return 0 if is_return else UNKNOWN
+    if {"__int128", "__int128_t", "__uint128_t", "undefined16"} & set(words):
+        return 16
     if words[0] in ("struct", "union"):
-        return UNKNOWN
+        # A returned struct of unknown size: compare both return registers (RAX:RDX, x0:x1), since one of
+        # 9-16 bytes comes back in two. (Smaller or larger structs may then get a false counterexample from
+        # the unused second register; exact sizes come with the return-width work.)
+        return 16 if is_return else UNKNOWN
     if words[0] == "enum":
         return 4
     if "char" in words:

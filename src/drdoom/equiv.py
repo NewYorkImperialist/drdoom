@@ -63,6 +63,7 @@ class Counterexample:
     mem: dict[int, int]
     call_results: dict[int, int]
     differs: list[str]
+    call_results_hi: dict[int, int] = field(default_factory=dict)   # second return register, 16-byte results
 
 
 @dataclass
@@ -138,8 +139,11 @@ class Differ:
         if pa.kind == "return":
             out.append(("return address", pa.ret_target != pb.ret_target))
             if self.sig.ret_bytes:
-                r = self.arch.ret_reg
-                out.append(("return value", _width(pa.regs[r], self.sig.ret_bytes) != _width(pb.regs[r], self.sig.ret_bytes)))
+                r, n = self.arch.ret_reg, min(self.sig.ret_bytes, 8)
+                out.append(("return value", _width(pa.regs[r], n) != _width(pb.regs[r], n)))
+            if self.sig.ret_bytes > 8:
+                r2, n2 = self.arch.ret_reg2, self.sig.ret_bytes - 8
+                out.append(("return value (second register)", _width(pa.regs[r2], n2) != _width(pb.regs[r2], n2)))
         for name in self.arch.callee_saved:
             out.append((f"callee-saved {name}", pa.regs[name] != pb.regs[name]))
         out.append(("memory", self.mem_differs(pa.mem, pb.mem, self.probe)))
@@ -335,7 +339,8 @@ def _extract(m: z3.ModelRef, inputs: Inputs, differs: list[str], query: list[z3.
         a = m.eval(addr, model_completion=True).as_long()
         mem.setdefault(a, m.eval(z3.Select(inputs.mem0_raw, a), model_completion=True).as_long())
     calls = {k: m.eval(v, model_completion=True).as_long() for k, v in inputs._call_results.items()}
-    return Counterexample(regs, default, mem, calls, differs)
+    calls_hi = {k: m.eval(v, model_completion=True).as_long() for k, v in inputs._call_results_hi.items()}
+    return Counterexample(regs, default, mem, calls, differs, calls_hi)
 
 
 # --------------------------------------------------------------------------- linear normalisation

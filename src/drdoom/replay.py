@@ -57,6 +57,7 @@ class Scenario:
     # Bytes the solver pinned explicitly; written over the mapped images too (except the code being run),
     # because the prover only fixes read-only *data* to the file's contents, not every image byte.
     overrides: dict[int, int] = field(default_factory=dict)
+    call_results_hi: list[int] = field(default_factory=list)   # second return register (16-byte results)
 
 
 def _reg_ids(arch: Arch) -> dict[str, int]:
@@ -170,6 +171,11 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         if sig is not None and 0 < sig.ret_bytes < 8:
             ret &= (1 << (8 * sig.ret_bytes)) - 1
         mu_.reg_write(ids[arch.ret_reg], ret & (2**64 - 1))
+        if sig is not None and sig.ret_bytes > 8 and arch.ret_reg2:
+            hi = sc.call_results_hi[k[0] - 1] if k[0] - 1 < len(sc.call_results_hi) else 0
+            if sig.ret_bytes < 16:
+                hi &= (1 << (8 * (sig.ret_bytes - 8))) - 1
+            mu_.reg_write(ids[arch.ret_reg2], hi)
         if arch.name == "aarch64":
             mu_.reg_write(ids["pc"], mu_.reg_read(ids["x30"]))
         else:
@@ -220,7 +226,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     if run.error is None and pc != ret_target:
         run.error = f"did not return within {max_insns} instructions (stopped at {pc:#x})"
         run.out_of_steps = True
-    run.regs = {n: mu.reg_read(ids[n]) for n in set(arch.callee_saved) | {arch.ret_reg} if n in ids}
+    run.regs = {n: mu.reg_read(ids[n]) for n in set(arch.callee_saved) | {arch.ret_reg, arch.ret_reg2} if n in ids}
     return run
 
 
@@ -265,10 +271,15 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
         diffs.append(f"one version faulted: A={a.error} B={b.error}")
         return diffs
     if sig.ret_bytes:
-        mask = (1 << (8 * sig.ret_bytes)) - 1
+        mask = (1 << (8 * min(sig.ret_bytes, 8))) - 1
         ra, rb = a.regs[arch.ret_reg] & mask, b.regs[arch.ret_reg] & mask
         if ra != rb:
             diffs.append(f"return value: original {ra:#x}, recovered {rb:#x}")
+    if sig.ret_bytes > 8:
+        mask = (1 << (8 * (sig.ret_bytes - 8))) - 1
+        ra, rb = a.regs[arch.ret_reg2] & mask, b.regs[arch.ret_reg2] & mask
+        if ra != rb:
+            diffs.append(f"return value (second register): original {ra:#x}, recovered {rb:#x}")
     for n in arch.callee_saved:
         if n in a.regs and a.regs[n] != b.regs.get(n):
             diffs.append(f"callee-saved {n}: {a.regs[n]:#x} vs {b.regs.get(n, 0):#x}")
@@ -357,7 +368,8 @@ def random_scenario(arch: Arch, rng: random.Random, ncalls: int = 4) -> Scenario
         def mem(addr: int, _b=base, _ret=ret, _sp=sp0) -> int:  # type: ignore[no-redef]
             return _ret[addr - _sp] if _sp <= addr < _sp + 8 else _b(addr)
     calls = [rng.getrandbits(64) for _ in range(ncalls)]
-    return Scenario(regs, mem, calls)
+    hi_rng = random.Random(seed ^ 0x5EED)         # separate stream: the other draws stay as they were
+    return Scenario(regs, mem, calls, call_results_hi=[hi_rng.getrandbits(64) for _ in range(ncalls)])
 
 
 def scenario_from_counterexample(cx, ncalls: int = 4) -> Scenario:
@@ -366,4 +378,6 @@ def scenario_from_counterexample(cx, ncalls: int = 4) -> Scenario:
     def mem(addr: int) -> int:
         return entries.get(addr, default)
     calls = [cx.call_results.get(k, 0) for k in range(ncalls)]
-    return Scenario(dict(cx.regs), mem, calls, overrides=entries)
+    hi = getattr(cx, "call_results_hi", {}) or {}
+    return Scenario(dict(cx.regs), mem, calls, overrides=entries,
+                    call_results_hi=[hi.get(k, 0) for k in range(ncalls)])
