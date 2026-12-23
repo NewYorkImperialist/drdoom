@@ -266,7 +266,7 @@ files sit next to it, and nothing about the rewriting has to be taken on trust:
 
 ```bash
 z3 clamp.smt2                         # unsat
-z3 clamp.lemmas.smt2 | sort | uniq -c # e.g. "28 unsat", and nothing else
+z3 clamp.lemmas.smt2 | sort | uniq -c # "46 unsat", and nothing else
 ```
 
 [`examples/`](examples/) has real certificate sets to try this on.
@@ -440,6 +440,9 @@ No benchmarks have been run and no results are claimed yet.
 [`examples/`](examples/) holds four real results: two PROVEN functions, a BOUNDED loop and a
 COUNTEREXAMPLE, each with its recovered C and certificate files. Checking them needs only z3:
 
+You need [uv](https://docs.astral.sh/uv/getting-started/installation/) and git. On Linux and macOS,
+uv installs with `curl -LsSf https://astral.sh/uv/install.sh | sh` (restart your shell afterwards).
+
 ```sh
 git clone https://github.com/NewYorkImperialist/drdoom.git
 cd drdoom
@@ -479,8 +482,12 @@ It still needs the prerequisites below, except the Claude credentials.
 ### Prerequisites
 
 - **Python 3.12** and **[uv](https://docs.astral.sh/uv/getting-started/installation/)**
-- **clang and lld**
-- **Ghidra with JDK 21.** `drdoom setup` offers to download Ghidra if it's missing.
+  (uv fetches Python 3.12 itself if your system Python is a different version)
+- **clang and lld.** macOS: `brew install llvm lld`. Debian/Ubuntu: `sudo apt-get install -y clang lld`.
+  Fedora: `sudo dnf install -y clang lld`.
+- **Ghidra with JDK 21.** `drdoom setup` offers to download Ghidra if it's missing. JDK 21:
+  macOS `brew install --cask temurin@21`; Debian/Ubuntu `sudo apt-get install -y openjdk-21-jdk`;
+  Fedora `sudo dnf install -y java-21-openjdk-devel`.
 - **Claude API credentials**, through the `ant` CLI or `ANTHROPIC_API_KEY` (only for `drdoom prove`)
 
 ### Quick start
@@ -495,6 +502,11 @@ uv run drdoom setup            # checks Python, clang, Ghidra + JDK 21, z3, cred
                                # offers to download Ghidra if it's missing
 uv run drdoom prove <binary>
 ```
+
+`drdoom setup` prints the exact install command for your system (Homebrew, apt or dnf) for
+anything it finds missing. If it can't reach github.com to download Ghidra, download the
+`ghidra_*_PUBLIC_*.zip` from the [releases page](https://github.com/NationalSecurityAgency/ghidra/releases),
+unzip it, and run `uv run drdoom setup --ghidra /path/to/ghidra`.
 
 ## License
 
