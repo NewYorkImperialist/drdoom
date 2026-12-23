@@ -237,13 +237,15 @@ class Pair:
             full = [8] * len(s.arg_bytes)
             if not s.trusted and not s.variadic and len(s.arg_bytes) < nregs:
                 full = [8] * nregs
-            out[addr] = dataclasses.replace(s, arg_bytes=full)
+            out[addr] = dataclasses.replace(s, arg_bytes=full, ret_junk=True)
         return out
 
     @property
     def strict_sig(self) -> Signature:
         """The function's signature with the whole return register (two for 9-16 bytes) compared."""
-        return self.sig
+        if not self.sig.ret_bytes:
+            return self.sig
+        return dataclasses.replace(self.sig, ret_bytes=contract.strict_ret_bytes(self.sig.ret_bytes))
 
     def _relaxable(self) -> dict[str, bool]:
         """Which declared types can narrow the comparison (pipeline.prove_u3's `can`)."""
@@ -251,7 +253,7 @@ class Pair:
         return {"ret": self.strict_sig.ret_bytes != self.sig.ret_bytes,
                 "args": any(decl[a].arg_bytes != strict[a].arg_bytes for a in decl),
                 # Only from a declared model: a pair given the strict one (the prover's first pass) stays strict.
-                "cret": False}
+                "cret": any(not s.ret_junk and _narrow_result(s) for s in decl.values())}
 
     def relax_labels(self, relaxed) -> list[str]:
         """The label texts for the declared types a TESTED verdict relied on, worded as pipeline._assumptions."""

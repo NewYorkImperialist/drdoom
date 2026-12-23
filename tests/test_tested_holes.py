@@ -9,6 +9,8 @@ TESTED (or PROVEN).
 
 from __future__ import annotations
 
+import inspect
+
 import pytest
 from rich.console import Console
 
@@ -27,12 +29,15 @@ def isolated_home(tmp_path, monkeypatch):
     monkeypatch.setenv("DRDOOM_HOME", str(tmp_path / "home"))
 
 
-def check(target: str, orig_c: str, rec_c: str, callees: list[str], tmp_path) -> pipeline.FunctionReport:
+def check(target: str, orig_c: str, rec_c: str, callees: list[str], tmp_path,
+          callers: tuple[str, ...] = ()) -> pipeline.FunctionReport:
+    """f's report; callers: functions of the original that call f (seen by the return-width check)."""
     img = original(orig_c, target)
     scribe = FakeScribe({"f": [answer("f", rec_c, callees_used=callees)]})
     con = Console(record=True, width=200, color_system=None)
+    calls = {"f": callees, **{c: ["f"] for c in callers}}
     rep = pipeline.run(img.path, tmp_path / "out", scribe, Output("quiet", console=con, err_console=con),
-                       functions=["f"], analyze=fake_analyze(img, ["f"] + callees, calls={"f": callees}, data={}),
+                       functions=["f"], analyze=fake_analyze(img, ["f", *callees, *callers], calls=calls, data={}),
                        options=OPTIONS)
     return next(x for x in rep.functions if x.orig_name == "f")
 
@@ -74,3 +79,68 @@ def test_e1_stack_argument_past_ghidra_prototype(target, tmp_path):
               "long f(double d, long x) { return g(1,2,3,4,5,6,7,8,x+1) + (d > 0.5); }\n", ["g"], tmp_path)
     assert f.verdict == pipeline.COUNTEREXAMPLE, (f.verdict, f.detail)
 
+
+# -- E2: the return value at full width first; the declared width only with a label --------------------------
+
+E2_ORIG = "long f(double d, long x) { return d > 0.5 ? x * 3 : x + 1; }\n"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_e2_narrower_return_type_is_labelled(target, tmp_path):
+    f = check(target, E2_ORIG, "int f(double d, long x) { return d > 0.5 ? x * 3 : x + 1; }\n", [], tmp_path)
+    assert f.verdict == pipeline.TESTED, (f.verdict, f.detail)
+    # "return type int" with the pipeline handing the type text over (tested-holes-pipeline.diff), else the
+    # bits the declared width covers.
+    assert f.assumes and f.assumes[0].startswith("return type"), (f.label, f.assumes)
+    assert f.label.startswith("TESTED") and "assumes return type" in f.label, f.label
+    assert f.fuzz["relaxed"] == ["ret"]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_e2_full_width_return_stays_plain_tested(target, tmp_path):
+    f = check(target, E2_ORIG, E2_ORIG, [], tmp_path)
+    assert f.verdict == pipeline.TESTED and plain(f), (f.verdict, f.label, f.detail)
+
+
+# Needs the pipeline side (tested-holes-pipeline.diff): the declared return width a test fell back to is
+# checked against the original's callers, as for a proof (pipeline._refuted_return_label).
+needs_pipeline_patch = pytest.mark.skipif(
+    "tested" not in inspect.signature(pipeline._refuted_return_label).parameters,
+    reason="needs tested-holes-pipeline.diff (pipeline.py)")
+
+
+@needs_pipeline_patch
+@pytest.mark.parametrize("target", TARGETS)
+def test_e2_narrower_return_type_refuted_by_a_caller(target, tmp_path):
+    orig = ("__attribute__((noinline, weak)) " + E2_ORIG
+            + W + "long h(double d, long x) { return f(d, x) >> 40; }\n")
+    f = check(target, orig, "int f(double d, long x) { return d > 0.5 ? x * 3 : x + 1; }\n", [], tmp_path,
+              callers=("h",))
+    assert f.verdict not in pipeline.ACCEPTED, (f.verdict, f.detail)
+    assert "the test passes only if callers use just 4 byte(s)" in f.rounds[-1].detail, f.rounds[-1].detail
+
+
+@needs_pipeline_patch
+@pytest.mark.parametrize("target", TARGETS)
+def test_e2_label_names_the_declared_type(target, tmp_path):
+    f = check(target, E2_ORIG, "int f(double d, long x) { return d > 0.5 ? x * 3 : x + 1; }\n", [], tmp_path)
+    assert f.verdict == pipeline.TESTED and f.assumes == ["return type int"], (f.verdict, f.assumes)
+
+
+GR = W + "long g(void) { __asm__ volatile(\"\" ::: \"memory\"); return 0x100000001; }\n"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_e2_narrower_callee_result_is_labelled(target, tmp_path):
+    # The recovered C zero-extends a result the original uses whole: equal only if g's result type is right.
+    f = check(target, GR + "long f(double d) { return g() + (d > 0.5); }\n",
+              "unsigned g(void);\nlong f(double d) { return (long)g() + (d > 0.5); }\n", ["g"], tmp_path)
+    assert f.verdict == pipeline.TESTED, (f.verdict, f.detail)
+    assert f.assumes == ["result types of g"], f.assumes
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_e2_callee_result_used_whole_stays_plain_tested(target, tmp_path):
+    f = check(target, GR + "long f(double d) { return g() + (d > 0.5); }\n",
+              "long g(void);\nlong f(double d) { return g() + (d > 0.5); }\n", ["g"], tmp_path)
+    assert f.verdict == pipeline.TESTED and plain(f), (f.verdict, f.label, f.detail)
