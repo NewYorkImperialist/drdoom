@@ -880,6 +880,9 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
         if refuted:
             return _reject(rep, rnd, [refuted], "accepting the proof")
     res, pair = proof.res, proof.pair
+    if res.relaxed:                   # what equiv itself left out on a declaration's word: labelled like U3's
+        proof.assumes = proof.assumes + [a for a in res.relaxed if a not in proof.assumes]
+        proof.header = proof.header + [f"; ASSUMES (not checked): {ln}" for ln in res.relaxed_detail]
     rep.prover = _prover_dict(res)
     if proof.full is not None:
         rep.prover["full_width"] = {"verdict": proof.full.verdict, "reason": proof.full.reason}

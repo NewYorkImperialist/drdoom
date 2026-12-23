@@ -315,7 +315,11 @@ match:
   which bounds what it reads) and every stack argument, at 8 bytes. If the two
   differ only where the callee's prototype says it doesn't look, the proof is
   repeated with the declared arguments and labelled, e.g. PROVEN (assumes argument
-  types of g);
+  types of g). A callee with no known prototype (a call through a function pointer,
+  say) has every argument register compared, except junk the calling convention
+  says it can't use (see the trusted base) and, with a label, a register the
+  original never writes past the function's own declared parameters, or the second
+  result register after a callee declared to return at most 8 bytes;
 - what a callee returns is the same in both versions only in the bits its ABI makes
   it define (the declared width; Apple arm64: 32 bits for char and short). The bits
   above are unknown and may differ between the versions. If a proof needs them to
@@ -381,6 +385,11 @@ A proof is only as good as what it rests on. DrDoom assumes:
 - A callee may overwrite the stack slots of the arguments its prototype declares.
   The caller doesn't read its other outgoing stack-argument slots back after a call
   (compiled code never does).
+- The original follows the calling convention at its calls: it passes no callee an
+  argument in a caller-saved register that still holds what an earlier call left
+  there, unless that register can carry part of the earlier call's result (compiled
+  code sets up every argument after the previous call returns). At a call whose
+  callee has no known prototype, such registers are not compared.
 
 The proof is about the recovered C **as compiled by clang with the recorded
 flags**. A different compiler, different flags, or undefined behavior that another

@@ -444,6 +444,20 @@ class CallEvent:
     # The frame is visible only because a frame address is stored in it (no argument points into it and no
     # earlier callee saw it): review F2-1.
     frame_stored_only: bool = False
+    # A call whose callee has no signature (Part B item 1): where each argument register's value comes from
+    # in this version, one entry per register of Arch.arg_regs (None when the callee has a signature):
+    #   ENTRY    no byte of it was written since entry: the caller's value, a parameter or the caller's junk;
+    #   CLOBBER  exactly what an earlier call left in a register that never carries a result (assumption A9);
+    #   CLOBBER2 the same for the second result register, after a callee whose untrusted signature gives a
+    #            result of at most 8 bytes (leaving it out trusts that declaration: labelled);
+    #   SET      anything else.
+    # Only the original's entries matter (equiv.Differ): they say what the callee can rely on.
+    reg_origin: tuple[str, ...] | None = None
+    # Of a CLOBBER/CLOBBER2 register: {argument register index: (index of the call that left it, target)}.
+    clobbered_by: dict = field(default_factory=dict)
+
+
+ENTRY, CLOBBER, CLOBBER2, SET = "entry", "clobber", "clobber2", "set"
 
 
 @dataclass
@@ -482,12 +496,16 @@ class State:
     # accesses are kept off the slots the function restores a register from (A7; _save_slot_facts).
     tainted_access: tuple = ()
     entry_regs_at: dict = field(default_factory=dict)
+    # What the last call left in each argument register: {register: (value, CLOBBER / CLOBBER2 / SET, call
+    # index, target)} (CallEvent.reg_origin).
+    clobbers: dict = field(default_factory=dict)
 
     def fork(self) -> "State":
         return State(dict(self.regs), dict(self.uniq), self.mem, self.addr, self.idx,
                      list(self.cond), list(self.events), list(self.trace), dict(self.visited),
                      ro_faults=list(self.ro_faults), frame_visible=self.frame_visible, tainted=self.tainted,
-                     tainted_access=self.tainted_access, entry_regs_at=self.entry_regs_at)
+                     tainted_access=self.tainted_access, entry_regs_at=self.entry_regs_at,
+                     clobbers=dict(self.clobbers))
 
 
 @dataclass
@@ -1136,11 +1154,33 @@ class Executor:
                 args.append(z3.ZeroExt(64 - nbytes * 8, v) if nbytes < 8 else v)
         return args
 
+    def _callee_sig(self, t: z3.BitVecRef) -> Signature | None:
+        return self.callee_sigs.get(t.as_long()) if z3.is_bv_value(t) else None
+
+    def _reg_origins(self, st: State, sig: Signature | None) -> tuple[tuple[str, ...] | None, dict]:
+        """CallEvent.reg_origin and .clobbered_by for a call to a callee with signature `sig`."""
+        if sig is not None:
+            return None, {}
+        out, by = [], {}
+        for i, name in enumerate(self.arch.arg_regs):
+            vn = self.regs[name]
+            if not any(o in st.regs for o in range(vn.offset, vn.offset + vn.size)):
+                out.append(ENTRY)
+                continue
+            hit = st.clobbers.get(name)
+            if hit is not None and hit[1] != SET and self.reg(st, name).get_id() == hit[0].get_id():
+                out.append(hit[1])
+                by[i] = (hit[2], hit[3])
+            else:
+                out.append(SET)
+        return tuple(out), by
+
     def _call(self, st: State, target: z3.BitVecRef) -> None:
         k = len(st.events)
         t = simplify(target)
         args = self._call_args(st, target)
         self._check_call(st, t, k, args)
+        origin, clobbered_by = self._reg_origins(st, self._callee_sig(t))
         sp_call = self.reg(st, self.arch.sp)
         ptrs = self._frame_pointers(st, k, args)
         frame = None
@@ -1154,7 +1194,7 @@ class Executor:
                                     if z3.is_app_of(b, z3.Z3_OP_EXTRACT) and b.arg(0).get_id() in ids}
             st.frame_visible = True
         st.events.append(CallEvent(simplify(target), args, st.mem, frame_ptrs=ptrs, frame=frame,
-                                   frame_stored_only=stored))
+                                   frame_stored_only=stored, reg_origin=origin, clobbered_by=clobbered_by))
         if frame is None:
             # The ABI gives the callee its stack-argument slots, and it may overwrite them (review F2-3): the
             # declared ones get what the callee left. Undeclared slots keep their values (an assumption: compiled
@@ -1174,15 +1214,22 @@ class Executor:
         sp = self.arch.sp
         if self.arch.call_pushes_return:          # the callee's `ret` pops what `call` pushed
             self.set_reg(st, sp, self.reg(st, sp) + 8)
+        sig = self._callee_sig(t)
         for name in self.arch.caller_saved:
             vn = self.regs[name]
-            self.set_reg(st, name, z3.BitVec(f"{self.tag}_clobber{k}_{name}", vn.size * 8))
+            v = z3.BitVec(f"{self.tag}_clobber{k}_{name}", vn.size * 8)
+            self.set_reg(st, name, v)
+            if name in self.arch.arg_regs:
+                kind = CLOBBER
+                if name == self.arch.ret_reg2:
+                    # May hold the second half of the callee's result unless its signature says it has none.
+                    kind = SET if sig is None or sig.ret_bytes > 8 else CLOBBER2
+                st.clobbers[name] = (v, kind, k, t)
         for name in self.arch.flags:
             self.set_reg(st, name, z3.BitVec(f"{self.tag}_clobber{k}_{name}", 8))
         for name in self.arch.vector_caller_saved:
             vn = self.regs[name]
             self.set_reg(st, name, z3.BitVec(f"{self.tag}_clobber{k}_{name}", vn.size * 8))
-        sig = self.callee_sigs.get(simplify(target).as_long()) if z3.is_bv_value(simplify(target)) else None
         ret = self.inputs.call_result(k)
         if sig is not None and 0 < sig.ret_bytes < 8:
             ret = callee_result(ret, sig.ret_bytes, sig, z3.BitVec(f"{self.tag}_call{k}_ret_junk", 64), sig.ret_abi)
@@ -1388,7 +1435,13 @@ class Executor:
                 sp0 = self.inputs.sp0
                 st.cond.append(z3.Not(z3.And(z3.ULT(addr, sp0 + self.arch.pointer_bytes), z3.ULT(sp0, addr + n))))
             return
-        c = z3.Not(self.inputs.in_stack_window(addr))
+        if n > 1:
+            # No byte of the access, not just its first: one starting just below the window would otherwise read
+            # bytes a callee's frame overwrote (fresh in each version).
+            inp = self.inputs
+            c = z3.Not(z3.And(z3.ULE(inp.sp0 - (inp.stack_max + n - 1), addr), z3.ULT(addr, inp.sp0)))
+        else:
+            c = z3.Not(self.inputs.in_stack_window(addr))
         if self.arch.call_pushes_return:
             sp0 = self.inputs.sp0
             c = z3.And(c, z3.Not(z3.And(z3.UGE(addr, sp0), z3.ULT(addr, sp0 + self.arch.pointer_bytes))))
@@ -1468,8 +1521,10 @@ class Executor:
 
     def _tailcall(self, st: State, target: z3.BitVecRef) -> PathResult:
         args = self._call_args(st, target)
-        self._check_call(st, simplify(target), len(st.events), args, tail=True)
-        st.events.append(CallEvent(simplify(target), args, st.mem, tail=True))
+        t = simplify(target)
+        self._check_call(st, t, len(st.events), args, tail=True)
+        origin, clobbered_by = self._reg_origins(st, self._callee_sig(t))
+        st.events.append(CallEvent(t, args, st.mem, tail=True, reg_origin=origin, clobbered_by=clobbered_by))
         return self._exit(st, "tailcall", None)
 
 

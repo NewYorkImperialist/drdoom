@@ -3,7 +3,9 @@
 Claim checked: for every entry state allowed by the assumptions below, both functions produce the same
 observable behaviour:
   * the same sequence of calls (target, arguments at the widths the callee's Signature gives, every byte of
-    memory the callee can see outside the caller's stack window, and the part of the frame it can reach),
+    memory the callee can see outside the caller's stack window, and the part of the frame it can reach;
+    a callee with no Signature gets every argument register compared at 8 bytes, except what A9 says it
+    can't use and what a labelled relaxation leaves out, Result.relaxed),
   * the same exit kind (return or tail call) and return target,
   * the same return value at the width the function's Signature gives,
 (The pipeline's strict pass, policy U3, gives every argument register and stack slot 8 bytes and the whole
@@ -36,6 +38,16 @@ Assumptions (part of the trusted base, recorded in every certificate):
   A8. A callee may overwrite the stack-argument slots its signature declares (the ABI gives them to it);
       the caller doesn't read back undeclared outgoing stack-argument slots after a call (compiled code
       never reads its outgoing argument area back).
+  A9. The original follows the ABI at its calls: it passes no callee an argument in a caller-saved register
+      that still holds what an earlier call left there, unless that register can carry part of the earlier
+      callee's result (compiled code sets up every argument after the previous call returns). So such a
+      register is not compared at a call whose callee has no signature.
+Relaxations (only with a label: Result.relaxed names them, the certificate header lists each place):
+  "entry": at a call whose callee has no signature, an argument register the original never writes, past
+      the function's own declared parameters, is the caller's junk and is not compared (trusts the declared
+      parameter count).
+  "ret2": at such a call, the second result register still holding what an earlier callee left there is
+      not compared when that callee's signature gives a result of at most 8 bytes (trusts that declaration).
 """
 
 from __future__ import annotations
@@ -49,8 +61,8 @@ import z3
 
 from drdoom import contract
 from drdoom.arch import Arch
-from drdoom.symex import (BACKSTOP_MS, STACK_FLOOR, Executor, Inputs, LoopFound, PathResult, Program, Signature,
-                          Unsupported, _work, budget, clear_caches, hit_backstop)
+from drdoom.symex import (BACKSTOP_MS, CLOBBER, CLOBBER2, ENTRY, STACK_FLOOR, Executor, Inputs, LoopFound, PathResult,
+                          Program, Signature, Unsupported, _work, budget, clear_caches, hit_backstop)
 
 STACK_LO = STACK_FLOOR
 STACK_HI = 0x7FFF_FFFF_0000
@@ -115,6 +127,11 @@ class Result:
     # Some solver call stopped at the wall-clock backstop instead of its work budget: the outcome may depend on
     # machine load (the reason says so when it decided the verdict). Never set when budgets decide.
     backstop: bool = False
+    # PROVEN / BOUNDED that holds only because the prover left something out on the strength of a declaration
+    # (see Differ._skip): what it assumes, as short label texts ("PROVEN (assumes ...)"), and one line per
+    # place for the certificate header. Empty when the proof holds without them (checked by the solver).
+    relaxed: list[str] = field(default_factory=list)
+    relaxed_detail: list[str] = field(default_factory=list)
 
 
 def assumptions(arch: Arch, inputs: Inputs) -> list[z3.BoolRef]:
@@ -170,8 +187,20 @@ def _width(v: z3.BitVecRef, nbytes: int) -> z3.BitVecRef:
     return z3.Extract(nbytes * 8 - 1, 0, v) if nbytes * 8 < v.size() else v
 
 
+@dataclass
+class Twin:
+    """A comparison the Differ left out because a declaration says it can't matter (a relaxation that needs a
+    label): `cond` is what it would have added to the difference."""
+    key: str                        # which assumption ("entry", "ret2")
+    detail: str
+    cond: z3.BoolRef
+
+
 class Differ:
-    """Builds 'these two paths behave differently' formulas, with named parts for explanations."""
+    """Builds 'these two paths behave differently' formulas, with named parts for explanations.
+
+    After parts(pa, pb), `twins` holds the comparisons of that pair left out on the strength of a declaration
+    (check() asks whether the proof needs them, and labels it if so)."""
 
     def __init__(self, inputs: Inputs, arch: Arch, sig: Signature):
         self.inputs = inputs
@@ -179,6 +208,7 @@ class Differ:
         self.sig = sig
         self.probe = z3.BitVec("probe_mem", 64)
         self._event_probes: dict[int, z3.BitVecRef] = {}
+        self.twins: list[Twin] = []
 
     def event_probe(self, k: int) -> z3.BitVecRef:
         if k not in self._event_probes:
@@ -189,6 +219,7 @@ class Differ:
         return z3.And(z3.Not(self.inputs.in_stack_window(probe)), ma.byte(probe) != mb.byte(probe))
 
     def parts(self, pa: PathResult, pb: PathResult) -> list[tuple[str, z3.BoolRef]]:
+        self.twins = []
         plain = self._parts(pa, pb)
         if not pa.ro_faults and not pb.ro_faults:
             return plain
@@ -198,16 +229,52 @@ class Differ:
         # (README), and a vectorised original crashes before its wide store lands while a byte loop has
         # already written the bytes below the read-only one.
         ha, hb = _any(pa.ro_faults), _any(pb.ro_faults)
-        out = [(name, z3.And(z3.Not(z3.Or(ha, hb)), c)) for name, c in plain]
+        neither = z3.Not(z3.Or(ha, hb))
+        out = [(name, z3.And(neither, c)) for name, c in plain]
+        self.twins = [Twin(t.key, t.detail, z3.And(neither, t.cond)) for t in self.twins]
         out.append(("a store into read-only memory (a crash on hardware) in one version only", ha != hb))
         both = z3.And(ha, hb)
         na, nb = _crash_calls(pa.ro_faults), _crash_calls(pb.ro_faults)
         out.append(("calls made before the read-only store crash", z3.And(both, na != nb)))
         for k, (ea, eb) in enumerate(zip(pa.events, pb.events)):
             before = z3.And(both, z3.ULT(z3.BitVecVal(k, 16), na))
+            n = len(self.twins)
             for name, c in self._event_parts(k, ea, eb):
                 out.append((f"{name} (before the read-only store crash)", z3.And(before, c)))
+            self.twins[n:] = [Twin(t.key, t.detail, z3.And(before, t.cond)) for t in self.twins[n:]]
         return out
+
+    def _skip(self, k: int, ea, i: int) -> tuple[bool, str, str]:
+        """Whether argument register i of the original's call event ea (a callee with no signature) is left out
+        of the comparison: (leave it out, label key or "" when no label is needed, detail).
+
+        The callee is the same in both versions (the targets are compared), so what it can rely on is what the
+        original sets up for it. Left out:
+          * CLOBBER: what an earlier call left in a register that never carries a result, passed on untouched.
+            By the ABI it holds nothing the callee may use (assumption A9). No label.
+          * CLOBBER2: the same in the second result register, after a callee whose signature gives a result of
+            at most 8 bytes. Right only if that (unchecked) declaration is: labelled "ret2".
+          * ENTRY past this function's own declared parameters (and not variadic): the caller's junk, by the
+            ABI, if the declared parameter count is right (unchecked): labelled "entry".
+        Everything else is compared: registers the original writes, and its parameters passed straight
+        through."""
+        o = ea.reg_origin
+        if o is None or i >= len(o):
+            return False, "", ""
+        reg = self.arch.arg_regs[i]
+        if o[i] in (CLOBBER, CLOBBER2):
+            kk, t = ea.clobbered_by.get(i, (None, None))
+            who = f"call {kk}" + (f" (to {t.as_long():#x})" if t is not None and z3.is_bv_value(t) else "")
+            if o[i] == CLOBBER:
+                return True, "", ""
+            return True, "ret2", (f"call {k}: {reg} is what {who} left there; that callee's signature gives a "
+                                  "result of at most 8 bytes, so it is assumed to hold no part of it")
+        if o[i] == ENTRY and not self.sig.variadic and i >= len(self.sig.arg_bytes):
+            n = len(self.sig.arg_bytes)
+            return True, "entry", (f"call {k}: {reg} still holds its value at entry and is past this function's "
+                                   f"{n} declared parameter(s), so the callee (no known signature) is assumed not "
+                                   "to read it")
+        return False, "", ""
 
     def _event_parts(self, k: int, ea, eb) -> list[tuple[str, z3.BoolRef]]:
         if ea.tail != eb.tail:
@@ -218,8 +285,12 @@ class Differ:
         for i, (x, y) in enumerate(zip(ea.args, eb.args)):
             if i in pa or i in pb:
                 out.extend(self._frame_pointer_parts(k, i, pa.get(i), pb.get(i), declared=True))
-            else:
+                continue
+            skip, key, detail = self._skip(k, ea, i)
+            if not skip:
                 out.append((f"call {k} argument {i}", x != y))
+            elif key and not x.eq(y):
+                self.twins.append(Twin(key, detail, x != y))
         for i in sorted((set(pa) | set(pb)) - set(range(n))):
             out.extend(self._frame_pointer_parts(k, i, pa.get(i), pb.get(i), declared=False))
         out.extend(self._frame_parts(k, ea, eb))
@@ -379,13 +450,15 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                       seconds=time.monotonic() - t0)
 
     differ = Differ(inputs, arch, sig)
-    disjuncts, explain = [], []
+    disjuncts, explain, twins = [], [], []
     for pa in paths_a:
         for pb in paths_b:
             parts = differ.parts(pa, pb)
             d = z3.Or(*[c for _, c in parts]) if len(parts) > 1 else parts[0][1]
             disjuncts.append(z3.And(*pa.cond, *pb.cond, d))
             explain.append((pa, pb, parts))
+            if differ.twins:
+                twins.append((pa.cond + pb.cond, differ.twins))
 
     query = [*assume, z3.Or(*disjuncts) if len(disjuncts) > 1 else disjuncts[0]]
     norm, normalised = _normalise(query)
@@ -439,8 +512,11 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             o.add(*query)
             extra = dict(original_smt2=_certificate(o, arch, a, b, False, note, rlimit),
                          lemmas_smt2=lemma_certificate(norm, f"{a.label} vs {b.label} ({arch.name})"))
-        return Result(verdict, reason, paths=paths, seconds=secs, smt2=smt2, pairs_smt2=pairs_smt2,
-                      assumptions=_assumption_text(arch), bound=bound, backstop=backstop, **extra)
+        relaxed, detail, twin_backstop = _relaxations(assume, twins, arch, sig, rlimit, timeout_ms)
+        backstop = backstop or twin_backstop
+        return Result(verdict, reason, paths=paths, seconds=time.monotonic() - t0, smt2=smt2,
+                      pairs_smt2=pairs_smt2, assumptions=_assumption_text(arch), bound=bound, backstop=backstop,
+                      relaxed=relaxed, relaxed_detail=detail, **extra)
     if res == z3.unknown:
         if main_backstop:
             return Result(UNKNOWN, backstop_text(timeout_ms), paths=paths, seconds=secs, smt2=smt2, backstop=True)
@@ -464,6 +540,50 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                       paths=paths, seconds=secs, backstop=backstop)
     return Result(COUNTEREXAMPLE, ", ".join(differs), paths=paths, seconds=secs, smt2=smt2,
                   counterexample=_extract(m, inputs, differs, query, events), backstop=backstop)
+
+
+def _relaxation_labels(arch: Arch, sig: Signature) -> dict[str, str]:
+    return {
+        "entry": ("callees with no known signature read no argument register the original leaves untouched past "
+                  f"this function's {len(sig.arg_bytes)} declared parameter(s)"),
+        "ret2": (f"callees whose signature gives a result of at most 8 bytes leave no part of it in "
+                 f"{arch.ret_reg2}"),
+    }
+
+
+def _relaxations(assume: list[z3.BoolRef], twins: list[tuple[list[z3.BoolRef], list[Twin]]], arch: Arch,
+                 sig: Signature, rlimit: int, timeout_ms: int | None) -> tuple[list[str], list[str], bool]:
+    """For a proof whose Differ left comparisons out on the strength of a declaration (Twin): (labels, detail
+    lines, a check hit the wall-clock backstop). A label is given for each kind of relaxation the proof needs:
+    the solver finds an input on which a left-out comparison differs, or can't rule one out (unknown counts as
+    needed, so a label can only appear by mistake, never disappear)."""
+    keys = sorted({t.key for _, ts in twins for t in ts})
+    if not keys:
+        return [], [], False
+    backstop = False
+
+    def needed(sel: set[str]) -> bool:
+        nonlocal backstop
+        ds = [z3.And(*cond, z3.Or(*[t.cond for t in ts if t.key in sel]))
+              for cond, ts in twins if any(t.key in sel for t in ts)]
+        s = budget(z3.Solver(), rlimit, timeout_ms)
+        s.add(*assume, z3.Or(*ds) if len(ds) > 1 else ds[0])
+        t0 = time.monotonic()
+        r = _twin_check(s)
+        backstop = backstop or (r == z3.unknown and hit_backstop(s, time.monotonic() - t0, timeout_ms))
+        return r != z3.unsat
+
+    if not needed(set(keys)):
+        return [], [], backstop
+    used = keys if len(keys) == 1 else [k for k in keys if needed({k})]
+    text = _relaxation_labels(arch, sig)
+    detail = list(dict.fromkeys(t.detail for _, ts in twins for t in ts if t.key in used))
+    return [text[k] for k in used], detail, backstop
+
+
+def _twin_check(s: z3.Solver):
+    """A check whether a proof needs a relaxation (a seam for tests)."""
+    return s.check()
 
 
 def _main_check(s: z3.Solver):
@@ -568,7 +688,8 @@ def backstop_text(timeout_ms: int | None) -> str:
 
 
 def _assumption_text(arch: Arch) -> list[str]:
-    lines = [ln.strip() for ln in __doc__.split("Assumptions")[1].splitlines()[1:] if ln.strip()]
+    text = __doc__.split("Assumptions")[1].split("\nRelaxations")[0]
+    lines = [ln.strip() for ln in text.splitlines()[1:] if ln.strip()]
     return [ln for ln in lines if arch.name == "x86_64" or "x86-64" not in ln]
 
 
