@@ -99,6 +99,11 @@ Relaxations (only with a label: Result.relaxed names them, the certificate heade
       tail call), and its values from before those calls differ between the versions (A10).
   "result": a direct callee's result register is taken to hold its result after the call, and the versions held
       different values there before it (A10).
+  "fargs": at a call (direct, through a pointer, or a tail call), a vector argument register (XMM0-7, v0-v7)
+      is not compared, 8 bytes at a time, where the versions can pass different values in it: the callee is
+      taken to read no floating-point argument the recovered C doesn't pass (a callee whose signature has a
+      float is refused). Where the original passes on what an earlier call left there, "clobber" instead,
+      as above (review replay-6 E8, signature review 9 F3).
 Struct returns (Signature.sret): x86-64 compares RAX (the struct's address) and not RDX; at a call to an
 sret callee, arm64 compares x8, and x86-64 compares RDI as the first argument.
 """
@@ -116,7 +121,7 @@ from drdoom import contract
 from drdoom.arch import Arch
 from drdoom.symex import (BACKSTOP_MS, CLOBBER, CLOBBER2, ENTRY, RESULT2, SET, SRET_PTR, STACK_FLOOR, STATIC_CHAIN,
                           STATIC_CHAIN_REG, Executor, Inputs, LoopFound, PathResult, Program, Signature, Unsupported,
-                          _work, args_by_signature, budget, clear_caches, hit_backstop, site_register_count)
+                          _work, args_by_signature, budget, clear_caches, hit_backstop, simplify, site_register_count)
 
 STACK_LO = STACK_FLOOR
 STACK_HI = 0x7FFF_FFFF_0000
@@ -263,9 +268,27 @@ class Twin:
     key: str                        # which assumption ("entry", "ret2")
     detail: str
     cond: z3.BoolRef
+    who: str = ""                   # the callee it is about, for a label that names it ("fargs": its address)
 
 
 _RESULT_VAR = re.compile(r"call\d+_ret(_hi)?")     # symex.Inputs.call_result / call_result_hi
+
+
+_CLOBBER_VAR = re.compile(r"([AB])_clobber(\d+)_(\w+)")       # symex.Executor._call's per-version junk
+
+
+def _clobber_call(t: z3.BitVecRef, tag: str, reg: str, arch: Arch) -> int | None:
+    """The call index whose junk `t` is, when t is a slice of the vector register `reg` (or the register it is
+    part of, x86-64 ZMM for XMM) as version `tag`'s call left it; else None."""
+    if z3.is_app_of(t, z3.Z3_OP_EXTRACT):
+        t = t.arg(0)
+    if not z3.is_const(t) or z3.is_bv_value(t):
+        return None
+    m = _CLOBBER_VAR.fullmatch(t.decl().name())
+    if m is None or m.group(1) != tag:
+        return None
+    wide = "Z" + reg[1:] if arch.name == "x86_64" and reg.startswith("XMM") else reg
+    return int(m.group(2)) if m.group(3) in (reg, wide) else None
 
 
 class Differ:
@@ -283,6 +306,7 @@ class Differ:
         self.twins: list[Twin] = []
         self._results_in: dict[int, tuple] = {}
         self._events_a: list = []               # the original's call events of the pair being compared
+        self._events_b: list = []               # the rewrite's
 
     def event_probe(self, k: int) -> z3.BitVecRef:
         if k not in self._event_probes:
@@ -295,6 +319,7 @@ class Differ:
     def parts(self, pa: PathResult, pb: PathResult) -> list[tuple[str, z3.BoolRef]]:
         self.twins = []
         self._events_a = pa.events
+        self._events_b = pb.events
         out = self._crash_parts(pa, pb)
         self._result_twins(pa, pb, out)
         return out
@@ -368,7 +393,7 @@ class Differ:
         ha, hb = _any(pa.ro_faults), _any(pb.ro_faults)
         neither = z3.Not(z3.Or(ha, hb))
         out = [(name, z3.And(neither, c)) for name, c in plain]
-        self.twins = [Twin(t.key, t.detail, z3.And(neither, t.cond)) for t in self.twins]
+        self.twins = [Twin(t.key, t.detail, z3.And(neither, t.cond), t.who) for t in self.twins]
         out.append(("a store into read-only memory (a crash on hardware) in one version only", ha != hb))
         both = z3.And(ha, hb)
         na, nb = _crash_calls(pa.ro_faults), _crash_calls(pb.ro_faults)
@@ -378,7 +403,7 @@ class Differ:
             n = len(self.twins)
             for name, c in self._event_parts(k, ea, eb):
                 out.append((f"{name} (before the read-only store crash)", z3.And(before, c)))
-            self.twins[n:] = [Twin(t.key, t.detail, z3.And(before, t.cond)) for t in self.twins[n:]]
+            self.twins[n:] = [Twin(t.key, t.detail, z3.And(before, t.cond), t.who) for t in self.twins[n:]]
         return out
 
     def _skip(self, k: int, ea, i: int, eb=None, y=None) -> tuple[bool, list[tuple[str, str, z3.BoolRef | None]]]:
@@ -535,10 +560,52 @@ class Differ:
             what = f"static-chain register ({STATIC_CHAIN_REG[self.arch.name]})" if i == STATIC_CHAIN else ""
             out.extend(self._frame_pointer_parts(k, i, pa.get(i), pb.get(i), declared=False, what=what))
         out.extend(self._sret_parts(k, ea, eb))
+        self._vector_arg_twins(k, ea, eb)
         out.extend(self._stack_parts(k, ea, eb))
         out.extend(self._frame_parts(k, ea, eb))
         out.append((f"call {k} memory seen by callee", self.mem_differs(ea.mem, eb.mem, self.event_probe(k))))
         return out
+
+    _HALVES = (("low 8 bytes", 63, 0), ("high 8 bytes", 127, 64))
+
+    def _vector_arg_twins(self, k: int, ea, eb) -> None:
+        """The vector argument registers at call k (Arch.vector_arg_regs; review replay-6 E8). The prover refuses
+        a callee whose signature (or call-site type) has a float, so the callee is taken to read none of them:
+        the label "fargs" wherever the versions can pass different values there, 8 bytes at a time (a double
+        is the low 8). Where the original passes on what an earlier call left (junk, A10), the label "clobber"
+        instead, if those calls leaving the register as it was would make the values differ (_kept_differs)."""
+        if not ea.vraw or not eb.vraw:
+            return
+        t = ea.target
+        who = f"{t.as_long():#x}" if z3.is_bv_value(t) else f"the callee of call {k} (through a pointer)"
+        for i, name in enumerate(self.arch.vector_arg_regs):
+            for half, hi, lo in self._HALVES:
+                xa, xb = simplify(z3.Extract(hi, lo, ea.vraw[i])), simplify(z3.Extract(hi, lo, eb.vraw[i]))
+                if xa.eq(xb):
+                    continue
+                ja = _clobber_call(xa, "A", name, self.arch)
+                if ja is None:
+                    self.twins.append(Twin("fargs", f"call {k} (to {who}): {name} ({half}) is not compared (the "
+                                           "callee is taken to read no floating-point argument there)", xa != xb,
+                                           who))
+                    continue
+                va, first, ok = xa, ja, True
+                while (j := _clobber_call(va, "A", name, self.arch)) is not None:
+                    evs = self._events_a
+                    if j >= len(evs) or not evs[j].vraw or not z3.is_bv_value(evs[j].target):
+                        ok = False      # a call through a pointer: it leaves junk (as _kept_differs)
+                        break
+                    first, va = j, simplify(z3.Extract(hi, lo, evs[j].vraw[i]))
+                vb = xb
+                while ok and (j := _clobber_call(vb, "B", name, self.arch)) is not None and j >= first:
+                    evs = self._events_b
+                    if j >= len(evs) or not evs[j].vraw:
+                        break
+                    vb = simplify(z3.Extract(hi, lo, evs[j].vraw[i]))
+                if ok and not va.eq(vb):
+                    self.twins.append(Twin("clobber", f"call {k}: {name} ({half}) is not compared; the original last "
+                                           f"set it before call {first}, and the calls since are assumed to have "
+                                           "changed it (it would differ if they had left it as it was)", va != vb))
 
     def _stack_parts(self, k: int, ea, eb) -> list[tuple[str, z3.BoolRef]]:
         """Stack arguments no signature describes (CallEvent.stack_bytes; assumption A11): the bytes the original
@@ -890,6 +957,9 @@ def _relaxation_labels(arch: Arch, sig: Signature) -> dict[str, str]:
         "stack": ("callees read no stack argument at calls where the original leaves its last argument register "
                   "unset (wrong if an argument went on the stack anyway: a struct passed in memory, an __int128 "
                   "or long double, a floating-point argument past the vector registers)"),
+        "fargs": ("{who} {verb} no vector argument register (floating-point argument) that the recovered C doesn't "
+                  "pass a value in ({regs}; the prover doesn't compare them, and refuses a callee declared with a "
+                  "float)"),
         "clobber": ("a register the original left untouched across earlier calls holds nothing the next callee "
                     "reads, as the C calling convention says (wrong if the compiler kept a value there across "
                     "those calls, as GCC's -fipa-ra does)"),
@@ -926,6 +996,11 @@ def _relaxations(assume: list[z3.BoolRef], twins: list[tuple[list[z3.BoolRef], l
         return [], [], backstop
     used = keys if len(keys) == 1 else [k for k in keys if needed({k})]
     text = _relaxation_labels(arch, sig)
+    if "fargs" in used:
+        who = sorted({t.who for _, ts in twins for t in ts if t.key == "fargs" and t.who})
+        one = len(who) == 1
+        text["fargs"] = text["fargs"].format(who=("the callee " if one else "the callees ") + ", ".join(who),
+                                             verb="reads" if one else "read", regs=", ".join(arch.vector_arg_regs))
     detail = list(dict.fromkeys(t.detail for _, ts in twins for t in ts if t.key in used))
     return [text[k] for k in used], detail, backstop
 

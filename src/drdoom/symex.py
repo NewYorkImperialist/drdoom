@@ -527,6 +527,9 @@ class CallEvent:
     # this call, that result variable). A callee that returns nothing may leave the register unchanged instead
     # (interprocedural register allocation): equiv.Differ's "result" label.
     ret_pre: tuple = ()
+    # The vector argument registers at the call (Arch.vector_arg_regs, 16 bytes each): a callee whose signature
+    # is wrong may read a float argument there (review replay-6 E8; equiv.Differ._vector_arg_twins).
+    vraw: tuple = ()
 
 
 ENTRY, CLOBBER, CLOBBER2, RESULT2, SET = "entry", "clobber", "clobber2", "result2", "set"
@@ -1406,7 +1409,8 @@ class Executor:
                                    frame_stored_only=stored, reg_origin=origin, clobbered_by=clobbered_by,
                                    site=site, raw=raw, al=al, stack_at=simplify(at), sret_ptr=x8,
                                    sret_declared=x8_declared, sret_origin=x8_origin, stack_bytes=stack_bytes,
-                                   stack_last=stack_last, stack_full=stack_full, sret_by=x8_by, sig=csig))
+                                   stack_last=stack_last, stack_full=stack_full, sret_by=x8_by, sig=csig,
+                                   vraw=self._vector_args(st)))
         if frame is None:
             # The ABI gives the callee its stack-argument slots, and it may overwrite them (review F2-3): the
             # declared ones get what the callee left. Undeclared slots keep their values (an assumption: compiled
@@ -1818,8 +1822,12 @@ class Executor:
         x8, x8_declared, x8_origin, x8_by = self._sret_ptr(st, csig)
         st.events.append(CallEvent(t, args, st.mem, tail=True, reg_origin=origin, clobbered_by=clobbered_by,
                                    sret_ptr=x8, sret_declared=x8_declared, sret_origin=x8_origin, sret_by=x8_by,
-                                   sig=csig))
+                                   sig=csig, vraw=self._vector_args(st)))
         return self._exit(st, "tailcall", None)
+
+    def _vector_args(self, st: State) -> tuple:
+        """CallEvent.vraw: each vector argument register's 16 bytes at a call."""
+        return tuple(simplify(z3.Extract(127, 0, self.reg(st, n))) for n in self.arch.vector_arg_regs)
 
 
 # --------------------------------------------------------------------------- op tables
