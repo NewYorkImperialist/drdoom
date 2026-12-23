@@ -282,7 +282,7 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
                       assumptions=_assumption_text(arch), bound=bound, **extra)
     if res == z3.unknown:
         return Result(UNKNOWN, s.reason_unknown(), paths=paths, seconds=secs, smt2=smt2)
-    m = _friendly_model(s, arch, inputs)
+    m = _friendly_model(s, arch, inputs, sig)
     differs = []
     for pa, pb, parts in explain:
         if z3.is_true(m.eval(z3.And(*pa.cond, *pb.cond), model_completion=True)):
@@ -297,21 +297,26 @@ def _assumption_text(arch: Arch) -> list[str]:
     return [ln for ln in lines if arch.name == "x86_64" or "x86-64" not in ln]
 
 
-def _friendly_model(s: z3.Solver, arch: Arch, inputs: Inputs) -> z3.ModelRef:
+def _friendly_model(s: z3.Solver, arch: Arch, inputs: Inputs, sig: Signature | None = None) -> z3.ModelRef:
     """A model of the (sat) query, preferring argument values below 2**47 if there is one. Same claim,
-    but a counterexample the emulator can replay: x86-64 Unicorn truncates non-canonical addresses."""
+    but a counterexample the emulator can replay: x86-64 Unicorn truncates non-canonical addresses.
+    Arguments declared 4 bytes or narrower are preferred below 2**32 first: their upper half is junk the
+    function shouldn't use, and a difference hidden there may be invisible to a real callee in replay."""
     m = s.model()
     named = {k.lower(): v for k, v in inputs.named.items()}
-    low = [z3.ULT(named[r.lower()], 1 << 47) for r in arch.arg_regs if r.lower() in named]
-    if not low:
-        return m
-    s.push()
-    s.add(*low)
-    try:
-        if s.check() == z3.sat:
-            m = s.model()
-    finally:
-        s.pop()
+    regs = [r for r in arch.arg_regs if r.lower() in named]
+    low = [z3.ULT(named[r.lower()], 1 << 47) for r in regs]
+    narrow = [z3.ULT(named[r.lower()], 1 << 32) for r, n in zip(regs, sig.arg_bytes if sig else []) if n <= 4]
+    for prefs in ([*low, *narrow], low):
+        if not prefs:
+            continue
+        s.push()
+        s.add(*prefs)
+        try:
+            if s.check() == z3.sat:
+                return s.model()
+        finally:
+            s.pop()
     return m
 
 

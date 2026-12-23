@@ -155,3 +155,21 @@ def test_r10_bit_scan_zero_source_low_half_still_proven(op):
     r = _check(X86_64, a, b, S(4, [4]))
     assert r.verdict == PROVEN, (r.verdict, r.reason)
 
+
+
+# P1: bytes below the stack pointer at a call belong to the callee's frame, which overwrites them. A keeps a
+# value in the red zone across a call (hardware: it comes back as callee junk); B keeps it in a callee-saved
+# register; C spills it above the stack pointer, where the callee can't reach it.
+P1_A = "48897c24f0" "49bb0000200000000000" "41ffd3" "488b4424f0" "c3"     # mov [rsp-16], rdi; ...; mov rax, [rsp-16]
+P1_B = "53" "4889fb" "49bb0000200000000000" "41ffd3" "4889d8" "5b" "c3"   # push rbx; mov rbx, rdi; ...; mov rax, rbx
+P1_C = ("4883ec18" "48897c2408" "49bb0000200000000000" "41ffd3" "488b442408" "4883c418" "c3")
+
+
+def test_p1_red_zone_across_call_is_not_proven():
+    r = _check(X86_64, bytes.fromhex(P1_A), bytes.fromhex(P1_B), S(8, [8]))
+    assert r.verdict != PROVEN, (r.verdict, r.reason)
+
+
+def test_p1_spill_above_stack_pointer_still_proven():
+    r = _check(X86_64, bytes.fromhex(P1_C), bytes.fromhex(P1_B), S(8, [8]))
+    assert r.verdict == PROVEN, (r.verdict, r.reason)

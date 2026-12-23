@@ -8,6 +8,7 @@ Soundness notes (the trusted base, see equiv.py for the assumptions):
   * Memory is total: every address holds a byte; faults are not modelled.
   * Callees are unknown: a call is an observable event, and what it returns is a fresh value shared by both
     versions (sound because a call whose inputs differ already counts as a behavioural difference).
+  * A callee overwrites the bytes below the stack pointer at the call (its own frame): fresh per version.
 """
 
 from __future__ import annotations
@@ -217,26 +218,33 @@ def join_bytes(parts: list[z3.BitVecRef]) -> z3.BitVecRef:
 class Memory:
     """Byte memory: a base (initial memory or the world after a call) plus the stores made since.
 
-    After a call, bytes in the caller's stack window keep their pre-call values; every other byte comes from
-    the callee's (unknown, shared) memory effect. Values are looked up lazily so no lambdas are needed.
+    After a call (prev = the memory the callee saw), a byte in the caller's stack window is
+      * below the stack pointer at the call: fresh, separately in each version. The callee's own frame
+        overwrote it (review P1; e.g. an x86 red-zone value kept across a call is gone);
+      * anywhere else in the window: its pre-call value.
+    Every byte outside the window comes from the callee's (unknown, shared) memory effect. Values are looked
+    up lazily so no lambdas are needed.
     """
 
     def __init__(self, inputs: Inputs, base: z3.ArrayRef | None = None,
-                 prev: "Memory | None" = None, stores: tuple = ()):
+                 prev: "Memory | None" = None, stores: tuple = (), below: tuple | None = None):
         self.inputs = inputs
         self.base = inputs.mem0 if base is None else base
         self.prev = prev                     # pre-call memory when base is a call's memory effect
         self.stores = stores                 # ((addr, byte, split addr), ...) newest last
+        self.below = below                   # after a call: (stack pointer at the call, this version's fresh bytes)
 
     def store(self, addr: z3.BitVecRef, value: z3.BitVecRef, nbytes: int) -> "Memory":
         new = list(self.stores)
         for i in range(nbytes):
             a = z3.simplify(addr + i)
             new.append((a, z3.Extract(8 * i + 7, 8 * i, value) if nbytes > 1 else value, _split(a)))
-        return Memory(self.inputs, self.base, self.prev, tuple(new))
+        return Memory(self.inputs, self.base, self.prev, tuple(new), self.below)
 
-    def after_call(self, k: int) -> "Memory":
-        return Memory(self.inputs, self.inputs.call_mem(k), self, ())
+    def after_call(self, k: int, sp_call: z3.BitVecRef, tag: str) -> "Memory":
+        """The memory after call k, made by version `tag` with the stack pointer sp_call at the call."""
+        below = (z3.simplify(sp_call), z3.Array(f"{tag}_call{k}_below", BV64, z3.BitVecSort(8)))
+        return Memory(self.inputs, self.inputs.call_mem(k), self, (), below)
 
     def byte(self, a: z3.BitVecRef) -> z3.BitVecRef:
         a = z3.simplify(a)
@@ -261,12 +269,31 @@ class Memory:
                 if v is not None:
                     return z3.BitVecVal(v, 8)
             return z3.Select(self.base, a)
-        inside = self.inputs.in_stack_window(a)
-        return z3.If(inside, self.prev.byte(a), z3.Select(self.base, a))
+        inp = self.inputs
+        sp_call, fresh = self.below
+        off, call_off = sp_offset(a, inp.sp0), sp_offset(sp_call, inp.sp0)
+        if off is not None and call_off is not None:
+            # Both are the entry stack pointer plus a small constant: decided here (no wrap-around under A2).
+            if not -inp.stack_max <= off < 0:
+                return z3.Select(self.base, a)
+            return z3.Select(fresh, a) if off < call_off else self.prev.byte(a)
+        expr = z3.If(inp.in_stack_window(a), self.prev.byte(a), z3.Select(self.base, a))
+        below = z3.And(z3.ULE(inp.sp0 - inp.stack_max, a), z3.ULT(a, sp_call))
+        return z3.If(below, z3.Select(fresh, a), expr)
 
     def load(self, a: z3.BitVecRef, nbytes: int) -> z3.BitVecRef:
         parts = [self.byte(a + i) for i in range(nbytes)]
         return join_bytes(parts)
+
+
+def sp_offset(a: z3.BitVecRef, sp0: z3.BitVecRef) -> int | None:
+    """c when a is syntactically sp0 + c (or sp0) for a constant |c| < 2**32, else None. Under A2 such an
+    address never wraps around, so comparisons between them can be decided on c."""
+    base, off = _split(z3.simplify(a))
+    if base != sp0.get_id():
+        return None
+    off = off - 2**64 if off >= 2**63 else off
+    return off if abs(off) < 2**32 else None
 
 
 def _split(a: z3.BitVecRef) -> tuple[int | None, int]:
@@ -830,7 +857,7 @@ class Executor:
         args = self._call_args(st, target)
         self._check_call(st, t, k, args)
         st.events.append(CallEvent(z3.simplify(target), args, st.mem))
-        st.mem = st.mem.after_call(k)
+        st.mem = st.mem.after_call(k, self.reg(st, self.arch.sp), self.tag)
         sp = self.arch.sp
         if self.arch.call_pushes_return:          # the callee's `ret` pops what `call` pushed
             self.set_reg(st, sp, self.reg(st, sp) + 8)
