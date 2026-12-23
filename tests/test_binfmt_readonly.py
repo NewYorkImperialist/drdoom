@@ -45,8 +45,8 @@ def _elf_so(extra: str, arch_name: str) -> binfmt.Image:
     (work / "lib.c").write_text(TABLE + extra)
     build._run([build.clang(), f"--target={arch.clang_target_elf}", *build.COMMON_CFLAGS, "-fPIC",
                 "-fvisibility=hidden", *arch.extra_cflags, "-c", "-o", str(work / "lib.o"), str(work / "lib.c")],
-               "compile")
-    build._run([build.tool("ld.lld"), "-shared", "-o", str(work / "lib.so"), str(work / "lib.o")], "link")
+               "compile", workdir=work.resolve())
+    build._run([build.tool("ld.lld"), "-shared", "-o", str(work / "lib.so"), str(work / "lib.o")], "link", workdir=work.resolve())
     return binfmt.load(work / "lib.so")
 
 
@@ -158,8 +158,6 @@ def test_store_into_relro_is_a_crash_elf_so():
     assert any("fault" in d for d in pair.replay(res.counterexample))
 
 
-@pytest.mark.xfail(strict=True, reason="verify.Pair.readonly takes only rodata and executable segments; the "
-                   "unknown-content slots of a read-only data segment need `not s.writable` there")
 def test_store_into_import_slot_is_a_crash():
     """ext[0] is in __DATA_CONST but left out of rodata (its loaded value is unknown): the store still
     crashes on hardware."""

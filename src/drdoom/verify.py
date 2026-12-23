@@ -60,10 +60,11 @@ class Pair:
         self.fixed = ([(a, a + len(d)) for im in images for a, d in im.rodata]
                       + [(s.addr, s.addr + len(s.data)) for im in images for s in im.segments if s.executable])
         self.code_ranges = [(entry, entry + len(code)), (rec.base, rec.base + len(rec.code))]
-        # Where a store crashes on hardware: read-only data and code that isn't also writable.
+        # Where a store crashes on hardware: read-only data, and every segment that isn't writable while the
+        # code runs (code, __DATA_CONST, RELRO), including slots whose loaded value is unknown.
         self.readonly = ([(a, a + len(d)) for im in images for a, d in im.rodata if d]
                          + [(s.addr, s.addr + len(s.data)) for im in images for s in im.segments
-                            if s.executable and not s.writable])
+                            if not s.writable])
 
     def prove(self, timeout_ms: int = 60000, loop_bound: int = equiv.DEFAULT_LOOP_BOUND) -> equiv.Result:
         return equiv.check(
