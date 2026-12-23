@@ -96,17 +96,17 @@ def current() -> str:
 
 
 def unavailable_message() -> str:
+    """Why compiling is refused. It reaches the agent (through build errors and the plugin's SETUP_ERROR),
+    so it never says how to switch the sandbox off: that is only in the README and `--help`, for the human."""
     tried = ", ".join(candidates()) or "none for this OS"
     hint = ""
     if (shutil.which(BWRAP) and _sysctl("kernel/apparmor_restrict_unprivileged_userns") == "1"
             and sys.platform.startswith("linux")):
-        hint = (" bubblewrap is installed but this system (Ubuntu 23.10+/24.04) blocks unprivileged user "
-                "namespaces through AppArmor: run `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` "
-                "or give /usr/bin/bwrap an AppArmor profile with `userns,`.")
+        hint = (" (bubblewrap is installed, but this system blocks unprivileged user namespaces through "
+                "AppArmor, as Ubuntu 23.10+ does; the README section 'Sandbox' says what the user can do.)")
     return ("no sandbox for the compiler is available on this machine (tried: " + tried + "). drdoom "
             "compiles C that a hostile binary can influence, so it refuses to run clang unsandboxed. "
-            "Pass --no-sandbox (or set DRDOOM_NO_SANDBOX=1) to compile without one, only on machines and "
-            "binaries you trust." + hint)
+            "Stop and tell the user: the compiler sandbox is unavailable (see README 'Sandbox')." + hint)
 
 
 def _sysctl(name: str) -> str:
@@ -313,6 +313,16 @@ def _probe(kind: str) -> bool:
                                env=env, cwd=cwd, timeout=30)
             if (p.returncode != 0) != bool(want):
                 return False
+        # The linker too: lld picks its role from its name, which a backend can lose (review M4).
+        # (No lld installed at all is left to the link step, which says so.)
+        from drdoom import build
+        ld = build.tool("ld.lld")
+        if (os.path.isabs(ld) and os.path.exists(ld)) or shutil.which(ld):
+            argv, pre, env, cwd = prepare(kind, [ld, "--version"], Path(work))
+            p = subprocess.run(argv, capture_output=True, stdin=subprocess.DEVNULL, preexec_fn=pre, env=env,
+                               cwd=cwd, timeout=30)
+            if p.returncode != 0:
+                return False
     return True
 
 
@@ -338,25 +348,34 @@ def macos_profile(cmd: list[str], workdir: str | None, read: list[str] = (), run
     - stat only: the folders above those (path walking);
     - every other read fails with ENOENT, the answer for a missing file, so `__has_include` and the
       error text of a refused `#include` cannot tell whether a file exists;
-    - write: the work folder and /dev/null; no network, no mach services, no signals to other processes.
+    - write: the work folder and /dev/null, but never a symlink, FIFO, socket or device (a compromised
+      tool could leave one for drdoom's own Python to follow; symlinks are allowed with a `run` list,
+      which only trusted test builds use); no network, no mach services, no signals to other processes;
+    - fork and exec: a call with no `run` list (everything that compiles untrusted C) may run only the tool
+      itself and may not fork; with a `run` list, the toolchain and those programs.
     """
     tools = toolchain_roots(cmd)
     system_read = ["/usr/lib", "/System/Library", "/System/Volumes/Preboot/Cryptexes", "/System/Cryptexes",
                    "/Library/Apple/System/Library", "/Library/Apple/usr/libexec/oah", "/private/var/db/dyld",
-                   "/private/var/db/timezone", "/opt/homebrew/etc/clang"]
+                   "/private/var/db/timezone", "/opt/homebrew/etc/clang", "/usr/local/etc/clang"]
     run_all = sorted({*run, *(os.path.realpath(p) for p in run)})
     readable = [*tools, *system_read, *read, *run_all, *([workdir] if workdir else [])]
 
     def match(paths: Iterable[str]) -> str:
         return " ".join(f"({'subpath' if os.path.isdir(p) else 'literal'} {_sbpl(p)})" for p in paths)
-    runnable = [*tools, *run_all]
+    if run_all:
+        runnable, fork = match([*tools, *run_all]), ["(allow process-fork)"]
+    else:
+        exe = os.path.realpath(cmd[0])
+        inside = any(exe == t or exe.startswith(t.rstrip("/") + "/") for t in tools)
+        runnable, fork = (f"(literal {_sbpl(exe)})" if inside else ""), []
     lines = ["(version 1)", "(deny default)",
              # reads outside fail with "no such file", the same answer as for a path that does not exist,
              # so `__has_include` and failed opens cannot tell whether a file is there
              f"(deny file-read* (with errno {ENOENT}))",
-             "(deny network*)", "(allow process-fork)",
+             "(deny network*)", *fork,
              # an allow rule with no filter allows everything: only emit it with at least one path
-             *([f"(allow process-exec {match(runnable)})"] if runnable else []),
+             *([f"(allow process-exec {runnable})"] if runnable else []),
              # dyld lists "/" while looking for its shared cache
              f'(allow file-read* {match(readable)} (literal "/") (literal "/dev/null"))']
     meta = set(_ancestors([*readable, cmd[0], *run_all]))
@@ -366,6 +385,10 @@ def macos_profile(cmd: list[str], workdir: str | None, read: list[str] = (), run
         lines.append(f"(allow file-write* (subpath {_sbpl(workdir)}) (literal \"/dev/null\"))")
     else:
         lines.append('(allow file-write* (literal "/dev/null"))')
+    # Xcode's ld (test dylibs, the only calls with a `run` list, trusted sources only) links libLTO.dylib
+    # into its folder, so those calls may still make symlinks.
+    nodes = ["FIFO", "SOCKET", "CHARACTER-DEVICE", "BLOCK-DEVICE", *([] if run_all else ["SYMLINK"])]
+    lines.append(f"(deny file-write-create {' '.join(f'(vnode-type {n})' for n in nodes)})")
     lines.append("(allow sysctl-read)")
     return "\n".join(lines) + "\n"
 
@@ -396,6 +419,8 @@ def bwrap_cmd(cmd: list[str], workdir: str | None, read: Iterable[str] = (),
 
 _NR = {"x86_64": (444, 445, 446), "aarch64": (444, 445, 446)}         # create_ruleset, add_rule, restrict_self
 _FS_EXEC, _FS_WRITE_FILE, _FS_READ_FILE, _FS_READ_DIR = 1, 2, 4, 8
+_FS_MAKE_CHAR, _FS_MAKE_DIR, _FS_MAKE_REG, _FS_MAKE_SOCK = 1 << 6, 1 << 7, 1 << 8, 1 << 9
+_FS_MAKE_FIFO, _FS_MAKE_BLOCK, _FS_MAKE_SYM = 1 << 10, 1 << 11, 1 << 12
 _FS_REFER, _FS_TRUNCATE, _FS_IOCTL_DEV = 1 << 13, 1 << 14, 1 << 15
 _NET_BIND, _NET_CONNECT = 1, 2
 
@@ -408,6 +433,17 @@ def landlock_abi() -> int:
     return v if v > 0 else 0
 
 
+def landlock_rights(abi: int) -> tuple[int, int, int]:
+    """(rights handled, rights on read-only paths, rights on the work folder) for a Landlock ABI. Every
+    right the ABI knows is handled (denied unless granted). The work folder gets no symlink, FIFO, socket or
+    device creation (a compromised tool could leave one for drdoom's Python to follow) and no execute."""
+    fs_all = 0x1FFF | (_FS_REFER if abi >= 2 else 0) | (_FS_TRUNCATE if abi >= 3 else 0) \
+        | (_FS_IOCTL_DEV if abi >= 5 else 0)
+    ro = _FS_EXEC | _FS_READ_FILE | _FS_READ_DIR
+    rw = fs_all & ~(_FS_EXEC | _FS_MAKE_SYM | _FS_MAKE_FIFO | _FS_MAKE_SOCK | _FS_MAKE_CHAR | _FS_MAKE_BLOCK)
+    return fs_all, ro, rw
+
+
 def landlock_apply(ro: list[str], rw: list[str]) -> None:
     """Call in the child before exec. Irreversible. Handles all FS rights it knows of for the kernel's ABI;
     ABI >= 4 also handles TCP bind/connect, so the tool cannot open TCP sockets."""
@@ -416,8 +452,7 @@ def landlock_apply(ro: list[str], rw: list[str]) -> None:
     abi = landlock_abi()
     if not abi:
         raise OSError("landlock unavailable")
-    fs_all = 0x1FFF | (_FS_REFER if abi >= 2 else 0) | (_FS_TRUNCATE if abi >= 3 else 0) \
-        | (_FS_IOCTL_DEV if abi >= 5 else 0)
+    fs_all, ro_rights, rw_rights = landlock_rights(abi)
     net_all = (_NET_BIND | _NET_CONNECT) if abi >= 4 else 0
 
     class RulesetAttr(ctypes.Structure):
@@ -433,8 +468,7 @@ def landlock_apply(ro: list[str], rw: list[str]) -> None:
     class PathBeneath(ctypes.Structure):
         _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int32)]
         _pack_ = 1
-    read = _FS_EXEC | _FS_READ_FILE | _FS_READ_DIR
-    for paths, acc in ((ro, read), (rw, fs_all)):
+    for paths, acc in ((ro, ro_rights), (rw, rw_rights)):
         for p in paths:
             if not os.path.exists(p):
                 continue

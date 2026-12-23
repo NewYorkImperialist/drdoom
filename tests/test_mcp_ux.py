@@ -131,8 +131,9 @@ def test_no_sandbox_is_a_setup_error_not_a_build_error(x86, tmp_path, monkeypatc
     r = call(mcp_server.create_server(store), steps)
     d = r.structured_content
     assert r.is_error and d["verdict"] == "SETUP_ERROR" and d["attempt"] == 0 and d["status"] == "todo"
-    assert "not a problem with your C" in d["message"] and "DRDOOM_NO_SANDBOX=1" in d["message"]
-    assert "--no-sandbox" not in d["message"]                     # plugin users can't pass flags
+    assert "not a problem with your C" in d["message"] and "README 'Sandbox'" in d["message"]
+    # The agent is never told how to switch the sandbox off (that is in the README, for the human).
+    assert "--no-sandbox" not in d["message"] and "DRDOOM_NO_SANDBOX" not in d["message"]
     assert "Stop and tell the user" in d["next_step"] and "SETUP ERROR" in text(r)
     assert not (tmp_path / "o" / "clamp.c").exists() and not (tmp_path / "o" / "attempts").exists()
     s = store.sessions[x86.path.resolve()]

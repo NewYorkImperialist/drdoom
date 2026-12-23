@@ -583,9 +583,8 @@ def compile_setup_problem() -> str | None:
         else:
             fix = "On macOS, /usr/bin/sandbox-exec must be present."
         return (f"drdoom cannot compile on this machine: no compiler sandbox works here (tried: {tried}). This is "
-                f"a setup problem, not a problem with your C. Stop and tell the user. {fix} Only on a machine and "
-                "binaries you trust, compiling without a sandbox is possible: quit Claude Code and start it again "
-                f"with {sandbox.OPT_OUT_ENV}=1 set in its environment.")
+                "a setup problem, not a problem with your C. Stop and tell the user: the compiler sandbox is "
+                f"unavailable (see README 'Sandbox'). {fix}")
     return None
 
 

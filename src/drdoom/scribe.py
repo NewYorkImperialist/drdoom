@@ -569,8 +569,9 @@ _COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
 
 
 _DIRECTIVE = re.compile(r"^\s*#\s*(\w*)(.*)$", re.M)
+# No #pragma: some make clang or lld open files (build._clean_source refuses them, _Pragma too).
 _ALLOWED_DIRECTIVES = {"", "include", "define", "undef", "if", "ifdef", "ifndef", "elif", "elifdef",
-                       "elifndef", "else", "endif", "pragma"}
+                       "elifndef", "else", "endif"}
 
 
 def _directive_problems(c_source: str) -> list[str]:

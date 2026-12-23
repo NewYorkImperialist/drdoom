@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import functools
 import os
 import re
 import shutil
+import signal
+import stat
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,8 +24,11 @@ from drdoom.contract import APPLE_ARM64
 from drdoom.arch import Arch
 from drdoom.equiv import RECOMPILED_BASE
 
-LLVM_BIN = Path("/opt/homebrew/opt/llvm/bin")
-LLD = Path("/opt/homebrew/opt/lld/bin/ld.lld")
+# Homebrew's LLVM and lld: /opt/homebrew on Apple silicon, /usr/local on Intel Macs.
+LLVM_BIN = next((p for p in (Path("/opt/homebrew/opt/llvm/bin"), Path("/usr/local/opt/llvm/bin")) if p.exists()),
+                Path("/opt/homebrew/opt/llvm/bin"))
+LLD = next((p for p in (Path("/opt/homebrew/opt/lld/bin/ld.lld"), Path("/usr/local/opt/lld/bin/ld.lld"))
+            if p.exists()), Path("/opt/homebrew/opt/lld/bin/ld.lld"))
 
 # Flags shared by original test builds and recompiled functions, so "same compiler" is a fair claim.
 COMMON_CFLAGS = ["-O2", "-ffreestanding", "-fno-stack-protector", "-fno-asynchronous-unwind-tables",
@@ -75,7 +85,13 @@ def _apple_linker(sdk: str) -> tuple[str, tuple[str, ...]]:
 TOOL_TIMEOUT_S = 120                  # wall clock per clang / lld call
 PREPROCESS_TIMEOUT_S = 20             # preprocessing takes milliseconds; a FIFO hang must not hold a lock
 TOOL_MAX_FILE = 64 << 20              # largest file a tool may write (a huge static array, #embed, ...)
-TOOL_MAX_MEM = 4 << 30                # address space per tool (Linux; macOS does not enforce RLIMIT_AS)
+TOOL_MAX_MEM = 4 << 30                # address space per tool (Linux rlimit) and memory per tool call (watchdog)
+TOOL_MAX_OUTPUT = 64 << 20            # bytes of a tool's stdout kept (the preprocessed text); more fails the call
+TOOL_MAX_STDERR = 1 << 20             # bytes of its stderr kept (filter_log keeps far less)
+WATCH_INTERVAL_S = 0.1                # how often the watchdog measures a running tool
+# ld.lld for recovered C. No dependent libraries: `#pragma comment(lib, "<path>")` records a path in the
+# object, and lld would open it and quote its first line in an error (spike/review/SANDBOX-REVIEW.md H2).
+LLD_FLAGS = ["--no-pie", "-static", "--no-dependent-libraries"]
 
 
 def _limits() -> None:                # runs in the child before exec
@@ -163,33 +179,240 @@ def summarize_log(log: str, max_lines: int = 5, width: int = 200) -> str:
 def _run(cmd: list[str], what: str, own: str | None = None, stdin: str | None = None,
          timeout: float = TOOL_TIMEOUT_S, workdir: Path | None = None, read: tuple = (),
          run: tuple = ()) -> str:
-    """Run a tool in the OS sandbox (`sandbox.py`): it may read the toolchain, `read` and `workdir`
-    (default: the folder of `own`), write only `workdir`, and start only the toolchain and `run`."""
+    """Run a tool in the OS sandbox (`sandbox.py`): it may read the toolchain, `read` and `workdir`, write
+    only `workdir` (None: nothing), and start only the toolchain and `run`. `own` (the candidate's source)
+    picks the diagnostics kept in the log. The tool runs in its own process group, which is killed when
+    it exits (nothing it started outlives it), at the timeout, or when the group's memory passes
+    TOOL_MAX_MEM (macOS enforces no memory rlimit)."""
     try:
         kind = sandbox.current()
     except sandbox.SandboxUnavailable as e:
         raise BuildError(f"{what} failed: {e}", "") from None
-    if workdir is None and own is not None:
-        workdir = Path(own).parent
     argv, pre, env, cwd = sandbox.prepare(kind, cmd, workdir, read, run, _limits)
     sandbox.note_used(kind)
     # stdin from /dev/null: `#include "/dev/stdin"` must not read the MCP server's protocol pipe.
     # (`stdin` text is only for drdoom's own probes.)
+    rc, out, err, problem = _supervise(argv, pre, env, cwd, stdin, timeout)
+    if problem:
+        raise BuildError(f"{what} failed: {problem}", "")
+    if rc != 0:
+        raise BuildError(f"{what} failed", filter_log(err, own))
+    return out
+
+
+class _Drain(threading.Thread):
+    """Reads a pipe to its end, keeping the first `cap` bytes (the rest is read and dropped, so the
+    writer never blocks); `over` says some was dropped."""
+
+    def __init__(self, pipe, cap: int):
+        super().__init__(daemon=True)
+        self.pipe, self.cap, self.over = pipe, cap, False
+        self.chunks: list[bytes] = []
+        self.size = 0
+        self.start()
+
+    def run(self) -> None:
+        try:
+            while chunk := self.pipe.read1(1 << 16):
+                if self.size + len(chunk) > self.cap:
+                    self.over = True
+                    chunk = chunk[:max(0, self.cap - self.size)]
+                self.chunks.append(chunk)
+                self.size += len(chunk)
+        except (OSError, ValueError):
+            pass
+
+    def text(self) -> str:
+        return b"".join(self.chunks).decode("utf-8", errors="replace")
+
+
+def _feed(pipe, data: bytes) -> None:
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout,
-                           preexec_fn=pre, env=env, cwd=cwd,
-                           **({"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}))
-    except subprocess.TimeoutExpired:
-        raise BuildError(f"{what} failed: took longer than {timeout:g} s", "") from None
-    if p.returncode != 0:
-        raise BuildError(f"{what} failed", filter_log(p.stderr, own))
-    return p.stdout
+        pipe.write(data)
+        pipe.close()
+    except (OSError, ValueError):
+        pass
+
+
+def _supervise(argv: list[str], pre, env: dict[str, str], cwd: str, stdin: str | None,
+               timeout: float) -> tuple[int, str, str, str]:
+    """-> (exit status, stdout, stderr, why it was stopped or "")."""
+    p = subprocess.Popen(argv, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=pre, env=env, cwd=cwd,
+                         start_new_session=True)
+    out, err = _Drain(p.stdout, TOOL_MAX_OUTPUT), _Drain(p.stderr, TOOL_MAX_STDERR)
+    if stdin is not None:
+        threading.Thread(target=_feed, args=(p.stdin, stdin.encode()), daemon=True).start()
+    problem = ""
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                p.wait(timeout=WATCH_INTERVAL_S)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if time.monotonic() > deadline:
+                problem = f"took longer than {timeout:g} s"
+            elif out.over:
+                problem = f"wrote more than {TOOL_MAX_OUTPUT >> 20} MiB of output"
+            elif group_memory(p.pid) > TOOL_MAX_MEM:
+                problem = f"used more than {TOOL_MAX_MEM >> 20} MiB of memory"
+            if problem:
+                break
+    finally:
+        _kill_group(p.pid)                 # also whatever the tool started and left running
+        p.wait()
+        out.join(2)
+        err.join(2)
+        for f in (p.stdout, p.stderr, p.stdin):
+            if f is not None:
+                try:
+                    f.close()
+                except OSError:
+                    pass
+    if out.over and not problem:
+        problem = f"wrote more than {TOOL_MAX_OUTPUT >> 20} MiB of output"
+    return p.returncode, out.text(), err.text(), problem
+
+
+def _kill_group(pgid: int) -> None:
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+@functools.lru_cache(maxsize=None)
+def _libsystem():
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    lib.proc_listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+    lib.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    return lib
+
+
+_PROC_PGRP_ONLY = 2
+_RUSAGE_INFO_V0 = 0
+
+
+def group_memory(pgid: int) -> int:
+    """Bytes of memory used by the processes in group `pgid`: on macOS their physical footprint (what
+    jetsam counts, compressed and swapped pages included), on Linux their resident sets; 0 elsewhere."""
+    if sys.platform == "darwin":
+        lib = _libsystem()
+        pids = (ctypes.c_int * 1024)()
+        n = lib.proc_listpids(_PROC_PGRP_ONLY, pgid, pids, ctypes.sizeof(pids))
+        total = 0
+        info = (ctypes.c_uint64 * 32)()    # rusage_info_v0: uuid (2 words), then ri_phys_footprint is word 9
+        for pid in pids[:max(0, n) // ctypes.sizeof(ctypes.c_int)]:
+            if pid > 0 and lib.proc_pid_rusage(pid, _RUSAGE_INFO_V0, info) == 0:
+                total += info[9]
+        return total
+    if sys.platform.startswith("linux"):
+        total, page = 0, os.sysconf("SC_PAGE_SIZE")
+        for d in os.listdir("/proc"):
+            if not d.isdigit():
+                continue
+            try:
+                with open(f"/proc/{d}/stat") as f:
+                    fields = f.read().rsplit(")", 1)[1].split()
+                if int(fields[2]) != pgid:                 # state, ppid, pgrp
+                    continue
+                with open(f"/proc/{d}/statm") as f:
+                    total += int(f.read().split()[1]) * page
+            except (OSError, ValueError, IndexError):
+                continue
+        return total
+    return 0
+
+
+# -- work folders ----------------------------------------------------------------------------------
+# A compromised clang or lld can leave anything in the folder it may write: a link to ~/.zshrc where drdoom
+# will write the retargeted IR, a link to a key file where drdoom will read the IR, a `facts` link that would
+# make the next call's work folder a bigger one (spike/review/SANDBOX-REVIEW.md H1). So no tool ever writes
+# the folder drdoom keeps a build's files in (`_work_root`): each tool call writes into a new folder of its
+# own inside it (`_produce`), drdoom reads the one output it expects from there without following links and
+# only if it is a regular file (`_take`), keeps its own copy, and removes the tool's folder. Later tool calls
+# read only drdoom's copies.
+
+def _work_root(workdir: Path | None) -> Path:
+    """The folder for one build's files (created if missing). A work folder that is itself a link is
+    refused: a link planted there would move the build, and its grants, somewhere else."""
+    if workdir is None:
+        return Path(tempfile.mkdtemp(prefix="drdoom-")).resolve()
+    p = Path(workdir)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.mkdir(p, 0o700)
+    except FileExistsError:
+        pass
+    if not stat.S_ISDIR(os.lstat(p).st_mode):
+        raise BuildError(f"the work folder {p.name!r} is a link or a file, not a folder; refusing to use it", "")
+    return p.resolve()
+
+
+def _take(path: Path, limit: int = TOOL_MAX_FILE) -> bytes:
+    """A file a tool wrote, read without following links, and only if it is a regular file with no other
+    names (not a link, FIFO, socket, device or hard link)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        raise BuildError(f"{path.name} was not written", "") from None
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise BuildError(f"{path.name} is not a regular file (a link)", "") from None
+        raise BuildError(f"could not read {path.name}: {e.strerror}", "") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise BuildError(f"{path.name} is not a regular file", "")
+        if st.st_size > limit:
+            raise BuildError(f"{path.name} is larger than {limit >> 20} MiB", "")
+        chunks, size = [], 0
+        while chunk := os.read(fd, 1 << 20):
+            size += len(chunk)
+            if size > limit:
+                raise BuildError(f"{path.name} is larger than {limit >> 20} MiB", "")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _put(path: Path, data: bytes) -> None:
+    """Write one of drdoom's own files: a new file (an old one is replaced, not followed)."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        raise BuildError(f"could not replace {path.name}: {e.strerror}", "") from None
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+
+
+def _produce(root: Path, out_name: str, cmd, what: str, inputs: tuple[Path, ...], own: str | None = None,
+             timeout: float = TOOL_TIMEOUT_S) -> tuple[bytes, str]:
+    """Run `cmd(out_path)` in a new folder inside `root` that only this call may write, reading `inputs`
+    (drdoom's own files). -> (the bytes of `out_name`, which it must write there; its stdout). The folder
+    goes afterwards, with whatever else the tool left in it."""
+    step = Path(tempfile.mkdtemp(prefix=f"{Path(out_name).stem}-", dir=root))
+    try:
+        stdout = _run(cmd(step / out_name), what, own=own, timeout=timeout, workdir=step, read=inputs)
+        try:
+            return _take(step / out_name), stdout
+        except BuildError as e:
+            raise BuildError(f"{what} failed: {e.msg}", "") from None
+    finally:
+        shutil.rmtree(step, ignore_errors=True)
 
 
 # Checked on the preprocessed source, so macros and token pasting can't hide them.
 _PROBE = re.compile(r"\b__has_(?:include|include_next|embed)\b")
 # Builtins are left to the lint (a proof rule, not a security one): none of them can read files.
-_PP_FORBIDDEN = re.compile(r"\b(?:__asm__|__asm|asm)\b|\.incbin\b|\b__has_(?:include|embed)\b")
+_PP_FORBIDDEN = re.compile(r"\b(?:__asm__|__asm|asm)\b|\.incbin\b|\b__has_(?:include|embed)\b|"
+                           r"^[ \t]*#[ \t]*pragma\b|\b_Pragma\b|\b__pragma\b", re.M)
 
 
 def build_original(src: Path, arch: Arch, out: Path, fmt: str) -> Path:
@@ -208,7 +431,7 @@ def build_original(src: Path, arch: Arch, out: Path, fmt: str) -> Path:
         _run([clang(), f"--target={arch.clang_target_elf}", *COMMON_CFLAGS, "-fno-pic",
               *arch.extra_cflags, "-c", "-o", str(obj), str(src_abs)], "compile (ELF)", workdir=work,
              read=(src_abs,))
-        _run([tool("ld.lld"), "--no-pie", "-static", "--entry=0", "-o", str(out_abs), str(obj)], "link (ELF)",
+        _run([tool("ld.lld"), *LLD_FLAGS, "--entry=0", "-o", str(out_abs), str(obj)], "link (ELF)",
              workdir=work)
     else:
         raise ValueError(fmt)
@@ -251,11 +474,9 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
     Apple ABI rule the retargeted build can't follow.
     """
     c_source = _clean_source(c_source)
-    work = Path(workdir or tempfile.mkdtemp(prefix="drdoom-"))
-    work.mkdir(parents=True, exist_ok=True)
-    work = work.resolve()                 # the tools run with the work folder as their current directory
+    work = _work_root(workdir)            # no tool writes here: see `_produce`
     src = work / f"{func}.c"
-    src.write_text(c_source)
+    _put(src, c_source.encode())
     obj = work / f"{func}.o"
     exe = work / f"{func}.elf"
     unsupported = None
@@ -266,12 +487,18 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
     else:
         cflags = frontend_flags(arch, abi)
         _check_preprocessed(cflags, src, c_source)
-        _run([*cflags, "-c", "-o", str(obj), str(src)], "compile recovered C", own=str(src))
-    cmd = [tool("ld.lld"), "--no-pie", "-static", f"--entry={func}", f"-Ttext={base:#x}",
-           f"--image-base={base - 0x1000:#x}", "-o", str(exe), str(obj)]
-    for name, addr in sorted(pinned.items()):
-        cmd.append(f"--defsym={name}={addr:#x}")
-    _run(cmd, "link recovered C", own=str(src))
+        data, _ = _produce(work, obj.name, lambda out: [*cflags, "-c", "-o", str(out), str(src)],
+                           "compile recovered C", (src,), own=str(src))
+        _put(obj, data)
+
+    def link(out: Path) -> list[str]:
+        cmd = [tool("ld.lld"), *LLD_FLAGS, f"--entry={func}", f"-Ttext={base:#x}",
+               f"--image-base={base - 0x1000:#x}", "-o", str(out), str(obj)]
+        return cmd + [f"--defsym={name}={addr:#x}" for name, addr in sorted(pinned.items())]
+    data, _ = _produce(work, exe.name, link, "link recovered C", (obj,), own=str(src))
+    _put(exe, data)
+    for f in (obj, work / f"{func}.ll"):  # intermediates (MCP sessions keep every round's folder)
+        f.unlink(missing_ok=True)
     image = binfmt.load(exe)
     if func not in image.functions:
         raise BuildError(f"function {func!r} not found after linking", "")
@@ -283,6 +510,7 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
 
 
 _PASTE_IN_DEFINE = re.compile(r"^[ \t]*#[ \t]*define\b[^\n]*##", re.M)
+_PRAGMA = re.compile(r"\b(?:pragma|_Pragma|__pragma)\b")
 
 
 def _clean_source(c_source: str) -> str:
@@ -295,21 +523,51 @@ def _clean_source(c_source: str) -> str:
             raise BuildError(f"the C contains {name}, which is not allowed", "")
     # Token pasting in a macro can build `__has_include` out of pieces, a file-existence probe that leaves no
     # trace in the dependency list or the preprocessed text. Recovered C has no use for it.
-    if _PASTE_IN_DEFINE.search(c_source.replace("\\\n", "")):
+    joined = c_source.replace("\\\n", "")
+    if _PASTE_IN_DEFINE.search(joined):
         raise BuildError("the C uses ## (token pasting) in a #define, which is not allowed", "")
+    # Pragmas run inside clang, some while preprocessing (before the checks on the preprocessed text): the
+    # `comment(lib, "<path>")` pragma makes lld open a file and quote it, `GCC dependency` probes whether a
+    # file exists, `clang __debug` crashes or spins clang. Refused by name anywhere, comments included, so
+    # no spelling of the directive (`%:pragma`, `#/**/pragma`, `_Pragma(...)` through a macro) gets past.
+    m = _PRAGMA.search(joined)
+    if m:
+        raise BuildError(f"the C uses {m.group(0)!r} (a pragma), which is not allowed; recovered C needs no "
+                         "pragmas (remove the word from comments too)", "")
     return c_source
 
 
 @functools.lru_cache(maxsize=None)
 def _resource_include(cc: str) -> Path:
-    """clang's own header folder (stdint.h, stddef.h, stdbool.h): the only files a candidate may open."""
-    out = _run([cc, "-print-resource-dir"], "query clang's resource folder").strip()
+    """clang's own header folder (stdint.h, stddef.h, stdbool.h): the only files a candidate may open, and
+    the only folder its #include searches (`frontend_flags`). Asked without the sandbox: the query reads no
+    input (like `clang --version`), and the folder goes into report.json's flags even when compiling is
+    refused."""
+    try:
+        p = subprocess.run([cc, "-print-resource-dir"], capture_output=True, text=True, timeout=30,
+                           stdin=subprocess.DEVNULL, env=sandbox.CHILD_ENV)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise BuildError(f"query clang's resource folder failed: {e}", "") from None
+    out = p.stdout.strip()
+    if p.returncode != 0 or not out:
+        raise BuildError("query clang's resource folder failed", filter_log(p.stderr))
     return Path(out).resolve() / "include"
 
 
-def _dependencies(deps: Path) -> list[str]:
+def _header_flags(cc: str) -> list[str]:
+    """Search clang's own freestanding headers and nothing else: no /usr/include (a distribution's clang
+    finds the C library's stdint.h there, which the opened-files check then refuses), no SDK."""
+    try:
+        return ["-nostdinc", "-isystem", str(_resource_include(cc))]
+    except BuildError:
+        return ["-nostdinc"]              # then <stdint.h> is "not found", which says what is wrong
+
+
+def _dependencies(deps: str | Path) -> list[str]:
     """The files a Makefile-style dependency list (clang -MD -MT drdoom) names, in order."""
-    text = deps.read_text(errors="replace").replace("\\\n", " ")
+    if isinstance(deps, Path):
+        deps = _take(deps).decode(errors="replace")
+    text = deps.replace("\\\n", " ")
     _, _, rest = text.partition(": ")
     files, cur, i = [], "", 0
     while i < len(rest):
@@ -330,13 +588,14 @@ def _dependencies(deps: Path) -> list[str]:
     return files
 
 
-def _check_opened_files(cc: str, src: Path, deps: Path) -> None:
+def _check_opened_files(cc: str, src: Path, deps: str, cwd: Path) -> None:
     """Every file the preprocessor opened (#include, #embed, however spelled) must be the candidate itself
-    or one of clang's own headers. This asks clang what it read instead of guessing from the text."""
+    or one of clang's own headers. This asks clang what it read instead of guessing from the text.
+    `deps` is the dependency list's text; relative names in it are relative to `cwd`, the tool's folder."""
     allowed = _resource_include(cc)
     own = src.resolve()
     for f in _dependencies(deps):
-        p = Path(f) if Path(f).is_absolute() else (src.parent / f)
+        p = Path(f) if Path(f).is_absolute() else (cwd / f)
         p = p.resolve()
         if p == own or p.is_relative_to(allowed):
             continue
@@ -345,18 +604,26 @@ def _check_opened_files(cc: str, src: Path, deps: Path) -> None:
 
 
 def _check_preprocessed(cflags: list[str], src: Path, c_source: str) -> None:
-    deps = src.with_suffix(".pp.d")
-    deps.unlink(missing_ok=True)
-    pre = _run([*cflags, "-E", "-P", "-MD", "-MF", str(deps), "-MT", "drdoom", str(src)],
-               "preprocess recovered C", own=str(src), timeout=PREPROCESS_TIMEOUT_S)
-    if not deps.exists():
-        raise BuildError("preprocess recovered C failed: no dependency list", "")
-    _check_opened_files(cflags[0], src, deps)
+    """Preprocess `src` (drdoom's own file) in a folder of its own and check what clang opened and the
+    preprocessed text."""
+    step = Path(tempfile.mkdtemp(prefix=f"{src.stem}.pp-", dir=src.parent))
+    try:
+        deps_file = step / f"{src.stem}.pp.d"
+        pre = _run([*cflags, "-E", "-P", "-MD", "-MF", str(deps_file), "-MT", "drdoom", str(src)],
+                   "preprocess recovered C", own=str(src), timeout=PREPROCESS_TIMEOUT_S, workdir=step,
+                   read=(src,))
+        try:
+            deps = _take(deps_file).decode(errors="replace")
+        except BuildError as e:
+            raise BuildError(f"preprocess recovered C failed: no dependency list ({e.msg})", "") from None
+    finally:
+        shutil.rmtree(step, ignore_errors=True)
+    _check_opened_files(cflags[0], src, deps, step)
     # Include probes are evaluated by the preprocessor and vanish from its output: check the raw text too.
     m = _PP_FORBIDDEN.search(pre) or _PROBE.search(c_source.replace("\\\n", ""))
     if m:
         raise BuildError(f"after preprocessing, the C uses {m.group(0)!r}, which is not allowed "
-                         "(no inline assembly or include probes)", "")
+                         "(no inline assembly, include probes or pragmas)", "")
 
 
 def frontend_flags(arch: Arch, abi: str = "") -> list[str]:
@@ -365,10 +632,10 @@ def frontend_flags(arch: Arch, abi: str = "") -> list[str]:
     if abi == APPLE_ARM64:
         if arch.name != "aarch64":
             raise ValueError(f"abi {abi!r} needs an aarch64 original, not {arch.name}")
-        return [clang(), *_APPLE_DRIVER, *COMMON_CFLAGS, *RECOMPILE_CFLAGS, *arch.extra_cflags,
-                "-ferror-limit=20", "-fno-color-diagnostics"]
-    return [clang(), f"--target={arch.clang_target_elf}", *COMMON_CFLAGS, *RECOMPILE_CFLAGS,
-            *arch.extra_cflags, "-ferror-limit=20", "-fno-color-diagnostics"]
+        return [clang(), *_APPLE_DRIVER, *_header_flags(clang()), *COMMON_CFLAGS, *RECOMPILE_CFLAGS,
+                *arch.extra_cflags, "-ferror-limit=20", "-fno-color-diagnostics"]
+    return [clang(), f"--target={arch.clang_target_elf}", *_header_flags(clang()), *COMMON_CFLAGS,
+            *RECOMPILE_CFLAGS, *arch.extra_cflags, "-ferror-limit=20", "-fno-color-diagnostics"]
 
 
 def emit_ir(c_source: str, arch: Arch, abi: str = "", workdir: Path | None = None, stem: str = "facts") -> str:
@@ -376,16 +643,15 @@ def emit_ir(c_source: str, arch: Arch, abi: str = "", workdir: Path | None = Non
     (`abi_facts` reads it). Same compiler, flags and checks as `recompile` (clean text, preprocessed text,
     opened files, no inline assembly), for the same target (Apple arm64 for "apple-arm64")."""
     c_source = _clean_source(c_source)
-    work = Path(workdir or tempfile.mkdtemp(prefix="drdoom-"))
-    work.mkdir(parents=True, exist_ok=True)
+    work = _work_root(workdir)            # no tool writes here: see `_produce`
     src = work / f"{stem}.c"
-    src.write_text(c_source)
+    _put(src, c_source.encode())
     front = frontend_flags(arch, abi)
     _check_preprocessed(front, src, c_source)
-    ll = work / f"{stem}.ll"
-    _run([*front, "-Xclang", "-disable-llvm-passes", "-fno-discard-value-names", "-S", "-emit-llvm",
-          "-o", str(ll), str(src)], "compile recovered C to LLVM IR", own=str(src))
-    ir = ll.read_text()
+    data, _ = _produce(work, f"{stem}.ll", lambda out: [*front, "-Xclang", "-disable-llvm-passes",
+                       "-fno-discard-value-names", "-S", "-emit-llvm", "-o", str(out), str(src)],
+                       "compile recovered C to LLVM IR", (src,), own=str(src))
+    ir = data.decode(errors="replace")
     if _IR_ASM.search(ir):
         raise BuildError("the compiled C contains inline assembly, which is not allowed", "")
     return ir
@@ -413,19 +679,20 @@ def _compile_apple_arm64(src: Path, obj: Path, work: Path, arch: Arch) -> str | 
     """C -> Apple-target IR (frontend only) -> retargeted IR -> ELF object (optimised once, here).
     Returns why the code can't follow Apple's ABI, or None."""
     front = frontend_flags(arch, APPLE_ARM64)
-    _check_preprocessed(front, src, src.read_text())
-    apple_ll = work / f"{src.stem}.apple.ll"
-    _run([*front, "-Xclang", "-disable-llvm-passes", "-S", "-emit-llvm", "-o", str(apple_ll), str(src)],
-         "compile recovered C", own=str(src))
-    ir = apple_ll.read_text()
+    _check_preprocessed(front, src, _take(src).decode())
+    data, _ = _produce(work, f"{src.stem}.apple.ll", lambda out: [*front, "-Xclang", "-disable-llvm-passes",
+                       "-S", "-emit-llvm", "-o", str(out), str(src)], "compile recovered C", (src,), own=str(src))
+    ir = data.decode(errors="replace")
     if _IR_ASM.search(ir):
         raise BuildError("the compiled C contains inline assembly, which is not allowed", "")
     problem = apple_abi_problem(ir)
     ll = work / f"{src.stem}.ll"
-    ll.write_text(retarget_ir(ir, elf_target(arch)))
-    _run([clang(), f"--target={arch.clang_target_elf}", *COMMON_CFLAGS, *RECOMPILE_CFLAGS, "-ffixed-x18",
-          "-mno-outline-atomics", "-Wno-unused-command-line-argument", "-fno-color-diagnostics",
-          "-c", "-o", str(obj), str(ll)], "compile recovered C (retargeted IR)", workdir=work)
+    _put(ll, retarget_ir(ir, elf_target(arch)).encode())
+    data, _ = _produce(work, obj.name, lambda out: [
+        clang(), f"--target={arch.clang_target_elf}", *COMMON_CFLAGS, *RECOMPILE_CFLAGS, "-ffixed-x18",
+        "-mno-outline-atomics", "-Wno-unused-command-line-argument", "-fno-color-diagnostics",
+        "-c", "-o", str(out), str(ll)], "compile recovered C (retargeted IR)", (ll,))
+    _put(obj, data)
     return problem
 
 

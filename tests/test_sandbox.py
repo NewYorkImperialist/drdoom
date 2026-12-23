@@ -292,9 +292,12 @@ def test_macos_uses_sandbox_exec():
 
 def test_no_sandbox_refuses_to_build(monkeypatch, tmp_path):
     monkeypatch.setattr(sandbox, "pick", lambda: sandbox.NONE)
-    with pytest.raises(build.BuildError, match="--no-sandbox"):
+    with pytest.raises(build.BuildError, match="sandbox") as e:
         build.recompile("int f(int a) { return a; }\n", "f", X86, {}, workdir=tmp_path / "w")
-    assert not list((tmp_path / "w").glob("*.o"))
+    assert not list((tmp_path / "w").rglob("*.o"))
+    # The message goes to the agent: it must not tell it how to switch the sandbox off (the README and --help
+    # tell the human).
+    assert "--no-sandbox" not in str(e.value) and sandbox.OPT_OUT_ENV not in str(e.value)
 
 
 def test_opt_out_builds_without_sandbox(monkeypatch, tmp_path):
@@ -327,7 +330,8 @@ def test_cli_prove_stops_without_a_sandbox(monkeypatch, tmp_path):
     binary = tmp_path / "t.bin"
     binary.write_bytes(b"\x7fELF")
     r = CliRunner().invoke(cli.main, ["--json", "prove", str(binary), "--out", str(tmp_path / "o")])
-    assert r.exit_code == 1 and "no sandbox" in r.output and "--no-sandbox" in r.output
+    assert r.exit_code == 1 and "no sandbox" in r.output and "README 'Sandbox'" in r.output
+    assert "--no-sandbox" not in r.output         # the opt-out is in --help and the README only
 
 
 # -- the Linux backends' command lines (built on any OS; they run only where bwrap/Landlock work) ---------
@@ -347,6 +351,214 @@ def test_bwrap_command_line(tmp_path):
 def test_landlock_preexec_is_deferred(tmp_path):
     argv, pre, env, cwd = sandbox.prepare(sandbox.LANDLOCK, ["/usr/bin/clang"], tmp_path)
     assert callable(pre) and argv[0].endswith("clang")       # restriction happens in the child, not here
+
+
+# -- a compromised tool leaves links behind (spike/review/SANDBOX-REVIEW.md H1) --------------------------
+# Stand-in for a clang or lld that hostile C took over: after every real tool call, the test plants links in
+# the folder that call was allowed to write, under every name drdoom reads or writes there. drdoom's own
+# Python (unsandboxed) must not follow them: no file outside is written or read, and no later call is
+# granted a folder outside the work folder.
+
+PLANT_NAMES = ["f.c", "f.o", "f.elf", "f.ll", "f.apple.ll", "f.pp.d", "facts.c", "facts.ll", "facts.pp.d"]
+ABIS = [("x86_64", ""), ("aarch64", ""), ("aarch64", "apple-arm64")]
+
+
+def _plant_after_each_call(monkeypatch, target: Path, folder_target: Path, replace: bool) -> list[str]:
+    granted: list[str] = []
+    real_prepare = sandbox.prepare
+
+    def prepare(kind, cmd, workdir, *a, **k):
+        if workdir is not None:
+            granted.append(str(Path(workdir).resolve()))
+        return real_prepare(kind, cmd, workdir, *a, **k)
+    monkeypatch.setattr(sandbox, "prepare", prepare)
+    real_run = build._run
+
+    def run(cmd, what, *a, **k):
+        n = len(granted)
+        try:
+            return real_run(cmd, what, *a, **k)
+        finally:
+            for wd in granted[n:]:
+                for name in PLANT_NAMES:
+                    p = Path(wd) / name
+                    if (p.is_dir() and not p.is_symlink()) or (p.exists() and not replace):
+                        continue
+                    p.unlink(missing_ok=True)
+                    p.symlink_to(target)
+                facts = Path(wd) / "facts"
+                if not facts.exists():
+                    facts.symlink_to(folder_target, target_is_directory=True)
+    monkeypatch.setattr(build, "_run", run)
+    return granted
+
+
+@pytest.mark.parametrize("arch,abi", ABIS, ids=["x86_64", "aarch64", "apple-arm64"])
+@pytest.mark.parametrize("side", ["write", "read"])
+@pytest.mark.parametrize("replace", [True, False], ids=["outputs-replaced", "added"])
+def test_links_left_by_a_tool_are_not_followed(kind, lab, monkeypatch, arch, abi, side, replace):
+    """`outputs-replaced`: the tool's own output is a link (the build must fail, safely); `added`: links
+    under every other name (the build must still work)."""
+    d, secret, work = lab
+    victim = d / "victim-zshrc"
+    victim.write_text("# the user's shell config\n")
+    target = victim if side == "write" else secret / "credentials"
+    granted = _plant_after_each_call(monkeypatch, target, d, replace)
+    errors = []
+    src = "#include <stdint.h>\nint64_t f(int64_t a) { return a * 3 + 1; }\n"
+    for step in (lambda: build.recompile(src, "f", ARCHES[arch], {}, workdir=work, abi=abi),
+                 lambda: build.emit_ir(src, ARCHES[arch], abi, workdir=work / "facts")):
+        try:
+            out = step()
+            blob = out if isinstance(out, str) else out.code.decode("latin-1")
+        except (build.BuildError, build.Unsupported) as e:
+            blob = str(e)
+            errors.append(blob)
+        assert CANARY not in blob and "AKIAFAKE" not in blob
+    assert victim.read_text() == "# the user's shell config\n"
+    assert (secret / "credentials").read_text() == CANARY + "\n"
+    root = work.resolve()
+    assert granted and all(Path(g).is_relative_to(root) for g in granted), granted
+    assert not (d / "facts.c").exists() and not (d / "f.c").exists()
+    assert bool(errors) == replace, errors
+
+
+def test_a_linked_work_folder_is_refused(lab):
+    d, secret, work = lab
+    work.mkdir()
+    elsewhere = d / "elsewhere"
+    elsewhere.mkdir()
+    (work / "facts").symlink_to(elsewhere, target_is_directory=True)
+    with pytest.raises(build.BuildError, match="work folder"):
+        build.emit_ir("int f(int a) { return a; }\n", X86, "", workdir=work / "facts")
+    assert not list(elsewhere.iterdir())
+
+
+def test_tool_outputs_must_be_regular_files(lab):
+    d, secret, work = lab
+    work.mkdir()
+    (work / "out.o").symlink_to(secret / "credentials")
+    with pytest.raises(build.BuildError, match="not a regular file"):
+        build._take(work / "out.o")
+    os.mkfifo(work / "fifo")
+    with pytest.raises(build.BuildError, match="not a regular file"):
+        build._take(work / "fifo")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS profile")
+@pytest.mark.parametrize("make", [["/bin/ln", "-s", "{target}", "{work}/link"], ["/usr/bin/mkfifo", "{work}/fifo"]],
+                         ids=["symlink", "fifo"])
+def test_macos_profile_refuses_links_and_fifos(lab, make):
+    if not sandbox.available(sandbox.SANDBOX_EXEC):
+        pytest.skip("sandbox-exec not usable")
+    d, secret, work = lab
+    work.mkdir()
+    argv = [a.format(target=secret / "credentials", work=work) for a in make]
+    assert subprocess.run(argv, capture_output=True).returncode == 0          # control: allowed outside
+    for p in work.iterdir():
+        p.unlink()
+    # The profile of a compile call (no `run` list), plus permission to start this one program in it.
+    real = os.path.realpath(argv[0])
+    profile = sandbox.macos_profile([build.clang()], str(work.resolve())) + \
+        f'(allow process-exec (literal "{real}"))\n(allow file-read* (literal "{real}"))\n'
+    p = subprocess.run(["/usr/bin/sandbox-exec", "-p", profile, *argv], capture_output=True,
+                       env=sandbox.CHILD_ENV, cwd=work)
+    assert p.returncode != 0 and not list(work.iterdir())
+    control = sandbox.macos_profile([build.clang()], str(work.resolve()), run=[argv[0]])
+    if make[0] == "/bin/ln":       # trusted test builds (a `run` list) may still make links: Xcode's ld does
+        assert subprocess.run(["/usr/bin/sandbox-exec", "-p", control, *argv], capture_output=True,
+                              env=sandbox.CHILD_ENV, cwd=work).returncode == 0
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS profile")
+def test_macos_compile_calls_cannot_fork_or_run_other_programs(tmp_path):
+    clang = build.clang()
+    plain = sandbox.macos_profile([clang], str(tmp_path))
+    assert "(allow process-fork)" not in plain
+    assert f'(allow process-exec (literal {sandbox._sbpl(os.path.realpath(clang))}))' in plain
+    linking = sandbox.macos_profile([clang], str(tmp_path), run=["/usr/bin/true"])
+    assert "(allow process-fork)" in linking
+
+
+# -- #pragma comment(lib) makes lld open a file (H2) ---------------------------------------------------
+
+def test_pragma_comment_lib_is_blocked_by_the_sandbox(kind, lab):
+    _, secret, work = lab
+    src = f'#pragma comment(lib, "{secret / "credentials"}")\nint f(int a) {{ return a; }}\n'
+    try:
+        rec = compile_c(src, work)
+    except build.BuildError as e:
+        assert CANARY not in str(e) and "AKIAFAKE" not in str(e)
+    else:
+        assert not leaked(rec)
+
+
+def test_dependent_libraries_are_ignored_by_the_linker(unsandboxed, lab):
+    """Unsandboxed and without text checks, lld must not follow `.deplibs`: it would open the file and
+    quote its first line in an error."""
+    _, secret, work = lab
+    src = f'#pragma comment(lib, "{secret / "credentials"}")\nint f(int a) {{ return a; }}\n'
+    assert compile_c(src, work).code
+
+
+# -- memory and processes (M1, L1) ------------------------------------------------------------------------
+
+def _bomb(n: int) -> str:
+    defs = ["#define X0 1,"] + [f"#define X{i} X{i - 1} X{i - 1}" for i in range(1, n + 1)]
+    return "\n".join(defs) + f"\nstatic const int big[] = {{ X{n} }};\nint f(int a) {{ return big[a]; }}\n"
+
+
+def test_memory_watchdog_kills_a_tool_past_the_limit(monkeypatch, tmp_path):
+    """macOS ignores memory rlimits: the watchdog in build._run must stop a tool that grows past the cap.
+    (2^22 initializer elements take clang about 480 MB; the cap here is 128 MiB.)"""
+    if sandbox.pick() == sandbox.NONE:
+        monkeypatch.setattr(sandbox, "current", lambda: sandbox.NONE)
+    monkeypatch.setattr(build, "TOOL_MAX_MEM", 128 << 20)
+    src = tmp_path / "big.c"
+    src.write_text(_bomb(22))
+    t0 = time.monotonic()
+    with pytest.raises(build.BuildError, match="memory"):
+        build._run([build.clang(), "--target=x86_64-elf", "-fsyntax-only", str(src)], "compile",
+                   own=str(src), workdir=tmp_path, read=(src,))
+    assert time.monotonic() - t0 < 30
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def test_timeout_kills_the_whole_process_group(monkeypatch, tmp_path):
+    monkeypatch.setattr(sandbox, "current", lambda: sandbox.NONE)
+    with pytest.raises(build.BuildError, match="longer than"):
+        build._run(["/bin/sh", "-c", "sleep 60 & echo $! > pid; sleep 60"], "tool", timeout=1, workdir=tmp_path)
+    pid = int((tmp_path / "pid").read_text())
+    deadline = time.monotonic() + 5
+    while _alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not _alive(pid)
+
+
+def test_children_left_behind_are_killed_when_the_tool_exits(monkeypatch, tmp_path):
+    monkeypatch.setattr(sandbox, "current", lambda: sandbox.NONE)
+    t0 = time.monotonic()
+    build._run(["/bin/sh", "-c", "sleep 60 & echo $! > pid"], "tool", timeout=10, workdir=tmp_path)
+    assert time.monotonic() - t0 < 5          # a child holding the output pipe must not hold up the call
+    pid = int((tmp_path / "pid").read_text())
+    deadline = time.monotonic() + 5
+    while _alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not _alive(pid)
+
+
+def test_tool_output_is_capped(monkeypatch, tmp_path):
+    monkeypatch.setattr(sandbox, "current", lambda: sandbox.NONE)
+    monkeypatch.setattr(build, "TOOL_MAX_OUTPUT", 1 << 16)
+    with pytest.raises(build.BuildError, match="output"):
+        build._run(["/bin/sh", "-c", "head -c 1000000 /dev/zero"], "tool", workdir=tmp_path)
 
 
 # -- Linux attacks from code running inside the sandbox ---------------------------------------------------
@@ -503,3 +715,27 @@ def test_inside_attacks_work_without_the_sandbox(lab):
         assert f"{PIN:#x}" in p.stdout and (d / "planted").exists(), p.stderr
     finally:
         us.close()
+
+
+# -- Linux leftovers from the review (M3: Landlock's write rights; M4: the probe must try the linker) ------
+
+@pytest.mark.parametrize("abi", [1, 2, 3, 4, 5, 6, 7])
+def test_landlock_work_folder_rights_make_no_links_or_special_files(abi):
+    handled, ro, rw = sandbox.landlock_rights(abi)
+    special = (sandbox._FS_MAKE_SYM | sandbox._FS_MAKE_FIFO | sandbox._FS_MAKE_SOCK | sandbox._FS_MAKE_CHAR
+               | sandbox._FS_MAKE_BLOCK | sandbox._FS_EXEC)
+    assert handled & special == special             # handled, so denied unless granted
+    assert rw & special == 0
+    assert rw & sandbox._FS_MAKE_REG and rw & sandbox._FS_WRITE_FILE and rw & sandbox._FS_MAKE_DIR
+    assert ro & ~(sandbox._FS_EXEC | sandbox._FS_READ_FILE | sandbox._FS_READ_DIR) == 0
+
+
+def test_probe_fails_when_the_linker_cannot_run(monkeypatch):
+    """lld picks its role from its name; a backend that starts clang but not ld.lld (the review's M4) must
+    not count as working."""
+    kind = next((k for k in BACKENDS if sandbox.available(k)), None)
+    if kind is None:
+        pytest.skip("no working backend here")
+    real_tool = build.tool
+    monkeypatch.setattr(build, "tool", lambda name: "/usr/bin/false" if name == "ld.lld" else real_tool(name))
+    assert not sandbox.available(kind)
