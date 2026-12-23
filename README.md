@@ -572,9 +572,23 @@ When no compiler sandbox works, DrDoom stops instead of compiling, and the plugi
 
 - **macOS:** `/usr/bin/sandbox-exec` must be present (it ships with macOS).
 - **Linux:** install bubblewrap (`sudo apt-get install -y bubblewrap`, Fedora: `sudo dnf install -y
-  bubblewrap`). Ubuntu 23.10 and later block the user namespaces it needs through AppArmor: either
-  `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`, or give `/usr/bin/bwrap` an
-  AppArmor profile with `userns,`. Without bubblewrap, DrDoom falls back to Landlock (kernel 5.13+).
+  bubblewrap`; `drdoom setup` prints the command for your distribution). Ubuntu 23.10 and later block
+  the user namespaces it needs through AppArmor. The narrow fix is an AppArmor profile for
+  `/usr/bin/bwrap` that allows them, in `/etc/apparmor.d/bwrap`:
+
+  ```
+  abi <abi/4.0>,
+  include <tunables/global>
+  profile bwrap /usr/bin/bwrap flags=(unconfined) {
+    userns,
+    include if exists <local/bwrap>
+  }
+  ```
+
+  then `sudo systemctl reload apparmor`. The other fix,
+  `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`, is system-wide: it turns that
+  protection off for every program, not only bubblewrap. Without bubblewrap, DrDoom falls back to
+  Landlock (kernel 5.13+).
   `DRDOOM_SANDBOX=bwrap` or `DRDOOM_SANDBOX=landlock` makes it try only that one.
 
 Only on machines and binaries you trust, you can compile without a sandbox: `drdoom --no-sandbox
@@ -721,7 +735,11 @@ Then add the server to your client with the `claude mcp add` or `codex mcp add` 
 or apk) for anything it finds missing. It saves the Ghidra it finds (through `--ghidra`,
 `GHIDRA_INSTALL_DIR` or an earlier download) or downloads as `ghidra_dir` in `~/.drdoom/config.toml`
 (or under `DRDOOM_HOME`), and says so, so the plugin and `drdoom mcp` find Ghidra without
-`GHIDRA_INSTALL_DIR`. A `ghidra_dir` you set yourself is never replaced, except by `--ghidra`. If it can't reach github.com to download Ghidra, download the
+`GHIDRA_INSTALL_DIR`. A `ghidra_dir` you set yourself is never replaced, except by `--ghidra`. When
+`--ghidra`, `GHIDRA_INSTALL_DIR` or your `ghidra_dir` points somewhere that isn't Ghidra, setup says
+which one and how to fix it, after the check list. It doesn't offer a download over `--ghidra` or
+`GHIDRA_INSTALL_DIR`; for a wrong `ghidra_dir` it offers one as the other choice. If it can't reach
+github.com to download Ghidra, download the
 `ghidra_*_PUBLIC_*.zip` from the [releases page](https://github.com/NationalSecurityAgency/ghidra/releases),
 unzip it, and run `uv run drdoom setup --ghidra /path/to/ghidra`. Run the `uv run` commands in
 the checkout folder, or add `--project /path/to/drdoom` after `uv run`.

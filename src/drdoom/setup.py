@@ -21,7 +21,7 @@ import sys
 import tempfile
 import urllib.request
 import zipfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -69,10 +69,27 @@ def _uv_command(verb: str, *args: str) -> str | None:
     return " ".join([head, "--extra", "ghidra", *args])
 
 
+def _drdoom_on_path() -> bool:
+    """Whether typing ``drdoom`` in a terminal runs this drdoom: the ``drdoom`` on PATH is the script this process
+    started from, or sits next to this Python (a venv, pipx or ``uv tool`` install)."""
+    hit = shutil.which("drdoom")
+    if not hit:
+        return False
+    real = os.path.realpath(hit)
+    if sys.argv and sys.argv[0] and os.path.realpath(sys.argv[0]) == real:
+        return True
+    return os.path.dirname(real) == os.path.dirname(os.path.abspath(sys.executable))
+
+
 def drdoom_command(*args: str) -> str:
     """How to run ``drdoom <args>`` in a terminal, for the way this drdoom was started: the plugin's ``uv run``
-    line, ``uv run --project <checkout>`` from a checkout (no ``drdoom`` on PATH then), else plain ``drdoom``."""
-    return _uv_command("run", "drdoom", *args) or " ".join(["drdoom", *args])
+    line, ``uv run --project <checkout>`` from a checkout (no ``drdoom`` on PATH then), plain ``drdoom`` when
+    that is this drdoom, else ``<this python> -m drdoom``."""
+    cmd = _uv_command("run", "drdoom", *args)
+    if cmd:
+        return cmd
+    head = "drdoom" if _drdoom_on_path() else f"{shlex.quote(sys.executable)} -m drdoom"
+    return " ".join([head, *args])
 
 
 def sync_command() -> str:
@@ -315,6 +332,8 @@ class GhidraFind:
     version: str | None
     source: str | None
     rejected: list[str]
+    # (source, path, why) for each path that was tried and isn't a Ghidra install, in the order tried
+    bad: list[tuple[str, Path, str]] = field(default_factory=list)
 
 
 def managed_ghidra_root() -> Path:
@@ -335,15 +354,18 @@ def find_ghidra(ghidra_arg: str | None, cfg: _config.Config) -> GhidraFind:
         for child in sorted(root.iterdir(), reverse=True):
             if child.is_dir() and not child.name.startswith("."):
                 candidates.append((str(root), child))
-    rejected = []
+    rejected: list[str] = []
+    bad: list[tuple[str, Path, str]] = []
     for source, path in candidates:
         hit = resolve_ghidra_dir(path)
         if hit:
-            return GhidraFind(hit[0], hit[1], source, rejected)
-        rejected.append(f"{source}={path} ({_why_not_ghidra(path)})")
+            return GhidraFind(hit[0], hit[1], source, rejected, bad)
+        why = _why_not_ghidra(path)
+        rejected.append(f"{source}={path} ({why})")
+        bad.append((source, path, why))
         if source == "--ghidra":
             break  # an explicit path is not silently replaced by another one
-    return GhidraFind(None, None, None, rejected)
+    return GhidraFind(None, None, None, rejected, bad)
 
 
 def _why_not_ghidra(path: Path) -> str:
@@ -356,6 +378,7 @@ def _why_not_ghidra(path: Path) -> str:
 
 
 USER_GHIDRA_SOURCES = ("--ghidra", "GHIDRA_INSTALL_DIR")
+CONFIG_GHIDRA_SOURCE = "config ghidra_dir"
 
 
 def wrong_user_ghidra(found: GhidraFind) -> str | None:
@@ -363,11 +386,51 @@ def wrong_user_ghidra(found: GhidraFind) -> str | None:
     found: then setup says so instead of offering a download."""
     if found.path is not None:
         return None
-    for r in found.rejected:
-        source = r.split("=", 1)[0]
+    for source, _path, _why in found.bad:
         if source in USER_GHIDRA_SOURCES:
             return source
     return None
+
+
+def wrong_config_ghidra(found: GhidraFind, cfg: _config.Config) -> str | None:
+    """When no Ghidra was found and the config's ghidra_dir isn't one: "user" if the user set that line, "setup"
+    if an earlier drdoom setup saved it (and may replace it). Else None."""
+    if found.path is not None or not any(source == CONFIG_GHIDRA_SOURCE for source, _, _ in found.bad):
+        return None
+    return "setup" if cfg.ghidra_dir == cfg.ghidra_dir_saved_by_setup else "user"
+
+
+def ghidra_setting_problems(found: GhidraFind, cfg: _config.Config) -> list[str]:
+    """One message for each Ghidra path the user gave (--ghidra, GHIDRA_INSTALL_DIR, the config's ghidra_dir)
+    that isn't a Ghidra install: what is wrong with it and how to fix it. setup prints them after the check
+    list, before any download question. A wrong config line next to a Ghidra that was found is left to
+    remember_ghidra's message."""
+    out = []
+    for source, path, why in found.bad:
+        if source == "--ghidra":
+            out.append(f"--ghidra {path} {why}. Give the Ghidra folder (the one that holds "
+                       "Ghidra/application.properties, or the folder it was unzipped into), or leave --ghidra out "
+                       "to have setup offer a download.")
+        elif source == "GHIDRA_INSTALL_DIR":
+            msg = f"GHIDRA_INSTALL_DIR is set to {path}, which {why}"
+            if found.path is None:
+                msg += (", so setup doesn't offer a download over it. Point it at your Ghidra folder (`export "
+                        "GHIDRA_INSTALL_DIR=/path/to/ghidra_<version>_PUBLIC`), or remove it (`unset "
+                        f"GHIDRA_INSTALL_DIR`) and run `{drdoom_command('setup')}` again to download one.")
+            else:
+                msg += (f": drdoom skips it and uses {found.path}. Point it at a Ghidra folder, or remove it "
+                        "(`unset GHIDRA_INSTALL_DIR`).")
+            out.append(msg)
+        elif source == CONFIG_GHIDRA_SOURCE and found.path is None:
+            where = _config.config_path()
+            if wrong_config_ghidra(found, cfg) == "setup":
+                out.append(f"ghidra_dir = {path} in {where} {why} (an earlier drdoom setup saved it). Setup "
+                           "replaces it with the Ghidra it downloads.")
+            else:
+                out.append(f"ghidra_dir = {path} in {where} {why}. Fix that line, or run "
+                           f"`{drdoom_command('setup', '--ghidra', '/path/to/ghidra')}` to use a Ghidra you have. "
+                           "A download leaves your line as it is.")
+    return out
 
 
 def check_ghidra(found: GhidraFind) -> Check:
@@ -437,7 +500,7 @@ def remember_ghidra(cfg: _config.Config, found: GhidraFind, explicit: bool) -> C
     else:
         msg += (f" This run uses {new} ({how}); the plugin and drdoom mcp use the config's one unless they see "
                 "GHIDRA_INSTALL_DIR.")
-    msg += f" To save {new} instead, run drdoom setup again with --ghidra {shlex.quote(new)}."
+    msg += f" To save {new} instead, run `{drdoom_command('setup', '--ghidra', shlex.quote(new))}`."
     return ConfigUpdate(False, msg)
 
 

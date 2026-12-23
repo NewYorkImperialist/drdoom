@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import shlex
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -210,7 +211,10 @@ def test_missing_ghidra_outside_the_plugin_names_a_command_that_runs(x86, tmp_pa
         mcp_server.Store(out_root=tmp_path).analyze(x86.path)
     assert f"\n  {want}\n" in str(e.value)
     monkeypatch.setattr(dsetup, "checkout_root", lambda: None)    # installed as a tool: `drdoom` is on PATH
+    monkeypatch.setattr(dsetup, "_drdoom_on_path", lambda: True)
     assert mcp_server.setup_command() == "drdoom setup"
+    monkeypatch.setattr(dsetup, "_drdoom_on_path", lambda: False)  # installed, but not on PATH
+    assert mcp_server.setup_command() == f"{shlex.quote(sys.executable)} -m drdoom setup"
     monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", "/p dir")
     assert mcp_server.setup_command() == "uv run --frozen --project '/p dir' --extra ghidra drdoom setup"
     assert mcp_server.sync_command() == "uv sync --frozen --project '/p dir' --extra ghidra"

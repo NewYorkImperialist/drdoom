@@ -96,7 +96,9 @@ def _say(out: Output, message: str) -> None:
         out.console.print(Text(message), soft_wrap=True)
 
 
-def _offer_ghidra_download(out: Output, yes: bool) -> tuple[Path, str] | None:
+def _offer_ghidra_download(out: Output, yes: bool, instead: bool = False) -> tuple[Path, str] | None:
+    """Ask before downloading Ghidra (--yes: don't ask). `instead`: the user's own ghidra_dir is wrong, so the
+    question offers the download as the other way out."""
     if out.json and not yes:
         out.info("Ghidra download skipped: --json without --yes")
         return None
@@ -106,8 +108,9 @@ def _offer_ghidra_download(out: Output, yes: bool) -> tuple[Path, str] | None:
         out.error(f"could not look up the latest Ghidra release: {e}")
         return None
     size = f"{asset.size / 1e6:.0f} MB" if asset.size else "unknown size"
-    prompt = (f"No Ghidra found. Download {asset.name} ({size}) from the official "
-              f"NationalSecurityAgency/ghidra release into {_setup.managed_ghidra_root()}?")
+    where = (f"{asset.name} ({size}) from the official NationalSecurityAgency/ghidra release into "
+             f"{_setup.managed_ghidra_root()}")
+    prompt = f"Download {where} instead?" if instead else f"No Ghidra found. Download {where}?"
     if not yes:
         try:
             if not click.confirm(prompt, default=False):
@@ -150,10 +153,15 @@ def setup(ctx: click.Context, ghidra_path: Path | None, yes: bool) -> None:
     for c in checks:
         _print_check(out, c)
     _say(out, update.message)
+    # A Ghidra path the user gave that isn't Ghidra: what is wrong with it and how to fix it.
+    for problem in _setup.ghidra_setting_problems(found, cfg):
+        _say(out, problem)
 
-    # No download when the user pointed --ghidra or GHIDRA_INSTALL_DIR somewhere wrong: the fix list says so.
+    # No download when the user pointed --ghidra or GHIDRA_INSTALL_DIR somewhere wrong: the message above and the
+    # fix list say how to fix it. A wrong ghidra_dir of their own gets the download as the other way out.
     if found.path is None and _setup.wrong_user_ghidra(found) is None:
-        got = _offer_ghidra_download(out, yes)
+        instead = _setup.wrong_config_ghidra(found, cfg) == "user"
+        got = _offer_ghidra_download(out, yes, instead=True) if instead else _offer_ghidra_download(out, yes)
         if got:
             found = _setup.GhidraFind(got[0], got[1], "download", [])
             checks = [_setup.check_ghidra(found) if c.name == "Ghidra" else c for c in checks]
