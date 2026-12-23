@@ -1224,26 +1224,44 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
 SKIPPED = ("not compared",)
 
 
-def _skip_arg(sig: Signature, i: int, o: tuple[str, int | None], ob: tuple[str, int | None] | None) -> bool:
-    """Whether argument register i of a call to a callee with no Signature is left out of the comparison, as
-    equiv.Differ._skip: o is where the original's value comes from, ob the rewrite's (Run.origins). Left out:
-    what an earlier call left in a register that never carries a result (CLOBBER, assumption A10); the second
-    result register after a callee whose signature gives at most 8 bytes (CLOBBER2, labelled "ret2"), or
-    after the same call in both versions; a register untouched since entry past this function's declared
-    parameters (labelled "entry"). The prover's labels ("clobber", "ret2", "entry") make the verdict say what
-    it rests on; random testing leaves the same registers out, so it never contradicts such a proof."""
+# What compare leaves out, by the label it needs when the left-out values differ between the versions
+# (skips_that_mattered): the prover's relaxation keys for left-out argument registers (equiv._relaxation_labels),
+# a float argument the original never set, and the bits of NaN results.
+SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_UNSET, SKIP_NAN = "clobber", "ret2", "entry", "unset", "nan"
+SKIP_ORDER = (SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_UNSET, SKIP_NAN)
+
+
+def _skip_reason(sig: Signature, i: int, o: tuple[str, int | None], ob: tuple[str, int | None] | None
+                 ) -> str | None:
+    """Why argument register i of a call to a callee with no Signature is left out of the comparison, as
+    equiv.Differ._skip (None: it is compared): o is where the original's value comes from, ob the rewrite's
+    (Run.origins). Left out: what an earlier call left in a register that never carries a result (CLOBBER,
+    assumption A10: "clobber"); the second result register after a callee whose signature gives at most 8
+    bytes (CLOBBER2: "ret2"), or after the same call in both versions ("clobber"); a register untouched since
+    entry past this function's declared parameters ("entry"). The prover's labels make the verdict say what it
+    rests on; random testing leaves the same registers out, so it never contradicts such a proof, and its
+    verdict carries the same label when a left-out value differed (skips_that_mattered)."""
     kind, src = o
     if kind in (CLOBBER2, RESULT2) and ob is not None and ob[0] in (CLOBBER2, RESULT2) and src is not None \
             and src == ob[1]:
-        return True
-    if kind in (CLOBBER, CLOBBER2):
-        return True
-    return kind == ENTRY and not sig.variadic and i >= len(sig.arg_bytes)
+        return SKIP_CLOBBER
+    if kind == CLOBBER:
+        return SKIP_CLOBBER
+    if kind == CLOBBER2:
+        return SKIP_RET2
+    return SKIP_ENTRY if kind == ENTRY and not sig.variadic and i >= len(sig.arg_bytes) else None
 
 
-def _events_skipped(sig: Signature, a: Run, b: Run, ea: list, eb: list) -> tuple[list, list]:
+def _skip_arg(sig: Signature, i: int, o: tuple[str, int | None], ob: tuple[str, int | None] | None) -> bool:
+    """Whether argument register i of a call to a callee with no Signature is left out (_skip_reason)."""
+    return _skip_reason(sig, i, o, ob) is not None
+
+
+def _events_skipped(sig: Signature, a: Run, b: Run, ea: list, eb: list,
+                    differed: set[str] | None = None) -> tuple[list, list]:
     """ea, eb (_events_by_place of a, b) with SKIPPED in both wherever _skip_arg leaves an argument out.
-    A frame pointer in either version is still compared by place."""
+    A frame pointer in either version is still compared by place. differed: gets the _skip_reason of every
+    left-out argument whose values differ between the versions."""
     ea, eb = list(ea), list(eb)
     for k, oa in a.origins.items():
         if k >= len(ea) or k >= len(eb) or ea[k][0] != eb[k][0] or len(ea[k][1]) != len(eb[k][1]):
@@ -1253,7 +1271,10 @@ def _events_skipped(sig: Signature, a: Run, b: Run, ea: list, eb: list) -> tuple
         for i, o in enumerate(oa[:len(xa)]):
             if isinstance(xa[i], tuple) or isinstance(xb[i], tuple):
                 continue                        # a frame pointer (or UNSET): compared as it is
-            if _skip_arg(sig, i, o, ob[i] if ob is not None and i < len(ob) else None):
+            why = _skip_reason(sig, i, o, ob[i] if ob is not None and i < len(ob) else None)
+            if why is not None:
+                if differed is not None and xa[i] != xb[i]:
+                    differed.add(why)
                 xa[i] = xb[i] = SKIPPED
         ea[k], eb[k] = (ea[k][0], tuple(xa)), (eb[k][0], tuple(xb))
     return ea, eb
@@ -1268,6 +1289,29 @@ def _events_unset_like(ea: list, eb: list) -> list:
             ab = tuple(UNSET if x == UNSET else y for x, y in zip(aa, ab))
         out.append((tb, ab))
     return out + eb[len(ea):]
+
+
+def skips_that_mattered(arch: Arch, sig: Signature, a: Run, b: Run, floats: FloatLayout | None = None
+                        ) -> set[str]:
+    """What compare left out of two runs where leaving it out decided the comparison (SKIP_*): an argument
+    register _skip_reason leaves out holding different values in the two versions; a float argument the
+    original never set (UNSET) where the rewrite passes a value; float results that are NaNs with different
+    bits (_same_float). Meaningful only for runs compare found no difference in (verify.Pair.fuzz asks only
+    then); empty for inconclusive runs. `a` is the original."""
+    if not conclusive(a, b) or (a.error is None) != (b.error is None):
+        return set()
+    out: set[str] = set()
+    if a.error is None and not (a.tail and b.tail):
+        for r, n in (floats.ret if floats is not None else ()):
+            m = (1 << (8 * n)) - 1
+            va, vb = a.vregs.get(r, 0) & m, b.vregs.get(r, 0) & m
+            if va != vb and _same_float(va, vb, n):
+                out.add(SKIP_NAN)
+    ea, eb = _events_skipped(sig, a, b, _events_by_place(a), _events_by_place(b), out)
+    for (_, aa), (_, ab) in zip(ea, eb):
+        if UNSET in aa and len(aa) == len(ab) and any(x == UNSET and y != UNSET for x, y in zip(aa, ab)):
+            out.add(SKIP_UNSET)
+    return out
 
 
 def _events_by_place(run: Run) -> list:

@@ -25,10 +25,10 @@ Assumptions (part of the trusted base, recorded in every certificate):
       above are separate unknowns per version, unless the Signature trusts the declared type (a proof that
       needs that is labelled by the pipeline).
   A5. (x86-64) The direction flag is clear at entry.
-  A6. Accesses through addresses not computed from the entry stack pointer (pointer arguments, pointers
-      loaded from memory or returned by callees, plus offsets) touch no byte of the function's stack window,
+  A6. The original's accesses through addresses not computed from the entry stack pointer (pointer
+      arguments, pointers loaded from memory or returned by callees, plus offsets) touch no byte of the function's stack window,
       nor (x86-64) the return address its call pushed, unless a callee that may have reached the frame (A7)
-      produced the address.
+      produced the address. The recovered C's accesses add no such assumption.
   A7. A callee that may reach the caller's frame (a frame address is in an argument register, in the
       struct-return or static-chain register (x8, for every callee, whatever its signature or proof says;
       R10 or x18), in a declared stack argument, in an undeclared stack slot, or anywhere in

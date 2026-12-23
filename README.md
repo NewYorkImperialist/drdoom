@@ -47,7 +47,8 @@ FUN_00402b10  ->  read_chunk_length
 *Illustrative output: the CLI is under construction.*
 
 A PROVEN function comes with an SMT-LIB certificate that anyone can re-check
-with an off-the-shelf solver, without running DrDoom. A COUNTEREXAMPLE comes
+with an off-the-shelf solver, without DrDoom's own solver run (the query itself
+still comes from DrDoom's lifting). A COUNTEREXAMPLE comes
 with an input you can replay on both versions, and the agent uses that input to
 repair the C.
 
@@ -104,7 +105,9 @@ The CLI opens with:
 - **A verdict per function.** Every finished function ends as PROVEN, BOUNDED,
   TESTED, UNKNOWN or COUNTEREXAMPLE (see [Verdicts](#verdicts) for the labelled forms).
 - **Re-checkable certificates.** Each proof is exported as a standard SMT-LIB
-  `.smt2` file. Re-run it with z3 or cvc5 without running DrDoom at all.
+  `.smt2` file. Re-run it with z3 (or another SMT-LIB solver) to confirm the solver's
+  answer without DrDoom's own solver run. That the query says "these two behave the same"
+  still rests on DrDoom's lifting and symbolic execution.
 - **Concrete counterexamples.** When the versions differ, DrDoom produces an input
   that shows the difference and replays it on both the original and the recompiled
   function.
@@ -126,13 +129,23 @@ Every finished function has exactly one verdict:
 |---|---|
 | **PROVEN** | Full SMT proof of equivalence, with a certificate: loop-free code, or loops that always end within the bound. Holds under the [trusted base and assumptions](#trusted-base-and-assumptions). |
 | **BOUNDED (K=8)** | Proven for every input on which each loop runs at most K iterations (no instruction runs more than K+1 times), with a certificate; inputs that loop longer are not covered by the proof. Default K = 8. The verdict always states K. |
-| **PROVEN (assumes …)** / **BOUNDED (K=…, assumes …)** | Proven only if callers and callees use values as the named declared types say (for example the return type's width). Compared in full, the two differ in bits those types leave unused. Never shown as plain PROVEN. |
+| **PROVEN (assumes …)** / **BOUNDED (K=…, assumes …)** | Proven only if each named label holds: most say callers and callees use values as the declared types say (for example the return type's width); some rest on the calling convention and on what the compiler kept in registers, or on no argument having been passed on the stack. Compared in full, the two can differ in what a label leaves out. Never shown as plain PROVEN. |
 | **TESTED** | No proof. The two versions agreed under differential testing on fuzzed inputs, with at least 50 runs that ran to completion. |
-| **UNKNOWN** | No proof, and fewer than 50 random runs ran to completion (the rest faulted, ran out of steps, or touched memory the emulator can't model; the detail says which). Not checked. Its C is kept under `attempts/`, not next to the accepted files. |
+| **UNKNOWN** | No proof, and either fewer than 50 random runs ran to completion (the rest faulted, ran out of steps, or touched memory the emulator can't model; the detail says which), or the runs agreed but left a floating-point value uncompared ("floating-point values not compared"). Not checked. Its C is kept under `attempts/`, not next to the accepted files. |
 | **COUNTEREXAMPLE** | The two versions behave differently. Comes with a concrete input that shows the difference on both. |
 | **PROVER_BUG** | The prover said PROVEN, or BOUNDED and the input stayed within the bound, but testing found a difference. A DrDoom bug: nothing is recorded as proven. |
 
 TESTED is weaker evidence than PROVEN, and DrDoom reports it as such; UNKNOWN is no evidence at all.
+
+Random testing leaves out what the prover leaves out, and a little more: at a call through a function
+pointer, argument registers that hold only what an earlier call left there or, past the function's declared
+parameters, what they held at entry; a floating-point argument the original never set; and which NaN a
+floating-point result is (any two NaNs count as equal). When a value left out this way differed between the
+two versions in at least one completed run, the verdict says what it rests on, with the prover's wording where
+the prover has a label for it, e.g. TESTED (no proof; 500/500 random runs completed and agree; assumes callees
+with no known signature read no argument register the original leaves untouched past this function's 1
+declared parameter(s)). The same label is in `report.json` (`label`, `assumes`, and `fuzz.skipped`) and in the
+plugin's result. No label means nothing left out ever differed.
 In the plugin, a function also shows `build_error`, `rejected` or `failed` while it isn't done, and a
 setup problem (no compiler sandbox, no clang, Ghidra or Java missing) comes back as SETUP_ERROR, which
 is never counted against the C.
@@ -251,7 +264,8 @@ function is PROVEN and the query is saved as a certificate.
 testing: it runs the original and recompiled functions in the
 [Unicorn](https://www.unicorn-engine.org/) emulator on fuzzed inputs and compares
 their observables. If they always agree and at least 50 runs ran to completion,
-the function is TESTED; with fewer it is UNKNOWN.
+the function is TESTED; with fewer, or when a floating-point value was left
+uncompared, it is UNKNOWN.
 
 **Counterexample.** If the solver or the fuzzer finds an input where the two
 versions differ, DrDoom records that input and replays it on both versions to
@@ -268,8 +282,11 @@ else (the C didn't build, or was rejected).
 ## Certificates
 
 Each proof is exported as a standard SMT-LIB certificate (`.smt2`). You don't have
-to trust DrDoom's own solver run: re-check any certificate with an independent
-solver such as [z3](https://github.com/Z3Prover/z3) or [cvc5](https://cvc5.github.io/).
+to trust DrDoom's own solver run: re-check any certificate with the
+[z3](https://github.com/Z3Prover/z3) command-line program or another SMT-LIB solver
+(so far certificates have been re-checked with z3 and with cvc5's Python API). A
+re-check confirms the solver's answer to the query; that the query encodes "these two
+behave the same" still rests on DrDoom's lifting and symbolic execution.
 
 Before solving, DrDoom rewrites bit-vector arithmetic into a canonical linear form,
 so two adder trees that compute the same sum in a different order become the same
@@ -338,9 +355,10 @@ match:
   holding what an earlier call left there is treated like the junk above; x8 still
   holding its entry value is left out with its own label, since it is junk only if
   the function really returns no struct, as its recovered C says). A function returning a struct through memory
-  (x86-64 RDI, arm64 x8) is compared by that memory and, on x86-64, by RAX, which
+  (x86-64 RDI, arm64 x8) can be compared by that memory and, on x86-64, by RAX, which
   must hand the address back; on arm64 x0 is undefined and is left out with a
-  label;
+  label. The pipeline does not yet ask for such proofs: a function that returns a
+  struct through a hidden pointer, or calls one, is tested only;
 - what a callee returns is the same in both versions only in the bits its ABI makes
   it define (the declared width; Apple arm64: 32 bits for char and short). The bits
   above are unknown and may differ between the versions. If a proof needs them to
@@ -369,19 +387,21 @@ A proof is only as good as what it rests on. DrDoom assumes:
   describe by the system's own loader: dyld on macOS 11 or later, or glibc's or musl's
   ld.so on Linux. The page size isn't in the file, so DrDoom treats as read-only only
   what is read-only at the largest page size the binary's layout allows (up to 64 KiB
-  on aarch64 Linux). Recovered C that writes an address from the original as a plain
-  number can be PROVEN even though it would be wrong once the binary is loaded
-  somewhere else.
+  on aarch64 Linux). Recovered C that uses an address from the original as a plain
+  number would be right only at that address, so DrDoom sends such C back before
+  proving it and asks for the symbol instead (unless the original function uses the
+  same absolute address itself).
 - The stack pointer is ABI-aligned on entry, and the stack frame does not overlap
   the binary's own memory. DrDoom takes the frame to be the 64 KiB below the entry
   stack pointer.
 - Pointer arguments do not point into the callee's own stack frame, or (on x86-64)
   at the return address its call pushed. The same holds for every address the
   function did not compute from its own stack pointer: pointers loaded from memory
-  or returned by callees, plus any offset from them. No byte of an access through
-  such an address lands there. (No real caller can hand a
-  function a pointer into a stack frame that does not exist yet.) The one exception
-  is below.
+  or returned by callees, plus any offset from them. No byte of the original's
+  accesses through such an address lands there. (No real caller can hand a
+  function a pointer into a stack frame that does not exist yet.) Only the
+  original's accesses count: the recovered C's accesses add no assumption, so it
+  can't rule out the inputs where it misbehaves. The one exception is below.
 - Callees are unknown functions of what they can observe: their results depend only
   on their arguments and the memory visible to them. A plain PROVEN takes nothing
   from a callee's prototype beyond where its arguments and result sit and how wide
@@ -530,15 +550,17 @@ DrDoom reads untrusted binaries and compiles C written by a language model, so:
   pick a folder inside `./drdoom-out` (start the server with `drdoom mcp --out-root DIR`
   to move it). DrDoom refuses to write through a symbolic link there, so an archive
   can't redirect output into your files. Ghidra's analysis cache goes to a per-user
-  cache directory.
+  cache directory, and Ghidra's settings and log to `~/.drdoom/ghidra-settings`, so DrDoom
+  doesn't change your own Ghidra settings (recent projects, last opened project).
 - **Saved progress.** The plugin's `report.json` is signed with a key in `~/.drdoom`
   and is only picked up again if the signature matches, so a `report.json` that came
   with a download can't mark functions as proven. Picked-up results are labelled
   "restored, not re-checked".
 - **Limits.** Binaries over 512 MiB, or whose segments need more than 1 GiB of memory,
   are refused. Ghidra gets an hour for analysis and an hour for decompiling
-  (`DRDOOM_ANALYSIS_MAX_SECONDS` changes both). `drdoom prove` stops before starting if
-  more than 200 functions would be proved (`--max-functions`). Tool arguments have
+  (`DRDOOM_ANALYSIS_MAX_SECONDS` changes both). After the Ghidra analysis, `drdoom prove`
+  stops before any model call if more than 200 functions would be proved
+  (`--max-functions`). Tool arguments have
   size limits (C source: 256 KiB).
 - **Cost.** In the plugin, your own Claude Code session writes the C on your plan. The
   standalone CLI calls the Claude API with your key and shows the running cost.
@@ -677,19 +699,23 @@ uvx --from z3-solver z3 examples/clamp-counterexample/clamp.query.smt2  # sat: t
 
 ### Quick start
 
-*The standalone CLI (`drdoom prove`) is under construction; `drdoom setup` and the plugin work.*
+**Claude Code plugin** (no API key, no `ant`). Run the two `claude plugin` commands
+[above](#install-as-a-claude-code-plugin--mcp-server), then ask Claude to decompile a binary. If
+Ghidra or anything else is missing, the first `drdoom_open` prints the `drdoom setup` command to
+paste into a terminal.
+
+**MCP server from a checkout** (Codex, Cursor or any MCP client; no API key, no `ant`):
 
 ```sh
 git clone https://github.com/NewYorkImperialist/drdoom.git
 cd drdoom
-uv sync --extra ghidra
-ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
-uv run drdoom setup            # checks Python, clang, Ghidra + JDK 21, the compiler sandbox,
-                               # z3 and (optional) credentials, and
-                               # prints the command that fixes each missing one;
+uv sync --extra ghidra         # keep --extra ghidra: a plain uv sync removes pyghidra
+uv run drdoom setup            # checks Python, clang, Ghidra + JDK 21, the compiler sandbox and z3,
+                               # prints the command that fixes each missing one, then
                                # offers to download Ghidra if it's missing
-uv run drdoom prove <binary>
 ```
+
+Then add the server to your client with the `claude mcp add` or `codex mcp add` line above.
 
 `drdoom setup` prints the exact install command for your system (Homebrew, apt, dnf, pacman, zypper
 or apk) for anything it finds missing. It saves the Ghidra it finds (through `--ghidra`,
@@ -697,7 +723,16 @@ or apk) for anything it finds missing. It saves the Ghidra it finds (through `--
 (or under `DRDOOM_HOME`), and says so, so the plugin and `drdoom mcp` find Ghidra without
 `GHIDRA_INSTALL_DIR`. A `ghidra_dir` you set yourself is never replaced, except by `--ghidra`. If it can't reach github.com to download Ghidra, download the
 `ghidra_*_PUBLIC_*.zip` from the [releases page](https://github.com/NationalSecurityAgency/ghidra/releases),
-unzip it, and run `uv run drdoom setup --ghidra /path/to/ghidra`.
+unzip it, and run `uv run drdoom setup --ghidra /path/to/ghidra`. Run the `uv run` commands in
+the checkout folder, or add `--project /path/to/drdoom` after `uv run`.
+
+**Standalone CLI** (`drdoom prove`). This one is still under construction. It calls the Claude
+API itself, so after the checkout steps above it also needs credentials:
+
+```sh
+ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+uv run drdoom prove <binary>
+```
 
 ## License
 

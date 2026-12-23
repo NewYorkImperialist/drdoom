@@ -52,6 +52,12 @@ def report_key() -> bytes:
     return key
 
 
+def ghidra_settings_root() -> Path:
+    """Where Ghidra keeps its settings, log and plugin cache while drdoom runs it (``<home>/ghidra-settings``),
+    so drdoom never edits the user's own Ghidra settings (recent projects, last opened project)."""
+    return (home() / "ghidra-settings").absolute()
+
+
 def _ghidra_ok(p: Path) -> bool:
     """Ghidra refuses a project path with any element starting with '.' (e.g. ~/.drdoom)."""
     return not any(part.startswith(".") for part in p.parts)

@@ -36,6 +36,48 @@ ANT_LOGIN_HINT = "ant auth login   # or set ANTHROPIC_API_KEY"
 ANT_INSTALL_HINT = "curl -fsSL https://platform.claude.com/install/ant.sh | sh"
 
 PY_MODULES = ("z3", "pypcode", "unicorn", "lief")
+SANDBOX_EXEC_PATH = "/usr/bin/sandbox-exec"
+
+
+# -- the commands a user can paste --------------------------------------------------
+
+
+def plugin_root() -> str | None:
+    """The plugin's folder when drdoom runs as the Claude Code plugin (plugin.json passes it on)."""
+    return os.environ.get("DRDOOM_PLUGIN_ROOT") or os.environ.get("CLAUDE_PLUGIN_ROOT") or None
+
+
+def checkout_root() -> Path | None:
+    """The drdoom checkout this code runs from (``uv sync`` installs it editable), else None."""
+    root = Path(__file__).resolve().parents[2]
+    return root if (root / "pyproject.toml").is_file() and (root / "src" / "drdoom").is_dir() else None
+
+
+def _uv_command(verb: str, *args: str) -> str | None:
+    """``uv <verb> ... --extra ghidra <args>`` for the plugin's environment or this checkout, else None.
+    Every route keeps ``--extra ghidra``: uv syncs exactly, so leaving it out uninstalls pyghidra."""
+    root = plugin_root()
+    if root:
+        venv = os.environ.get("UV_PROJECT_ENVIRONMENT")
+        env = f"UV_PROJECT_ENVIRONMENT={shlex.quote(venv)} " if venv else ""
+        head = f"{env}uv {verb} --frozen --project {shlex.quote(root)}"
+    else:
+        checkout = checkout_root()
+        if checkout is None:
+            return None
+        head = f"uv {verb} --project {shlex.quote(str(checkout))}"
+    return " ".join([head, "--extra", "ghidra", *args])
+
+
+def drdoom_command(*args: str) -> str:
+    """How to run ``drdoom <args>`` in a terminal, for the way this drdoom was started: the plugin's ``uv run``
+    line, ``uv run --project <checkout>`` from a checkout (no ``drdoom`` on PATH then), else plain ``drdoom``."""
+    return _uv_command("run", "drdoom", *args) or " ".join(["drdoom", *args])
+
+
+def sync_command() -> str:
+    """The ``uv sync`` that installs drdoom's packages, pyghidra included."""
+    return _uv_command("sync") or "uv sync --extra ghidra   # in the drdoom checkout"
 
 
 def package_manager() -> str:
@@ -81,7 +123,7 @@ INSTALL = {
     "bubblewrap": {"brew": "/usr/bin/sandbox-exec is missing: it ships with macOS",
                    **_linux_commands("bubblewrap"), "other": _every_distro("bubblewrap")},
     "z3": {"brew": "brew install z3", **_linux_commands("z3"),
-           "other": "uv run z3 FILE   (the z3 command comes with uv sync)"},
+           "other": "uv run z3 FILE   (the z3 command comes with uv sync --extra ghidra)"},
 }
 
 
@@ -124,7 +166,7 @@ def check_python() -> Check:
     v = sys.version_info
     ok = v >= (3, 12)
     return Check("Python >= 3.12", ok, f"{v.major}.{v.minor}.{v.micro}",
-                 "" if ok else "uv python install 3.12 && uv sync")
+                 "" if ok else f"uv python install 3.12 && {sync_command()}")
 
 
 def _find_tool(name: str) -> str | None:
@@ -172,13 +214,13 @@ def check_modules() -> list[Check]:
                 ver = m.get_version_string()
             out.append(Check(f"python module {mod}", True, str(ver)))
         except Exception as e:  # noqa: BLE001 - any import failure is a failed check
-            out.append(Check(f"python module {mod}", False, f"{type(e).__name__}: {e}", "uv sync"))
+            out.append(Check(f"python module {mod}", False, f"{type(e).__name__}: {e}", sync_command()))
     # Only find it: importing pyghidra is not needed to know it's installed.
     if importlib.util.find_spec("pyghidra") is not None:
         out.append(Check("python module pyghidra", True, "installed"))
     else:
         out.append(Check("python module pyghidra", False, "not installed",
-                         "uv sync --extra ghidra", note="the ghidra extra: runs Ghidra's decompiler"))
+                         sync_command(), note="the ghidra extra: runs Ghidra's decompiler"))
     return out
 
 
@@ -226,7 +268,13 @@ def check_java() -> Check:
         major = java_major(java)
         if major is not None and major >= 21:
             return Check("JDK 21+", True, f"Java {major} ({java}, via {source})")
-        seen.append(f"{source}: {'Java ' + str(major) if major else 'unusable'}")
+        if major is not None:
+            seen.append(f"{source}: Java {major}")
+        elif source == "PATH" and sys.platform == "darwin" and os.path.realpath(java) == "/usr/bin/java":
+            # Apple's /usr/bin/java only says "Unable to locate a Java Runtime" when no JDK is installed.
+            seen.append("no JDK is installed (/usr/bin/java is Apple's stub, not a JDK)")
+        else:
+            seen.append(f"{source}: {java} did not run")
     detail = "; ".join(seen) if seen else "no java found"
     return Check("JDK 21+", False, detail, hint, note="Ghidra needs it")
 
@@ -292,21 +340,48 @@ def find_ghidra(ghidra_arg: str | None, cfg: _config.Config) -> GhidraFind:
         hit = resolve_ghidra_dir(path)
         if hit:
             return GhidraFind(hit[0], hit[1], source, rejected)
-        rejected.append(f"{source}={path} (no Ghidra/application.properties)")
+        rejected.append(f"{source}={path} ({_why_not_ghidra(path)})")
         if source == "--ghidra":
             break  # an explicit path is not silently replaced by another one
     return GhidraFind(None, None, None, rejected)
+
+
+def _why_not_ghidra(path: Path) -> str:
+    path = path.expanduser()
+    if not path.exists():
+        return "does not exist"
+    if not path.is_dir():
+        return "is a file, not a folder"
+    return "is not a Ghidra folder: no Ghidra/application.properties"
+
+
+USER_GHIDRA_SOURCES = ("--ghidra", "GHIDRA_INSTALL_DIR")
+
+
+def wrong_user_ghidra(found: GhidraFind) -> str | None:
+    """Which of --ghidra or GHIDRA_INSTALL_DIR the user set to a path that isn't Ghidra, when no Ghidra was
+    found: then setup says so instead of offering a download."""
+    if found.path is not None:
+        return None
+    for r in found.rejected:
+        source = r.split("=", 1)[0]
+        if source in USER_GHIDRA_SOURCES:
+            return source
+    return None
 
 
 def check_ghidra(found: GhidraFind) -> Check:
     if found.path:
         return Check("Ghidra", True, f"{found.version} at {found.path} (via {found.source})")
     detail = "; ".join(found.rejected) if found.rejected else "not found"
-    return Check("Ghidra", False, detail,
-                 "drdoom setup --yes   # downloads the latest Ghidra release\n"
-                 "drdoom setup --ghidra /path/to/ghidra   # or use one you already have\n"
-                 "# no network access to github.com? download the ghidra_*_PUBLIC_*.zip from\n"
-                 "# https://github.com/NationalSecurityAgency/ghidra/releases, unzip it, and use --ghidra")
+    hint = (f"{drdoom_command('setup', '--yes')}   # downloads the latest Ghidra release\n"
+            f"{drdoom_command('setup', '--ghidra', '/path/to/ghidra')}   # or use one you already have\n"
+            "# no network access to github.com? download the ghidra_*_PUBLIC_*.zip from\n"
+            "# https://github.com/NationalSecurityAgency/ghidra/releases, unzip it, and use --ghidra")
+    if wrong_user_ghidra(found) == "GHIDRA_INSTALL_DIR":
+        hint = ("# GHIDRA_INSTALL_DIR is set to a path that isn't Ghidra: fix it, or unset it\n"
+                "unset GHIDRA_INSTALL_DIR\n" + hint)
+    return Check("Ghidra", False, detail, hint)
 
 
 def _source_text(source: str | None) -> str:
@@ -419,7 +494,7 @@ def _sandbox_probe_tool() -> str | None:
 
 
 def _sandbox_exec_present() -> bool:
-    return os.path.exists("/usr/bin/sandbox-exec")
+    return os.path.exists(SANDBOX_EXEC_PATH)
 
 
 def _userns_blocked_by_apparmor() -> bool:
@@ -438,17 +513,17 @@ def check_sandbox() -> Check:
         return Check(name, True, f"off ({sandbox.OPT_OUT_ENV} or --no-sandbox): compiling without a sandbox")
     kind = sandbox.pick()
     if kind != sandbox.NONE:
-        return Check(name, True, kind)
+        return Check(name, True, f"{kind}: clang and lld run inside it, so C written for a hostile binary "
+                                 "can't read or change your files (README: Sandbox)")
     tried = ", ".join(sandbox.candidates()) or "none for this OS"
     if not _sandbox_probe_tool():
         return Check(name, False, f"not tested: the test compiles with clang, which was not found (tried: {tried})",
                      install_hint("clang"), note=NO_SANDBOX_EFFECT)
     if not sys.platform.startswith("linux"):
         if sys.platform == "darwin" and _sandbox_exec_present():
-            return Check(name, False, f"none works here: {tried} is present but failed to run clang", "",
-                         note=NO_SANDBOX_EFFECT)
-        return Check(name, False, f"none works here (tried: {tried})", install_hint("bubblewrap"),
-                     note=NO_SANDBOX_EFFECT)
+            return Check(name, False, f"none works here: {tried} is present but failed to run clang",
+                         sandbox_hint(), note=NO_SANDBOX_EFFECT)
+        return Check(name, False, f"none works here (tried: {tried})", sandbox_hint(), note=NO_SANDBOX_EFFECT)
     if not _bwrap_installed():
         landlock = "" if sandbox.landlock_abi() else "; Landlock, the fallback, needs Linux 5.13 or newer"
         return Check(name, False, f"none works here: bubblewrap is not installed{landlock} (tried: {tried})",
@@ -480,6 +555,44 @@ def sandbox_checks() -> list[Check]:
     main = check_sandbox()
     extra = check_bubblewrap(sandbox.pick()) if main.ok and not sandbox.opted_out() else None
     return [main] + ([extra] if extra else [])
+
+
+def sandbox_hint() -> str:
+    """The fix when no compiler sandbox works. On macOS sandbox-exec ships with the OS, so when it is there it
+    failed, and the hint says why instead of calling it missing."""
+    if sys.platform == "darwin" and _sandbox_exec_present():
+        return f"{SANDBOX_EXEC_PATH} is there but failed: {sandbox_exec_failure()}"
+    if sys.platform == "darwin":
+        return f"{SANDBOX_EXEC_PATH} is missing: it ships with macOS"
+    return install_hint("bubblewrap")
+
+
+def sandbox_exec_failure() -> str:
+    """Why sandbox-exec, which is present, failed drdoom's probe: no clang to probe with, sandbox-exec unable
+    to apply any profile (as inside another sandbox), or clang failing under drdoom's profile."""
+    from drdoom import build, sandbox
+    cc = build.clang()
+    if not ((os.path.isabs(cc) and os.path.exists(cc)) or shutil.which(cc)):
+        return "the check runs clang inside it, and clang was not found"
+    r = _run([SANDBOX_EXEC_PATH, "-p", "(version 1)(allow default)", "/usr/bin/true"])
+    if r is None:
+        return "it could not be started"
+    if r.returncode != 0:
+        why = _first_line(r.stderr) or f"exit code {r.returncode}"
+        return f"it can't apply a sandbox here ({why}); is drdoom itself running inside another sandbox?"
+    with tempfile.TemporaryDirectory(prefix="drdoom-sbx-") as work:
+        src = Path(work) / "ok.c"
+        src.write_text("int f(void) { return 1; }\n")
+        try:
+            argv, pre, env, cwd = sandbox.prepare(sandbox.SANDBOX_EXEC, [cc, "-fsyntax-only", "-ffreestanding",
+                                                                       str(src)], Path(work))
+            p = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, preexec_fn=pre,
+                               env=env, cwd=cwd, timeout=30)
+        except (OSError, subprocess.SubprocessError) as e:
+            return f"clang could not be started inside it ({e})"
+    if p.returncode != 0:
+        return f"clang failed inside drdoom's sandbox profile ({_first_line(p.stderr) or p.returncode})"
+    return "clang runs inside it, but the linker (ld.lld) or the file-access check failed"
 
 
 def _check_credentials() -> Check:

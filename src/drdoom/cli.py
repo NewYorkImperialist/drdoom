@@ -74,7 +74,8 @@ def _print_fixes(out: Output, checks: list[_setup.Check]) -> None:
         out.console.print(Text("Optional:", style="bold yellow"))
         _print_fix_list(out, extra)
     if need:
-        out.console.print(Text("Then run drdoom setup again.", style="dim"))
+        out.console.print(Text(f"Then run {_setup.drdoom_command('setup')} again.", style="dim"),
+                          soft_wrap=True)
 
 
 def _print_fix_list(out: Output, checks: list[_setup.Check]) -> None:
@@ -84,6 +85,15 @@ def _print_fix_list(out: Output, checks: list[_setup.Check]) -> None:
         for i, h in enumerate(lines):
             label = c.name if i == 0 else ""
             out.console.print(Text(f"  {label:<{width}}{h}", style="yellow"), soft_wrap=True)
+
+
+def _say(out: Output, message: str) -> None:
+    """A message with paths or a command to copy: kept for --json, printed unwrapped otherwise."""
+    if not message:
+        return
+    out.messages.append(message)
+    if not out.json:
+        out.console.print(Text(message), soft_wrap=True)
 
 
 def _offer_ghidra_download(out: Output, yes: bool) -> tuple[Path, str] | None:
@@ -132,21 +142,24 @@ def setup(ctx: click.Context, ghidra_path: Path | None, yes: bool) -> None:
 
     checks, found = _setup.run_checks(str(ghidra_path) if ghidra_path else None, cfg)
 
-    if ghidra_path is None and found.path is None:
-        got = _offer_ghidra_download(out, yes)
-        if got:
-            found = _setup.GhidraFind(got[0], got[1], "download", [])
-            checks = [_setup.check_ghidra(found) if c.name == "Ghidra" else c for c in checks]
     # Saved so the plugin's MCP server (started by Claude Code, maybe without this shell's environment) and
     # `drdoom mcp` find it; a ghidra_dir the user set is never replaced.
     update = _setup.remember_ghidra(cfg, found, explicit=ghidra_path is not None)
 
+    # The results come first; the download question after them, so the user sees what else is missing.
     for c in checks:
         _print_check(out, c)
-    if update.message:
-        out.messages.append(update.message)
-        if not out.json:        # not wrapped: it holds paths and a command to copy
-            out.console.print(Text(update.message), soft_wrap=True)
+    _say(out, update.message)
+
+    # No download when the user pointed --ghidra or GHIDRA_INSTALL_DIR somewhere wrong: the fix list says so.
+    if found.path is None and _setup.wrong_user_ghidra(found) is None:
+        got = _offer_ghidra_download(out, yes)
+        if got:
+            found = _setup.GhidraFind(got[0], got[1], "download", [])
+            checks = [_setup.check_ghidra(found) if c.name == "Ghidra" else c for c in checks]
+            _print_check(out, next(c for c in checks if c.name == "Ghidra"))
+            update = _setup.remember_ghidra(cfg, found, explicit=False)
+            _say(out, update.message)
     ok = not _setup.missing(checks)
     _print_fixes(out, checks)
     out.emit_json({
@@ -191,9 +204,10 @@ def _make_analyzer(cfg: _config.Config, out: Output):
     found = _setup.find_ghidra(None, cfg)
     if found.path is None:
         out.persona(Events.missing_ghidra)
-        raise _Abort("no Ghidra install found: run `drdoom setup` (or set GHIDRA_INSTALL_DIR)")
+        raise _Abort(f"no Ghidra install found: run `{_setup.drdoom_command('setup')}` "
+                     "(or set GHIDRA_INSTALL_DIR)")
     if not decompile.pyghidra_available():
-        raise _Abort("pyghidra is not installed: run `uv sync --extra ghidra`")
+        raise _Abort(f"pyghidra is not installed: run `{_setup.sync_command()}`")
     return partial(decompile.analyze, ghidra_dir=found.path,
                    project_dir=_config.ghidra_project_root())
 

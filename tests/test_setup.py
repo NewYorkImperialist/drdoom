@@ -307,9 +307,11 @@ def test_macos_sandbox_failure_says_whether_sandbox_exec_is_there(monkeypatch, p
     monkeypatch.setattr(sandbox, "pick", lambda: sandbox.NONE)
     monkeypatch.setattr(dsetup, "_sandbox_probe_tool", lambda: "/opt/homebrew/opt/llvm/bin/clang")
     monkeypatch.setattr(dsetup, "_sandbox_exec_present", lambda: present)
+    monkeypatch.setattr(dsetup, "sandbox_exec_failure", lambda: "sandbox_apply: Operation not permitted")
     [c] = dsetup.sandbox_checks()
     assert not c.ok and "won't compile" in c.note
     if present:
-        assert "present but failed" in c.detail and c.hint == ""
+        assert "present but failed" in c.detail and "missing" not in c.hint
+        assert c.hint == f"{dsetup.SANDBOX_EXEC_PATH} is there but failed: sandbox_apply: Operation not permitted"
     else:
         assert "is missing" in c.hint
