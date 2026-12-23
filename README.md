@@ -407,10 +407,12 @@ A proof is only as good as what it rests on. DrDoom assumes:
   its own frame, gone once it returns), nor strictly inside a slot where the caller
   saved a register it restores on return, unless the callee was given that slot's
   address. A slot's first byte is allowed: it is the one-past-the-end pointer of the
-  object below it, which C allows and `mempcpy`-like callees return. Nothing is
-  assumed about pointers it leaves in memory, or about the caller's own accesses
-  through what it returns, at that address or past it: a buffer overflow past a
-  returned pointer is compared like any other store.
+  object below it, which C allows and `mempcpy`-like callees return. The object the
+  original reads or writes at exactly the returned address is assumed not to overlap
+  such a slot (the original doesn't overflow right at a returned pointer); the
+  recovered C's accesses add no such assumption. Nothing is assumed about pointers it
+  leaves in memory, or about the caller's accesses past what it returns: a buffer
+  overflow past a returned pointer is compared like any other store.
   If the two versions put the passed pointers, the frame's size or the saved
   registers at different places, the prover gives up and the function falls back to
   differential testing (TESTED at best). Other differences in frame bytes the callee

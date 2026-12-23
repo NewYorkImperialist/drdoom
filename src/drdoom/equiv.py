@@ -36,13 +36,15 @@ Assumptions (part of the trusted base, recorded in every certificate):
       its stack pointer at the call up to the caller's entry stack pointer, saved-register slots included,
       and leaves the same bytes there in both versions. It reaches the frame no other way. It doesn't write
       the caller's return address or anything above the entry stack pointer. The address it returns (in its
-      result registers) doesn't point below its stack pointer at the call (into its own frame), or strictly
-      inside that return address (x86-64) or a slot the caller saved a register in (one holding the
-      register's entry value at the call, from which the register is restored at exit), unless it or an
-      earlier callee was given that slot's address. A slot's first byte is allowed: it is the one-past-the-
-      end pointer of the object below it (review round 2, N1). Nothing is assumed about pointers it leaves
-      in memory, nor about the caller's accesses through what it returns (at it or at an offset from it they
-      may land anywhere, saved-register slots included; round 2, N2).
+      result registers) doesn't point below its stack pointer at the call (into its own frame), or at that
+      return address (x86-64) or at a slot the caller saved a register in (one holding the register's entry
+      value at the call, from which the register is restored at exit), past the first byte (which is the
+      one-past-the-end pointer of the object below, allowed in C), unless it or an earlier callee was given
+      that slot's address; nor does the object the original accesses at exactly that address overlap such a
+      slot or that return address (the original doesn't overflow at exactly a returned pointer; the
+      recovered C's accesses add nothing). Nothing is assumed about pointers it leaves in memory, nor about
+      the caller's other accesses through what it returns (at an offset from it they may land anywhere,
+      saved-register slots included).
   A8. A callee may overwrite the stack-argument slots its signature declares (the ABI gives them to it);
       the caller doesn't read back undeclared outgoing stack-argument slots after a call (compiled code
       never reads its outgoing argument area back).
@@ -221,10 +223,12 @@ def assumptions(arch: Arch, inputs: Inputs) -> list[z3.BoolRef]:
         one that held the entry value of a callee-saved or link register R at the first such call and that R
         is restored from at the exit (symex _handed_back_facts), unless it or an earlier callee was given that
         slot's address (review L1). A slot's first byte stays allowed (a one-past-the-end pointer, round 2
-        N1). Found by how the slot is used, not by its content alone, so a C local holding such a value
-        (`__builtin_frame_address(1)`) is not one. These facts constrain the callee's result only, never the
-        caller's accesses through it, at it or at an offset (review H0, round 2 N2), and say nothing of
-        pointers left in memory.
+        N1); the object the original (never the recovered C, round 2 N2) accesses at exactly the returned
+        address doesn't overlap such a slot. Found by how the slot is used, not by its content alone, so a C
+        local holding such a value (`__builtin_frame_address(1)`) is not one. These facts constrain the
+        callee's result (and, with the width of the original's access at exactly it, the object it points
+        to), never the caller's accesses at an offset from it (review H0), and say nothing of pointers left
+        in memory.
     Nothing here trusts the recovered C."""
     sp0 = inputs.sp0
     a = [
