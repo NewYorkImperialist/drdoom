@@ -356,6 +356,10 @@ A proof is only as good as what it rests on. DrDoom assumes:
   differential testing (TESTED at best). Other differences in frame bytes the callee
   can see (a dead spill, say) are still reported as counterexamples.
 
+- A callee may overwrite the stack slots of the arguments its prototype declares.
+  The caller doesn't read its other outgoing stack-argument slots back after a call
+  (compiled code never does).
+
 The proof is about the recovered C **as compiled by clang with the recorded
 flags**. A different compiler, different flags, or undefined behavior that another
 compiler exploits differently is outside what the proof covers.

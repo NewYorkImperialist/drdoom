@@ -27,6 +27,9 @@ Assumptions (part of the trusted base, recorded in every certificate):
       write the caller's return address or anything above the entry stack pointer. Frame addresses it
       hands back don't point at that return address (x86-64) or at a slot the caller saved a register in
       (one holding the register's entry value at the call, from which the register is restored at exit).
+  A8. A callee may overwrite the stack-argument slots its signature declares (the ABI gives them to it);
+      the caller doesn't read back undeclared outgoing stack-argument slots after a call (compiled code
+      never reads its outgoing argument area back).
 """
 
 from __future__ import annotations

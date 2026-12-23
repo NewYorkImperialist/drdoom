@@ -141,6 +141,7 @@ class Inputs:
         self._call_results_hi: dict[int, z3.BitVecRef] = {}
         self._call_mems: dict[int, z3.ArrayRef] = {}
         self._frame_outs: dict[int, z3.ArrayRef] = {}
+        self._args_outs: dict[int, z3.ArrayRef] = {}
 
     def reg_byte(self, off: int) -> z3.BitVecRef:
         if off in self._byte_owner:
@@ -172,6 +173,13 @@ class Inputs:
         if k not in self._frame_outs:
             self._frame_outs[k] = z3.Array(f"call{k}_frame_out", BV64, z3.BitVecSort(8))
         return self._frame_outs[k]
+
+    def args_out(self, k: int) -> z3.ArrayRef:
+        """What callee k left in its declared stack-argument slots (the ABI gives them to the callee), indexed
+        by offset from the first slot. Shared by both versions: the callee's inputs are compared."""
+        if k not in self._args_outs:
+            self._args_outs[k] = z3.Array(f"call{k}_stack_args_out", BV64, z3.BitVecSort(8))
+        return self._args_outs[k]
 
     def in_stack_window(self, a: z3.BitVecRef) -> z3.BoolRef:
         return z3.And(z3.ULE(self.sp0 - self.stack_max, a), z3.ULT(a, self.sp0))
@@ -283,6 +291,8 @@ class Memory:
         frame (F2): what the callee left there, shared by both versions, saved-register slots included (a
         version that restores a register from a slot the other doesn't use is still caught, since both
         restore from the same shared bytes);
+      * in the callee's declared stack-argument slots, when it could not see the frame: what the callee left
+        there, shared by both versions (the ABI gives those slots to the callee; review F2-3);
       * anywhere else in the window: its pre-call value.
     Every byte outside the window comes from the callee's (unknown, shared) memory effect. Values are looked
     up lazily so no lambdas are needed.
@@ -290,13 +300,14 @@ class Memory:
 
     def __init__(self, inputs: Inputs, base: z3.ArrayRef | None = None,
                  prev: "Memory | None" = None, stores: tuple = (), below: tuple | None = None,
-                 frame: tuple | None = None):
+                 frame: tuple | None = None, argout: tuple | None = None):
         self.inputs = inputs
         self.base = inputs.mem0 if base is None else base
         self.prev = prev                     # pre-call memory when base is a call's memory effect
         self.stores = stores                 # ((addr, byte, split addr), ...) newest last
         self.below = below                   # after a call: (stack pointer at the call, this version's fresh bytes)
         self.frame = frame                   # after a call that saw the frame: (frame_lo, outputs)
+        self.argout = argout                 # after a call with stack arguments: (first slot, bytes, outputs)
         # byte() memo: simplified address id -> (address, value). Every field above is fixed when the Memory is
         # made (store and after_call build new ones), so byte(a) depends on a alone.
         self._bytes: dict[int, tuple] = {}
@@ -306,14 +317,20 @@ class Memory:
         for i in range(nbytes):
             a = simplify(addr + i)
             new.append((a, z3.Extract(8 * i + 7, 8 * i, value) if nbytes > 1 else value, _split(a)))
-        return Memory(self.inputs, self.base, self.prev, tuple(new), self.below, self.frame)
+        return Memory(self.inputs, self.base, self.prev, tuple(new), self.below, self.frame, self.argout)
 
-    def after_call(self, k: int, sp_call: z3.BitVecRef, tag: str, frame_lo: int | None = None) -> "Memory":
+    def after_call(self, k: int, sp_call: z3.BitVecRef, tag: str, frame_lo: int | None = None,
+                   args_at: z3.BitVecRef | None = None, args_bytes: int = 0) -> "Memory":
         """The memory after call k, made by version `tag` with the stack pointer sp_call at the call.
-        frame_lo: the callee could see the live frame [frame_lo, 0) (offsets from the entry stack pointer)."""
+        frame_lo: the callee could see the live frame [frame_lo, 0) (offsets from the entry stack pointer).
+        args_at, args_bytes: the callee's declared stack-argument slots (used when it could not see the frame)."""
         below = (simplify(sp_call), z3.Array(f"{tag}_call{k}_below", BV64, z3.BitVecSort(8)))
         frame = None if frame_lo is None else (frame_lo, self.inputs.frame_out(k))
-        return Memory(self.inputs, self.inputs.call_mem(k), self, (), below, frame)
+        argout = None
+        if frame is None and args_bytes > 0 and args_at is not None:
+            at = simplify(args_at)
+            argout = (at, sp_offset(at, self.inputs.sp0), args_bytes, self.inputs.args_out(k))
+        return Memory(self.inputs, self.inputs.call_mem(k), self, (), below, frame, argout)
 
     def byte(self, a: z3.BitVecRef) -> z3.BitVecRef:
         a = simplify(a)
@@ -362,12 +379,21 @@ class Memory:
                 return z3.Select(fresh, a)
             if self.frame is not None and off >= self.frame[0]:
                 return z3.Select(self.frame[1], z3.BitVecVal(off, 64))
-            return self.prev.byte(a)
+            if self.argout is not None and self.argout[1] is not None:
+                rel = off - self.argout[1]
+                if 0 <= rel < self.argout[2]:
+                    return z3.Select(self.argout[3], z3.BitVecVal(rel, 64))
+                return self.prev.byte(a)
+            if self.argout is None:
+                return self.prev.byte(a)
         expr = z3.If(inp.in_stack_window(a), self.prev.byte(a), z3.Select(self.base, a))
         if self.frame is not None:
             d = simplify(a - inp.sp0)
             seen = z3.And(d >= self.frame[0], d < 0)
             expr = z3.If(seen, z3.Select(self.frame[1], d), expr)
+        if self.argout is not None:
+            rel = simplify(a - self.argout[0])
+            expr = z3.If(z3.ULT(rel, self.argout[2]), z3.Select(self.argout[3], rel), expr)
         below = z3.And(z3.ULE(inp.sp0 - inp.stack_max, a), z3.ULT(a, sp_call))
         return z3.If(below, z3.Select(fresh, a), expr)
 
@@ -1099,7 +1125,14 @@ class Executor:
         st.events.append(CallEvent(simplify(target), args, st.mem, frame_ptrs=ptrs, frame=frame,
                                    frame_stored_only=stored))
         if frame is None:
-            st.mem = st.mem.after_call(k, sp_call, self.tag)
+            # The ABI gives the callee its stack-argument slots, and it may overwrite them (review F2-3): the
+            # declared ones get what the callee left. Undeclared slots keep their values (an assumption: compiled
+            # code never reads its outgoing argument area back after a call).
+            nregs = len(self.arch.arg_regs)
+            csig = self.callee_sigs.get(t.as_long()) if z3.is_bv_value(t) else None
+            nstack = max(0, len(csig.arg_bytes) - nregs) if csig is not None else 0
+            at = sp_call + (self.arch.pointer_bytes if self.arch.call_pushes_return else 0)
+            st.mem = st.mem.after_call(k, sp_call, self.tag, args_at=at, args_bytes=8 * nstack)
         else:
             st.mem = st.mem.after_call(k, sp_call, self.tag, frame[0])
         if frame is not None:
@@ -1141,6 +1174,11 @@ class Executor:
         if callee is not None and callee.has_float:
             raise Unsupported(f"call to {t.as_long():#x} passes or returns floating-point values, "
                               "which the prover does not compare yet")
+        if tail and st.frame_visible:
+            # An earlier callee could reach the frame and may have kept a pointer into it (or handed one back,
+            # which may be among the arguments): the tail call frees the frame (review F2-4).
+            raise Unsupported(f"tail call {k} after a callee that could reach this function's stack frame (it "
+                              "may hold a pointer into the frame, which the tail call leaves dangling)")
         if tail:
             nregs = len(self.arch.arg_regs)
             vals = [self.reg(st, r) for r in self.arch.arg_regs] + list(args[nregs:])
