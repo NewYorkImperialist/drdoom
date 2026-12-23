@@ -296,7 +296,9 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     s.add(*(normalised or query))
     note = k if cuts else None
     smt2 = _certificate(s, arch, a, b, normalised is not None, note, rlimit)
+    t1 = time.monotonic()
     res = _main_check(s)
+    main_secs = time.monotonic() - t1
     used_norm = normalised is not None
     if res == z3.sat and normalised is not None and not _satisfies(s.model(), query):
         # Can't happen if the normaliser is right (its rewrites are identities); never trust it over the
@@ -305,11 +307,14 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         s.add(*query)
         smt2 = _certificate(s, arch, a, b, False, note, rlimit)
         used_norm = False
+        t1 = time.monotonic()
         res = _main_check(s)
+        main_secs = time.monotonic() - t1
     backstop = rung_backstop
     pairs_smt2, split_why = None, ""
     q = normalised if used_norm else query
-    if (res == z3.unknown and not hit_backstop(s) and len(disjuncts) > 1 and z3.is_or(q[-1])
+    main_backstop = res == z3.unknown and hit_backstop(s, main_secs, timeout_ms)
+    if (res == z3.unknown and not main_backstop and len(disjuncts) > 1 and z3.is_or(q[-1])
             and q[-1].num_args() == len(disjuncts)):
         # The whole query ran out of budget: ask it one path pair at a time (spike/rd12/SOLVERS.md).
         split = _per_pair(q[:-1], list(q[-1].children()), query, disjuncts, rlimit, timeout_ms)
@@ -340,10 +345,10 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         return Result(verdict, reason, paths=paths, seconds=secs, smt2=smt2, pairs_smt2=pairs_smt2,
                       assumptions=_assumption_text(arch), bound=bound, backstop=backstop, **extra)
     if res == z3.unknown:
-        if hit_backstop(s):
+        if main_backstop:
             return Result(UNKNOWN, backstop_text(timeout_ms), paths=paths, seconds=secs, smt2=smt2, backstop=True)
         why = s.reason_unknown()
-        if "resource" in why or split_why:
+        if "resource" in why or why == "canceled" or split_why:     # canceled: see symex.hit_backstop
             why = f"the solver used up its work budget ({rlimit:,} z3 rlimit units) on the equivalence query"
         if split_why:
             why += f"; {split_why}"
@@ -389,27 +394,27 @@ def _per_pair(assume: list[z3.BoolRef], pairs: list[z3.BoolRef], query: list[z3.
         nonlocal left
         s = budget(z3.Solver(), left, timeout_ms)
         s.add(*fa, fd)
-        w0 = _work(s)
+        w0, t1 = _work(s), time.monotonic()
         r = _pair_check(s)
         left -= max(_work(s) - w0, 1)
-        return r, s
+        return r, s, r == z3.unknown and hit_backstop(s, time.monotonic() - t1, timeout_ms)
 
     for i, d in enumerate(pairs):
         if left <= 0:
             undecided += len(pairs) - i
             break
-        r, s = ask(assume, d)
+        r, s, bs = ask(assume, d)
         if r == z3.unsat:
             continue
         if r == z3.sat:
             if _satisfies(s.model(), query):
                 return _PairSplit(z3.sat, s)
             if not d.eq(original_pairs[i]) and left > 0:     # can't happen if the normaliser is right
-                r, s = ask(query[:-1], original_pairs[i])
+                r, s, bs = ask(query[:-1], original_pairs[i])
                 if r == z3.sat and _satisfies(s.model(), query):
                     return _PairSplit(z3.sat, s)
         undecided += 1
-        backstop = backstop or (r == z3.unknown and hit_backstop(s))
+        backstop = backstop or bs
     if not undecided:
         return _PairSplit(z3.unsat)
     return _PairSplit(z3.unknown, why=f"asked one path pair at a time, {undecided} of {len(pairs)} pairs stayed "
@@ -491,8 +496,9 @@ def _feasible(assume: list[z3.BoolRef], cuts: list[list[z3.BoolRef]],
     yes: the claim then stays BOUNDED."""
     s = budget(z3.Solver(), CUT_RLIMIT, timeout_ms)
     s.add(*assume, z3.Or(*[z3.And(*c) for c in cuts]))
+    t0 = time.monotonic()
     r = s.check()
-    return r != z3.unsat, r == z3.unknown and hit_backstop(s)
+    return r != z3.unsat, r == z3.unknown and hit_backstop(s, time.monotonic() - t0, timeout_ms)
 
 
 def _satisfies(m: z3.ModelRef, fs: list[z3.BoolRef]) -> bool:

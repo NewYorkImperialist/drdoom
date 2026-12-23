@@ -12,6 +12,7 @@ Soundness notes (the trusted base, see equiv.py for the assumptions):
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 
 import pypcode
@@ -432,12 +433,15 @@ def _work(s: z3.Solver) -> int:
         return 0
 
 
-def hit_backstop(s: z3.Solver) -> bool:
-    """Whether s's last `unknown` came from the wall clock (not reproducible) rather than its work budget."""
+def hit_backstop(s: z3.Solver, seconds: float, backstop_ms: int | None = None) -> bool:
+    """Whether s's last `unknown`, after a check that took `seconds`, came from the wall clock (not
+    reproducible) rather than its work budget. z3 says `timeout` for the wall clock, but `canceled` both for
+    it and, sometimes, for a used-up budget: then only a check that ran about as long as the backstop counts."""
     try:
-        return s.reason_unknown() in ("timeout", "canceled")
+        why = s.reason_unknown()
     except z3.Z3Exception:
         return False
+    return why == "timeout" or (why == "canceled" and seconds * 1000 >= 0.95 * (backstop_ms or BACKSTOP_MS))
 
 
 def _may_carry_sp(e: z3.ExprRef, sp0: z3.ExprRef, limit: int = 20000) -> bool:
@@ -847,11 +851,11 @@ class Executor:
         s = self._solver
         s.push()
         s.add(*st.cond, extra)
-        r0 = _work(s)
+        r0, t0 = _work(s), time.monotonic()
         r = s.check()
         self.feasible_units += _work(s) - r0
         self.feasible_checks += 1
-        if r == z3.unknown and hit_backstop(s):
+        if r == z3.unknown and hit_backstop(s, time.monotonic() - t0):
             self.backstop = True        # sound (both sides kept), but this run's paths depend on load
         s.pop()
         return r != z3.unsat
@@ -870,14 +874,16 @@ class Executor:
         s.add(self._assumptions_for_enum())
         targets = []
         while len(targets) < 512:
+            t0 = time.monotonic()
             res = _enum_check(s)
+            secs = time.monotonic() - t0
             if res == z3.unsat:
                 break
             if res != z3.sat:
                 # Stopping here would drop the remaining targets, and the inputs reaching them, from the
                 # proof: the paths would no longer cover every input.
                 why = ("the wall-clock backstop fired: depends on machine load, not reproducible"
-                       if hit_backstop(s) else f"{res}, work budget {ENUM_RLIMIT:,} units")
+                       if hit_backstop(s, secs) else f"{res}, work budget {ENUM_RLIMIT:,} units")
                 raise Unsupported(f"jump-table targets at {insn.addr:#x}: the solver gave up ({why})")
             v = s.model().eval(target, model_completion=True).as_long()
             targets.append(v)

@@ -85,6 +85,19 @@ def test_wall_clock_backstop_is_its_own_reason(monkeypatch):
     assert r.backstop
 
 
+def test_used_up_budget_reported_as_canceled_is_not_the_backstop(monkeypatch):
+    """z3 sometimes answers `canceled`, not `max. resource limit exceeded`, when the work budget runs out
+    (seen on copy_bytes' final query at 100M units, after 17 CPU s). Only a check that ran as long as the
+    backstop is reported as the backstop."""
+    monkeypatch.setattr(equiv, "_main_check", lambda s: z3.unknown)
+    monkeypatch.setattr(z3.Solver, "reason_unknown", lambda s: "canceled")
+    r = _check(DOUBLE_A, DOUBLE_B)
+    assert r.verdict == UNKNOWN and not r.backstop, (r.reason, r.backstop)
+    assert "work budget" in r.reason and "backstop" not in r.reason, r.reason
+    assert symex.hit_backstop(z3.Solver(), 1800.0)
+    assert not symex.hit_backstop(z3.Solver(), 1.0)
+
+
 def test_every_check_of_a_loop_proof_is_budgeted(monkeypatch):
     """Feasibility checks, the cut check, the final query and lemma re-checks: rlimit set, no short timeout."""
     orig = original("#include <stddef.h>\nsize_t str_len(const char *s) { size_t n = 0; while (s[n]) n++; "
