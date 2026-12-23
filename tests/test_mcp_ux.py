@@ -592,3 +592,54 @@ def test_scratch_cap_comes_from_the_environment(monkeypatch):
     assert mcp_server.scratch_cap_bytes() == 2 << 20 == mcp_server.Store().work_cap
     monkeypatch.setenv(mcp_server.SCRATCH_CAP_ENV, "lots")
     assert mcp_server.scratch_cap_bytes() == mcp_server.DEFAULT_SCRATCH_MB << 20
+
+
+# -- P2-6: fewer tokens per result -------------------------------------------------------------------
+
+
+def test_a_done_result_leaves_out_what_only_report_json_needs(x86, tmp_path):
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        wrong = await c.call_tool("drdoom_prove", prove_args(x86, which=2))
+        return wrong, await c.call_tool("drdoom_prove", prove_args(x86))
+    wrong, right = call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
+    r = right.structured_content
+    assert "signature" not in r and r["prover"]["verdict"] and not {"paths", "seconds"} & set(r["prover"])
+    assert "signature" in wrong.structured_content                 # a failed attempt keeps the widths
+    doc = json.loads((tmp_path / "o" / "report.json").read_text())
+    f = doc["functions"][0]
+    assert f["signature"] and {"paths", "seconds"} <= set(f["prover"])
+
+
+def test_a_long_function_comes_in_parts(x86, tmp_path, monkeypatch):
+    lines = [f"line {i:05d} " + "x" * 90 for i in range(1200)]          # about 120,000 characters
+    monkeypatch.setattr(mcp_server, "render_request", lambda req: "\n".join(lines) + "\nRecover this function as C.")
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        parts = [await c.call_tool("drdoom_function", {"binary": str(x86.path), "function": "clamp"})]
+        total = int(text(parts[0]).split("part 1 of ")[1].split()[0].rstrip(".:,"))
+        for k in range(2, total + 1):
+            parts.append(await c.call_tool("drdoom_function", {"binary": str(x86.path), "function": "clamp",
+                                                               "part": k}))
+        over = await c.call_tool("drdoom_function", {"binary": str(x86.path), "function": "clamp",
+                                                     "part": total + 1})
+        return parts, over
+    parts, over = call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
+    assert len(parts) >= 3
+    bodies = [text(p) for p in parts]
+    assert all(len(b) <= mcp_server.FUNCTION_PART_CHARS + 1000 for b in bodies)
+    got = [ln for b in bodies for ln in b.splitlines() if ln.startswith("line ")]
+    assert got == lines                                                  # every line once, in order
+    assert all(b.splitlines()[0].startswith("function ") for b in bodies)
+    assert "part=2" in bodies[0] and "Write C for this function" not in bodies[0]
+    assert "Write C for this function" in bodies[-1]
+    assert over.is_error and f"has {len(parts)} parts" in text(over)
+
+
+def test_a_short_function_is_one_part_with_no_part_note(x86, tmp_path):
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        return await c.call_tool("drdoom_function", {"binary": str(x86.path), "function": "clamp"})
+    t = text(call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps))
+    assert "part 1 of" not in t and "<disassembly>" in t

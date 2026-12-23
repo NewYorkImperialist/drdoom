@@ -88,6 +88,9 @@ MAX_LIST = 512            # entries in globals / callees_used
 MAX_PATH = 4096           # binary, out_dir
 PAGE_SIZE = 50            # function rows per drdoom_open / drdoom_status result unless `limit` says otherwise
 MAX_PAGE = 1000
+# drdoom_function splits longer material into parts: Claude Code warns about results over about 10,000 tokens
+# and moves very long ones to a file instead of showing them.
+FUNCTION_PART_CHARS = 40_000
 
 
 def _check_sizes(**fields: Any) -> None:
@@ -990,6 +993,30 @@ OffsetArg = Annotated[int, Field(description="First row of the function list to 
                                              "a result with more rows gives `next_offset`.")]
 LimitArg = Annotated[int | None, Field(description=f"Rows of the function list to return (default {PAGE_SIZE}, "
                                                    f"at most {MAX_PAGE}). `counts` always covers every function.")]
+PartArg = Annotated[int, Field(description="Which part to return, for a function whose material is too long for one "
+                                           "result (the first part says how many there are). Default 1.")]
+
+
+def split_parts(body: str, limit: int = FUNCTION_PART_CHARS) -> list[str]:
+    """`body` cut at line ends into pieces of at most `limit` characters (a longer line is cut inside)."""
+    parts: list[str] = []
+    cur: list[str] = []
+    size = 0
+    for line in body.split("\n"):
+        while len(line) > limit:
+            if cur:
+                parts.append("\n".join(cur))
+                cur, size = [], 0
+            parts.append(line[:limit])
+            line = line[limit:]
+        if cur and size + len(line) + 1 > limit:
+            parts.append("\n".join(cur))
+            cur, size = [], 0
+        cur.append(line)
+        size += len(line) + 1
+    if cur or not parts:
+        parts.append("\n".join(cur))
+    return parts
 
 
 def create_server(store: Store | None = None) -> MCPServer:
@@ -1042,10 +1069,11 @@ def create_server(store: Store | None = None) -> MCPServer:
                            message=f"{head}{nxt_text}")
 
     @server.tool(annotations=ro, structured_output=False)       # prose: JSON would only escape it
-    def drdoom_function(binary: BinaryArg, function: FunctionArg) -> str:
+    def drdoom_function(binary: BinaryArg, function: FunctionArg, part: PartArg = 1) -> str:
         """Everything needed to write C for one function: target and calling convention, the callees with
         the exact names and prototypes your C must declare and call, the global data and strings it
         references (with the addresses to give in `globals`), Ghidra's decompilation and the disassembly.
+        A very long function comes in parts: the first says how many, and `part` picks one; read them all.
         Write the C following drdoom_rules, then submit it with drdoom_prove."""
         _check_sizes(binary=binary, function=function)
         with store.lock:
@@ -1067,9 +1095,19 @@ def create_server(store: Store | None = None) -> MCPServer:
             elif st.feedback:
                 first = st.feedback.splitlines()[0]
                 head.append(f"Last attempt ({st.rep.name if st.rep else '?'}): {first}")
-            body = "\n".join(head) + "\n\n" + body + (
-                f"\n\nWrite C for this function following drdoom_rules, then call drdoom_prove(binary, "
-                f"function=\"{e:#x}\", name, prototype, c_source, globals, callees_used).")
+            pieces = split_parts(body)
+            n = len(pieces)
+            if not 1 <= part <= n:
+                raise ToolError(f"function {e:#x} has {n} part{'s' if n > 1 else ''}; part must be 1 to {n}.")
+            if n > 1:
+                more = (f" Call drdoom_function(binary, function=\"{e:#x}\", part={part + 1}) for the next part."
+                        if part < n else "")
+                head.append(f"This function's material is long: part {part} of {n}.{more} Read every part "
+                            "before writing the C.")
+            body = "\n".join(head) + "\n\n" + pieces[part - 1]
+            if part == n:
+                body += (f"\n\nWrite C for this function following drdoom_rules, then call drdoom_prove(binary, "
+                         f"function=\"{e:#x}\", name, prototype, c_source, globals, callees_used).")
             return body
 
     @server.tool(annotations=ro, structured_output=False)
@@ -1212,6 +1250,11 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
         "verdict": rep.verdict if check.done else _LABEL_OF_KIND.get(check.kind, "FAILED"),
         "status": st.status, "detail": rep.detail, "prover": rep.prover,
         "signature": rep.signature, "fuzz": rep.fuzz}
+    if check.done:
+        # Only report.json needs the widths and the prover's path count and time once a function is done.
+        del data["signature"]
+        if rep.prover:
+            data["prover"] = {k: v for k, v in rep.prover.items() if k not in ("paths", "seconds")}
     if rep.label:
         data.update(label=rep.label, assumes=list(rep.assumes))
     if check.done and rep.verdict in (BOUNDED, BOUNDED_ASSUMING):
