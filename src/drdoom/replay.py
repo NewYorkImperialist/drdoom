@@ -56,6 +56,8 @@ BELOW_SP_JUNK = 256
 # A run that makes more calls than this is stopped (a broken stack can make every "return" land outside the
 # code, which counts as another call and executes no instruction, so the step limit never ends it).
 MAX_CALLS = 100_000
+# Jumps out of the code to addresses the emulator can't fetch from, finished by hand and resumed (execute).
+MAX_FETCH_RESTARTS = 64
 
 # Short names for why a run is inconclusive (FuzzReport.inconclusive counts runs per name).
 LIMIT_TOP_PAGE = "x86 top page the emulator can't serve"
@@ -172,8 +174,6 @@ def _vector_ids(arch: Arch) -> list[int]:
 
 _A64_FLAGS = {"NG": 31, "ZR": 30, "CY": 29, "OV": 28}
 _X86_FLAGS = {"CF": 0, "PF": 2, "AF": 4, "ZF": 6, "SF": 7, "DF": 10, "OF": 11}
-_X86_GPRS = [getattr(X86, f"UC_X86_REG_{n}") for n in ("RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "RSP",
-                                                      "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15")]
 
 
 def _merge(ranges) -> list[tuple[int, int]]:
@@ -256,6 +256,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
 
     sp0 = sc.regs[arch.sp]
     win_lo = sp0 - STACK_MAX
+    pc_id = ids["pc" if arch.name == "aarch64" else "RIP"]
 
     code = _merge(protect) or [(lo, lo + len(d)) for lo, d in segments if lo <= entry < lo + len(d)] \
         or [(entry, entry + 1)]
@@ -321,28 +322,19 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
 
     mu.hook_add(uc.UC_HOOK_MEM_UNMAPPED, on_unmapped)
 
-    def high_base(mu_, address: int) -> int | None:
-        """x86: the full address of this access when it may be at or above 2^52 (the hooks see only the
-        52-bit cut), else None. Approximate: a base register whose low 52 bits are within a 32-bit
-        displacement of the cut address, where that register plus the displacement is a high address."""
-        for v in mu_.reg_read_batch(_X86_GPRS):
-            if not v >> 52:
-                continue
-            d = (address - v) & MASK52
-            if d >= 1 << 51:
-                d -= 1 << 52
-            if -(1 << 31) <= d < 1 << 31:
-                full = (v + d) & MASK64
-                if full != address:
-                    return full
-        return None
-
     def check_high(mu_, address: int, what: str) -> None:
-        if run.emulator_limit is None and (address < win_lo or address >= sp0 + PAGE):
-            full = high_base(mu_, address)
-            if full is not None:
-                limit(LIMIT_HIGH, f"a {what} at {address:#x} may really be at {full:#x}, above the 52-bit "
-                                  "addresses the x86-64 emulator can reach")
+        """x86: the hooks see only the 52-bit cut of an address. Work out the full addresses of the access
+        instruction from its registers: one at or above 2^52 aliases another address in the emulator, while
+        the prover keeps them apart (review F12). Stack accesses are skipped (they go through the stack
+        pointer, which is always low)."""
+        if run.emulator_limit is not None or win_lo <= address < sp0 + PAGE:
+            return
+        pc = mu_.reg_read(X86.UC_X86_REG_RIP)
+        for full in _x86_access_addresses(mu_, pc):
+            if full >> 52:
+                limit(LIMIT_HIGH, f"a {what} at {full:#x} (seen by the emulator at {address:#x}) is above the "
+                                  "52-bit addresses the x86-64 emulator can reach")
+                return
 
     def on_write(mu_, access, address, size, value, user):
         if readonly and run.error is None and any((address - lo + size - 1) % 2**64 < hi - lo + size - 1
@@ -353,6 +345,12 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             return
         if x86:
             check_high(mu_, address, "store")
+        if win_lo <= address < sp0:
+            saved_bytes.difference_update(range(address, address + size))
+            if size == 8 and value in entry_saved.values():
+                code_ = bytes(mu_.mem_read(mu_.reg_read(pc_id), 16))
+                if any(entry_saved.get(r) == value for r in _store_sources(arch.sleigh, mu_.reg_read(pc_id), code_)):
+                    saved_bytes.update(range(address, address + 8))
         g = k[0]
         for i in range(size):
             b = (address + i) & MASK64
@@ -395,7 +393,11 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         mu.hook_add(uc.UC_HOOK_MEM_READ, on_read)
 
     frame_seen = [False]                        # a callee was given a pointer into the frame (prover: F2)
-    entry_saved: set[int] = set()               # entry values of callee-saved registers and the link register
+    entry_saved: dict[str, int] = {}            # entry values of callee-saved registers and the link register
+    # Stack bytes holding a saved register: written by an 8-byte store of a callee-saved (or the link)
+    # register while it still held its entry value (symex._visible_frame: no C object, so a callee that sees
+    # the frame leaves them alone and they are not compared).
+    saved_bytes: set[int] = set()
     # Per version, as the prover's fresh per-version values (and per scenario, so fuzzing varies them).
     junk_rng = random.Random(f"junk:{entry}:{sp0}:{sc.call_seed}")
 
@@ -410,13 +412,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         lo = max(lo, -STACK_MAX)
         if lo < 0:
             data = bytes(mu_.mem_read(sp0 + lo, -lo))
-            saved = set()
-            for x in range(lo + (-(sp0 + lo) % 8), -7, 8):            # 8-byte aligned words
-                a = sp0 + x
-                if all(a + i in writes for i in range(8)) and \
-                        int.from_bytes(data[x - lo:x - lo + 8], "little") in entry_saved:
-                    saved.update(range(x, x + 8))
-            run.frames[kk] = (lo, data, frozenset(saved), dict(ptrs))
+            saved = frozenset(a - sp0 for a in saved_bytes if lo <= a - sp0 < 0)
+            run.frames[kk] = (lo, data, saved, dict(ptrs))
         out = dict(sc.frame_out.get(kk, {}))
         declared = (sig.arg_bytes if sig else [8] * len(arch.arg_regs))
         for i, c in sorted(ptrs.items()):
@@ -558,10 +555,27 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 for b in range(sp, sp + 8):     # keep the stand-in when the code reads [sp]
                     cur[b] = 0
     for n in [n for n in arch.callee_saved if n != arch.sp] + ([arch.link_reg] if arch.link_reg else []):
-        entry_saved.add(mu.reg_read(ids[n]))
-    try:
-        mu.emu_start(entry, ret_target, count=max_insns)
-    except uc.UcError as e:
+        entry_saved[n] = mu.reg_read(ids[n])
+    start, e = entry, None
+    for restart in range(MAX_FETCH_RESTARTS + 1):
+        try:
+            mu.emu_start(start, ret_target, count=max_insns)
+            e = None
+            break
+        except uc.UcError as err:
+            e = err
+            pc = mu.reg_read(pc_id)
+            if err.errno in _UNMAPPED_ERRORS and run.error is None and restart < MAX_FETCH_RESTARTS \
+                    and pc != ret_target and not any(lo <= pc < hi for lo, hi in code):
+                # A jump out of the code to an address the emulator can't fetch from (the x86 top page):
+                # still a call, and the target is never executed. Finish it as the code hook would, go on.
+                on_callee(mu, pc, 0, None)
+                start, e = mu.reg_read(pc_id), None
+                if run.error is not None or start == ret_target:
+                    break
+                continue
+            break
+    if e is not None:
         run.error = str(e)
         if e.errno in _UNMAPPED_ERRORS:
             # Every page is mapped on demand by on_unmapped, as the prover treats all memory as
@@ -605,6 +619,154 @@ _UNMAPPED_ERRORS = {uc.UC_ERR_MAP, uc.UC_ERR_READ_UNMAPPED, uc.UC_ERR_WRITE_UNMA
                     uc.UC_ERR_FETCH_UNMAPPED}
 
 
+_PCODE: dict[str, object] = {}
+_ADDR_PROGRAMS: dict[tuple[int, bytes], list | None] = {}
+
+
+def _pcode_context(sleigh: str):
+    import pypcode
+    if sleigh not in _PCODE:
+        _PCODE[sleigh] = pypcode.Context(sleigh)
+    return _PCODE[sleigh]
+
+
+def _x86_reg_id(name: str) -> int | None:
+    return getattr(X86, f"UC_X86_REG_{name}", None)
+
+
+def _x86_access_addresses(mu, pc: int) -> list[int]:
+    """The full 64-bit addresses of the loads and stores of the x86-64 instruction at pc, computed from its
+    P-code and the current registers. Empty when the address can't be worked out (an op not handled here)."""
+    code = bytes(mu.mem_read(pc, 16))
+    key = (pc, code)
+    prog = _ADDR_PROGRAMS.get(key, ())
+    if prog == ():
+        prog = _ADDR_PROGRAMS[key] = _address_program(code, pc)
+        if len(_ADDR_PROGRAMS) > 1 << 16:
+            _ADDR_PROGRAMS.clear()
+    if not prog:
+        return []
+    env: dict[tuple, int] = {}
+    out = []
+
+    def val(vn) -> int | None:
+        sp, off, size = vn
+        if sp == "const":
+            return off
+        if (sp, off, size) in env:
+            return env[(sp, off, size)]
+        if sp == "register":
+            rid = _REG_IDS_BY_VN.get((off, size))
+            if rid is None:
+                return None
+            return mu.reg_read(rid) & ((1 << (8 * size)) - 1)
+        return None
+
+    for opc, outv, ins in prog:
+        if opc == "RAM":                    # a direct (absolute or rip-relative) access
+            out.append(ins[0][1])
+            continue
+        if opc in ("LOAD", "STORE"):
+            a = val(ins[1])
+            if a is not None:
+                out.append(a)
+            if opc == "LOAD" and outv is not None:
+                env[outv] = 0               # a loaded value: not used as an address by these instructions
+            continue
+        if outv is None:
+            continue
+        args = [val(v) for v in ins]
+        if None in args:
+            if outv is not None:
+                env.pop(outv, None)
+            continue
+        m = (1 << (8 * outv[2])) - 1
+        if opc == "COPY":
+            r = args[0]
+        elif opc == "INT_ADD":
+            r = args[0] + args[1]
+        elif opc == "INT_SUB":
+            r = args[0] - args[1]
+        elif opc == "INT_MULT":
+            r = args[0] * args[1]
+        elif opc == "INT_LEFT":
+            r = args[0] << args[1] if args[1] < 128 else 0
+        elif opc == "INT_ZEXT":
+            r = args[0]
+        elif opc == "INT_SEXT":
+            n = 8 * ins[0][2]
+            r = args[0] - (1 << n) if args[0] >> (n - 1) & 1 else args[0]
+        elif opc == "INT_AND":
+            r = args[0] & args[1]
+        elif opc == "INT_OR":
+            r = args[0] | args[1]
+        else:
+            continue
+        env[outv] = r & m
+    return out
+
+
+_REG_IDS_BY_VN: dict[tuple[int, int], int] = {}
+
+
+def _address_program(code: bytes, pc: int) -> list | None:
+    """The instruction's P-code reduced to (opcode name, output varnode, input varnodes) with varnodes as
+    (space, offset, size); None when it has no load or store or can't be decoded."""
+    ctx = _pcode_context(_X86_SLEIGH)
+    try:
+        tx = ctx.translate(code, pc, max_instructions=1)
+    except Exception:  # noqa: BLE001
+        return None
+    prog = []
+    for op in tx.ops:
+        name = op.opcode.name
+        if name == "IMARK":
+            continue
+        vn = lambda v: (v.space.name, v.offset, v.size)  # noqa: E731
+        for v in list(op.inputs) + ([op.output] if op.output is not None else []):
+            if v.space.name == "register" and (v.offset, v.size) not in _REG_IDS_BY_VN:
+                rid = _x86_reg_id(ctx.getRegisterName(v.space, v.offset, v.size))
+                if rid is not None:
+                    _REG_IDS_BY_VN[(v.offset, v.size)] = rid
+        for v in list(op.inputs) + ([op.output] if op.output is not None else []):
+            if v.space.name == "ram" and name not in ("BRANCH", "CBRANCH", "CALL"):
+                prog.append(("RAM", None, [("const", v.offset, 8)]))
+        prog.append((name, vn(op.output) if op.output is not None else None, [vn(v) for v in op.inputs]))
+    return prog if any(n in ("LOAD", "STORE", "RAM") for n, _, _ in prog) else None
+
+
+_X86_SLEIGH = "x86:LE:64:default"
+_STORE_SOURCES: dict[tuple[str, int, bytes], tuple[str, ...]] = {}
+
+
+def _store_sources(sleigh: str, pc: int, code: bytes) -> tuple[str, ...]:
+    """Names of the registers whose full 8-byte value the instruction at pc stores (push rbx, stp x29, x30)."""
+    key = (sleigh, pc, code)
+    out = _STORE_SOURCES.get(key)
+    if out is None:
+        ctx = _pcode_context(sleigh)
+        names: list[str] = []
+        try:
+            copies: dict[tuple, str] = {}
+            for op in ctx.translate(code, pc, max_instructions=1).ops:
+                name = op.opcode.name
+                if name == "COPY" and op.inputs[0].space.name == "register" and op.inputs[0].size == 8:
+                    v = op.inputs[0]
+                    copies[(op.output.space.name, op.output.offset)] = ctx.getRegisterName(v.space, v.offset, 8)
+                elif name == "STORE" and op.inputs[2].size == 8:
+                    v = op.inputs[2]
+                    if v.space.name == "register":
+                        names.append(ctx.getRegisterName(v.space, v.offset, 8))
+                    elif (v.space.name, v.offset) in copies:
+                        names.append(copies[(v.space.name, v.offset)])
+        except Exception:  # noqa: BLE001
+            pass
+        out = _STORE_SOURCES[key] = tuple(names)
+        if len(_STORE_SOURCES) > 1 << 16:
+            _STORE_SOURCES.clear()
+    return out
+
+
 def _ops_sets():
     import pypcode
     o = pypcode.OpCode
@@ -616,11 +778,10 @@ _DIVIDES, _LOADSTORE, _CALLOTHER = _ops_sets()
 
 def _insn_ops(arch: Arch, mu, ids: dict[str, int]) -> set:
     """The P-code ops of the instruction at pc (empty when unreadable or undecodable)."""
-    import pypcode
     pc = mu.reg_read(ids["pc" if arch.name == "aarch64" else "RIP"])
     try:
         code = bytes(mu.mem_read(pc, 16))
-        tx = pypcode.Context(arch.sleigh).translate(code, pc, max_instructions=1)
+        tx = _pcode_context(arch.sleigh).translate(code, pc, max_instructions=1)
     except Exception:  # noqa: BLE001 - unreadable or undecodable: no ops
         return set()
     return {op.opcode for op in tx.ops}
