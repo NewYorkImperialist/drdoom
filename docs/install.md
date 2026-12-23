@@ -213,10 +213,10 @@ Everything lives in `~/.drdoom` (set `DRDOOM_HOME` to move the whole folder):
 | The Ghidra download | **Not run** (no network access to GitHub). |
 | Anything that needs Ghidra (`drdoom_open` on a real binary, `drdoom prove`) | **Not run.** |
 | Anything that calls the Claude API | **Not run.** |
-| The test suite (`uv run pytest`) | **Not run for this update.** It takes 15 to 20 minutes on the maintainer's Mac. |
+| The test suite (`uv run pytest`) | **Not run for this update.** It now takes about 45 minutes on the maintainer's Mac. |
 
 ## Check your install
 
 1. `uv run drdoom setup` shows no required item missing.
 2. `uv run z3 examples/clamp/clamp.smt2` prints `unsat`. (Without the project's environment, `uvx --from z3-solver z3 FILE` does the same.)
-3. `uv run pytest` passes. (Slow: 15 to 20 minutes on a laptop.)
+3. `uv run pytest` passes. (Slow: about 45 minutes on the maintainer's Mac.)

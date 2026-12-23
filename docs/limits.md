@@ -21,7 +21,7 @@ One consequence of the build step: recovered code is always built as a Linux ELF
 drdoom does not prove loops. It proves them **up to a bound**.
 
 - Default K = 8 (`--loop-bound`; the plugin uses the default). Both versions are unrolled until some instruction would run more than K + 1 times, and the longer paths are cut. The verdict is `BOUNDED` and states K. See [verdicts.md](verdicts.md).
-- If unrolling makes more than 256 paths, 1024 path pairs, or 20 000 steps, K is halved and the check retried, down to 1.
+- If unrolling makes more than 256 paths, 1024 path pairs, or 20 000 steps, a smaller K is used, down to 1: drdoom tries K, K/2, K/4 and so on, smallest first, and keeps the largest that fits (`equiv._check`).
 - `--loop-bound 0`: no loop proofs. Every function with a loop is tested only.
 - A loop whose trip count is longer than K on every path gives `UNKNOWN` at the prover and then `TESTED`. Example from the zlib survey: `init_block` zeroes tables of 286, 30 and 19 entries, so every path runs past K = 8.
 - A loop with a fixed trip count that always ends within K has no cut paths, and gets a full `PROVEN`.
@@ -66,7 +66,7 @@ If fewer than 50 random runs complete (for example, every run faults), or a floa
 - **Frame size.** The stack window is 64 KiB. A bigger frame is not modelled.
 - **Declared types.** A plain `PROVEN` compares whole registers. A verdict that needs the declared widths is labelled. See [verdicts.md](verdicts.md#labelled-verdicts).
 - **Calls with no known prototype** (calls through a function pointer, say). Argument registers that only hold leftovers (a register the original never set, or one an earlier call left behind) are no longer compared, and where the recovered C gives the function-pointer type, only the arguments that type declares are compared. Each of these skips appears in the verdict as a label when the proof needs it ([trusted-base.md](trusted-base.md#labels-from-the-call-model)). False counterexamples on correct code remain: the December 23 liblzma re-measure (taken before these changes landed) found several "call N argument 0" counterexamples that did not replay.
-- **Calls that never return** (`exit`, `abort`, an error helper that ends in one). drdoom can detect them (`noreturn.py`), but only the return-type check uses that today. The prover treats every call as one that returns, so a function whose code ends right after such a call can end as `UNSUPPORTED` (`jump outside the function`). Ending a path at such a call is designed (`spike/noreturn/DESIGN.md`), not built.
+- **Calls that never return** (`exit`, `abort`, an error helper that ends in one). drdoom can detect them (`noreturn.py`), but only the checks on the return type (`void`, and the return-type label) use that today. The prover treats every call as one that returns, so a function whose code ends right after such a call can end as `UNSUPPORTED` (`jump outside the function`). Ending a path at such a call is designed (`spike/noreturn/DESIGN.md`), not built.
 - **Hard queries.** Functions with long store chains (struct copies, many `s->field` updates) can run out of the solver's work budget, with symbolic execution finished.
 - **Size limits** (hostile or just large input): files over 512 MiB, zero-fill over 256 MiB per segment, segments over 1 GiB, C over 256 KiB, Ghidra over an hour, and `drdoom prove` over 200 functions. See [security.md](security.md).
 - **Whole programs.** `drdoom conquer` is not wired. `drdoom prove` handles each function by itself, callees first.

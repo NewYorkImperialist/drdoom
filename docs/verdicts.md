@@ -7,7 +7,7 @@ The short version:
 | Verdict | In one sentence |
 |---|---|
 | `PROVEN` | The solver showed that no input makes the two versions behave differently. |
-| `PROVEN (assumes ...)` | The same, but only if the declared types named in the label are right. |
+| `PROVEN (assumes ...)` | The same, but only if each assumption named in the label holds. |
 | `BOUNDED (K=8)` | Proven for every input on which each loop runs at most K times; longer runs are not covered. |
 | `TESTED` | No proof. The two versions agreed on at least 50 random runs. |
 | `UNKNOWN` | No proof, and too little could be tested. Nothing is checked. |
@@ -66,11 +66,11 @@ Source: `src/drdoom/equiv.py` (module docstring, `Differ`), `src/drdoom/symex.py
 
 ### PROVEN (assumes ...) and BOUNDED (K=..., assumes ...)
 
-**Meaning.** A proof that needs one or more labelled assumptions: declared types the solver was not asked to check. The text after `assumes` names each one. See [Labelled verdicts](#labelled-verdicts).
+**Meaning.** A proof that needs one or more labelled assumptions, which the solver was not asked to check. Most are about declared types; some are about the calling convention (see [Labelled verdicts](#labelled-verdicts)). The text after `assumes` names each one. See [Labelled verdicts](#labelled-verdicts).
 
 **Promises.** Everything `PROVEN` (or `BOUNDED`) promises, if every named assumption is true.
 
-**Does not promise.** That the named assumptions are true. drdoom checks one of them against the binary: a return-type label is refused when code in the original binary reads more bytes of the result than the type has.
+**Does not promise.** That the named assumptions are true. drdoom checks one of them against the binary: a return-type label is refused when code in the original binary uses more bytes of the result than the type has. When the extra bytes only reach callers outside the binary, the proof is kept with one more label that names the functions they pass through (see the table below).
 
 ### BOUNDED
 
@@ -78,7 +78,7 @@ Source: `src/drdoom/equiv.py` (module docstring, `Differ`), `src/drdoom/symex.py
 
 > proven for every input on which each loop runs at most 8 iterations (no instruction runs more than 9 times); inputs that loop longer are not covered by the proof
 
-If unrolling the loops makes too many paths (more than 1024 pairs of paths, more than 256 paths, the step limit, or the work budget), drdoom uses a smaller K, down to 1 (it tries 1, 2, 4, up to the requested K, and keeps the largest that fits). The verdict reports the K it ended with.
+If unrolling the loops makes too many paths (more than 1024 pairs of paths, more than 256 paths, or the 20 000 step limit), drdoom uses a smaller K, down to 1. It tries K, K/2, K/4 and so on, smallest first (1, 2, 4, 8 for the default), and keeps the largest that fits (`equiv._check`). If even K = 1 makes more than 1024 pairs, the query is asked anyway. The verdict reports the K it ended with.
 
 **Promises.** Everything `PROVEN` promises, for inputs inside the bound. For a strlen-like loop with K = 8, that means every string of up to 8 characters. 200 random runs also agree. If those random runs find a difference on an input that goes past the bound, it is a real counterexample and goes back for repair. A difference on an input inside the bound means the prover is wrong: the verdict is `PROVER_BUG`.
 
@@ -93,6 +93,8 @@ Reasons for no proof: the solver ran out of its work budget (`UNKNOWN`); the pro
 **Promises.** Only that random inputs found no difference. Runs that faulted or ran out of steps are not counted, and `report.json` records why each one said nothing (`fuzz.inconclusive`).
 
 **Does not promise.** Anything about inputs the random generator did not try. It favors small numbers, powers of two, edge values and plausible pointers, but a wrong comparison that triggers on one 64-bit value will pass. Callees are not executed: they return random values, the same in both versions.
+
+Testing also leaves out what the prover leaves out at a call with no known prototype: a register holding what an earlier call left there, the second result register in the cases the `ret2` label covers, and an argument register the original never set past this function's declared parameters (`replay._skip_arg`). A proof would carry a label for these (`clobber`, `ret2`, `entry`); a `TESTED` verdict carries none. When both versions end in a tail call, no return value is compared. A float argument register the original never set is not compared either.
 
 ### UNKNOWN (function verdict)
 
@@ -142,7 +144,7 @@ Do not confuse this with the prover's `UNKNOWN` (the solver ran out of its work 
 
 ## Labelled verdicts
 
-*In short:* a labelled verdict is a proof that holds only if some declared types are right. The label says which.
+*In short:* a labelled verdict is a proof that holds only if some declared types are right, or some rule of the calling convention holds. The label says which.
 
 *Precisely:* the prover first compares whole registers and leaves nothing out. If that fails, and the only difference is in bits the declared types say are unused, it proves again at the declared widths (the pipeline calls this policy U3). Separately, the prover leaves some comparisons at calls out only on a declaration's word, and keeps such a skip only when the proof needs it. Either way the verdict becomes `PROVEN_ASSUMING` or `BOUNDED_ASSUMING`, always shown with its label, never as plain `PROVEN`. Several labels are joined with `; `.
 
@@ -151,7 +153,7 @@ Labels about declared types:
 | Label | Meaning |
 |---|---|
 | `PROVEN (assumes return type T)` | Callers use only the bits of the return register that type `T` covers. Refused, and sent back for repair, when code in the original binary uses more. |
-| `PROVEN (assumes callers of X use only the low N byte(s) of its result, which depends on this function's result)` | The extra bytes reach only callers outside the binary, through function `X`. Offered only when that is enough for the proof. |
+| `PROVEN (assumes return type T; callers of X use only the low N byte(s) of its result, which depends on this function's result)` | Comes only together with a return-type label. Code in the binary uses no more than `T` covers, but the extra bytes are passed up, as part of the result of `X` (or of several functions: "callers of X, Y use only ... of their results"), to callers outside the binary. Offered only when that is enough for the proof, and only when Ghidra's prototype of each named function returns at most N bytes. Real example, zlib's `deflateInit_`: `PROVEN (assumes return type int; callers of compress, compress2 use only the low 4 byte(s) of their results, which depend on this function's result)`. |
 | `PROVEN (assumes argument types of g)` | Callee `g` reads only its declared argument registers and the declared bits of each. |
 | `PROVEN (assumes result types of g)` | The bits of `g`'s result above its declared type are zero, as the prototype says. |
 | `BOUNDED (K=8, assumes ...)` | The same, for a bounded proof. |

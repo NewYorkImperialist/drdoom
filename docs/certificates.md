@@ -1,6 +1,6 @@
 # Certificates
 
-A certificate is a text file that holds the question the solver answered. You can give it to a different solver and get the answer yourself, without running drdoom.
+A certificate is a text file that holds the question the solver answered. You can give it to a different solver and get the answer yourself, without trusting drdoom's own solver run. The question itself still comes from drdoom (see [What a re-check proves](#what-a-re-check-proves-and-what-it-does-not)).
 
 Certificates are written for `PROVEN` and `BOUNDED` functions only (including their labelled forms). They are in the function's output folder next to `<name>.c`.
 
@@ -111,7 +111,7 @@ A labelled proof (`PROVEN (assumes ...)`, `BOUNDED (K=..., assumes ...)`) has on
 ; ASSUMES (not checked): callers use only bits 0..7 of x0 (return type uint8_t)
 ; ASSUMES (not checked): g returns 1 byte(s): bits 8..63 of RAX are zero after the call
 ; ASSUMES (not checked): call 1: RCX still holds its value at entry and is past this function's 2 declared parameter(s), so the callee (no known signature) is assumed not to read it
-; ASSUMES (not checked): callers of deflateInit_ use only the low 4 byte(s) of its result, which depends on this function's result
+; ASSUMES (not checked): callers of compress, compress2 use only the low 4 byte(s) of their results, which depend on this function's result
 ```
 
 Read each as: this proof holds only if this fact about callers or callees is true, and the solver was not asked to prove it. The formula in the file is the proof with those comparisons left out (or at the declared widths); the full query, which failed, is not included. What each kind of label means is in [trusted-base.md](trusted-base.md#labelled-assumptions). The per-pair file `<name>.pairs.smt2` carries the same lines.

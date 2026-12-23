@@ -1,6 +1,6 @@
 # drdoom
 
-> **Draft.** First written against the code at commit `82dd86d`, and updated on 2026-12-23 against `main` at `3d1a0fd` (plus three later commits on the maintainer's local `main`, `f7efbd2`). Where a page says "I could not run this", it means it. Places where the README, the code and the agent texts still disagree are listed in [MISMATCHES.md](MISMATCHES.md).
+> **Draft.** First written against the code at commit `82dd86d`, and updated on 2026-12-23 against the maintainer's local `main` at `6ac5ea6` (`origin/main` at `f7efbd2` plus one README commit). Where a page says "I could not run this", it means it. Places where the README, the code and the agent texts still disagree are listed in [MISMATCHES.md](MISMATCHES.md).
 
 ## What it is
 
