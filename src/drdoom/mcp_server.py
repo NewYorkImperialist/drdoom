@@ -633,7 +633,7 @@ def sync_command() -> str:
 def ghidra_missing_message() -> str:
     return ("SETUP ERROR: Ghidra was not found. This is a setup problem: ask the user to run this in a terminal:\n"
             f"  {setup_command()}\n"
-            "It checks Java 21, clang and lld, and offers to download Ghidra (it shows the size first). If they "
+            "It checks Java, clang and lld, and offers to download Ghidra (it shows the size first). If they "
             "already have Ghidra, add `--ghidra /path/to/ghidra_<version>_PUBLIC` to that command. Then call "
             "drdoom_open again; Claude Code doesn't need a restart.")
 
@@ -777,9 +777,10 @@ class Store:
             raise
         except Exception as e:  # noqa: BLE001 - JVM and pyghidra errors; the MCP layer would hide the message
             log.exception("Ghidra analysis of %s failed", binary)
-            java = _setup.check_java()
+            minimum = _setup.ghidra_java_min(found.path)
+            java = _setup.check_java(minimum)
             if not java.ok:
-                raise ToolError(f"SETUP ERROR: Ghidra could not start: it needs a JDK 21 or newer, and none was "
+                raise ToolError(f"SETUP ERROR: Ghidra could not start: it needs a JDK {minimum} or newer, and none was "
                                 f"found ({java.detail}). Ask the user to install one ({java.hint}) or set "
                                 "JAVA_HOME, then restart Claude Code. "
                                 f"(Ghidra said: {type(e).__name__}: {str(e)[:300]})") from None

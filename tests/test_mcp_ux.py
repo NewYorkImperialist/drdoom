@@ -224,7 +224,7 @@ def test_ghidra_failing_without_java_is_a_setup_error(x86, tmp_path, monkeypatch
     def boom(*a, **k):
         raise RuntimeError("Unable to find a JDK")
     monkeypatch.setattr(decompile, "analyze", boom)
-    monkeypatch.setattr(dsetup, "check_java", lambda: dsetup.Check("JDK 21+", False, "no java found", "brew x"))
+    monkeypatch.setattr(dsetup, "check_java", lambda *a: dsetup.Check("JDK 21+", False, "no java found", "brew x"))
     with pytest.raises(mcp_server.ToolError, match="SETUP ERROR: Ghidra could not start: it needs a JDK 21"):
         mcp_server.Store(out_root=tmp_path).analyze(x86.path)
 

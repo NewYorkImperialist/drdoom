@@ -15,6 +15,12 @@ from drdoom import abi_facts as af
 from drdoom import build
 from drdoom.arch import AARCH64, X86_64
 from drdoom.symex import Signature
+from tests.helpers import clang_major
+
+# abi_facts knows "a pointer to the caller's copy" by the IR attribute dead_on_return, which LLVM 21 added.
+# On an older clang these struct arguments are reported as class "int": the same register, a wrong label.
+NEEDS_DEAD_ON_RETURN = clang_major() < 21
+NO_DEAD_ON_RETURN = "known gap: clang < 21 writes no dead_on_return, so the class reads as int, not indirect"
 
 X, A, APL = (X86_64, "sysv"), (AARCH64, "aapcs64"), (AARCH64, "apple-arm64")
 STRUCTS = """
@@ -139,6 +145,7 @@ def test_int128_x86():
 INT128_LATE = "__int128 f(long a,long b,long c,long d,long e,__int128 x, long z){return x+z;}"
 
 
+@pytest.mark.skipif(clang_major() < 20, reason="clang < 20 passes the argument after a stack __int128 on the stack")
 def test_int128_never_splits_register_and_stack_x86():
     d = facts(INT128_LATE, "f", X).definition
     assert d.args[5].parts[0].loc == "stack+0" and d.args[5].parts[0].width == 16
@@ -184,13 +191,15 @@ def test_struct_three_longs_x86_goes_on_the_stack():
     assert any("passed by value on the stack" in w for w in sig(d, X)[1])
 
 
+@pytest.mark.xfail(NEEDS_DEAD_ON_RETURN, reason=NO_DEAD_ON_RETURN, strict=True)
 def test_struct_three_longs_arm64_is_a_pointer_to_a_copy():
     d = facts("long f(T t, long z) { return t.a + z; }", "f", A).definition
     assert d.args[0].cls == "indirect" and d.args[0].parts[0].loc == "x0" and d.args[1].parts[0].loc == "x1"
     assert sig(d, A)[1] == []                      # a definition just reads through the pointer
 
 
-@pytest.mark.parametrize("t", [X, A])
+@pytest.mark.parametrize("t", [X, pytest.param(A, marks=pytest.mark.xfail(
+    NEEDS_DEAD_ON_RETURN, reason=NO_DEAD_ON_RETURN, strict=True))])
 def test_struct_three_longs_at_a_call_site(t):
     c = facts("long callee(T, long); long f(T t) { return callee(t, 1); }", "f", t).calls[0]
     assert c.callee == "callee" and not c.indirect

@@ -19,7 +19,7 @@ import pytest
 from drdoom import binfmt, build
 from drdoom.equiv import PROVEN
 from drdoom.symex import Signature as S
-from tests.helpers import _pair, original
+from tests.helpers import _pair, clang_major, original
 
 TARGET = {"x86_64": "x86_64-linux-gnu", "aarch64": "aarch64-linux-gnu"}
 P64K = ["-z", "common-page-size=65536", "-z", "max-page-size=65536"]   # RELRO padded to 64 KiB
@@ -331,6 +331,7 @@ def test_unknown_relocation_type_fails_closed():
     assert not _seg(im, im.symbols["T"]).writable
 
 
+@pytest.mark.skipif(clang_major() < 19, reason="clang < 19 builds no PAuth-ABI signed relative relocations")
 def test_auth_relr_slots_are_not_facts():
     """PAuth ABI: DT_AARCH64_AUTH_RELR slots hold addend + signing schema in the file, a signed pointer at
     run time. LIEF doesn't decode the table."""
