@@ -318,6 +318,13 @@ instruction order, register allocation) is allowed to differ.
 A proof is only as good as what it rests on. DrDoom assumes:
 
 - Ghidra's SLEIGH instruction semantics are correct for the instructions involved.
+- The binary runs at its link address (no ASLR slide), loaded the way its headers
+  describe by the system's own loader: dyld on macOS 11 or later, or glibc's or musl's
+  ld.so on Linux. The page size isn't in the file, so DrDoom treats as read-only only
+  what is read-only at the largest page size the binary's layout allows (up to 64 KiB
+  on aarch64 Linux). Recovered C that writes an address from the original as a plain
+  number can be PROVEN even though it would be wrong once the binary is loaded
+  somewhere else.
 - The stack pointer is ABI-aligned on entry, and the stack frame does not overlap
   the binary's own memory.
 - Pointer arguments do not point into the callee's own stack frame, or (on x86-64)
