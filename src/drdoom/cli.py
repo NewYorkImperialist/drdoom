@@ -219,7 +219,7 @@ def _check_sandbox() -> str:
     try:
         return _sandbox.current()
     except _sandbox.SandboxUnavailable as e:
-        raise _Abort(str(e)) from e
+        raise _Abort(f"{e} {_sandbox.OPT_OUT_HINT}") from e
 
 
 def _check_credentials(out: Output) -> None:
@@ -325,7 +325,7 @@ def mcp_command(ghidra_path: Path | None, out_root: Path | None, no_sandbox: boo
         _sandbox.current()
     except _sandbox.SandboxUnavailable as e:
         # The server still starts, so the agent can analyze; every compile reports this same error.
-        click.echo(f"drdoom: {e}", err=True)
+        click.echo(f"drdoom: {e} {_sandbox.OPT_OUT_HINT}", err=True)
     if _sandbox.opted_out():
         click.echo("drdoom: compiling without a sandbox (--no-sandbox)", err=True)
     mcp_server.main(ghidra_dir=str(ghidra_path) if ghidra_path else None,

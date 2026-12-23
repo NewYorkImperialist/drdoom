@@ -377,16 +377,29 @@ DrDoom reads untrusted binaries and compiles C written by a language model, so:
   `#embed` is spelled, existence probes, `/dev/stdin`, a FIFO, devices and home-directory
   files all fail with the text checks switched off); the Linux backends come from a prototype
   tested on Linux and have not yet run in this test suite. The tools also run with no stdin,
-  a time limit and file-size limits. As a second layer, DrDoom checks the C: only
+  a time limit and file-size limits, in a process group that is killed when the tool exits or
+  times out, and a watchdog kills a tool whose memory passes 4 GiB (macOS ignores memory
+  limits set the usual way). In case a bug in clang or lld lets the C take over the compiler,
+  DrDoom also treats what the tools leave behind as hostile: on macOS they can't create
+  symbolic links, FIFOs, sockets or devices, every tool call writes into a new folder of its
+  own, and DrDoom reads back only the one file it expects from there, refusing links and
+  anything that isn't a regular file. As a second layer, DrDoom checks the C: only
   `<stdint.h>`, `<stddef.h>` and `<stdbool.h>` may be included, inline assembly, `.incbin`,
-  include probes, token pasting in macros and stray carriage returns are refused, and clang's
-  list of the files it opened must name nothing but the C and clang's own headers. These
-  checks give the model useful feedback; the sandbox is the boundary. If no sandbox works,
-  DrDoom refuses to compile unless you pass `--no-sandbox` (`drdoom --no-sandbox prove ...`,
+  include probes, pragmas (`#pragma`, `_Pragma`), token pasting in macros and stray carriage
+  returns are refused, clang's list of the files it opened must name nothing but the C and
+  clang's own headers, and lld ignores libraries named inside object files. These checks give
+  the model useful feedback; the sandbox is the boundary. If no sandbox works, DrDoom refuses
+  to compile unless you pass `--no-sandbox` (`drdoom --no-sandbox prove ...`,
   `drdoom mcp --no-sandbox`, or `DRDOOM_NO_SANDBOX=1`); then a hostile binary may be able to
   make the compiler read files you own, so use it only on machines and binaries you trust.
   Compiler messages about any file other than the C itself are dropped before they reach the
   agent, and `report.json` keeps only the error lines.
+- **Keep your API key out of DrDoom's environment.** On macOS a process can read the
+  environment that other processes of the same user were started with, and no sandbox rule
+  stops it. If a bug in clang ever let hostile C take over the compiler, it could read an
+  `ANTHROPIC_API_KEY` that `drdoom prove` was started with. Log in with `ant auth login`
+  instead of exporting the key in the shell that runs DrDoom. The plugin (`drdoom mcp`) needs
+  no key.
 - **Where output goes.** `./drdoom-out/<binary>/` (C, certificates, `report.json`);
   attempts that weren't accepted go to its `attempts/` folder. The agent can only
   pick a folder inside `./drdoom-out` (start the server with `drdoom mcp --out-root DIR`

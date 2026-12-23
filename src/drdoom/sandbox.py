@@ -90,11 +90,16 @@ def current() -> str:
 
 
 def unavailable_message() -> str:
+    """Why compiling is refused. It reaches the agent (through build errors), so it says how to get help,
+    not how to switch the sandbox off: that is `OPT_OUT_HINT`, which only the CLI shows, to the human."""
     tried = ", ".join(candidates()) or "none for this OS"
     return ("no sandbox for the compiler is available on this machine (tried: " + tried + "). drdoom "
             "compiles C that a hostile binary can influence, so it refuses to run clang unsandboxed. "
-            "Pass --no-sandbox (or set DRDOOM_NO_SANDBOX=1) to compile without one, only on machines and "
-            "binaries you trust.")
+            "Stop and tell the user; only they can fix this.")
+
+
+OPT_OUT_HINT = ("To compile without a sandbox, only on machines and binaries you trust, pass --no-sandbox "
+                "(or set DRDOOM_NO_SANDBOX=1).")
 
 
 def describe() -> str:
@@ -302,7 +307,11 @@ def macos_profile(cmd: list[str], workdir: str | None, read: list[str] = (), run
     - stat only: the folders above those (path walking);
     - every other read fails with ENOENT, the answer for a missing file, so `__has_include` and the
       error text of a refused `#include` cannot tell whether a file exists;
-    - write: the work folder and /dev/null; no network, no mach services, no signals to other processes.
+    - write: the work folder and /dev/null, but never a symlink, FIFO, socket or device (a compromised
+      tool could leave one for drdoom's own Python to follow; symlinks are allowed with a `run` list,
+      which only trusted test builds use); no network, no mach services, no signals to other processes;
+    - fork and exec: a call with no `run` list (everything that compiles untrusted C) may run only the tool
+      itself and may not fork; with a `run` list, the toolchain and those programs.
     """
     tools = toolchain_roots(cmd)
     system_read = ["/usr/lib", "/System/Library", "/System/Volumes/Preboot/Cryptexes", "/System/Cryptexes",
@@ -313,14 +322,19 @@ def macos_profile(cmd: list[str], workdir: str | None, read: list[str] = (), run
 
     def match(paths: Iterable[str]) -> str:
         return " ".join(f"({'subpath' if os.path.isdir(p) else 'literal'} {_sbpl(p)})" for p in paths)
-    runnable = [*tools, *run_all]
+    if run_all:
+        runnable, fork = match([*tools, *run_all]), ["(allow process-fork)"]
+    else:
+        exe = os.path.realpath(cmd[0])
+        inside = any(exe == t or exe.startswith(t.rstrip("/") + "/") for t in tools)
+        runnable, fork = (f"(literal {_sbpl(exe)})" if inside else ""), []
     lines = ["(version 1)", "(deny default)",
              # reads outside fail with "no such file", the same answer as for a path that does not exist,
              # so `__has_include` and failed opens cannot tell whether a file is there
              f"(deny file-read* (with errno {ENOENT}))",
-             "(deny network*)", "(allow process-fork)",
+             "(deny network*)", *fork,
              # an allow rule with no filter allows everything: only emit it with at least one path
-             *([f"(allow process-exec {match(runnable)})"] if runnable else []),
+             *([f"(allow process-exec {runnable})"] if runnable else []),
              # dyld lists "/" while looking for its shared cache
              f'(allow file-read* {match(readable)} (literal "/") (literal "/dev/null"))']
     meta = set(_ancestors([*readable, cmd[0], *run_all]))
@@ -330,6 +344,10 @@ def macos_profile(cmd: list[str], workdir: str | None, read: list[str] = (), run
         lines.append(f"(allow file-write* (subpath {_sbpl(workdir)}) (literal \"/dev/null\"))")
     else:
         lines.append('(allow file-write* (literal "/dev/null"))')
+    # Xcode's ld (test dylibs, the only calls with a `run` list, trusted sources only) links libLTO.dylib
+    # into its folder, so those calls may still make symlinks.
+    nodes = ["FIFO", "SOCKET", "CHARACTER-DEVICE", "BLOCK-DEVICE", *([] if run_all else ["SYMLINK"])]
+    lines.append(f"(deny file-write-create {' '.join(f'(vnode-type {n})' for n in nodes)})")
     lines.append("(allow sysctl-read)")
     return "\n".join(lines) + "\n"
 
