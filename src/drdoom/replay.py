@@ -29,6 +29,7 @@ stack window that differs at the call, and the live frame when the callee can se
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import hashlib
 import random
@@ -206,7 +207,12 @@ class FloatLayout:
     args: tuple[tuple[int, int], ...] = ()      # the same for the function's own float arguments (shown in feedback)
     # {callee address: ((vector register number, bytes), ...)}: the float arguments of each call to it.
     callee_args: dict[int, tuple[tuple[int, int], ...]] = field(default_factory=dict)
-    blind: str = ""                             # a float value that is left uncompared (then no TESTED), or ""
+    blind: str = ""                             # a value that is left uncompared (then no TESTED), or ""
+    # The C's own calls to each pinned callee, {address: (Signature of each call site, ...)}, and the callee's
+    # name in the C: verify.Pair merges them with the callee's known signature as pipeline.make_plan does, so
+    # testing compares at least what the C passes (review E1).
+    call_sites: dict[int, tuple[Signature, ...]] = field(default_factory=dict)
+    call_names: dict[int, str] = field(default_factory=dict)
 
 
 # A float argument of a call that the function never set (FloatLayout.callee_args, execute).
@@ -875,6 +881,31 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     if count_visits:
         run.max_visits = _max_visits(blocks)
     return run
+
+
+def relax_args(arch: Arch, run: Run, strict: dict[int, Signature], declared: dict[int, Signature]) -> Run:
+    """`run`, made with the callees modelled by `strict` (every argument recorded at 8 bytes, every argument
+    register; verify.Pair.strict_callees), with each call's arguments cut to what `declared` compares: the
+    declared argument registers at their declared widths, then AL and the stack slots at theirs, then the float
+    arguments as they are (the same in both)."""
+    nregs = len(arch.arg_regs)
+    events = []
+    for t, args in run.events:
+        s, d = strict.get(t), declared.get(t)
+        if s is None or d is None or s.arg_bytes == d.arg_bytes:
+            events.append((t, args))
+            continue
+        ns, nd = min(len(s.arg_bytes), nregs), min(len(d.arg_bytes), nregs)
+        if d.variadic:
+            ns = nd = nregs
+        al = 1 if d.variadic and arch.name == "x86_64" else 0
+        stack = d.arg_bytes[nregs:]
+        regs = [args[i] & ((1 << (8 * min(d.arg_bytes[i] if i < len(d.arg_bytes) else 8, 8))) - 1)
+                for i in range(nd)]
+        rest = list(args[ns:ns + al])
+        rest += [args[ns + al + j] & ((1 << (8 * n)) - 1) for j, n in enumerate(stack)]
+        events.append((t, tuple(regs + rest) + tuple(args[ns + al + len(stack):])))
+    return dataclasses.replace(run, events=events)
 
 
 def frame_objects(lo: int, ptrs: dict[int, int], stored: dict[int, int],

@@ -17,10 +17,11 @@ executable segments) keep the files' bytes, and every other byte the code reads 
 from __future__ import annotations
 
 import dataclasses
+import functools
 import random
 from dataclasses import dataclass, field
 
-from drdoom import binfmt, build, equiv, replay
+from drdoom import abi_facts, binfmt, build, contract, equiv, replay
 from drdoom.arch import Arch
 from drdoom.symex import Signature
 
@@ -60,6 +61,11 @@ class FuzzReport:
     # each: what a TESTED verdict then rests on.
     skipped: list[str] = field(default_factory=list)
     assumes: list[str] = field(default_factory=list)
+    # The declared types the comparison fell back to (policy U3, as pipeline.prove_u3): "ret" (the declared
+    # return width), "args" (callees' declared argument widths and counts), "cret" (callees' declared result
+    # widths), each needed by at least one run that differed under the full-width comparison and agreed under
+    # the declared one. Their labels come first in `assumes`.
+    relaxed: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -83,7 +89,11 @@ class FuzzReport:
         if self.float_blind:
             d["float_blind"] = self.float_blind
         if self.skipped:
-            d["skipped"], d["assumes"] = list(self.skipped), list(self.assumes)
+            d["skipped"] = list(self.skipped)
+        if self.relaxed:
+            d["relaxed"] = list(self.relaxed)
+        if self.skipped or self.relaxed:
+            d["assumes"] = list(self.assumes)
         return d
 
 
@@ -123,7 +133,10 @@ def float_layout(facts, arch: Arch, pinned: dict[str, int], reasons=()) -> repla
     if any(p.kind == "x87" for a in d.args for p in a.parts):
         blind.append("the function takes an x87 long double")
     callee_args: dict[int, dict[int, int]] = {}
+    sites: dict[int, list[Signature]] = {}
     for c in facts.calls:
+        if not c.indirect and c.callee in pinned:
+            sites.setdefault(pinned[c.callee], []).append(abi_facts.signature(c, arch, facts.abi)[0])
         parts = [p for a in c.args for p in a.parts if p.is_float]
         if not parts:
             continue
@@ -142,7 +155,8 @@ def float_layout(facts, arch: Arch, pinned: dict[str, int], reasons=()) -> repla
         blind.append("Ghidra's prototype of the original has floating-point values the C doesn't")
     return replay.FloatLayout(tuple(ret), tuple(args),
                               {a: tuple(sorted(r.items())) for a, r in callee_args.items()},
-                              "; ".join(dict.fromkeys(blind)))
+                              "; ".join(dict.fromkeys(blind)), {a: tuple(v) for a, v in sites.items()},
+                              {a: n for n, a in pinned.items() if a in sites})
 
 
 RETRY_STEPS = 64 * 200_000      # steps for the slower version when only one returned in the normal budget
@@ -186,15 +200,100 @@ class Pair:
             timeout_ms=timeout_ms, loop_bound=loop_bound, readonly=self.readonly, rlimit=rlimit,
         )
 
+    # Set by the caller when known (pipeline.check_candidate): the declared return type as C text and the
+    # callees' names in the C, for the label texts of the declared types testing falls back to (relax_labels).
+    ret_type: str = ""
+    callee_names: dict[int, str] = {}
+
+    @functools.cached_property
+    def declared_callees(self) -> dict[int, Signature]:
+        """The callees as random testing compares them at their declared types: each known signature merged with
+        the C's own calls to it (FloatLayout.call_sites), at the widths the ABI gives the declared types, as
+        pipeline.make_plan's Plan.callees (review E1: the C can't narrow what is compared by declaring a callee
+        differently, nor can a prototype from Ghidra that misses parameters). Without call sites, the
+        signatures as given (the pipeline's prover path already passes Plan.callees)."""
+        sites = self.floats.call_sites if self.floats is not None else {}
+        if not sites:
+            return dict(self.callee_sigs)
+        abi = contract.abi_of(self.original)
+        out = dict(self.callee_sigs)
+        for addr, views in sites.items():
+            known = [self.callee_sigs[addr]] if addr in self.callee_sigs else []
+            m = abi_facts.merge(known + list(views))
+            ret_abi = contract.ret_bytes(m.ret_bytes, abi) if 0 < m.ret_bytes < 8 else 0
+            out[addr] = dataclasses.replace(m, arg_bytes=[contract.arg_bytes(w, abi) for w in m.arg_bytes],
+                                            ret_abi=ret_abi, ret_junk=False,
+                                            trusted=bool(known) and known[0].trusted)
+        return out
+
+    @functools.cached_property
+    def strict_callees(self) -> dict[int, Signature]:
+        """The callees as the full-width comparison tried first sees them (policy U3, as Plan.strict_callees):
+        every argument at 8 bytes, every argument register unless the callee's own proof bounds what it reads,
+        and the unused bits of a narrow result separate in each version (Signature.ret_junk)."""
+        nregs = len(self.arch.arg_regs)
+        out = {}
+        for addr, s in self.declared_callees.items():
+            full = [8] * len(s.arg_bytes)
+            if not s.trusted and not s.variadic and len(s.arg_bytes) < nregs:
+                full = [8] * nregs
+            out[addr] = dataclasses.replace(s, arg_bytes=full)
+        return out
+
+    @property
+    def strict_sig(self) -> Signature:
+        """The function's signature with the whole return register (two for 9-16 bytes) compared."""
+        return self.sig
+
+    def _relaxable(self) -> dict[str, bool]:
+        """Which declared types can narrow the comparison (pipeline.prove_u3's `can`)."""
+        decl, strict = self.declared_callees, self.strict_callees
+        return {"ret": self.strict_sig.ret_bytes != self.sig.ret_bytes,
+                "args": any(decl[a].arg_bytes != strict[a].arg_bytes for a in decl),
+                # Only from a declared model: a pair given the strict one (the prover's first pass) stays strict.
+                "cret": False}
+
+    def relax_labels(self, relaxed) -> list[str]:
+        """The label texts for the declared types a TESTED verdict relied on, worded as pipeline._assumptions."""
+        def name(a: int) -> str:
+            n = self.callee_names.get(a) or (self.floats.call_names.get(a) if self.floats is not None else None)
+            return build._printable(n or f"{a:#x}")[:60]
+        decl, strict = self.declared_callees, self.strict_callees
+        out = []
+        if "ret" in relaxed:
+            out.append(f"return type {self.ret_type}" if self.ret_type else
+                       "return type (callers use only "
+                       f"{contract.bits_text(self.sig.ret_bytes, (self.arch.ret_reg, self.arch.ret_reg2))})")
+        if "args" in relaxed:
+            out.append("argument types of " + ", ".join(sorted(name(a) for a in decl
+                                                               if decl[a].arg_bytes != strict[a].arg_bytes)))
+        if "cret" in relaxed:
+            out.append("result types of " + ", ".join(sorted(name(a) for a, s in decl.items()
+                                                             if not s.ret_junk and _narrow_result(s))))
+        return out
+
     def run(self, sc: replay.Scenario) -> tuple[list[str], bool]:
         """(differences, conclusive) for one scenario; inconclusive = both versions faulted, or the
         emulator couldn't model memory one of them touched (replay.conclusive)."""
         diffs, ra, rb = self._run(sc)
         return diffs, replay.conclusive(ra, rb)
 
-    def _run(self, sc: replay.Scenario, count_visits: bool = False
-             ) -> tuple[list[str], replay.Run, replay.Run]:
-        ra, rb = self._execute(sc, count_visits)
+    def _run(self, sc: replay.Scenario, count_visits: bool = False, callees: dict[int, Signature] | None = None,
+             sig: Signature | None = None) -> tuple[list[str], replay.Run, replay.Run]:
+        """Both versions on one scenario, the callees modelled by `callees` (default: declared_callees), the
+        result compared at `sig` (default: self.sig)."""
+        ra, rb = self._runs(sc, count_visits, callees)
+        return self._compare(sc, ra, rb, sig), ra, rb
+
+    def _compare(self, sc: replay.Scenario, ra: replay.Run, rb: replay.Run, sig: Signature | None = None) -> list[str]:
+        return replay.compare(self.arch, sig or self.sig, sc.regs[self.arch.sp], ra, rb,
+                              replay._final_byte(ra, sc, self.segments, self.fixed),
+                              replay._final_byte(rb, sc, self.segments, self.fixed), self.floats)
+
+    def _runs(self, sc: replay.Scenario, count_visits: bool = False, callees: dict[int, Signature] | None = None
+              ) -> tuple[replay.Run, replay.Run]:
+        callees = self.declared_callees if callees is None else callees
+        ra, rb = self._execute(sc, count_visits, callees)
         if sc.frame_seed is not None:
             # Fuzzing: when the callees reach frame objects that differ between the versions (another layout,
             # an object only one version passes), run both again with the callee writing only what both can
@@ -206,22 +305,22 @@ class Pair:
                     break
                 for k, caps in plan.items():
                     applied.setdefault(k, {}).update(caps)
-                ra, rb = self._execute(dataclasses.replace(sc, frame_plan=applied), count_visits)
+                ra, rb = self._execute(dataclasses.replace(sc, frame_plan=applied), count_visits, callees)
             else:
                 if not replay.plan_covers(applied, replay.frame_plan(ra, rb)):
                     why = "the callees' views of the two frames kept changing between reruns"
                     for r in (ra, rb):
                         r.emulator_limit, r.limit_kind = why, replay.LIMIT_FRAME
-        diffs = replay.compare(self.arch, self.sig, sc.regs[self.arch.sp], ra, rb,
-                               replay._final_byte(ra, sc, self.segments, self.fixed),
-                               replay._final_byte(rb, sc, self.segments, self.fixed), self.floats)
-        return diffs, ra, rb
+        return ra, rb
 
-    def _execute(self, sc: replay.Scenario, count_visits: bool = False) -> tuple[replay.Run, replay.Run]:
+    def _execute(self, sc: replay.Scenario, count_visits: bool = False,
+                 callees: dict[int, Signature] | None = None) -> tuple[replay.Run, replay.Run]:
+        callees = self.declared_callees if callees is None else callees
+        targets = self.callees | set(callees)
         kw = dict(protect=self.code_ranges, fixed=self.fixed, readonly=self.readonly, count_visits=count_visits,
                   floats=self.floats)
-        ra = replay.execute(self.arch, self.segments, self.entry, sc, self.callee_sigs, self.callees, **kw)
-        rb = replay.execute(self.arch, self.segments, self.rec.base, sc, self.callee_sigs, self.callees, **kw,
+        ra = replay.execute(self.arch, self.segments, self.entry, sc, callees, targets, **kw)
+        rb = replay.execute(self.arch, self.segments, self.rec.base, sc, callees, targets, **kw,
                             side="recompiled")
         # One version returned and the other ran out of steps: often only a speed difference (a
         # vectorized original against a plain loop). Give the slow one far more steps before calling it a
@@ -229,12 +328,48 @@ class Pair:
         if ra.out_of_steps != rb.out_of_steps and (ra.error is None or rb.error is None):
             budget = dict(kw, max_insns=RETRY_STEPS)
             if ra.out_of_steps:
-                ra = replay.execute(self.arch, self.segments, self.entry, sc, self.callee_sigs, self.callees,
-                                    **budget)
+                ra = replay.execute(self.arch, self.segments, self.entry, sc, callees, targets, **budget)
             else:
-                rb = replay.execute(self.arch, self.segments, self.rec.base, sc, self.callee_sigs,
-                                    self.callees, **budget, side="recompiled")
+                rb = replay.execute(self.arch, self.segments, self.rec.base, sc, callees, targets, **budget,
+                                    side="recompiled")
         return ra, rb
+
+    def _run_u3(self, sc: replay.Scenario, count_visits: bool = False
+                ) -> tuple[list[str], replay.Run, replay.Run, set[str]]:
+        """One fuzzing scenario under policy U3, as pipeline.prove_u3 proves: compared first at full width (the
+        whole return register, every callee argument at 8 bytes and every argument register, a callee's narrow
+        result with junk of each version's own above it). When that differs, and only in what a declared type
+        excuses (the return value: "ret"; call arguments: "args"; failing those, callees' results: "cret"),
+        compared again trusting those types. (differences, original run, recompiled run, what was trusted)."""
+        can = self._relaxable()
+        if not any(can.values()):
+            diffs, ra, rb = self._run(sc, count_visits)
+            return diffs, ra, rb, set()
+        strict, decl = self.strict_callees, self.declared_callees
+        relaxed: set[str] = set()
+        ra, rb = self._runs(sc, count_visits, strict)
+
+        def diffs_now() -> list[str]:
+            sig = self.sig if "ret" in relaxed else self.strict_sig
+            if "args" in relaxed:
+                return self._compare(sc, replay.relax_args(self.arch, ra, strict, decl),
+                                     replay.relax_args(self.arch, rb, strict, decl), sig)
+            return self._compare(sc, ra, rb, sig)
+
+        while True:
+            diffs = diffs_now()
+            if not diffs:
+                return diffs, ra, rb, relaxed
+            more = _relaxable_diffs(diffs)
+            if more and not more <= relaxed and all(can[c] for c in more):
+                relaxed |= more
+                continue
+            if can["cret"] and "cret" not in relaxed:
+                relaxed.add("cret")
+                ra, rb = self._runs(sc, count_visits, {a: dataclasses.replace(s, ret_junk=False)
+                                                       for a, s in strict.items()})
+                continue
+            return diffs, ra, rb, relaxed
 
     def replay(self, cx: equiv.Counterexample) -> list[str]:
         """The concrete difference on the solver's counterexample (empty: it did not reproduce)."""
@@ -267,14 +402,16 @@ class Pair:
         rng = random.Random(seed or f"{self.arch.name}:{self.entry:#x}")
         rep = FuzzReport(float_blind=self.float_blind)
         skipped: set[str] = set()
+        relaxed: set[str] = set()
         for i in range(runs):
             sc = replay.random_scenario(self.arch, rng)
-            diffs, ra, rb = self._run(sc)
+            diffs, ra, rb, used = self._run_u3(sc)
             why = replay.inconclusive_reason(ra, rb)
             rep.runs += 1
             if why is None:
                 rep.conclusive += 1
                 if not diffs:
+                    relaxed |= used
                     skipped |= replay.skips_that_mattered(self.arch, self.sig, ra, rb, self.floats)
             else:
                 rep.inconclusive[why[0]] = rep.inconclusive.get(why[0], 0) + 1
@@ -285,11 +422,31 @@ class Pair:
                     diffs = diffs + [replay.describe_floats(self.arch, sc, regs)]
                 rep.failure, rep.failing_run, rep.scenario = diffs, i, sc
                 # Run it again counting instruction visits, to place it against a loop bound (within_bound).
-                _, ca, cb = self._run(sc, count_visits=True)
+                _, ca, cb, _ = self._run_u3(sc, count_visits=True)
                 if ca.max_visits is not None and cb.max_visits is not None:
                     rep.max_visits = (ca.max_visits, cb.max_visits)
                 break
         labels = self.skip_labels()
         rep.skipped = [k for k in replay.SKIP_ORDER if k in skipped]
-        rep.assumes = [labels[k] for k in rep.skipped]
+        rep.relaxed = [k for k in ("ret", "args", "cret") if k in relaxed]
+        rep.assumes = self.relax_labels(rep.relaxed) + [labels[k] for k in rep.skipped]
         return rep
+
+
+def _narrow_result(s: Signature) -> bool:
+    """Whether a callee's declared result leaves bits of its result registers unused (Plan.narrow_ret)."""
+    return 0 < s.ret_bytes < 8 and max(s.ret_abi, s.ret_bytes) < 8 or 8 < s.ret_bytes < 16
+
+
+def _relaxable_diffs(diffs: list[str]) -> set[str] | None:
+    """{"ret", "args"}: what replay.compare's differences are in, when every one is the return value or the
+    calls' arguments (pipeline._relaxable for the prover's parts); None if anything else differs."""
+    cats = set()
+    for d in diffs:
+        if d.startswith("return value"):
+            cats.add("ret")
+        elif d.startswith("calls: "):
+            cats.add("args")
+        else:
+            return None
+    return cats or None
