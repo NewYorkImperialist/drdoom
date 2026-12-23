@@ -6,7 +6,7 @@ Your C is not reviewed by eye. drdoom compiles it with clang (-O2 -ffreestanding
 
 For every input (argument registers, memory, values returned by callees), the two versions must agree on:
 
-- the return value, at the width of your declared return type;
+- the return value: first the whole return register; if the two differ only in bits your declared return type leaves unused, the proof is accepted with a label naming that type, so declare the type the original really returns;
 - every call: which function, its arguments, and the contents of memory the callee can see at the moment of the call;
 - every memory write outside the function's own stack frame: same addresses, same widths, same values, and the same order relative to calls;
 - callee-saved registers and the stack pointer on return (clang handles these if the C is well defined).

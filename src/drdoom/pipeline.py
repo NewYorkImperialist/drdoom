@@ -7,21 +7,29 @@ For each function, callees first (so callers see their callees' recovered names 
   3. Recompile pinned to the original's addresses; a build error -> repair with the compiler log.
   4. `equiv.check` against the original bytes.
        COUNTEREXAMPLE: replay it concretely, send the replayed difference back -> repair.
+       The function's signature and its calls' come from clang's IR of the C (abi_facts), and the prototype
+       field must agree with the definition. Values the prover can't compare yet (floats, structs through a
+       hidden pointer or on the stack, ...) make it UNSUPPORTED.
+       Policy U3: the whole return register (and every register argument of a call) is compared first; a
+       difference only in bits the declared types call junk is proven again at those widths, and the verdict
+       becomes PROVEN_ASSUMING / BOUNDED_ASSUMING with a label ("PROVEN (assumes return type int)").
        PROVEN: fuzz both versions; any difference is a prover bug, reported as PROVER_BUG (never PROVEN).
        BOUNDED (loops, proven up to the loop bound): fuzz too; a difference is past the bound -> repair.
        UNKNOWN / UNSUPPORTED / LOOP: differential fuzzing -> TESTED (a difference -> repair).
   At most `Options.max_repairs` repair rounds per function.
 
-Verdicts: PROVEN, BOUNDED, TESTED, UNKNOWN (no proof and fuzzing inconclusive), COUNTEREXAMPLE (gave up with a
-known difference), FAILED (never built, or an API/schema error), REFUSED (Claude declined), PROVER_BUG.
+Verdicts: PROVEN, PROVEN_ASSUMING, BOUNDED, BOUNDED_ASSUMING, TESTED, UNKNOWN (no proof and fuzzing
+inconclusive), COUNTEREXAMPLE (gave up with a known difference), FAILED (never built, or an API/schema error),
+REFUSED (Claude declined), PROVER_BUG.
 
 Outputs in `out_dir` (an `outdir.OutDir`: no writes through symlinks, atomic replace): `<name>.c` per
-accepted function (PROVEN, BOUNDED, TESTED, UNKNOWN), `attempts/<name>.c` for the rest, a `<name>.smt2`
-certificate per PROVEN or BOUNDED function, and `report.json`.
+accepted function (PROVEN, BOUNDED, their _ASSUMING forms, TESTED, UNKNOWN), `attempts/<name>.c` for the rest, a
+`<name>.smt2` certificate per proven function (with `; ASSUMES` lines for a labelled one), and `report.json`.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 import tempfile
@@ -30,7 +38,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
-from drdoom import binfmt, build, contract, cproto, equiv, outdir, retuse, verify
+from drdoom import abi_facts, binfmt, build, contract, cproto, equiv, outdir, retuse, verify
 from drdoom import decompile as _decompile
 from drdoom import scribe as _scribe
 from drdoom.decompile import DecompiledFunction
@@ -42,9 +50,14 @@ from drdoom.symex import Signature
 
 PROVEN, BOUNDED, TESTED, UNKNOWN, COUNTEREXAMPLE, FAILED, REFUSED, PROVER_BUG = (
     "PROVEN", "BOUNDED", "TESTED", "UNKNOWN", "COUNTEREXAMPLE", "FAILED", "REFUSED", "PROVER_BUG")
-VERDICTS = (PROVEN, BOUNDED, TESTED, UNKNOWN, COUNTEREXAMPLE, FAILED, REFUSED, PROVER_BUG)
+# Proven only at the declared width of the return value or of callee arguments (policy U3): the verdict
+# carries a label naming the type it relies on (FunctionReport.label, .assumes). Never plain PROVEN.
+PROVEN_ASSUMING, BOUNDED_ASSUMING = contract.PROVEN_ASSUMING, contract.BOUNDED_ASSUMING
+VERDICTS = (PROVEN, PROVEN_ASSUMING, BOUNDED, BOUNDED_ASSUMING, TESTED, UNKNOWN, COUNTEREXAMPLE, FAILED,
+            REFUSED, PROVER_BUG)
 MAX_C_SOURCE = 256 << 10        # characters of C for one function's translation unit
-ACCEPTED = (PROVEN, BOUNDED, TESTED, UNKNOWN)    # written as <name>.c; anything else goes to attempts/
+ACCEPTED = (PROVEN, PROVEN_ASSUMING, BOUNDED, BOUNDED_ASSUMING, TESTED, UNKNOWN)   # <name>.c; else attempts/
+CERTIFIED = (PROVEN, PROVEN_ASSUMING, BOUNDED, BOUNDED_ASSUMING)                  # come with a certificate
 ATTEMPTS = "attempts"
 
 
@@ -86,8 +99,10 @@ class FunctionReport:
     orig_name: str
     name: str = ""
     prototype: str = ""
-    signature: dict | None = None     # the widths the proof is about (from the recovered prototype)
+    signature: dict | None = None     # declared widths, from clang's IR of the C (abi_facts), not the prototype text
     verdict: str = FAILED
+    label: str = ""                   # PROVEN_ASSUMING / BOUNDED_ASSUMING: e.g. "PROVEN (assumes return type int)"
+    assumes: list[str] = field(default_factory=list)   # the declared types such a verdict relies on
     detail: str = ""
     attempts: int = 0                 # scribe answers received (1 + repairs)
     repairs: int = 0
@@ -102,6 +117,7 @@ class FunctionReport:
     # PROVEN via the normaliser: {".original.smt2": ..., ".lemmas.smt2": ...} (text, then file paths)
     certificate_extra: dict[str, str] = field(default_factory=dict)
     notes: str = ""
+    abi: dict | None = None           # ABI facts of the C: the function and every call, indirect ones too
     rounds: list[Round] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -377,8 +393,9 @@ def return_use_lookup(image: binfmt.Image, funcs: dict) -> Callable[[int], retus
 
 @dataclass
 class Check:
-    """One candidate's outcome. `done`: `rep.verdict` is final (PROVEN, TESTED, UNKNOWN or PROVER_BUG);
-    otherwise `kind` names the problem and `feedback` is the repair text the scribe gets."""
+    """One candidate's outcome. `done`: `rep.verdict` is final (PROVEN, PROVEN_ASSUMING, BOUNDED,
+    BOUNDED_ASSUMING, TESTED, UNKNOWN or PROVER_BUG); otherwise `kind` names the problem and `feedback` is the
+    repair text the scribe gets."""
     done: bool
     kind: str = ""                    # "lint" | "build error" | "counterexample"
     feedback: str = ""
@@ -386,39 +403,218 @@ class Check:
     build_log: str = ""
 
 
+def signature_dict(sig: Signature) -> dict:
+    d: dict[str, Any] = {"ret_bytes": sig.ret_bytes, "arg_bytes": list(sig.arg_bytes)}
+    if sig.variadic:
+        d["variadic"] = True
+    if sig.has_float:
+        d["has_float"] = True
+    return d
+
+
+def signature_from_dict(d: Any) -> Signature | None:
+    """The Signature `signature_dict` wrote, or None if `d` isn't one (an older or malformed report)."""
+    if not isinstance(d, dict):
+        return None
+    ret, args = d.get("ret_bytes"), d.get("arg_bytes")
+    if (not isinstance(ret, int) or isinstance(ret, bool) or not 0 <= ret <= 16 or not isinstance(args, list)
+            or len(args) > 64 or not all(isinstance(a, int) and not isinstance(a, bool) and 0 < a <= 8 for a in args)):
+        return None
+    return Signature(ret, list(args), variadic=d.get("variadic") is True, has_float=d.get("has_float") is True)
+
+
+def callee_signature(rep: FunctionReport) -> Signature | None:
+    """What callers of this function compare at their calls: the signature its C compiled to (from the IR
+    facts); the prototype text only when the C never got that far (it did not build)."""
+    sig = signature_from_dict(rep.signature)
+    if sig is not None:
+        return sig
+    try:
+        return cproto.parse_prototype(rep.prototype)
+    except cproto.PrototypeError:
+        return None
+
+
+@dataclass
+class Plan:
+    """What the prover compares for one candidate, from clang's IR of its C (`abi_facts`)."""
+    sig: Signature                    # the declared widths (rep.signature; the U3 fallback for the return)
+    strict_sig: Signature             # the same, with the whole return register compared (U3: tried first)
+    callees: dict[int, Signature]     # each callee at its declared argument widths (the U3 fallback)
+    strict_callees: dict[int, Signature]   # every register argument at 8 bytes (tried first)
+    narrow: dict[int, list[int]]      # callee -> register arguments whose declared width is below 8 bytes
+    names: dict[int, str]             # callee address -> name in the C
+    ret_type: str                     # the declared return type, as C text (for the label)
+    reasons: list[str]                # why the prover can't compare this exactly (any reason: not PROVEN)
+
+
+def _ret_type_text(prototype: str) -> str:
+    try:
+        ret = cproto.split_prototype(prototype)[0]
+    except cproto.PrototypeError:
+        return "?"
+    ret = re.sub(r"\b(?:static|inline|__inline|__inline__|extern|_Noreturn|register)\b", " ", ret)
+    ret = " ".join(ret.split()) or "int"
+    return build._printable(ret)[:60]
+
+
+def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[str, int],
+              known: dict[int, Signature], prototype: str, original_prototype: str = "") -> Plan:
+    """The function's Signature and its callees' from the facts of its C. A callee's known signature (its
+    own C when it was recovered, else Ghidra's prototype) is merged with every call to it in this C, so the
+    C can't narrow what is compared by declaring the callee differently."""
+    arch, abi = ctx.image.arch, ctx.abi
+    nregs = len(arch.arg_regs)
+    own, reasons = abi_facts.signature(facts.definition, arch, abi)
+    sites: dict[int, list[Signature]] = {}
+    for c in facts.calls:
+        s, why = abi_facts.signature(c, arch, abi)
+        reasons += why
+        if c.callee is not None and c.callee in pinned:
+            sites.setdefault(pinned[c.callee], []).append(s)
+    if original_prototype:
+        # Ghidra's view of the original machine code: a float there that the C doesn't have (a `void f(void)`
+        # for a function returning double) would otherwise go unseen, since the prover compares no vector
+        # registers. Only ever makes the result more conservative.
+        try:
+            if cproto.parse_prototype(cproto.ghidra_to_c(original_prototype)).has_float:
+                reasons.append("Ghidra's analysis of the original machine code gives this function floating-point "
+                               "or vector values, which the prover does not compare yet")
+        except cproto.PrototypeError:
+            pass
+    names = {a: n for n, a in pinned.items()}
+    callees, strict, narrow = {}, {}, {}
+    for addr in sorted(set(known) | set(sites)):
+        m = abi_facts.merge(([known[addr]] if addr in known else []) + sites.get(addr, []))
+        typed = [contract.arg_bytes(w, abi) if i < nregs else w for i, w in enumerate(m.arg_bytes)]
+        callees[addr] = dataclasses.replace(m, arg_bytes=typed)
+        strict[addr] = dataclasses.replace(m, arg_bytes=[8 if i < nregs else w for i, w in enumerate(typed)])
+        low = [i for i, w in enumerate(typed) if i < nregs and w < 8]
+        if low:
+            narrow[addr] = low
+    sig = dataclasses.replace(own, ret_bytes=contract.ret_bytes(own.ret_bytes, abi))
+    strict_sig = dataclasses.replace(own, ret_bytes=contract.strict_ret_bytes(own.ret_bytes))
+    return Plan(sig, strict_sig, callees, strict, narrow, names, _ret_type_text(prototype),
+                list(dict.fromkeys(reasons)))
+
+
+# Parts of a counterexample a declared type can excuse: the return value, and arguments of calls.
+_RET_PARTS = ("return value", "return value (second register)")
+_ARG_PART = re.compile(r"call \d+ argument \d+")
+
+
+def _relaxable(reason: str) -> set[str] | None:
+    """{"ret", "args"}: what a counterexample differs in, if every part is a return value or a call argument;
+    None if anything else differs (then no declared type excuses it)."""
+    cats = set()
+    for part in (p.strip() for p in reason.split(", ")):
+        if part in _RET_PARTS:
+            cats.add("ret")
+        elif _ARG_PART.fullmatch(part):
+            cats.add("args")
+        else:
+            return None
+    return cats or None
+
+
+def _assumptions(plan: Plan, relaxed: set[str], arch) -> tuple[list[str], list[str]]:
+    """(label texts, certificate header lines) for the relaxations a proof used."""
+    labels, lines = [], []
+    if "ret" in relaxed:
+        labels.append(f"return type {plan.ret_type}")
+        lines.append(f"callers use only {contract.bits_text(plan.sig.ret_bytes, (arch.ret_reg, arch.ret_reg2))} "
+                     f"(return type {plan.ret_type})")
+    if "args" in relaxed:
+        who = sorted(build._printable(plan.names.get(a, f"{a:#x}"))[:60] for a in plan.narrow)
+        labels.append("argument types of " + ", ".join(who))
+        for a, idx in sorted(plan.narrow.items()):
+            n = build._printable(plan.names.get(a, f"{a:#x}"))[:60]
+            for i in idx:
+                w = plan.callees[a].arg_bytes[i]
+                lines.append(f"{n} uses only bits 0..{8 * w - 1} of argument {i} ({arch.arg_regs[i]})")
+    return labels, [f"; ASSUMES (not checked): {ln}" for ln in lines]
+
+
+def _with_header(smt2: str | None, lines: list[str]) -> str | None:
+    if not smt2 or not lines:
+        return smt2
+    first, nl, rest = smt2.partition("\n")
+    return first + nl + "\n".join(lines) + "\n" + rest
+
+
+@dataclass
+class Proof:
+    """The outcome of the U3 proving step."""
+    res: equiv.Result
+    pair: verify.Pair                 # the comparison `res` is about (replay and fuzz use it)
+    assumes: list[str] = field(default_factory=list)
+    header: list[str] = field(default_factory=list)
+    full: equiv.Result | None = None  # the full-width attempt, when a declared width was tried after it
+
+
+def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Recompiled, plan: Plan,
+             name: str) -> Proof:
+    """Policy U3 (spike/RETURN-WIDTH-PLAN.md), at the pipeline level: prove with the whole return register and
+    every register argument of a direct call at 8 bytes. If that gives a counterexample that differs only in a
+    return value or call arguments, and the declared types say those bits may differ, prove again at the
+    declared widths. A proof then holds only under those types, and says so."""
+    opt = ctx.options
+
+    def pair(ret: bool, args: bool) -> verify.Pair:
+        return verify.Pair(ctx.image, rep.entry, code, rec, plan.sig if ret else plan.strict_sig,
+                           plan.callees if args else plan.strict_callees, name)
+
+    p1 = pair(False, False)
+    r1 = p1.prove(opt.timeout_ms, opt.loop_bound)
+    if r1.verdict in (equiv.PROVEN, equiv.BOUNDED, equiv.COUNTEREXAMPLE):
+        if r1.verdict != equiv.COUNTEREXAMPLE:
+            return Proof(r1, p1)
+    else:                             # no proof: test at the declared widths, as before U3
+        return Proof(r1, pair(True, True))
+    can = {"ret": plan.sig.ret_bytes != plan.strict_sig.ret_bytes, "args": bool(plan.narrow)}
+    cats = _relaxable(r1.reason)
+    if not cats or not all(can[c] for c in cats):
+        return Proof(r1, p1)
+    relaxed = set(cats)
+    while True:
+        p = pair("ret" in relaxed, "args" in relaxed)
+        r = p.prove(opt.timeout_ms, opt.loop_bound)
+        if r.verdict in (equiv.PROVEN, equiv.BOUNDED):
+            labels, header = _assumptions(plan, relaxed, ctx.image.arch)
+            return Proof(r, p, labels, header, r1)
+        if r.verdict == equiv.COUNTEREXAMPLE:
+            more = _relaxable(r.reason)
+            if more and not more <= relaxed and all(can[c] for c in more):
+                relaxed |= more
+                continue
+            return Proof(r, p, full=r1)   # differs even where the declared types count
+        return Proof(r, pair(True, True), full=r1)
+
+
+def _reject(rep: FunctionReport, rnd: int, problems: list[str], when: str = "compiling") -> Check:
+    text = "\n".join(f"- {p}" for p in problems)
+    rep.rounds.append(Round(rnd, "lint", "rejected", text))
+    return Check(False, "lint", f"drdoom's checks rejected the result before {when}:\n" + text, lint=problems)
+
+
 def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: ScribeRequest,
                     result: ScribeResult, code: bytes, callee_sigs: dict[int, Signature],
-                    event: Callable[[str], Any] = lambda _e: None) -> Check:
-    """Lint, recompile, prove, then replay the counterexample or fuzz, for one candidate `result`.
-    Fills in `rep` (signature, prover, counterexample, fuzz, rounds, and on success verdict, detail and
-    the certificate text). `event` receives persona events."""
+                    event: Callable[[str], Any] = lambda _e: None, original_prototype: str = "") -> Check:
+    """Lint, recompile, read the C's ABI facts from clang's IR, prove (policy U3), then replay the
+    counterexample or fuzz, for one candidate `result`. Fills in `rep` (signature, abi, prover,
+    counterexample, fuzz, rounds, and on success verdict, label, assumes, detail and the certificate text).
+    `callee_sigs`: what is known about each callee (its own recovered C's signature, else Ghidra's prototype);
+    `original_prototype`: Ghidra's prototype of the original function. `event` receives persona events."""
     problems = lint(request, result)
     if problems:
-        text = "\n".join(f"- {p}" for p in problems)
-        rep.rounds.append(Round(rnd, "lint", "rejected", text))
-        return Check(False, "lint", "drdoom's checks rejected the result before compiling:\n" + text,
-                     lint=problems)
-    sig = cproto.parse_prototype(result.prototype)
-    rep.signature = {"ret_bytes": sig.ret_bytes, "arg_bytes": list(sig.arg_bytes)}
-    if sig.ret_bytes == 0 and ctx.return_use is not None:
-        # A `void` prototype means the return value is never compared, so a rewrite that drops the
-        # result could be proven. Reject it when callers in the original read the return register.
-        use = ctx.return_use(rep.entry)
-        if use.width:
-            sites = ", ".join(f"{a:#x}" for a in use.readers[:5])
-            text = (f"the prototype returns void, but callers in the original binary read {use.width} "
-                    f"byte(s) of the return register after calling this function (call sites: {sites}). "
-                    f"The function returns a value: declare a return type of that width "
-                    f"(4 bytes: int/uint32_t; 8 bytes: long/uint64_t/a pointer) and return it.")
-            rep.rounds.append(Round(rnd, "lint", "rejected", text))
-            return Check(False, "lint", "drdoom's checks rejected the result before compiling:\n- " + text,
-                         lint=[text])
+        return _reject(rep, rnd, problems)
     pinned = {c.name: c.address for c in request.callees}
     pinned.update(result.pinned(request))
     unsupported = ""
+    work = ctx.work / f"{rep.entry:x}-{rnd}"
     try:
         rec = build.recompile(result.c_source, result.name, ctx.image.arch, pinned,
-                              workdir=ctx.work / f"{rep.entry:x}-{rnd}", base=ctx.base, abi=ctx.abi)
+                              workdir=work, base=ctx.base, abi=ctx.abi)
     except build.Unsupported as e:
         # Built, but not the way the original's ABI lays these arguments out: no proof, testing only.
         rec, unsupported = e.rec, e.reason
@@ -427,12 +623,48 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
         rep.rounds.append(Round(rnd, "build", "build error", f"{e.msg}\n{build.summarize_log(e.log)}".strip()))
         return Check(False, "build error", f"BUILD ERROR: {e.msg}.\n{e.log}".strip(),
                      build_log=f"{e.msg}\n{e.log}".strip())
-    pair = verify.Pair(ctx.image, rep.entry, code, rec, sig, callee_sigs, result.name)
-    if unsupported:
-        res = equiv.Result(equiv.UNSUPPORTED, unsupported)
+
+    # What the prover compares comes from clang's IR of this C, never from the prototype text; the prototype
+    # field (what callers will be shown) must say the same as the definition.
+    try:
+        facts = abi_facts.facts_of(result.c_source, result.name, ctx.image.arch, ctx.abi, result.prototype,
+                                   workdir=work / "facts")
+    except build.BuildError as e:
+        log = build.summarize_log(e.log)
+        return _reject(rep, rnd, [f"the prototype field {result.prototype!r} does not compile as a declaration "
+                                  f"after your C (it must use only types the C defines): {log}"], "proving")
+    except (abi_facts.FactsError, cproto.PrototypeError) as e:
+        return _reject(rep, rnd, [f"could not read the function's ABI from the compiled C: {e}"], "proving")
+    wrong = abi_facts.mismatches(facts.claimed, facts.definition)
+    if wrong:
+        return _reject(rep, rnd, wrong + ["make the prototype field the exact head of the definition in c_source"],
+                       "proving")
+    plan = make_plan(ctx, facts, pinned, callee_sigs, result.prototype, original_prototype)
+    rep.signature = signature_dict(plan.sig)
+    rep.abi = abi_facts.summary(facts, plan.reasons)
+    if facts.definition.ret.cls == "none" and ctx.return_use is not None:
+        # A `void` function's return register is compared only under U3's first attempt, and a labelled proof
+        # may drop it. Reject void when callers in the original read the return register.
+        use = ctx.return_use(rep.entry)
+        if use.width:
+            sites = ", ".join(f"{a:#x}" for a in use.readers[:5])
+            return _reject(rep, rnd, [
+                f"the prototype returns void, but callers in the original binary read {use.width} "
+                f"byte(s) of the return register after calling this function (call sites: {sites}). "
+                f"The function returns a value: declare a return type of that width "
+                f"(4 bytes: int/uint32_t; 8 bytes: long/uint64_t/a pointer) and return it."], "proving")
+
+    if unsupported or plan.reasons:
+        # No proof: differential testing only, with callees compared as before (their known signatures). A
+        # layout the prover can't model is one the emulator's comparison can't read either.
+        res = equiv.Result(equiv.UNSUPPORTED, unsupported or "; ".join(plan.reasons))
+        proof = Proof(res, verify.Pair(ctx.image, rep.entry, code, rec, plan.sig, callee_sigs, result.name))
     else:
-        res = pair.prove(ctx.options.timeout_ms, ctx.options.loop_bound)
+        proof = prove_u3(ctx, rep, code, rec, plan, result.name)
+    res, pair = proof.res, proof.pair
     rep.prover = _prover_dict(res)
+    if proof.full is not None:
+        rep.prover["full_width"] = {"verdict": proof.full.verdict, "reason": proof.full.reason}
 
     if res.verdict == equiv.COUNTEREXAMPLE:
         event(Events.counterexample)
@@ -458,12 +690,23 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
                           + "; ".join(fz.failure))
             rep.rounds.append(Round(rnd, "fuzz", PROVER_BUG, rep.detail))
             return Check(True)
-        rep.verdict, rep.counterexample = res.verdict, None
-        rep.certificate = res.smt2
+        verdict = res.verdict
+        if proof.assumes:
+            verdict = PROVEN_ASSUMING if res.verdict == equiv.PROVEN else BOUNDED_ASSUMING
+            rep.prover["verdict"] = verdict
+            rep.prover["assumes"] = list(proof.assumes)
+        rep.verdict, rep.counterexample = verdict, None
+        rep.assumes = list(proof.assumes)
+        rep.label = contract.label(verdict, proof.assumes) if proof.assumes else ""
+        rep.certificate = _with_header(res.smt2, proof.header)
         rep.certificate_extra = certificate_extra(res)
-        rep.detail = (f"{res.reason}; " if res.verdict == equiv.BOUNDED else "") + \
+        if ".original.smt2" in rep.certificate_extra:
+            rep.certificate_extra[".original.smt2"] = _with_header(rep.certificate_extra[".original.smt2"],
+                                                                   proof.header)
+        rep.detail = (f"assumes {'; '.join(proof.assumes)}; " if proof.assumes else "") + \
+            (f"{res.reason}; " if res.verdict == equiv.BOUNDED else "") + \
             f"{fz.runs} random runs agree" + (f", {rnd} repair(s)" if rnd else "")
-        rep.rounds.append(Round(rnd, "prove", res.verdict))
+        rep.rounds.append(Round(rnd, "prove", verdict))
         return Check(True)
 
     # UNKNOWN (e.g. solver timeout), UNSUPPORTED, LOOP: no proof; fall back to differential testing.
@@ -561,9 +804,9 @@ class Pipeline:
         return report
 
     def _persona_for(self, rep: FunctionReport) -> None:
-        if rep.verdict == PROVEN:
+        if rep.verdict in (PROVEN, PROVEN_ASSUMING):
             self.out.persona(Events.proven)
-        elif rep.verdict == BOUNDED:
+        elif rep.verdict in (BOUNDED, BOUNDED_ASSUMING):
             self.out.persona(Events.bounded)
         elif rep.verdict == TESTED:
             self.out.persona(Events.tested)
@@ -650,7 +893,9 @@ class Pipeline:
             self._ret_use = return_use_lookup(self.image, self.funcs)
         ctx = CheckContext(self.image, self.base, self.work, self.opt, self._ret_use,
                            contract.abi_of(self.image))
-        c = check_candidate(ctx, rep, rnd, request, result, code, callee_sigs, event=self.out.persona)
+        f = self.funcs.get(rep.entry)
+        c = check_candidate(ctx, rep, rnd, request, result, code, callee_sigs, event=self.out.persona,
+                            original_prototype=getattr(f, "signature", "") or "")
         return c.done, c.kind, c.feedback
 
     def _save(self, rep: FunctionReport, f: DecompiledFunction, result: ScribeResult) -> None:
@@ -661,10 +906,13 @@ class Pipeline:
         if rep.certificate:
             cert = write_certificate(rep, self.outdir, stem)
             rep.detail = f"certificate {cert.name}; {rep.detail}"
-        # Callers get this function's recovered name and prototype, even when it isn't proven.
+        # Callers get this function's recovered name and prototype, even when it isn't proven, and compare
+        # their calls to it at the signature its C compiled to.
         try:
             if cproto.prototype_name(result.prototype) == result.name:
-                self.sigs[f.entry] = cproto.parse_prototype(result.prototype)
+                sig = callee_signature(rep)
+                if sig is not None:
+                    self.sigs[f.entry] = sig
                 self.recovered[f.entry] = (result.name, result.prototype)
         except cproto.PrototypeError:
             pass

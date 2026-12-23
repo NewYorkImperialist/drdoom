@@ -1,12 +1,16 @@
-"""C prototypes -> the prover's `Signature` (return and argument widths in bytes).
+"""C prototype text -> names and rough widths, for text that has no C body behind it.
 
-Only integer-register widths matter to the prover, so the parser is deliberately small: it reads the
-return type and each parameter's type from one prototype line, LP64 (int 4, long and pointers 8).
-Anything it does not recognise (struct by value, an unknown typedef) counts as 8 bytes, the full
-register, which is the conservative choice: comparing more bits can only report more differences.
+The prover's signatures for recovered C come from clang's IR of that C (`abi_facts`), never from here. This
+module is left for what only exists as text: the name in a prototype (lint), renaming, rewriting Ghidra's
+type names into C (`ghidra_to_c`) for callees that were not recovered, and a rough `Signature` of such a
+Ghidra prototype (`parse_prototype`), which `pipeline.make_plan` merges with what the C's own calls say.
 
-Ghidra's own type names (undefined4, uint, ulong, ...) are understood too, and `ghidra_to_c` rewrites
-a Ghidra prototype into compilable C for callees that were not recovered.
+The parser is deliberately small: it reads the return type and each parameter's type from one prototype
+line, LP64 (int 4, long and pointers 8). It does not understand C: a typedef it doesn't know counts as 8
+bytes, a struct by value as one 8-byte slot, a struct return as 16 bytes (spike/review/PROVER-REVIEW.md R4,
+R6, R7, L2 are what that got wrong when it was the source of truth).
+
+Ghidra's own type names (undefined4, uint, ulong, ...) are understood too.
 """
 
 from __future__ import annotations
