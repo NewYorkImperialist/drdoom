@@ -95,7 +95,7 @@ def test_every_check_of_a_loop_proof_is_budgeted(monkeypatch):
     r = pair.prove()
     assert r.verdict == BOUNDED, (r.verdict, r.reason)
     kinds = " ".join(w for w, _ in rec.checks)
-    assert "_feasible/_cbranch" in kinds and "_feasible/check" in kinds and "check/prove" in kinds, kinds
+    assert "_feasible/_cbranch" in kinds and "_feasible/_check" in kinds and "_check/check/prove" in kinds, kinds
     if r.lemmas_smt2:
         equiv.check_lemmas(r.lemmas_smt2)
     rec.assert_all_budgeted()
@@ -126,3 +126,4 @@ def test_legacy_timeout_argument_still_works():
                                     equiv.CUT_RLIMIT, equiv.FRIENDLY_RLIMIT, equiv.LEMMA_RLIMIT])
 def test_budgets_fit_z3s_unsigned_parameter(budget):
     assert 0 < budget < 2**32
+

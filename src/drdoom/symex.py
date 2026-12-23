@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 
 import pypcode
 import z3
+from z3 import z3core as _z3c
 
 from drdoom import sleigh_fixes
 from drdoom.arch import Arch
@@ -182,7 +183,50 @@ def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return [(lo, hi) for lo, hi in out]
 
 
+# --------------------------------------------------------------------------- term caches
+# Most of symbolic execution is z3's Python wrapper creating objects (spike/rd18/PROVER-SPEED.md), so the
+# hottest pure functions are memoised. Each cache keeps its inputs alive, so an id is never reused while its
+# entry exists; z3 hash-conses terms, so equal terms share an id. They only skip work: every term is the one
+# the plain call would build. equiv.check clears them per proof, so a proof builds its terms in the same
+# order whatever the process proved before (term order can change how much work the solver needs).
+_SIMPLIFY: dict[int, tuple] = {}
+_JOIN: dict[tuple, tuple] = {}
+_CACHE_MAX = 500_000
+
+
+def clear_caches() -> None:
+    _SIMPLIFY.clear()
+    _JOIN.clear()
+
+
+def simplify(e: z3.ExprRef) -> z3.ExprRef:
+    """simplify(e), memoised by term."""
+    k = e.get_id()
+    hit = _SIMPLIFY.get(k)
+    if hit is not None:
+        return hit[1]
+    out = z3.simplify(e)
+    if len(_SIMPLIFY) >= _CACHE_MAX:
+        _SIMPLIFY.clear()
+    _SIMPLIFY[k] = (e, out)
+    return out
+
+
 def join_bytes(parts: list[z3.BitVecRef]) -> z3.BitVecRef:
+    """_join_bytes(parts), memoised on the identity of the part objects: a register's byte list holds the
+    same objects until the next write, and registers are read far more often than written."""
+    key = tuple(map(id, parts))
+    hit = _JOIN.get(key)
+    if hit is not None:
+        return hit[1]
+    out = _join_bytes(parts)
+    if len(_JOIN) >= _CACHE_MAX:
+        _JOIN.clear()
+    _JOIN[key] = (tuple(parts), out)
+    return out
+
+
+def _join_bytes(parts: list[z3.BitVecRef]) -> z3.BitVecRef:
     """Concatenate little-endian bytes, merging adjacent extracts of one value back into that value.
 
     z3.simplify would turn concat(extract(63,8,x+5), extract(7,0,x+5)) into concat(extract(63,8,x+5),
@@ -208,8 +252,8 @@ def join_bytes(parts: list[z3.BitVecRef]) -> z3.BitVecRef:
         else:
             pieces.append(z3.Extract(hi, lo, src))
     if len(pieces) == 1:
-        return pieces[0] if not z3.is_app_of(pieces[0], z3.Z3_OP_EXTRACT) else z3.simplify(pieces[0])
-    return z3.simplify(z3.Concat(*reversed(pieces)))
+        return pieces[0] if not z3.is_app_of(pieces[0], z3.Z3_OP_EXTRACT) else simplify(pieces[0])
+    return simplify(z3.Concat(*reversed(pieces)))
 
 
 # --------------------------------------------------------------------------- memory
@@ -227,11 +271,12 @@ class Memory:
         self.base = inputs.mem0 if base is None else base
         self.prev = prev                     # pre-call memory when base is a call's memory effect
         self.stores = stores                 # ((addr, byte, split addr), ...) newest last
+        self._bytes: dict[int, tuple] = {}   # byte() memo: simplified address id -> (address, value)
 
     def store(self, addr: z3.BitVecRef, value: z3.BitVecRef, nbytes: int) -> "Memory":
         new = list(self.stores)
         for i in range(nbytes):
-            a = z3.simplify(addr + i)
+            a = simplify(addr + i)
             new.append((a, z3.Extract(8 * i + 7, 8 * i, value) if nbytes > 1 else value, _split(a)))
         return Memory(self.inputs, self.base, self.prev, tuple(new))
 
@@ -239,19 +284,32 @@ class Memory:
         return Memory(self.inputs, self.inputs.call_mem(k), self, ())
 
     def byte(self, a: z3.BitVecRef) -> z3.BitVecRef:
-        a = z3.simplify(a)
+        a = simplify(a)
+        hit = self._bytes.get(a.get_id())    # a Memory never changes: same address, same byte
+        if hit is not None:
+            return hit[1]
         concrete = a.as_long() if z3.is_bv_value(a) else None
         base, off = _split(a)
         # Store-chain lookup: nest Ifs oldest -> newest so the newest store is outermost. Two addresses
         # with the same symbolic base (or both constant) are equal exactly when their offsets are.
-        fallback = self._base_byte(a, concrete)
-        expr = fallback
+        # If(a == sa, sv, expr) is built through the C API: the same terms z3.If and == make (the operands
+        # already have equal sorts, 64-bit addresses and 8-bit bytes), without the wrapper's checks. Python
+        # evaluates `a == sa` as sa.__eq__(a) when sa is a numeral and a is not (BitVecNumRef subclasses
+        # BitVecRef), so the operands are swapped then, as z3.If(a == sa, ...) would have them.
+        expr = self._base_byte(a, concrete)
+        ctx = a.ctx
+        cref, aa = ctx.ref(), a.as_ast()
         for sa, sv, (sbase, soff) in self.stores:     # oldest first, so the newest ends up outermost
             if sbase == base:
                 if soff == off:
                     expr = sv
                 continue
-            expr = z3.If(a == sa, sv, expr)
+            if sbase is None:                         # (base is not None here: they differ)
+                c = z3.BoolRef(_z3c.Z3_mk_eq(cref, sa.as_ast(), aa), ctx)
+            else:
+                c = z3.BoolRef(_z3c.Z3_mk_eq(cref, aa, sa.as_ast()), ctx)
+            expr = z3.BitVecRef(_z3c.Z3_mk_ite(cref, c.as_ast(), sv.as_ast(), expr.as_ast()), ctx)
+        self._bytes[a.get_id()] = (a, expr)
         return expr
 
     def _base_byte(self, a: z3.BitVecRef, concrete: int | None) -> z3.BitVecRef:
@@ -452,7 +510,7 @@ class Executor:
         raise Unsupported(f"varnode in space {space}")
 
     def write(self, st: State, vn, value: z3.BitVecRef) -> None:
-        value = z3.simplify(value)
+        value = simplify(value)
         assert value.size() == vn.size * 8, (value.size(), vn.size)
         space = self._space(vn)
         if space == "register":
@@ -654,7 +712,7 @@ class Executor:
         else:
             q = a / b
             overflow = z3.SignExt(n, z3.Extract(n - 1, 0, q)) != q
-        cond = z3.simplify(z3.Or(b == 0, overflow))
+        cond = simplify(z3.Or(b == 0, overflow))
         if z3.is_false(cond):
             return
         fault = st.fork()
@@ -697,7 +755,7 @@ class Executor:
         return ("exit", self._tailcall(st, z3.BitVecVal(addr, 64)))
 
     def _cbranch(self, st: State, insn: Insn, op):
-        cond = z3.simplify(self.read(st, op.inputs[1]) != 0)
+        cond = simplify(self.read(st, op.inputs[1]) != 0)
         if z3.is_true(cond):
             return self._branch(st, insn, op, op.inputs[0])
         if z3.is_false(cond):
@@ -768,7 +826,7 @@ class Executor:
         return r != z3.unsat
 
     def _indirect(self, st: State, insn: Insn, target: z3.BitVecRef, tail: bool):
-        target = z3.simplify(self._addr64(target))
+        target = simplify(self._addr64(target))
         if z3.is_bv_value(target):
             addr = target.as_long()
             if self.p.contains(addr):
@@ -813,8 +871,8 @@ class Executor:
 
     def _call_args(self, st: State, target: z3.BitVecRef) -> list[z3.BitVecRef]:
         sig = None
-        if z3.is_bv_value(z3.simplify(target)):
-            sig = self.callee_sigs.get(z3.simplify(target).as_long())
+        if z3.is_bv_value(simplify(target)):
+            sig = self.callee_sigs.get(simplify(target).as_long())
         args = []
         regs = self.arch.arg_regs
         sizes = sig.arg_bytes if sig else [8] * len(regs)
@@ -840,10 +898,10 @@ class Executor:
 
     def _call(self, st: State, target: z3.BitVecRef) -> None:
         k = len(st.events)
-        t = z3.simplify(target)
+        t = simplify(target)
         args = self._call_args(st, target)
         self._check_call(st, t, k, args)
-        st.events.append(CallEvent(z3.simplify(target), args, st.mem))
+        st.events.append(CallEvent(simplify(target), args, st.mem))
         st.mem = st.mem.after_call(k)
         sp = self.arch.sp
         if self.arch.call_pushes_return:          # the callee's `ret` pops what `call` pushed
@@ -856,7 +914,7 @@ class Executor:
         for name in self.arch.vector_caller_saved:
             vn = self.regs[name]
             self.set_reg(st, name, z3.BitVec(f"{self.tag}_clobber{k}_{name}", vn.size * 8))
-        sig = self.callee_sigs.get(z3.simplify(target).as_long()) if z3.is_bv_value(z3.simplify(target)) else None
+        sig = self.callee_sigs.get(simplify(target).as_long()) if z3.is_bv_value(simplify(target)) else None
         ret = self.inputs.call_result(k)
         if sig is not None and 0 < sig.ret_bytes < 8:
             ret = z3.ZeroExt(64 - sig.ret_bytes * 8, z3.Extract(sig.ret_bytes * 8 - 1, 0, ret))
@@ -933,7 +991,7 @@ class Executor:
             off = off - 2**64 if off >= 2**63 else off
             if abs(off) < 2**32:        # sp + small constant: above every range (assumption A2)
                 return
-        hit = z3.simplify(z3.Or(*[z3.ULT(addr - start, size) for start, size in spans]))
+        hit = simplify(z3.Or(*[z3.ULT(addr - start, size) for start, size in spans]))
         if not z3.is_false(hit):
             st.ro_faults.append((hit, len(st.events)))
 
@@ -952,13 +1010,13 @@ class Executor:
 
     def _exit(self, st: State, kind: str, ret_target: z3.BitVecRef | None) -> PathResult:
         return PathResult(list(st.cond), kind, self._observed_regs(st),
-                          None if ret_target is None else z3.simplify(self._addr64(ret_target)),
+                          None if ret_target is None else simplify(self._addr64(ret_target)),
                           st.mem, list(st.events), list(st.trace), list(st.ro_faults))
 
     def _tailcall(self, st: State, target: z3.BitVecRef) -> PathResult:
         args = self._call_args(st, target)
-        self._check_call(st, z3.simplify(target), len(st.events), args)
-        st.events.append(CallEvent(z3.simplify(target), args, st.mem, tail=True))
+        self._check_call(st, simplify(target), len(st.events), args)
+        st.events.append(CallEvent(simplify(target), args, st.mem, tail=True))
         return self._exit(st, "tailcall", None)
 
 

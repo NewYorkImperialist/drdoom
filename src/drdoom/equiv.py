@@ -30,7 +30,7 @@ import z3
 
 from drdoom.arch import Arch
 from drdoom.symex import (BACKSTOP_MS, STACK_FLOOR, Executor, Inputs, LoopFound, PathResult, Program, Signature,
-                          Unsupported, budget, hit_backstop)
+                          Unsupported, budget, clear_caches, hit_backstop)
 
 STACK_LO = STACK_FLOOR
 STACK_HI = 0x7FFF_FFFF_0000
@@ -222,6 +222,15 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     only is asking about exactly the inputs on which both versions stay within the bound. K is the largest of
     loop_bound, loop_bound/2, ..., 1 whose path count does not explode (nor the pairs pass MAX_LOOP_PAIRS);
     the verdict names the K used."""
+    clear_caches()              # each proof builds its terms in the same order, whatever came before
+    try:
+        return _check(arch, a, b, sig, callee_sigs, rodata, timeout_ms, loop_bound, readonly, rlimit)
+    finally:
+        clear_caches()
+
+
+def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, rodata, timeout_ms: int | None,
+           loop_bound: int, readonly, rlimit: int) -> Result:
     t0 = time.monotonic()
     if sig.has_float:
         return Result(UNSUPPORTED, "the prototype has floating-point or vector values, which the prover "
