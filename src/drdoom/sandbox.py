@@ -31,6 +31,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import weakref
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -260,13 +261,21 @@ def prepare(kind: str, cmd: list[str], workdir: Path | None, read: Iterable[str 
         return bwrap_cmd(cmd, wd, read, env), base_preexec, env, cwd
     if kind == LANDLOCK:
         roots = ["/usr", *toolchain_roots(cmd), *read]
+        # Everything that allocates, opens files or loads libraries happens here, in the parent. The forked
+        # child runs only a few raw system calls (`landlock_enforce`, `seccomp_install`): after fork() in a
+        # threaded program, Python code in the child can deadlock on a lock another thread held (malloc
+        # arenas, the import lock, ctypes' dlopen), and `preexec_fn` is documented as unsafe for that reason.
+        ruleset = landlock_ruleset(ro=roots + ["/lib", "/lib64", "/etc/ld.so.cache"], rw=[wd] if wd else [])
+        filt = seccomp_filter()
+        libc, nr_restrict = _libc(), _NR[os.uname().machine][2]
 
         def pre() -> None:
             if base_preexec:
                 base_preexec()
-            landlock_apply(ro=roots + ["/lib", "/lib64", "/etc/ld.so.cache"],
-                           rw=[wd] if wd else [])
-            seccomp_no_sockets()
+            landlock_enforce(libc, ruleset, nr_restrict)
+            seccomp_install(libc, filt)
+        # the ruleset fd is closed when the caller drops `pre` (after the tool has been started)
+        weakref.finalize(pre, os.close, ruleset)
         return list(cmd), pre, env, cwd
     raise ValueError(kind)
 
@@ -444,46 +453,71 @@ def landlock_rights(abi: int) -> tuple[int, int, int]:
     return fs_all, ro, rw
 
 
-def landlock_apply(ro: list[str], rw: list[str]) -> None:
-    """Call in the child before exec. Irreversible. Handles all FS rights it knows of for the kernel's ABI;
-    ABI >= 4 also handles TCP bind/connect, so the tool cannot open TCP sockets."""
-    libc = ctypes.CDLL(None, use_errno=True)
-    nr_create, nr_add, nr_restrict = _NR[os.uname().machine]
+@functools.lru_cache(maxsize=None)
+def _libc() -> ctypes.CDLL:
+    return ctypes.CDLL(None, use_errno=True)
+
+
+class _RulesetAttr(ctypes.Structure):
+    _fields_ = [("handled_access_fs", ctypes.c_uint64), ("handled_access_net", ctypes.c_uint64),
+                ("scoped", ctypes.c_uint64)]
+
+
+class _PathBeneath(ctypes.Structure):
+    _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int32)]
+    _pack_ = 1
+
+
+def landlock_ruleset(ro: list[str], rw: list[str]) -> int:
+    """Build a Landlock ruleset and return its file descriptor (not enforced yet: `landlock_enforce` does
+    that in the child). Handles all FS rights the kernel's ABI knows; ABI >= 4 also handles TCP bind/connect,
+    so the tool cannot open TCP sockets. Run in the parent: the caller closes the descriptor."""
+    libc = _libc()
+    nr_create, nr_add, _ = _NR[os.uname().machine]
     abi = landlock_abi()
     if not abi:
         raise OSError("landlock unavailable")
     fs_all, ro_rights, rw_rights = landlock_rights(abi)
     net_all = (_NET_BIND | _NET_CONNECT) if abi >= 4 else 0
-
-    class RulesetAttr(ctypes.Structure):
-        _fields_ = [("handled_access_fs", ctypes.c_uint64), ("handled_access_net", ctypes.c_uint64),
-                    ("scoped", ctypes.c_uint64)]
     scoped = 3 if abi >= 6 else 0           # abstract unix sockets + signals outside the domain
-    attr = RulesetAttr(fs_all, net_all, scoped)
+    attr = _RulesetAttr(fs_all, net_all, scoped)
     size = ctypes.sizeof(attr) if abi >= 6 else (16 if abi >= 4 else 8)
     fd = libc.syscall(nr_create, ctypes.byref(attr), size, 0)
     if fd < 0:
         raise OSError(ctypes.get_errno(), "landlock_create_ruleset")
+    try:
+        for paths, acc in ((ro, ro_rights), (rw, rw_rights)):
+            for p in paths:
+                if not os.path.exists(p):
+                    continue
+                pfd = os.open(p, os.O_PATH | os.O_CLOEXEC)
+                a = acc & fs_all
+                if not os.path.isdir(p):                   # directory-only rights are EINVAL on a file
+                    a &= _FS_EXEC | _FS_WRITE_FILE | _FS_READ_FILE | _FS_TRUNCATE | _FS_IOCTL_DEV
+                r = libc.syscall(nr_add, fd, 1, ctypes.byref(_PathBeneath(a, pfd)), 0)
+                os.close(pfd)
+                if r < 0:
+                    raise OSError(ctypes.get_errno(), f"landlock_add_rule {p}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
-    class PathBeneath(ctypes.Structure):
-        _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int32)]
-        _pack_ = 1
-    for paths, acc in ((ro, ro_rights), (rw, rw_rights)):
-        for p in paths:
-            if not os.path.exists(p):
-                continue
-            pfd = os.open(p, os.O_PATH | os.O_CLOEXEC)
-            a = acc & fs_all
-            if not os.path.isdir(p):                       # directory-only rights are EINVAL on a file
-                a &= _FS_EXEC | _FS_WRITE_FILE | _FS_READ_FILE | _FS_TRUNCATE | _FS_IOCTL_DEV
-            r = libc.syscall(nr_add, fd, 1, ctypes.byref(PathBeneath(a, pfd)), 0)
-            os.close(pfd)
-            if r < 0:
-                raise OSError(ctypes.get_errno(), f"landlock_add_rule {p}")
+
+def landlock_enforce(libc: ctypes.CDLL, ruleset: int, nr_restrict: int) -> None:
+    """Call in the child before exec. Irreversible. Only system calls: no allocation of files or libraries."""
     libc.prctl(38, 1, 0, 0, 0)               # PR_SET_NO_NEW_PRIVS
-    if libc.syscall(nr_restrict, fd, 0) < 0:
+    if libc.syscall(nr_restrict, ruleset, 0) < 0:
         raise OSError(ctypes.get_errno(), "landlock_restrict_self")
-    os.close(fd)
+
+
+def landlock_apply(ro: list[str], rw: list[str]) -> None:
+    """Build and enforce in this process (tests, and callers that are not about to fork)."""
+    fd = landlock_ruleset(ro, rw)
+    try:
+        landlock_enforce(_libc(), fd, _NR[os.uname().machine][2])
+    finally:
+        os.close(fd)
 
 
 # ---------------------------------------------------------------------------------- seccomp: no sockets
@@ -491,10 +525,13 @@ def landlock_apply(ro: list[str], rw: list[str]) -> None:
 _SOCKET_NR = {"x86_64": (0xC000003E, 41), "aarch64": (0xC00000B7, 198)}     # (AUDIT_ARCH_*, __NR_socket)
 
 
-def seccomp_no_sockets() -> None:
-    """Call in the child before exec (after PR_SET_NO_NEW_PRIVS). socket() then fails with EACCES, for every
-    family: clang and lld never open one, and Landlock alone leaves path-based unix sockets and UDP open.
-    Filter: wrong architecture -> kill; socket -> EACCES; everything else allowed."""
+class _SockFprog(ctypes.Structure):
+    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+
+
+def seccomp_filter() -> tuple[ctypes.Array, _SockFprog]:
+    """The filter program, built in the parent: wrong architecture -> kill; socket -> EACCES; everything else
+    allowed. Keep the result alive while it is in use."""
     import struct
     arch, nr = _SOCKET_NR[os.uname().machine]
     prog = [(0x20, 0, 0, 4),                      # ld  arch
@@ -505,10 +542,17 @@ def seccomp_no_sockets() -> None:
             (0x06, 0, 0, 0x00050000 | _errno.EACCES),
             (0x06, 0, 0, 0x7FFF0000)]             # SECCOMP_RET_ALLOW
     raw = ctypes.create_string_buffer(b"".join(struct.pack("<HBBI", *i) for i in prog))
+    return raw, _SockFprog(len(prog), ctypes.addressof(raw))
 
-    class Prog(ctypes.Structure):
-        _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
-    libc = ctypes.CDLL(None, use_errno=True)
+
+def seccomp_install(libc: ctypes.CDLL, filt: tuple[ctypes.Array, _SockFprog]) -> None:
+    """Call in the child before exec: two prctl calls."""
     libc.prctl(38, 1, 0, 0, 0)                    # PR_SET_NO_NEW_PRIVS
-    if libc.prctl(22, 2, ctypes.byref(Prog(len(prog), ctypes.addressof(raw))), 0, 0) != 0:   # SET_SECCOMP, FILTER
+    if libc.prctl(22, 2, ctypes.byref(filt[1]), 0, 0) != 0:        # PR_SET_SECCOMP, SECCOMP_MODE_FILTER
         raise OSError(ctypes.get_errno(), "seccomp filter")
+
+
+def seccomp_no_sockets() -> None:
+    """Install the filter in this process. socket() then fails with EACCES, for every family: clang and lld
+    never open one, and Landlock alone leaves path-based unix sockets and UDP open."""
+    seccomp_install(_libc(), seccomp_filter())

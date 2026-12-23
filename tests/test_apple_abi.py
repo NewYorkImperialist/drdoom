@@ -170,7 +170,7 @@ def test_retargeted_build_still_hardened():
     with pytest.raises(build.BuildError, match="after preprocessing"):
         build.recompile(src, "f", AARCH64, {}, abi=APPLE)
     probe = '#if __has_include("/etc/hosts")\nint f(int a) { return 1; }\n#else\nint f(int a) { return 0; }\n#endif\n'
-    with pytest.raises(build.BuildError, match="after preprocessing|opened a file"):
+    with pytest.raises(build.BuildError, match="after preprocessing|opened a file|Permission denied"):
         build.recompile(probe, "f", AARCH64, {}, abi=APPLE)
     # Only clang's own headers: nothing from the macOS SDK.
     with pytest.raises(build.BuildError):
