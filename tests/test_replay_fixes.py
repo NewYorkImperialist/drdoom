@@ -429,3 +429,32 @@ def test_vector_copy_across_pages_runs_to_the_end():
     assert all(run.writes.get(d0 + i) == mem(s0 + i) for i in range(n))
     fz = p.fuzz(30)
     assert fz.ok and replay.LIMIT_MAP not in fz.inconclusive, fz
+
+
+# ------------------------------------------------------------------------------------------ tail call result
+
+# zlib compress: `mov r8d, -1; jmp compress2` in both versions (spike/measure-2026-12-23/repro_tailcall_fuzz.py).
+COMPRESS = f"  mov r8d, -1\n  movabs rax, {H:#x}\n  jmp rax\n"
+
+
+def test_tail_called_int_callee_leaves_no_return_value_difference():
+    """The strict pass compares the whole return register and gives the `int` callee per-version junk above its
+    low 4 bytes (ret_junk). The prover compares no return value at a tail-call exit (the callee returns
+    straight to the caller), so replay must not either: this was PROVEN, then a difference on every run."""
+    for csig in (Signature(4, [8] * 5, ret_junk=True), Signature(4, [8] * 5)):
+        fz = pair(COMPRESS, COMPRESS, Signature(8, [8, 8, 8, 8]), {H: csig}).fuzz(50, seed="tailcall")
+        assert fz.ok and fz.enough, (csig, fz)
+
+
+def test_tail_call_with_other_arguments_still_differs():
+    wrong = COMPRESS.replace("-1", "-2")
+    fz = pair(COMPRESS, wrong, Signature(8, [8, 8, 8, 8]), {H: Signature(4, [8] * 5, ret_junk=True)}).fuzz(30)
+    assert not fz.ok and "calls" in fz.failure[0], fz
+
+
+def test_call_then_return_of_the_junk_still_differs():
+    """Not a tail call: the function itself returns the callee's whole register, junk included (the prover's
+    strict model says COUNTEREXAMPLE too)."""
+    code = f"  push rbx\n  mov r8d, -1\n  movabs rax, {H:#x}\n  call rax\n  pop rbx\n  ret\n"
+    fz = pair(code, code, Signature(8, [8, 8, 8, 8]), {H: Signature(4, [8] * 5, ret_junk=True)}).fuzz(30)
+    assert not fz.ok and "return value" in fz.failure[0], fz

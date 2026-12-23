@@ -126,6 +126,9 @@ class Run:
     ncalls: int = 0
     max_visits: int | None = None             # most times any one instruction ran (count_visits=True)
     vregs: dict[int, int] = field(default_factory=dict)   # vector registers at exit (number: 128-bit value)
+    # The last call was a tail call (made with the entry stack pointer and the function's own return address):
+    # the callee returned straight to the caller, and the run's result is its result.
+    tail: bool = False
 
 
 @dataclass
@@ -656,6 +659,10 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 # this argument (UNSET; compare() trusts an original that leaves one unset).
                 args += (UNSET if not meaningful and last is not None and v == last & m else v,)
         kk = k[0]
+        sp_now = mu_.reg_read(ids[arch.sp])
+        back = mu_.reg_read(ids[arch.link_reg]) if arch.name == "aarch64" else \
+            int.from_bytes(mu_.mem_read(sp_now, 8), "little")
+        run.tail = sp_now == sp0 and back == ret_target
         run.events.append((address, args))
         run.seen.append(dict(own))
         nstack = max(0, len(sig.arg_bytes) - len(arch.arg_regs)) if sig is not None else 0
@@ -1117,7 +1124,10 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
     faulted = a.error is not None             # both, with faults the prover models (inconclusive_reason)
     if faulted and a.fault_kind != b.fault_kind:
         return [f"the versions fault differently: original {a.error}, recovered {b.error}"]
-    if not faulted:
+    # After a tail call in both versions the result is the callee's, which the prover leaves uncompared (equiv
+    # compares a return value only at a return exit): under the strict model its upper bits are each version's
+    # own junk, so comparing them would be a difference the code didn't make. The call itself is compared.
+    if not faulted and not (a.tail and b.tail):
         if sig.ret_bytes:
             mask = (1 << (8 * min(sig.ret_bytes, 8))) - 1
             ra, rb = a.regs[arch.ret_reg] & mask, b.regs[arch.ret_reg] & mask
@@ -1133,6 +1143,7 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
             if not _same_float(va, vb, n):
                 diffs.append(f"float return value ({_vector_name(arch, r)}): original {show_float(va, n)}, "
                              f"recovered {show_float(vb, n)}")
+    if not faulted:
         for n in arch.callee_saved:
             if n in a.regs and a.regs[n] != b.regs.get(n):
                 diffs.append(f"callee-saved {n}: {a.regs[n]:#x} vs {b.regs.get(n, 0):#x}")
