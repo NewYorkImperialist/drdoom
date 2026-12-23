@@ -269,6 +269,8 @@ z3 clamp.smt2                         # unsat
 z3 clamp.lemmas.smt2 | sort | uniq -c # e.g. "28 unsat", and nothing else
 ```
 
+[`examples/`](examples/) has real certificate sets to try this on.
+
 Each lemma states one rewrite as an identity: an operator applied to its operands'
 normal forms equals the normal form of the result. The values the rewrite treats as
 opaque (memory loads, inputs, products of two unknowns) are replaced by fresh
@@ -393,6 +395,21 @@ No benchmarks have been run and no results are claimed yet.
 
 *Planned CLI, under construction. These commands don't all work yet.*
 
+### Try it in one minute, without Ghidra
+
+[`examples/`](examples/) holds four real results: two PROVEN functions, a BOUNDED loop and a
+COUNTEREXAMPLE, each with its recovered C and certificate files. Checking them needs only z3:
+
+```sh
+git clone https://github.com/NewYorkImperialist/drdoom.git
+cd drdoom
+uvx --from z3-solver z3 examples/clamp/clamp.smt2                     # unsat: proven equal
+uvx --from z3-solver z3 examples/clamp-counterexample/clamp.query.smt2  # sat: they differ
+```
+
+`unsat` means no input makes the recovered C and the original machine code behave differently.
+[`examples/README.md`](examples/README.md) explains each example and the other files.
+
 ### Install as a Claude Code plugin / MCP server
 
 No API key needed. Your own agent writes the C on your existing plan, and DrDoom supplies the
@@ -431,9 +448,10 @@ It still needs the prerequisites below, except the Claude credentials.
 ```sh
 git clone https://github.com/NewYorkImperialist/drdoom.git
 cd drdoom
-uv sync
+uv sync --extra ghidra
 ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
-uv run drdoom setup            # checks Python, clang, Ghidra + JDK 21, z3, credentials;
+uv run drdoom setup            # checks Python, clang, Ghidra + JDK 21, z3, credentials, and
+                               # prints the command that fixes each missing one;
                                # offers to download Ghidra if it's missing
 uv run drdoom prove <binary>
 ```
