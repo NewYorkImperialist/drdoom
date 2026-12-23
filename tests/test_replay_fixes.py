@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import random
 
-from drdoom import replay, verify
+from drdoom import equiv, replay, verify
 from drdoom.arch import X86_64
 from drdoom.symex import Signature
 from tests.test_replay_model import A_BASE, CALL_H, H, pair
@@ -458,3 +458,90 @@ def test_call_then_return_of_the_junk_still_differs():
     code = f"  push rbx\n  mov r8d, -1\n  movabs rax, {H:#x}\n  call rax\n  pop rbx\n  ret\n"
     fz = pair(code, code, Signature(8, [8, 8, 8, 8]), {H: Signature(4, [8] * 5, ret_junk=True)}).fuzz(30)
     assert not fz.ok and "return value" in fz.failure[0], fz
+
+
+# ------------------------------------------------------------------------------------------ Part B: A10
+
+# long f(long (*g)(long, ...), long a): g(h(a)), with g called through a pointer (no signature).
+PTR_AFTER_H = ("  push rbx\n  mov rbx, rdi\n  mov rdi, rsi\n" + CALL_H + "  mov rdi, rax\n{setup}  call rbx\n"
+               "  pop rbx\n  ret\n")
+
+
+def _ptr_after_h(setup_b: str, h_sig=Signature(8, [8])):
+    sigs = {H: h_sig} if h_sig is not None else {}
+    return pair(PTR_AFTER_H.format(setup=""), PTR_AFTER_H.format(setup=setup_b), Signature(8, [8, 8]), sigs)
+
+
+def test_register_an_earlier_call_left_is_not_compared_at_a_call_with_no_signature():
+    """RSI at the call through g is what h left there in the original (CLOBBER, assumption A10): the prover
+    leaves it out, so replay must too (the rewrite sets it to 5)."""
+    p = _ptr_after_h("  mov esi, 5\n")
+    assert p.prove().verdict == equiv.PROVEN
+    fz = p.fuzz(60)
+    assert fz.ok and fz.enough, fz
+
+
+def test_second_result_register_after_a_declared_8_byte_callee_is_not_compared():
+    """RDX after h, whose signature gives an 8-byte result (CLOBBER2: the prover leaves it out, labelled)."""
+    p = _ptr_after_h("  mov edx, 5\n")
+    r = p.prove()
+    assert r.verdict == equiv.PROVEN and r.relaxed, (r.verdict, r.relaxed)
+    fz = p.fuzz(60)
+    assert fz.ok and fz.enough, fz
+
+
+def test_second_result_register_of_a_callee_with_no_signature_is_compared():
+    """RDX after h with no signature may be part of h's result (RESULT2): compared, as by the prover."""
+    p = _ptr_after_h("  mov edx, 5\n", h_sig=None)
+    assert p.prove().verdict == equiv.COUNTEREXAMPLE
+    fz = p.fuzz(30)
+    assert not fz.ok and "calls" in fz.failure[0], fz
+
+
+def test_register_set_after_the_earlier_call_is_compared():
+    p = _ptr_after_h("  mov rdi, 5\n")
+    fz = p.fuzz(30)
+    assert not fz.ok and "calls" in fz.failure[0], fz
+
+
+def test_untouched_register_past_the_functions_own_parameters_is_not_compared():
+    """A call through a pointer: RSI still holds the caller's value and f declares one parameter (ENTRY: the
+    prover leaves it out, labelled "entry")."""
+    a = "  push rbx\n  call rdi\n  pop rbx\n  ret\n"
+    b = "  push rbx\n  mov esi, 5\n  call rdi\n  pop rbx\n  ret\n"
+    p = pair(a, b, Signature(8, [8]))
+    r = p.prove()
+    assert r.verdict == equiv.PROVEN and r.relaxed, (r.verdict, r.relaxed)
+    fz = p.fuzz(60)
+    assert fz.ok and fz.enough, fz
+    p = pair(a, b, Signature(8, [8, 8]))           # a declared parameter passed straight through: compared
+    fz = p.fuzz(30)
+    assert not fz.ok and "calls" in fz.failure[0], fz
+
+
+# ------------------------------------------------------------------------------------------ Part B: export
+
+def test_stack_argument_slot_a_callee_leaves_replays():
+    """h declares a 7th argument (a stack slot) and may overwrite it; the original reads it back
+    (tests/test_counterexample_export.py): the exported args_out must reach the replay."""
+    a = f"  sub rsp, 8\n  mov qword ptr [rsp], 5\n{CALL_H}  mov rax, qword ptr [rsp]\n  add rsp, 8\n  ret\n"
+    b = f"  sub rsp, 8\n  mov qword ptr [rsp], 5\n{CALL_H}  mov eax, 5\n  add rsp, 8\n  ret\n"
+    p = pair(a, b, Signature(8, []), {H: Signature(0, [8] * 7)})
+    res = p.prove()
+    assert res.verdict == equiv.COUNTEREXAMPLE, (res.verdict, res.reason)
+    want = int.from_bytes(bytes(res.counterexample.args_out[0][i] for i in range(8)), "little")
+    rr = p.replay_report(res.counterexample)
+    assert rr.conclusive and rr.diffs and f"original {want:#x}, recovered 0x5" in rr.diffs[0], (want, rr)
+
+
+def test_junk_above_a_narrow_result_replays_per_version():
+    a = f"  push rbx\n{CALL_H}  pop rbx\n  ret\n"
+    b = f"  push rbx\n{CALL_H}  mov eax, eax\n  pop rbx\n  ret\n"
+    p = pair(a, b, Signature(8, []), {H: Signature(4, [], ret_junk=True)})
+    res = p.prove()
+    assert res.verdict == equiv.COUNTEREXAMPLE, (res.verdict, res.reason)
+    cx = res.counterexample
+    low = cx.call_results.get(0, 0) & 0xFFFFFFFF
+    want = (cx.ret_junk["original"][0] & 0xFFFFFFFF) << 32 | low
+    rr = p.replay_report(cx)
+    assert rr.conclusive and rr.diffs and f"original {want:#x}, recovered {low:#x}" in rr.diffs[0], (want, rr)

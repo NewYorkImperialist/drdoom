@@ -204,7 +204,8 @@ class Pair:
         kw = dict(protect=self.code_ranges, fixed=self.fixed, readonly=self.readonly, count_visits=count_visits,
                   floats=self.floats)
         ra = replay.execute(self.arch, self.segments, self.entry, sc, self.callee_sigs, self.callees, **kw)
-        rb = replay.execute(self.arch, self.segments, self.rec.base, sc, self.callee_sigs, self.callees, **kw)
+        rb = replay.execute(self.arch, self.segments, self.rec.base, sc, self.callee_sigs, self.callees, **kw,
+                            side="recompiled")
         # One version returned and the other ran out of steps: often only a speed difference (a
         # vectorized original against a plain loop). Give the slow one far more steps before calling it a
         # difference; one that still doesn't return is reported (it may never terminate).
@@ -215,7 +216,7 @@ class Pair:
                                     **budget)
             else:
                 rb = replay.execute(self.arch, self.segments, self.rec.base, sc, self.callee_sigs,
-                                    self.callees, **budget)
+                                    self.callees, **budget, side="recompiled")
         return ra, rb
 
     def replay(self, cx: equiv.Counterexample) -> list[str]:

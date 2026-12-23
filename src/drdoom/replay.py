@@ -42,7 +42,7 @@ from unicorn import x86_const as X86
 
 from drdoom.arch import Arch
 from drdoom.equiv import STACK_HI, STACK_LO
-from drdoom.symex import Signature
+from drdoom.symex import CLOBBER, CLOBBER2, ENTRY, RESULT2, SET, Signature
 
 PAGE = 0x1000
 STACK_MAX = 0x10000
@@ -129,6 +129,10 @@ class Run:
     # The last call was a tail call (made with the entry stack pointer and the function's own return address):
     # the callee returned straight to the caller, and the run's result is its result.
     tail: bool = False
+    # Of each call to a callee with no Signature: where each argument register's value comes from, one
+    # (kind, index of the call that left it) per register of Arch.arg_regs, kind as symex.CallEvent.reg_origin
+    # (ENTRY / CLOBBER / CLOBBER2 / RESULT2 / SET). compare() leaves out what equiv.Differ._skip does.
+    origins: dict[int, tuple[tuple[str, int | None], ...]] = field(default_factory=dict)
 
 
 @dataclass
@@ -160,6 +164,12 @@ class Scenario:
     # Entry values of the vector registers (xmm / v, by number, 128 bits), the same in both versions; the
     # others start at 0.
     vregs: dict[int, int] = field(default_factory=dict)
+    # A counterexample's callee stack-argument slots, {k: {offset from the first slot: byte}} (symex args_out),
+    # and the bits above a narrow result under the strict model, each version's own:
+    # {"original" / "recompiled": {k: 64-bit junk}} (equiv.Counterexample.ret_junk, ret_hi_junk).
+    args_out: dict[int, dict[int, int]] = field(default_factory=dict)
+    ret_junk: dict[str, dict[int, int]] = field(default_factory=dict)
+    ret_hi_junk: dict[str, dict[int, int]] = field(default_factory=dict)
 
     def result(self, k: int) -> int:
         return self._lazy(self.call_results, k, "call")
@@ -254,8 +264,10 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             callee_sigs: dict[int, Signature], callees: set[int], max_insns: int = 200_000,
             protect: list[tuple[int, int]] = (), fixed: list[tuple[int, int]] | None = None,
             readonly: list[tuple[int, int]] = (), count_visits: bool = False,
-            floats: FloatLayout | None = None) -> Run:
+            floats: FloatLayout | None = None, side: str = "original") -> Run:
     """Run one function on a scenario.
+
+    side: "original" or "recompiled", the version this is (a counterexample's per-version junk, ret_junk).
 
     protect: the [lo, hi) code ranges of both versions. Control leaving them is a call (see the module
     docstring); without them, the segment holding `entry` is the code.
@@ -511,6 +523,9 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         r: (v & (2**128 - 1), floats is not None and any(r == a for a, _ in floats.args))
         for r, v in sc.vregs.items()}
     entry_saved: dict[str, int] = {}            # entry values of callee-saved registers and the link register
+    entry_args: dict[str, int] = {}             # entry values of the argument registers
+    # What the last call left in each argument register: {register: (value, kind as in Run.origins, call)}.
+    left: dict[str, tuple[int, str, int]] = {}
     # Stack bytes holding a saved register: written by an 8-byte store of a callee-saved (or the link)
     # register while it still held its entry value (symex._visible_frame: no C object, so a callee that sees
     # the frame leaves them alone and they are not compared).
@@ -625,6 +640,28 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             for b in range(lo, sp):
                 cur[b] = k[0]
 
+    def junk_of(table: dict, kk: int) -> int:
+        v = table.get(side, {}).get(kk)
+        return junk_rng.getrandbits(64) if v is None else v
+
+    def left_kind(name: str, sig) -> str:
+        """What a call to a callee with signature `sig` leaves in argument register `name` (symex._call)."""
+        if name == arch.ret_reg:
+            # arm64 leaves x0 undefined after a callee returning a struct through memory.
+            return CLOBBER if sig is not None and getattr(sig, "sret", False) and not x86 else SET
+        if name == arch.ret_reg2:
+            if sig is None:
+                return RESULT2
+            return CLOBBER2 if sig.ret_bytes <= 8 or getattr(sig, "sret", False) else SET
+        return CLOBBER
+
+    def origin(name: str, value: int) -> tuple[str, int | None]:
+        """Where argument register `name`, holding `value`, got it (symex._origin, by value)."""
+        hit = left.get(name)
+        if hit is not None:
+            return (hit[1], hit[2]) if hit[0] == value and hit[1] != SET else (SET, None)
+        return (ENTRY, None) if value == entry_args[name] else (SET, None)
+
     def on_callee(mu_, address, size, user):
         fetch_failed[0] = None
         if address == ret_target:               # returned (emu_start stops here too)
@@ -663,11 +700,20 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         back = mu_.reg_read(ids[arch.link_reg]) if arch.name == "aarch64" else \
             int.from_bytes(mu_.mem_read(sp_now, 8), "little")
         run.tail = sp_now == sp0 and back == ret_target
+        if sig is None:
+            run.origins[kk] = tuple(origin(n, f) for n, f in zip(arch.arg_regs, full))
         run.events.append((address, args))
         run.seen.append(dict(own))
         nstack = max(0, len(sig.arg_bytes) - len(arch.arg_regs)) if sig is not None else 0
-        frame_writes(mu_, kk, sig, full, mu_.reg_read(ids[arch.sp]) + (8 if arch.call_pushes_return else 0),
-                     nstack)
+        args_at = sp_now + (8 if arch.call_pushes_return else 0)
+        frame_writes(mu_, kk, sig, full, args_at, nstack)
+        for rel, val in sorted(sc.args_out.get(kk, {}).items()):     # a counterexample's stack-argument slots
+            a = args_at + rel
+            if win_lo <= a < sp0:
+                map_page(a & ~(PAGE - 1))
+                mu_.mem_write(a, bytes([val & 0xFF]))
+                cur[a] = k[0]
+                defined.add(a)
         clobber(mu_, kk, sig)
         ret = sc.result(kk)
         k[0] += 1
@@ -680,15 +726,17 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 for b in [b for b in own if callee_byte(kk, b) is not None]:
                     del own[b]
         if sig is not None and 0 < sig.ret_bytes < 8:
-            ret = callee_result(ret, sig.ret_bytes, sig, junk_rng.getrandbits(64), getattr(sig, "ret_abi", 0))
+            ret = callee_result(ret, sig.ret_bytes, sig, junk_of(sc.ret_junk, kk), getattr(sig, "ret_abi", 0))
         mu_.reg_write(ids[arch.ret_reg], ret & (2**64 - 1))
         if arch.ret_reg2 and (sig is None or sig.ret_bytes > 8):
             # A callee with no Signature may return two registers, both shared (review X10; the prover sets
             # only the first, so its tail-call exit compares neither).
             hi = sc.result_hi(kk)
             if sig is not None and sig.ret_bytes < 16:
-                hi = callee_result(hi, sig.ret_bytes - 8, sig, junk_rng.getrandbits(64))
+                hi = callee_result(hi, sig.ret_bytes - 8, sig, junk_of(sc.ret_hi_junk, kk))
             mu_.reg_write(ids[arch.ret_reg2], hi)
+        for n in arch.arg_regs:                 # what this call left (Run.origins)
+            left[n] = (mu_.reg_read(ids[n]), left_kind(n, sig), kk)
         if arch.name == "aarch64":
             mu_.reg_write(ids["pc"], mu_.reg_read(ids["x30"]))
         else:
@@ -749,6 +797,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                     cur[b] = 0
     for n in [n for n in arch.callee_saved if n != arch.sp] + ([arch.link_reg] if arch.link_reg else []):
         entry_saved[n] = mu.reg_read(ids[n])
+    for n in arch.arg_regs:
+        entry_args[n] = mu.reg_read(ids[n])
     start, e = entry, None
     access_restarts = 0
     # After the first access restart, the instructions left to run (counted by a code hook), so restarts never
@@ -1152,7 +1202,8 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
                 va, vb = a.vregs.get(r, 0) & MASK64, b.vregs.get(r, 0) & MASK64
                 if va != vb:
                     diffs.append(f"callee-saved d{r}: {va:#x} vs {vb:#x}")
-    if _events_unset_like(_events_by_place(a), _events_by_place(b)) != _events_by_place(a):
+    ea, eb = _events_skipped(sig, a, b, _events_by_place(a), _events_by_place(b))
+    if _events_unset_like(ea, eb) != ea:
         diffs.append(f"calls: original {[(hex(t), args) for t, args in a.events]}, "
                      f"recovered {[(hex(t), args) for t, args in b.events]}")
     else:
@@ -1168,6 +1219,44 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
             diffs.append(f"memory at {addr:#x}: original {va:#04x}, recovered {vb:#04x}")
             break
     return diffs
+
+
+SKIPPED = ("not compared",)
+
+
+def _skip_arg(sig: Signature, i: int, o: tuple[str, int | None], ob: tuple[str, int | None] | None) -> bool:
+    """Whether argument register i of a call to a callee with no Signature is left out of the comparison, as
+    equiv.Differ._skip: o is where the original's value comes from, ob the rewrite's (Run.origins). Left out:
+    what an earlier call left in a register that never carries a result (CLOBBER, assumption A10); the second
+    result register after a callee whose signature gives at most 8 bytes (CLOBBER2, labelled "ret2"), or
+    after the same call in both versions; a register untouched since entry past this function's declared
+    parameters (labelled "entry"). The prover's labels ("clobber", "ret2", "entry") make the verdict say what
+    it rests on; random testing leaves the same registers out, so it never contradicts such a proof."""
+    kind, src = o
+    if kind in (CLOBBER2, RESULT2) and ob is not None and ob[0] in (CLOBBER2, RESULT2) and src is not None \
+            and src == ob[1]:
+        return True
+    if kind in (CLOBBER, CLOBBER2):
+        return True
+    return kind == ENTRY and not sig.variadic and i >= len(sig.arg_bytes)
+
+
+def _events_skipped(sig: Signature, a: Run, b: Run, ea: list, eb: list) -> tuple[list, list]:
+    """ea, eb (_events_by_place of a, b) with SKIPPED in both wherever _skip_arg leaves an argument out.
+    A frame pointer in either version is still compared by place."""
+    ea, eb = list(ea), list(eb)
+    for k, oa in a.origins.items():
+        if k >= len(ea) or k >= len(eb) or ea[k][0] != eb[k][0] or len(ea[k][1]) != len(eb[k][1]):
+            continue
+        ob = b.origins.get(k)
+        xa, xb = list(ea[k][1]), list(eb[k][1])
+        for i, o in enumerate(oa[:len(xa)]):
+            if isinstance(xa[i], tuple) or isinstance(xb[i], tuple):
+                continue                        # a frame pointer (or UNSET): compared as it is
+            if _skip_arg(sig, i, o, ob[i] if ob is not None and i < len(ob) else None):
+                xa[i] = xb[i] = SKIPPED
+        ea[k], eb[k] = (ea[k][0], tuple(xa)), (eb[k][0], tuple(xb))
+    return ea, eb
 
 
 def _events_unset_like(ea: list, eb: list) -> list:
@@ -1431,4 +1520,7 @@ def scenario_from_counterexample(cx) -> Scenario:
     return Scenario(dict(cx.regs), mem, calls, overrides=entries,
                     call_results_hi=[hi.get(k, 0) for k in range(max(hi, default=-1) + 1)],
                     frame_out={k: dict(v) for k, v in (getattr(cx, "frame_out", {}) or {}).items()},
-                    call_mem={k: dict(v) for k, v in (getattr(cx, "call_mem", {}) or {}).items()})
+                    call_mem={k: dict(v) for k, v in (getattr(cx, "call_mem", {}) or {}).items()},
+                    args_out={k: dict(v) for k, v in (getattr(cx, "args_out", {}) or {}).items()},
+                    ret_junk={w: dict(v) for w, v in (getattr(cx, "ret_junk", {}) or {}).items()},
+                    ret_hi_junk={w: dict(v) for w, v in (getattr(cx, "ret_hi_junk", {}) or {}).items()})
