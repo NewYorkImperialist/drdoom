@@ -1,0 +1,60 @@
+{
+  "example": "clamp",
+  "about": "Loop-free function, proven equal to the original x86-64 machine code.",
+  "function": "clamp",
+  "source": "spike/target.c",
+  "target": "x86_64-elf",
+  "arch": "x86_64",
+  "entry": "0x201190",
+  "original_bytes": "89d039d70f4cc739f70f4cc6c3",
+  "prototype": "int clamp(int value, int low, int high)",
+  "signature": {
+    "ret_bytes": 4,
+    "arg_bytes": [
+      4,
+      4,
+      4
+    ]
+  },
+  "verdict": "PROVEN",
+  "reason": "",
+  "bound": null,
+  "paths": [
+    1,
+    1
+  ],
+  "recompile_flags": [
+    "-O2",
+    "-ffreestanding",
+    "-fno-stack-protector",
+    "-fno-asynchronous-unwind-tables",
+    "-fno-unwind-tables",
+    "-fno-exceptions",
+    "-fno-pic",
+    "-fno-builtin",
+    "-fno-inline-functions",
+    "-fno-vectorize",
+    "-fno-slp-vectorize",
+    "--target=x86_64-linux-gnu"
+  ],
+  "files": {
+    "clamp.c": "the recovered C",
+    "clamp.smt2": "unsat",
+    "clamp.original.smt2": "unsat",
+    "clamp.lemmas.smt2": "unsat for every block"
+  },
+  "assumptions": [
+    "A1. Ghidra's SLEIGH semantics for the instruction set are correct.",
+    "A2. The stack pointer at entry is ABI-aligned and lies in [STACK_LO, STACK_HI); the stack window",
+    "[sp - stack_max, sp) does not overlap either binary image.",
+    "A3. No integer argument register points into the stack window (callers don't pass pointers into a",
+    "callee's future frame), nor, on x86-64, at the return address the call pushed.",
+    "A4. Callees behave as functions of what they can observe (same inputs -> same results).",
+    "A5. (x86-64) The direction flag is clear at entry."
+  ],
+  "fuzz": {
+    "runs": 200,
+    "conclusive": 200,
+    "failure": null
+  }
+}

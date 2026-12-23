@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import sys
 import tempfile
 from pathlib import Path
+
+import pytest
 
 from drdoom import binfmt, build, equiv, verify
 from drdoom.arch import AARCH64, X86_64, Arch
@@ -14,6 +17,8 @@ TARGETS = {"aarch64-macho": (AARCH64, "macho"), "x86_64-elf": (X86_64, "elf")}
 
 def original(c_source: str, target: str) -> binfmt.Image:
     arch, fmt = TARGETS[target]
+    if fmt == "macho" and sys.platform != "darwin":
+        pytest.skip("Mach-O test builds need macOS (the SDK from xcrun)")
     work = Path(tempfile.mkdtemp(prefix="drdoom-orig-"))
     src = work / "orig.c"
     src.write_text(c_source)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import importlib.util
 import json
 import os
 import platform
@@ -36,6 +37,36 @@ ANT_INSTALL_HINT = "curl -fsSL https://platform.claude.com/install/ant.sh | sh"
 PY_MODULES = ("z3", "pypcode", "unicorn", "lief")
 
 
+def package_manager() -> str:
+    """"brew" on macOS, "apt" or "dnf" on Linux when present, else "other": picks the install commands."""
+    if sys.platform == "darwin":
+        return "brew"
+    if sys.platform.startswith("linux"):
+        for pm, tool in (("apt", "apt-get"), ("dnf", "dnf")):
+            if shutil.which(tool):
+                return pm
+    return "other"
+
+
+INSTALL = {
+    "clang": {"brew": "brew install llvm", "apt": "sudo apt-get install -y clang",
+              "dnf": "sudo dnf install -y clang",
+              "other": "install clang from https://releases.llvm.org"},
+    "lld": {"brew": "brew install lld", "apt": "sudo apt-get install -y lld",
+            "dnf": "sudo dnf install -y lld",
+            "other": "install lld (the LLVM linker) from https://releases.llvm.org"},
+    "java": {"brew": "brew install --cask temurin@21", "apt": "sudo apt-get install -y openjdk-21-jdk",
+             "dnf": "sudo dnf install -y java-21-openjdk-devel",
+             "other": "install a JDK 21 from https://adoptium.net, or set JAVA_HOME to one"},
+    "z3": {"brew": "brew install z3", "apt": "sudo apt-get install -y z3", "dnf": "sudo dnf install -y z3",
+           "other": "uv run z3 FILE   (the z3 command comes with uv sync)"},
+}
+
+
+def install_hint(tool: str) -> str:
+    return INSTALL[tool][package_manager()]
+
+
 class SetupError(Exception):
     pass
 
@@ -45,7 +76,9 @@ class Check:
     name: str
     ok: bool
     detail: str = ""
-    hint: str = ""
+    hint: str = ""          # the command(s) that fix a failed check, one per line
+    note: str = ""          # when the check matters, e.g. "only needed for drdoom prove"
+    optional: bool = False  # a failed optional check doesn't fail `drdoom setup`
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -81,7 +114,7 @@ def _find_tool(preferred: str, name: str) -> str | None:
 def check_clang() -> Check:
     path = _find_tool("/opt/homebrew/opt/llvm/bin/clang", "clang")
     if not path:
-        return Check("clang", False, "not found", "brew install llvm")
+        return Check("clang", False, "not found", install_hint("clang"))
     r = _run([path, "--version"])
     ver = _first_line(r.stdout) if r and r.returncode == 0 else "version unknown"
     return Check("clang", True, f"{path} ({ver})")
@@ -90,7 +123,7 @@ def check_clang() -> Check:
 def check_lld() -> Check:
     path = _find_tool("/opt/homebrew/opt/lld/bin/ld.lld", "ld.lld")
     if not path:
-        return Check("ld.lld", False, "not found", "brew install lld")
+        return Check("ld.lld", False, "not found", install_hint("lld"))
     return Check("ld.lld", True, path)
 
 
@@ -114,7 +147,24 @@ def check_modules() -> list[Check]:
             out.append(Check(f"python module {mod}", True, str(ver)))
         except Exception as e:  # noqa: BLE001 - any import failure is a failed check
             out.append(Check(f"python module {mod}", False, f"{type(e).__name__}: {e}", "uv sync"))
+    # Only find it: importing pyghidra is not needed to know it's installed.
+    if importlib.util.find_spec("pyghidra") is not None:
+        out.append(Check("python module pyghidra", True, "installed"))
+    else:
+        out.append(Check("python module pyghidra", False, "not installed",
+                         "uv sync --extra ghidra", note="the ghidra extra: runs Ghidra's decompiler"))
     return out
+
+
+def check_z3_cli() -> Check:
+    """The z3 command re-checks certificates by hand (z3 FILE.smt2); drdoom itself uses the Python module."""
+    path = shutil.which("z3")
+    if not path:
+        return Check("z3 command", False, "not on PATH", install_hint("z3"),
+                     note="optional: only to re-check certificates by hand", optional=True)
+    r = _run([path, "--version"])
+    m = re.search(r"\d+\.\d+\.\d+", r.stdout) if r and r.returncode == 0 else None
+    return Check("z3 command", True, f"{path} ({m.group(0) if m else 'version unknown'})", optional=True)
 
 
 _JAVA_VER_RE = re.compile(r'version "(\d+)(?:\.(\d+))?')
@@ -134,7 +184,7 @@ def java_major(java: str) -> int | None:
 
 
 def check_java() -> Check:
-    hint = "brew install --cask temurin@21   (or set JAVA_HOME to a JDK 21+)"
+    hint = install_hint("java")
     candidates: list[tuple[str, str]] = []
     if os.environ.get("JAVA_HOME"):
         candidates.append(("JAVA_HOME", str(Path(os.environ["JAVA_HOME"]) / "bin" / "java")))
@@ -152,7 +202,7 @@ def check_java() -> Check:
             return Check("JDK 21+", True, f"Java {major} ({java}, via {source})")
         seen.append(f"{source}: {'Java ' + str(major) if major else 'unusable'}")
     detail = "; ".join(seen) if seen else "no java found"
-    return Check("JDK 21+", False, detail, hint)
+    return Check("JDK 21+", False, detail, hint, note="Ghidra needs it")
 
 
 # -- Ghidra ------------------------------------------------------------------------
@@ -227,7 +277,8 @@ def check_ghidra(found: GhidraFind) -> Check:
         return Check("Ghidra", True, f"{found.version} at {found.path} (via {found.source})")
     detail = "; ".join(found.rejected) if found.rejected else "not found"
     return Check("Ghidra", False, detail,
-                 "drdoom setup (offers a download)  or  drdoom setup --ghidra PATH")
+                 "drdoom setup --yes   # downloads the latest Ghidra release\n"
+                 "drdoom setup --ghidra /path/to/ghidra   # or use one you already have")
 
 
 # -- credentials -------------------------------------------------------------------
@@ -249,7 +300,17 @@ def ant_has_active_credential(status_output: str) -> bool:
     return False
 
 
+CREDENTIALS_NOTE = "only needed for drdoom prove; the plugin and drdoom mcp don't use them"
+
+
 def check_credentials() -> Check:
+    c = _check_credentials()
+    if not c.ok:
+        c.note = CREDENTIALS_NOTE
+    return c
+
+
+def _check_credentials() -> Check:
     name = "Claude credentials"
     for var in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
         if os.environ.get(var):
@@ -389,7 +450,13 @@ def run_checks(ghidra_arg: str | None, cfg: _config.Config) -> tuple[list[Check]
     found = find_ghidra(ghidra_arg, cfg)
     checks.append(check_ghidra(found))
     checks.append(check_credentials())
+    checks.append(check_z3_cli())
     return checks, found
+
+
+def missing(checks: list[Check]) -> list[Check]:
+    """The failed checks that fail `drdoom setup`."""
+    return [c for c in checks if not c.ok and not c.optional]
 
 
 def platform_summary() -> str:

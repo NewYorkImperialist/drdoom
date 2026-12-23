@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: pytest (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS on Apple silicon (arm64) and Linux on x86-64.
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Install clang, lld and z3 (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm lld z3
+          "$(brew --prefix llvm)/bin/clang" --version
+          "$(brew --prefix lld)/bin/ld.lld" --version
+          z3 --version
+
+      - name: Install clang, lld and z3 (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld z3
+          # src/drdoom/build.py looks for ld.lld at the Homebrew path.
+          sudo mkdir -p /opt/homebrew/opt/lld/bin
+          sudo ln -sf "$(command -v ld.lld)" /opt/homebrew/opt/lld/bin/ld.lld
+          clang --version
+          ld.lld --version
+          z3 --version
+
+      - name: Install Python 3.12 and the locked dependencies
+        run: |
+          uv python install 3.12
+          uv sync --locked
+
+      # Tests that need Ghidra skip without it; Mach-O builds skip off macOS (tests/conftest.py).
+      - name: Run the tests
+        run: uv run pytest -q -p no:cacheprovider
