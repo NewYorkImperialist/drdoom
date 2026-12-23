@@ -109,8 +109,10 @@ class FunctionReport:
     prototype: str = ""
     signature: dict | None = None     # declared widths, from clang's IR of the C (abi_facts), not the prototype text
     verdict: str = FAILED
-    label: str = ""                   # PROVEN_ASSUMING / BOUNDED_ASSUMING: e.g. "PROVEN (assumes return type int)"
-    assumes: list[str] = field(default_factory=list)   # the declared types such a verdict relies on
+    # PROVEN_ASSUMING / BOUNDED_ASSUMING: e.g. "PROVEN (assumes return type int)"; TESTED / UNKNOWN from random
+    # testing that left out values that differed: the verdict as shown, with what it assumes (verdict_text).
+    label: str = ""
+    assumes: list[str] = field(default_factory=list)   # the declared types (or, TESTED: the leniencies) relied on
     detail: str = ""
     attempts: int = 0                 # scribe answers received (1 + repairs)
     repairs: int = 0
@@ -221,20 +223,22 @@ def verdict_text(rep: FunctionReport) -> str:
         return f"BOUNDED ({inner})" if inner else BOUNDED
     if v == PROVEN_ASSUMING:
         return f"PROVEN (assumes {assumes})" if assumes else (rep.label or v)
+    # TESTED / UNKNOWN from random testing: what the comparison left out that differed (FuzzReport.assumes).
+    tail = f"; assumes {assumes}" if assumes else ""
     if v == TESTED:
         fz = rep.fuzz or {}
         if isinstance(fz.get("runs"), int) and isinstance(fz.get("conclusive"), int):
-            return f"TESTED (no proof; {fz['conclusive']}/{fz['runs']} random runs completed and agree)"
-        return "TESTED (no proof)"
+            return f"TESTED (no proof; {fz['conclusive']}/{fz['runs']} random runs completed and agree{tail})"
+        return f"TESTED (no proof{tail})"
     if v == UNKNOWN:
         fz = rep.fuzz or {}
         if fz.get("float_blind"):
-            return "UNKNOWN (floating-point values not compared)"
+            return f"UNKNOWN (floating-point values not compared{tail})"
         c, r = fz.get("conclusive"), fz.get("runs")
         if isinstance(c, int) and isinstance(r, int) and c > 0:
             need = fz.get("min_conclusive") if isinstance(fz.get("min_conclusive"), int) else verify.MIN_CONCLUSIVE
-            return f"UNKNOWN (too few test runs: {c}/{r} completed, {need} needed)"
-        return "UNKNOWN (not checked)"
+            return f"UNKNOWN (too few test runs: {c}/{r} completed, {need} needed{tail})"
+        return f"UNKNOWN (not checked{tail})"
     return v
 
 
@@ -1167,13 +1171,18 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
     why = f"prover {res.verdict}" + (f" ({res.reason})" if res.reason else "")
     rep.counterexample = None
     agree = f"{fz.conclusive} of {fz.runs} random runs ran to completion and agree"
+    # Values the comparison left out that differed between the versions (verify.FuzzReport.assumes): the
+    # verdict rests on them as a labelled proof does, so it says so.
+    labels = f"; assumes {'; '.join(fz.assumes)}" if fz.assumes else ""
     if fz.enough:
-        rep.verdict, rep.detail = TESTED, f"{why}; {agree}"
+        rep.verdict, rep.detail = TESTED, f"{why}; {agree}{labels}"
     elif fz.float_blind:
-        rep.verdict, rep.detail = UNKNOWN, f"{why}; {agree}, but {fz.float_blind}"
+        rep.verdict, rep.detail = UNKNOWN, f"{why}; {agree}, but {fz.float_blind}{labels}"
     else:
         rep.verdict, rep.detail = UNKNOWN, (f"{why}; {agree}; at least {verify.MIN_CONCLUSIVE} are needed"
-                                            + inconclusive_text(fz.inconclusive))
+                                            + inconclusive_text(fz.inconclusive) + labels)
+    rep.assumes = list(fz.assumes)
+    rep.label = verdict_text(rep) if fz.assumes else ""
     return Check(True)
 
 
