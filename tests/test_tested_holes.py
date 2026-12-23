@@ -204,3 +204,22 @@ def test_e4_float_layout_names_stack_arguments_it_cannot_read():
     for src, blind in ((calls, True), (regs, False)):
         ff = abi_facts.facts_of(src, "f", X86_64, "sysv")
         assert bool(verify.float_layout(ff, X86_64, {}).blind) == blind, src
+
+
+# -- E5: a struct passed by value on the stack -----------------------------------------------------------------
+
+S3 = "struct S { long a, b, c; };\n"
+E5_ORIG = (S3 + W + "long g(struct S s) { __asm__ volatile(\"\" ::: \"memory\"); return s.c; }\n"
+           "long f(long x) { struct S s = { x, 2, 3 }; return g(s); }\n")
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_e5_wrong_field_of_a_struct_passed_by_value(target, tmp_path):
+    f = check(target, E5_ORIG, S3 + "long g(struct S s);\nlong f(long x) { struct S s = { x, 2, 4 }; return g(s); }\n",
+              ["g"], tmp_path)
+    # x86-64 copies it onto the stack (not compared: UNKNOWN); arm64 passes a pointer to a copy in the frame,
+    # which the callee's view of the frame compares.
+    assert not plain(f), (f.verdict, f.detail)
+    if target == "x86_64-elf":
+        assert f.verdict == pipeline.UNKNOWN, (f.verdict, f.detail)
+        assert "the call to g passes a 24-byte struct by value on the stack, which is not compared" in f.detail

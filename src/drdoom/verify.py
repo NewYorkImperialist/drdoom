@@ -142,6 +142,9 @@ def float_layout(facts, arch: Arch, pinned: dict[str, int], reasons=()) -> repla
         stack = [p for a in c.args for p in a.parts if p.stack_offset is not None and not p.is_float]
         # Stack arguments the replay reads only as a Signature's 8-byte slots after the registers (replay.execute):
         # through a function pointer there is none, and a layout abi_facts.signature leaves out isn't read.
+        for p in stack:
+            if p.kind == "memory":          # a struct copied by value into the outgoing argument area (review E5)
+                blind.append(f"{who} passes a {p.width}-byte struct by value on the stack, which is not compared")
         if c.indirect and stack:
             blind.append(f"{who} passes arguments on the stack, which are not compared")   # review E4
         elif sum(-(-p.width // 8) for p in stack if p.kind != "memory") \
