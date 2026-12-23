@@ -62,3 +62,9 @@ def label(verdict: str, assumes: list[str]) -> str:
     """'PROVEN (assumes return type int)' for PROVEN_ASSUMING; the verdict itself when nothing is assumed."""
     base = {PROVEN_ASSUMING: "PROVEN", BOUNDED_ASSUMING: "BOUNDED"}.get(verdict, verdict)
     return f"{base} (assumes {'; '.join(assumes)})" if assumes else verdict
+
+
+def bounded_text(k: int) -> str:
+    """The one wording of what BOUNDED (K=k) covers, used in every result, header and feedback."""
+    return (f"proven for every input on which each loop runs at most {k} iteration{'s' if k != 1 else ''} "
+            f"(no instruction runs more than {k + 1} times); inputs that loop longer are not covered by the proof")

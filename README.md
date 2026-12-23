@@ -6,8 +6,9 @@
 
 </div>
 
-> **Status: Phase 0, in progress.** The prover spike is under way. Nothing is
-> benchmarked yet, and the CLI shown below is planned and under construction.
+> **Status: early preview.** The Claude Code plugin runs end to end on small test
+> binaries (x86-64 ELF and arm64 Mach-O). Nothing is benchmarked yet. The standalone
+> CLI (`drdoom prove`) is still under construction.
 
 ## What is DrDoom?
 
@@ -100,8 +101,8 @@ The CLI opens with:
 - **Proofs against the machine code.** Equivalence is checked between the original
   binary's instructions and the recompiled output, both lifted through Ghidra's
   SLEIGH semantics. DrDoom never compares two of its own intermediate forms.
-- **A verdict per function.** Every function ends as PROVEN, BOUNDED,
-  TESTED, or COUNTEREXAMPLE.
+- **A verdict per function.** Every finished function ends as PROVEN, BOUNDED,
+  TESTED, UNKNOWN or COUNTEREXAMPLE (see [Verdicts](#verdicts) for the labelled forms).
 - **Re-checkable certificates.** Each proof is exported as a standard SMT-LIB
   `.smt2` file. Re-run it with z3 or cvc5 without running DrDoom at all.
 - **Concrete counterexamples.** When the versions differ, DrDoom produces an input
@@ -119,16 +120,22 @@ The CLI opens with:
 
 ## Verdicts
 
-Every function ends with exactly one verdict:
+Every finished function has exactly one verdict:
 
 | Verdict | Meaning |
 |---|---|
-| **PROVEN** | Full SMT proof of equivalence, with a certificate: loop-free code, or loops that always end within the bound. |
-| **BOUNDED** | Proven equivalent, with a certificate, for every input on which the loops run at most K times (default K = 8). The verdict states K. |
+| **PROVEN** | Full SMT proof of equivalence, with a certificate: loop-free code, or loops that always end within the bound. Holds under the [trusted base and assumptions](#trusted-base-and-assumptions). |
+| **BOUNDED (K=8)** | Proven for every input on which each loop runs at most K iterations (no instruction runs more than K+1 times), with a certificate; inputs that loop longer are not covered by the proof. Default K = 8. The verdict always states K. |
+| **PROVEN (assumes …)** / **BOUNDED (K=…, assumes …)** | Proven only if callers and callees use values as the named declared types say (for example the return type's width). Compared in full, the two differ in bits those types leave unused. Never shown as plain PROVEN. |
 | **TESTED** | No proof. The two versions agreed under differential testing on fuzzed inputs. |
+| **UNKNOWN** | No proof and no conclusive test run (every random run crashed or ran out of steps). Nothing was checked. Its C is kept under `attempts/`, not next to the accepted files. |
 | **COUNTEREXAMPLE** | The two versions behave differently. Comes with a concrete input that shows the difference on both. |
+| **PROVER_BUG** | The prover said PROVEN, but testing found a difference. A DrDoom bug: nothing is recorded as proven. |
 
-TESTED is weaker evidence than PROVEN, and DrDoom reports it as such.
+TESTED is weaker evidence than PROVEN, and DrDoom reports it as such; UNKNOWN is no evidence at all.
+In the plugin, a function also shows `build_error`, `rejected` or `failed` while it isn't done, and a
+setup problem (no compiler sandbox, no clang, Ghidra or Java missing) comes back as SETUP_ERROR, which
+is never counted against the C.
 
 ### How BOUNDED works
 
@@ -224,7 +231,9 @@ function, variable, and parameter names, real types, and readable control flow.
 **Recompile.** The recovered C is compiled with clang and linked with lld. Calls
 and global accesses are pinned to the original binary's addresses, so a call to
 `parse_header` in the new code goes to the same place as the original call did.
-The compiler flags are recorded, because the proof is about this exact build.
+The compiler flags are recorded, because the proof is about this exact build: `report.json` holds
+DrDoom's version, clang's version line, the exact front-end flags (`cflags`), the loop bound and
+the compiler sandbox, and every `.smt2` certificate starts with a `; recompiled with: ...` line.
 
 **Prove.** DrDoom lifts the recompiled function the same way as the original, and
 symbolically executes both. [Z3](https://github.com/Z3Prover/z3) then checks
@@ -263,6 +272,7 @@ files sit next to it, and nothing about the rewriting has to be taken on trust:
 | `<name>.smt2` | The normalised query: is there an input where the two versions differ? | `unsat` |
 | `<name>.original.smt2` | The same query before normalisation. | `unsat` (may be slow; this is why normalisation exists) |
 | `<name>.lemmas.smt2` | One small lemma per rewrite, each in its own `(push)`/`(pop)` block. | `unsat` for every block |
+| `<name>.pairs.smt2` | Only when the whole query ran out of its work budget and was then proven one path pair at a time: the shared assumptions once, then one `(push)`/`(pop)` block per pair of paths (the parts of the query's final `or`, in order). | `unsat` for every block |
 
 ```bash
 z3 clamp.smt2                         # unsat
@@ -295,7 +305,9 @@ spelled out in `lemmas()` in `src/drdoom/equiv.py`.
 Two versions of a function are equivalent when, for every input, these observables
 match:
 
-- the return value, at its declared width;
+- the return value: the whole return register. If the two differ only in bits the declared
+  return type leaves unused, the proof is repeated at that width and the verdict is labelled,
+  e.g. PROVEN (assumes return type int);
 - the sequence of calls: each call's target and arguments, and the memory visible
   to the callee at the time of the call (including the function's own stack frame,
   once a callee has been handed a pointer into it);
@@ -383,7 +395,8 @@ DrDoom reads untrusted binaries and compiles C written by a language model, so:
   list of the files it opened must name nothing but the C and clang's own headers. These
   checks give the model useful feedback; the sandbox is the boundary. If no sandbox works,
   DrDoom refuses to compile unless you pass `--no-sandbox` (`drdoom --no-sandbox prove ...`,
-  `drdoom mcp --no-sandbox`, or `DRDOOM_NO_SANDBOX=1`); then a hostile binary may be able to
+  `drdoom mcp --no-sandbox`, or `DRDOOM_NO_SANDBOX=1`; for the Claude Code plugin, set
+  `DRDOOM_NO_SANDBOX=1` in the environment you start `claude` from); then a hostile binary may be able to
   make the compiler read files you own, so use it only on machines and binaries you trust.
   Compiler messages about any file other than the C itself are dropped before they reach the
   agent, and `report.json` keeps only the error lines.
@@ -446,8 +459,6 @@ No benchmarks have been run and no results are claimed yet.
 
 ## Install and run
 
-*Planned CLI, under construction. These commands don't all work yet.*
-
 ### Try it in one minute, without Ghidra
 
 [`examples/`](examples/) holds four real results: two PROVEN functions, a BOUNDED loop and a
@@ -476,11 +487,20 @@ claude plugin marketplace add NewYorkImperialist/drdoom
 claude plugin install drdoom@drdoom
 ```
 
-Then ask Claude to decompile a binary, or run `/drdoom:prove <binary>`. The plugin starts the
-server with `uv run drdoom mcp` from its own copy of this repo.
+**Before the first run.** The plugin needs [uv](https://docs.astral.sh/uv/getting-started/installation/),
+clang and lld, and Ghidra with a JDK 21 (see [Prerequisites](#prerequisites); no Claude API key).
+If Ghidra or Java is missing, the first `drdoom_open` stops with a SETUP ERROR that gives the exact
+`drdoom setup` command to paste into a terminal (it runs in the plugin's own environment). It checks
+the toolchain and the compiler sandbox, and offers to download Ghidra. On Linux the compiler sandbox
+needs bubblewrap (`sudo apt-get install -y bubblewrap`). The first start also installs DrDoom's
+Python packages (1-2 minutes); to avoid a start-up timeout, start Claude Code once with
+`MCP_TIMEOUT=180000 claude`. If it still reports that the server timed out, restart it once; later
+starts are fast.
 
-The first start installs DrDoom's Python packages and can take a minute or two. If Claude Code
-reports that the server timed out, restart it once; later starts are fast.
+Then ask Claude to decompile a binary, or run `/drdoom:prove <binary>`. The plugin starts the
+server with `uv run drdoom mcp` from its own copy of this repo. Results go to
+`./drdoom-out/<binary name>/`: `<name>.c` per accepted function, the `.smt2` certificates,
+`report.json`, `SUMMARY.md`, and `attempts/` for C that was not accepted.
 
 `drdoom mcp` is a plain stdio MCP server, so it works with any MCP client (Codex, Cursor, ...).
 From a checkout:
@@ -498,6 +518,8 @@ It still needs the prerequisites below, except the Claude credentials.
   (uv fetches Python 3.12 itself if your system Python is a different version)
 - **clang and lld.** macOS: `brew install llvm lld`. Debian/Ubuntu: `sudo apt-get install -y clang lld`.
   Fedora: `sudo dnf install -y clang lld`.
+- **A compiler sandbox.** macOS has one built in (`sandbox-exec`). Linux: bubblewrap
+  (`sudo apt-get install -y bubblewrap` or `sudo dnf install -y bubblewrap`), or Landlock.
 - **Ghidra with JDK 21.** `drdoom setup` offers to download Ghidra if it's missing. JDK 21:
   macOS `brew install --cask temurin@21`; Debian/Ubuntu `sudo apt-get install -y openjdk-21-jdk`;
   Fedora `sudo dnf install -y java-21-openjdk-devel`.
@@ -505,12 +527,15 @@ It still needs the prerequisites below, except the Claude credentials.
 
 ### Quick start
 
+*The standalone CLI (`drdoom prove`) is under construction; `drdoom setup` and the plugin work.*
+
 ```sh
 git clone https://github.com/NewYorkImperialist/drdoom.git
 cd drdoom
 uv sync --extra ghidra
 ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
-uv run drdoom setup            # checks Python, clang, Ghidra + JDK 21, z3, credentials, and
+uv run drdoom setup            # checks Python, clang, Ghidra + JDK 21, the compiler sandbox,
+                               # z3 and (optional) credentials, and
                                # prints the command that fixes each missing one;
                                # offers to download Ghidra if it's missing
 uv run drdoom prove <binary>
