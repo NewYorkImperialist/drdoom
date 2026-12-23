@@ -223,3 +223,28 @@ def test_e5_wrong_field_of_a_struct_passed_by_value(target, tmp_path):
     if target == "x86_64-elf":
         assert f.verdict == pipeline.UNKNOWN, (f.verdict, f.detail)
         assert "the call to g passes a 24-byte struct by value on the stack, which is not compared" in f.detail
+
+
+# -- E6: a frame object laid out differently, with a field the rewrite never sets ------------------------------
+
+S2 = "struct S { long a, b; };\n"
+E6_ORIG = (S2 + W + "long g(struct S *p) { __asm__ volatile(\"\" ::: \"memory\"); return p->b; }\n"
+           "long f(long x) { struct S s; s.a = x; s.b = 7; return g(&s); }\n")
+E6_DECL = ("#include <stddef.h>\n" + S2 + "_Static_assert(offsetof(struct S, a) == 0, \"a\");\n"
+           "_Static_assert(offsetof(struct S, b) == 8, \"b\");\nlong g(struct S *p);\n")
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_e6_field_never_set_in_another_layout(target, tmp_path):
+    f = check(target, E6_ORIG, E6_DECL + "long f(long x) { struct S s[2]; s[1].a = x; return g(&s[1]); }\n",
+              ["g"], tmp_path)
+    assert f.verdict == pipeline.COUNTEREXAMPLE, (f.verdict, f.detail)
+    assert "stack object reached through argument 0, byte 8" in f.detail, f.detail
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_e6_every_field_set_in_another_layout_stays_tested(target, tmp_path):
+    f = check(target, E6_ORIG,
+              E6_DECL + "long f(long x) { struct S s[2]; s[1].a = x; s[1].b = 7; return g(&s[1]); }\n",
+              ["g"], tmp_path)
+    assert f.verdict == pipeline.TESTED and plain(f), (f.verdict, f.label, f.detail)

@@ -1420,16 +1420,16 @@ def _call_view_diffs(a: Run, b: Run) -> list[str]:
                             f"recovered {fb.data[x - fb.lo]:#04x}"]
             continue
         # Laid out differently (the prover gives no verdict then): each object both versions pass, byte by
-        # byte from where it is pointed at, over the extent both have, where both versions set the byte (an
-        # unset byte is the C's indeterminate value; an unrelated local may sit next to the object in one
-        # version only).
+        # byte from where it is pointed at, over the extent both have, where the original set the byte (an
+        # unset byte is the C's indeterminate value). A byte the original set and the rewrite didn't is
+        # compared too: a field the rewrite forgets (review E6).
         for key in sorted(set(fa.objects) & set(fb.objects)):
             (ca, ea), (cb, eb) = fa.objects[key], fb.objects[key]
             for rel in range(min(ea - ca, eb - cb)):
                 xa, xb = ca + rel, cb + rel
                 if xa in fa.saved or xa in fa.skip or xb in fb.saved or xb in fb.skip:
                     continue
-                if xa in fa.defined and xb in fb.defined and fa.data[xa - fa.lo] != fb.data[xb - fb.lo]:
+                if xa in fa.defined and fa.data[xa - fa.lo] != fb.data[xb - fb.lo]:
                     what = f"argument {key[1]}" if key[0] == "a" else "a frame address stored in the frame"
                     return [f"call {k} stack object reached through {what}, byte {rel}: original "
                             f"{fa.data[xa - fa.lo]:#04x} at entry sp{xa:+d}, recovered {fb.data[xb - fb.lo]:#04x} "
