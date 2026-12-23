@@ -6,6 +6,24 @@ readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.13"
+authors = [{ name = "NewYorkImperialist" }]
+keywords = ["decompiler", "reverse-engineering", "formal-verification", "translation-validation",
+            "smt", "z3", "ghidra", "mcp"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Security",
+    "Topic :: Software Development :: Disassemblers",
+    "Topic :: Software Development :: Compilers",
+]
 dependencies = [
     "anthropic>=0.80",
     "pydantic>=2",
@@ -17,6 +35,11 @@ dependencies = [
     "click>=8.1",
     "mcp>=2.4,<3",
 ]
+
+[project.urls]
+Homepage = "https://github.com/NewYorkImperialist/drdoom"
+Repository = "https://github.com/NewYorkImperialist/drdoom"
+Issues = "https://github.com/NewYorkImperialist/drdoom/issues"
 
 [project.optional-dependencies]
 ghidra = ["pyghidra>=3,<4", "jpype1==1.5.2"]
@@ -33,6 +56,11 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/drdoom"]
+
+# The sdist carries what builds and tests the package; spike/ notes, the plugin and assets stay in git.
+[tool.hatch.build.targets.sdist]
+include = ["src/drdoom", "tests", "examples", "spike/target.c", "README.md", "LICENSE",
+           "pyproject.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
