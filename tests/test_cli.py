@@ -47,6 +47,7 @@ def fast_checks(monkeypatch):
     monkeypatch.setattr(dsetup, "check_modules", lambda: [dsetup.Check("python module z3", True)])
     monkeypatch.setattr(dsetup, "check_java", ok("JDK 21+"))
     monkeypatch.setattr(dsetup, "check_credentials", ok("Claude credentials"))
+    monkeypatch.setattr(dsetup, "check_sandbox", ok("Compiler sandbox"))
     monkeypatch.setattr(dsetup, "check_z3_cli", ok("z3 command"))
 
 
@@ -281,16 +282,17 @@ def test_setup_ghidra_flag_invalid_fails_without_download(tmp_path, fast_checks)
 def test_setup_json_and_quiet(tmp_path, monkeypatch, fast_checks):
     monkeypatch.setattr(dsetup, "check_credentials",
                         lambda: dsetup.Check("Claude credentials", False, "none",
-                                             dsetup.ANT_LOGIN_HINT))
+                                             dsetup.ANT_LOGIN_HINT, optional=True))
     monkeypatch.setenv("GHIDRA_INSTALL_DIR", str(make_ghidra(tmp_path, "8.8")))
     r = run(["--json", "setup"])
     doc = json.loads(r.stdout)
-    assert r.exit_code == 1 and doc["ok"] is False
+    assert r.exit_code == 0 and doc["ok"] is True          # credentials are only for drdoom prove
     assert doc["ghidra_dir"].endswith("ghidra_8.8_PUBLIC")
     assert {c["name"]: c["ok"] for c in doc["checks"]}["Claude credentials"] is False
 
     normal = run(["setup"])
-    assert "[placeholder]" in normal.stdout
+    assert "[placeholder]" not in normal.stdout              # no unapproved persona lines in setup
+    assert "Optional:" in normal.stdout and "Missing" not in normal.stdout
     quiet = run(["--quiet", "setup"])
     assert "[placeholder]" not in quiet.output and "██" not in quiet.output
     assert "Claude credentials" in quiet.stdout
@@ -350,7 +352,7 @@ def test_missing_credentials_say_when_they_matter(monkeypatch):
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
     monkeypatch.setattr(dsetup.shutil, "which", lambda name: None)
     c = dsetup.check_credentials()
-    assert not c.ok and not c.optional and "drdoom prove" in c.note
+    assert not c.ok and c.optional and "drdoom prove" in c.note      # plugin users don't need them
 
 
 def test_credentials_hint_when_ant_missing(monkeypatch):
@@ -478,3 +480,24 @@ def test_ghidra_project_root_has_no_dot_elements(tmp_path, monkeypatch):
     assert not any(p.startswith(".") for p in root.parts), root
     monkeypatch.setenv("DRDOOM_GHIDRA_PROJECTS", str(tmp_path / "proj"))
     assert config.ghidra_project_root() == (tmp_path / "proj").absolute()
+
+
+def test_setup_without_ghidra_or_java_prints_no_persona_lines(tmp_path, monkeypatch, fast_checks):
+    monkeypatch.setattr(dsetup, "check_java", lambda: dsetup.Check("JDK 21+", False, "no java found", "install"))
+    monkeypatch.setattr(dsetup, "find_ghidra", lambda *a: dsetup.GhidraFind(None, None, "", []))
+    r = run(["setup"], input="n\n")
+    assert "[placeholder]" not in r.output and "JDK 21+" in r.output
+
+
+@pytest.mark.parametrize("platform_name, pm, hint", [
+    ("linux", "apt", "sudo apt-get install -y bubblewrap"), ("linux", "dnf", "sudo dnf install -y bubblewrap")])
+def test_sandbox_check_names_bubblewrap(monkeypatch, platform_name, pm, hint):
+    from drdoom import sandbox
+    monkeypatch.delenv(sandbox.OPT_OUT_ENV, raising=False)
+    monkeypatch.setattr(sandbox, "pick", lambda: sandbox.NONE)
+    monkeypatch.setattr(dsetup.sys, "platform", platform_name)
+    monkeypatch.setattr(dsetup, "package_manager", lambda: pm)
+    c = dsetup.check_sandbox()
+    assert not c.ok and not c.optional and c.hint == hint and "user namespaces" in c.note
+    monkeypatch.setattr(sandbox, "pick", lambda: "bwrap")
+    assert dsetup.check_sandbox().ok
