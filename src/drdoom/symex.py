@@ -407,6 +407,10 @@ class Signature:
 # The wall-clock limit is only a far-off backstop for a solver that stops counting; when it fires the answer
 # depends on load, and equiv reports it as such.
 FEASIBLE_RLIMIT = 2_000_000
+# All branch-pruning checks of one executor run together (~40 CPU s on an M1). Past it the run stops asking
+# and keeps both sides of every branch, as an unknown answer does: loop-heavy functions (zlib longest_match:
+# 317 of 325 checks used up their 2M) then fail fast, and the same way every time, instead of grinding on.
+FEASIBLE_TOTAL_RLIMIT = 200_000_000
 ENUM_RLIMIT = 10_000_000
 BACKSTOP_MS = 30 * 60_000
 
@@ -417,6 +421,15 @@ def budget(s: z3.Solver, rlimit: int, backstop_ms: int | None = None) -> z3.Solv
     s.set("rlimit", max(1, min(int(rlimit), 2**32 - 1)))
     s.set("timeout", max(1, min(int(backstop_ms or BACKSTOP_MS), 2**32 - 1)))
     return s
+
+
+def _work(s: z3.Solver) -> int:
+    """z3's resource counter (shared by every solver of the context): the difference around a check is the
+    work that check did."""
+    try:
+        return int(s.statistics().get_key_value("rlimit count"))
+    except (z3.Z3Exception, KeyError):
+        return 0
 
 
 def hit_backstop(s: z3.Solver) -> bool:
@@ -477,6 +490,9 @@ class Executor:
         self.looped = False             # some path entered an instruction twice
         self._solver: z3.Solver | None = None
         self.backstop = False           # a check hit the wall-clock backstop (equiv reports it)
+        self.feasible_units = 0         # z3 work spent on feasibility checks in this run
+        self.feasible_checks = 0
+        self.feasible_capped = False    # FEASIBLE_TOTAL_RLIMIT ran out: later pruning checks were skipped
         self.assume = assume or []
         self.arch = program.arch
         self.inputs = inputs
@@ -553,11 +569,11 @@ class Executor:
                 if st.cut:
                     self.cuts.append(list(st.cond))
                     if len(done) + len(self.cuts) > self.max_paths:
-                        raise Unsupported(f"more than {self.max_paths} paths")
+                        raise self._too_big(f"more than {self.max_paths} paths")
                     break
                 steps += 1
                 if steps > self.max_steps:
-                    raise Unsupported("step limit reached")
+                    raise self._too_big("step limit reached")
                 insn = self.p.insn(st.addr)
                 if st.idx >= len(insn.ops):           # fall through to the next instruction
                     self._goto(st, insn.addr + insn.length)
@@ -574,14 +590,20 @@ class Executor:
                 if kind == "exit":
                     done.append(payload)
                     if len(done) > self.max_paths:
-                        raise Unsupported(f"more than {self.max_paths} paths")
+                        raise self._too_big(f"more than {self.max_paths} paths")
                     break
                 if kind == "goto":
                     continue
         done.extend(self._extra_exits)
         if len(done) > self.max_paths:
-            raise Unsupported(f"more than {self.max_paths} paths")
+            raise self._too_big(f"more than {self.max_paths} paths")
         return done
+
+    def _too_big(self, what: str) -> Unsupported:
+        if self.feasible_capped:
+            what += (f" (branch pruning stopped after its work budget of {FEASIBLE_TOTAL_RLIMIT:,} z3 units, "
+                     f"{self.feasible_checks} checks)")
+        return Unsupported(what)
 
     def _goto(self, st: State, addr: int) -> None:
         n = st.visited.get(addr, 0)
@@ -765,9 +787,9 @@ class Executor:
         if self.looped and self.loop_bound:
             # Inside loops, unrolling multiplies paths that can't happen (e.g. a vector loop entered for
             # n < 4): drop a side the path condition rules out. Unknown keeps both sides.
-            if not self._feasible(st, cond):
+            if not self._feasible(st, cond, optional=True):
                 return None
-            if not self._feasible(st, z3.Not(cond)):
+            if not self._feasible(st, z3.Not(cond), optional=True):
                 return self._branch(st, insn, op, op.inputs[0])
         taken = st.fork()
         taken.cond.append(cond)
@@ -812,14 +834,23 @@ class Executor:
         st.idx = len(insn.ops) - 1                          # the caller's +1 falls through to the next insn
         return None
 
-    def _feasible(self, st: State, extra: z3.BoolRef) -> bool:
+    def _feasible(self, st: State, extra: z3.BoolRef, optional: bool = False) -> bool:
+        """Can this path continue with `extra`? (unknown: yes.) An optional check (branch pruning, where
+        "yes" only keeps a path) is skipped, answering yes, once this run's checks have used up
+        FEASIBLE_TOTAL_RLIMIT; the others (where "yes" refuses the proof) are always asked."""
+        if optional and self.feasible_units >= FEASIBLE_TOTAL_RLIMIT:
+            self.feasible_capped = True
+            return True
         if self._solver is None:
             self._solver = budget(z3.Solver(), FEASIBLE_RLIMIT)
             self._solver.add(*self.assume)
         s = self._solver
         s.push()
         s.add(*st.cond, extra)
+        r0 = _work(s)
         r = s.check()
+        self.feasible_units += _work(s) - r0
+        self.feasible_checks += 1
         if r == z3.unknown and hit_backstop(s):
             self.backstop = True        # sound (both sides kept), but this run's paths depend on load
         s.pop()

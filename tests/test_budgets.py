@@ -127,3 +127,62 @@ def test_legacy_timeout_argument_still_works():
 def test_budgets_fit_z3s_unsigned_parameter(budget):
     assert 0 < budget < 2**32
 
+
+def _count_pruning_checks(monkeypatch):
+    calls = []
+    real = z3.Solver.check
+
+    def check(s, *a):
+        import sys
+        f = sys._getframe(1)
+        if f.f_code.co_name == "_feasible" and f.f_back.f_code.co_name == "_cbranch":
+            calls.append(f.f_locals["self"].tag)
+        return real(s, *a)
+    monkeypatch.setattr(z3.Solver, "check", check)
+    return calls
+
+
+def test_branch_pruning_has_a_per_function_budget(monkeypatch):
+    """Loop functions like zlib longest_match make hundreds of feasibility checks that each use up their 2M
+    units (spike/rd18). After FEASIBLE_TOTAL_RLIMIT units in one run the executor stops asking and keeps both
+    sides of a branch (what an unknown answer does anyway): it fails fast and the same way every time, and
+    a difference is still never proven equal."""
+    orig = original("#include <stddef.h>\nsize_t str_len(const char *s) { size_t n = 0; while (s[n]) n++; "
+                    "return n; }\n", "x86_64-elf")
+    good = ("#include <stddef.h>\nsize_t str_len(const char *s) { const char *p = s; while (*p) p++; "
+            "return (size_t)(p - s); }")
+    bad = ("#include <stddef.h>\nsize_t str_len(const char *s) { const char *p = s; while (*p && *p != 10) p++; "
+           "return (size_t)(p - s); }")
+    calls = _count_pruning_checks(monkeypatch)
+    full = _pair(orig, "str_len", good, S(8, [8]), {}, []).prove()
+    n_full = len(calls)
+    assert full.verdict == BOUNDED and n_full > 4, (full.verdict, n_full)
+
+    monkeypatch.setattr(symex, "FEASIBLE_TOTAL_RLIMIT", 1)
+    outcomes = []
+    for _ in range(2):
+        calls.clear()
+        r = _pair(orig, "str_len", good, S(8, [8]), {}, []).prove()
+        outcomes.append((r.verdict, r.bound, r.paths, len(calls)))
+        # one check per executor run (two sides, bounds 1, 2, 4, 8) uses up the budget; later ones are skipped
+        assert len(calls) <= 8, calls
+        if r.verdict == "UNSUPPORTED":
+            assert "work budget" in r.reason, r.reason
+        else:
+            assert r.verdict == BOUNDED, (r.verdict, r.reason)
+    assert outcomes[0] == outcomes[1], outcomes      # deterministic
+    assert outcomes[0][3] < n_full
+    rb = _pair(orig, "str_len", bad, S(8, [8]), {}, []).prove()
+    assert rb.verdict != PROVEN and rb.verdict != BOUNDED, (rb.verdict, rb.reason)
+
+
+def test_frame_pointer_checks_are_not_capped(monkeypatch):
+    """The cap only skips optional pruning: a check whose `feasible` answer refuses the proof (a pointer into
+    the frame reaching a callee) still asks the solver, so the cap never turns into a wrong refusal reason."""
+    monkeypatch.setattr(symex, "FEASIBLE_TOTAL_RLIMIT", 1)
+    inputs = symex.Inputs(X86_64, [])
+    ex = symex.Executor(symex.Program(X86_64, DOUBLE_A, 0x100000), inputs, "A", loop_bound=1)
+    ex.feasible_units = 10**9
+    st = symex.State({}, {}, symex.Memory(inputs), 0x100000, 0, [], [], [], {})
+    assert ex._feasible(st, z3.BoolVal(False), optional=True)          # skipped: keep the branch
+    assert not ex._feasible(st, z3.BoolVal(False))                     # asked: unsat
