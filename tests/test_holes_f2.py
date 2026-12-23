@@ -171,6 +171,32 @@ def test_f2_2_return_address_local_twin():
     assert r.verdict == PROVEN, (r.verdict, r.reason)
 
 
+PICK = NI + "void **pick(void **p) { ESC(p); return OPQ(p); }\n"
+PICK_ORIG = PICK + ("void *f(void) { void *fp = __builtin_frame_address(1); void **q = pick(&fp);"
+                    " *q = (void *)0x1234; return fp; }\n")
+
+
+@pytest.mark.parametrize("target", BOTH)
+def test_f2_2_handed_back_pointer_to_frame_address_local_not_proven(target):
+    """Variant of M1 (added with the fix): the callee hands back &fp, the caller writes through it. fp holds the
+    entry frame pointer, but it is not a register-save slot (nothing restores a register from it), so the
+    write may land there. Hardware: the original returns 0x1234, the rewrite the caller's frame pointer."""
+    rec = ("void **pick(void **p);\nvoid *f(void) { void *fp = __builtin_frame_address(1); void **q = pick(&fp);"
+           " void *old = fp; *q = (void *)0x1234; return old; }\n")
+    pair = c_pair(target, PICK_ORIG, rec, S(8, []), {"pick": S(8, [8])})
+    assert_real_difference(pair, S(8, []))
+    r = pair.prove()
+    assert r.verdict != PROVEN, (r.verdict, r.reason)
+
+
+@pytest.mark.parametrize("target", BOTH)
+def test_f2_2_handed_back_pointer_to_frame_address_local_twin(target):
+    rec = ("void **pick(void **p);\nvoid *f(void) { void *fp = __builtin_frame_address(1); void **q = pick(&fp);"
+           " *q = (void *)0x1234; return fp; }\n")
+    r = c_pair(target, PICK_ORIG, rec, S(8, []), {"pick": S(8, [8])}).prove()
+    assert r.verdict == PROVEN, (r.verdict, r.reason)
+
+
 # ---------------------------------------------------------------- machine-code pairs (x86-64, llvm-mc)
 
 G = 0x200000          # callee address
@@ -289,8 +315,6 @@ def test_f2_4_tail_call_with_frame_address_from_callee_twin():
 ACCEPT = (PROVEN, equiv.UNSUPPORTED, equiv.BOUNDED)
 
 
-@pytest.mark.xfail(reason="F2 finding 5a: saved-register slot bytes are compared although A7 says the callee "
-                          "never reads them; two registers pushed in a different order give COUNTEREXAMPLE")
 def test_f2_5a_saved_registers_pushed_in_different_order():
     body = "sub rsp, 24; mov dword ptr [rsp + 8], edi; lea rdi, [rsp + 8]; " + CALL_G + \
            "; mov eax, dword ptr [rsp + 8]; add rsp, 24; "

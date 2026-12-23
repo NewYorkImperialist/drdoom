@@ -340,16 +340,21 @@ A proof is only as good as what it rests on. DrDoom assumes:
   is below.
 - Callees are unknown functions of what they can observe: their results depend only
   on their arguments and the memory visible to them.
-- Out-parameters and local buffers (`int v; get(&v);`): a callee reaches the
-  caller's stack frame only through pointers into it that it was given, and doesn't
-  depend on where the frame sits in memory (C's own rule). DrDoom lets such a callee
-  read and write the caller's whole live frame, except the slots holding saved
-  registers and the return address. It compares every byte the callee can see there,
-  and the callee changes the frame the same way in both versions. Addresses such a
-  callee hands back (its result, or pointers it left in memory) may point into that
-  frame. If the two versions lay out their frames differently where the callee can
-  look, the prover gives up and the function falls back to differential testing
-  (TESTED at best).
+- Out-parameters and local buffers (`int v; get(&v);`): a callee may reach the
+  caller's stack frame when a pointer into it is in an argument register, in a
+  declared stack argument, or stored anywhere in the live frame (an undeclared or
+  variadic stack argument, a field of a struct it gets), or when an earlier callee
+  could reach it. DrDoom then lets the callee read and write the caller's whole live
+  frame, from the callee's stack pointer up, saved-register slots included. It
+  compares every byte the callee can see there, and the callee changes the frame the
+  same way in both versions. It assumes the callee doesn't write the caller's return
+  address or anything above the caller's entry stack pointer. Addresses such a callee
+  hands back (its result, or pointers it left in memory) may point into the frame,
+  but not at a slot where the caller saved a register it restores on return.
+  If the two versions put the passed pointers, the frame's size or the saved
+  registers at different places, the prover gives up and the function falls back to
+  differential testing (TESTED at best). Other differences in frame bytes the callee
+  can see (a dead spill, say) are still reported as counterexamples.
 
 The proof is about the recovered C **as compiled by clang with the recorded
 flags**. A different compiler, different flags, or undefined behavior that another

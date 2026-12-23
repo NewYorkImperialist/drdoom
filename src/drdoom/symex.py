@@ -9,10 +9,11 @@ Soundness notes (the trusted base, see equiv.py for the assumptions):
   * Callees are unknown: a call is an observable event, and what it returns is a fresh value shared by both
     versions (sound because a call whose inputs differ already counts as a behavioural difference).
   * A callee overwrites the bytes below the stack pointer at the call (its own frame): fresh per version.
-  * A callee given a pointer into this function's frame can read and write the live frame, apart from the
-    slots holding saved registers and the return address (the "frame" model of spike/rd2/CALLEE-MODELS.md):
-    the bytes it can see are compared, and what it leaves there is shared by both versions. That needs the
-    two frames laid out alike where the callee looks.
+  * A callee given a pointer into this function's frame (in any argument register, a declared stack argument,
+    or stored anywhere in the live frame) can read and write the whole live frame, from the stack pointer at
+    the call up to the entry stack pointer, saved-register slots included (the "frame" model of
+    spike/rd2/CALLEE-MODELS.md): the bytes it can see are compared, and what it leaves there is shared by
+    both versions. That needs the two frames laid out alike where the callee looks.
 """
 
 from __future__ import annotations
@@ -279,8 +280,9 @@ class Memory:
       * below the stack pointer at the call: fresh, separately in each version. The callee's own frame
         overwrote it (review P1; e.g. an x86 red-zone value kept across a call is gone);
       * in the live frame [frame_lo, 0) (offsets from the entry stack pointer), when the callee could see the
-        frame (F2): what the callee left there, shared by both versions. Except the slots holding this
-        function's saved registers and return address, which keep their values (assumption A7);
+        frame (F2): what the callee left there, shared by both versions, saved-register slots included (a
+        version that restores a register from a slot the other doesn't use is still caught, since both
+        restore from the same shared bytes);
       * anywhere else in the window: its pre-call value.
     Every byte outside the window comes from the callee's (unknown, shared) memory effect. Values are looked
     up lazily so no lambdas are needed.
@@ -294,7 +296,7 @@ class Memory:
         self.prev = prev                     # pre-call memory when base is a call's memory effect
         self.stores = stores                 # ((addr, byte, split addr), ...) newest last
         self.below = below                   # after a call: (stack pointer at the call, this version's fresh bytes)
-        self.frame = frame                   # after a call that saw the frame: (frame_lo, outputs, saved slots)
+        self.frame = frame                   # after a call that saw the frame: (frame_lo, outputs)
         # byte() memo: simplified address id -> (address, value). Every field above is fixed when the Memory is
         # made (store and after_call build new ones), so byte(a) depends on a alone.
         self._bytes: dict[int, tuple] = {}
@@ -306,13 +308,11 @@ class Memory:
             new.append((a, z3.Extract(8 * i + 7, 8 * i, value) if nbytes > 1 else value, _split(a)))
         return Memory(self.inputs, self.base, self.prev, tuple(new), self.below, self.frame)
 
-    def after_call(self, k: int, sp_call: z3.BitVecRef, tag: str, frame_lo: int | None = None,
-                   saved: frozenset = frozenset()) -> "Memory":
+    def after_call(self, k: int, sp_call: z3.BitVecRef, tag: str, frame_lo: int | None = None) -> "Memory":
         """The memory after call k, made by version `tag` with the stack pointer sp_call at the call.
-        frame_lo: the callee could see the live frame [frame_lo, 0) (offsets from the entry stack pointer),
-        apart from the saved-register slots `saved`."""
+        frame_lo: the callee could see the live frame [frame_lo, 0) (offsets from the entry stack pointer)."""
         below = (simplify(sp_call), z3.Array(f"{tag}_call{k}_below", BV64, z3.BitVecSort(8)))
-        frame = None if frame_lo is None else (frame_lo, self.inputs.frame_out(k), saved)
+        frame = None if frame_lo is None else (frame_lo, self.inputs.frame_out(k))
         return Memory(self.inputs, self.inputs.call_mem(k), self, (), below, frame)
 
     def byte(self, a: z3.BitVecRef) -> z3.BitVecRef:
@@ -360,13 +360,13 @@ class Memory:
                 return z3.Select(self.base, a)
             if off < call_off:
                 return z3.Select(fresh, a)
-            if self.frame is not None and off >= self.frame[0] and off not in self.frame[2]:
+            if self.frame is not None and off >= self.frame[0]:
                 return z3.Select(self.frame[1], z3.BitVecVal(off, 64))
             return self.prev.byte(a)
         expr = z3.If(inp.in_stack_window(a), self.prev.byte(a), z3.Select(self.base, a))
         if self.frame is not None:
             d = simplify(a - inp.sp0)
-            seen = z3.And(d >= self.frame[0], d < 0, *[d != x for x in sorted(self.frame[2])])
+            seen = z3.And(d >= self.frame[0], d < 0)
             expr = z3.If(seen, z3.Select(self.frame[1], d), expr)
         below = z3.And(z3.ULE(inp.sp0 - inp.stack_max, a), z3.ULT(a, sp_call))
         return z3.If(below, z3.Select(fresh, a), expr)
@@ -411,7 +411,9 @@ class CallEvent:
     # pointer}. Indices count the argument registers (all of them, at full width), then the stack slots.
     frame_ptrs: dict[int, int] = field(default_factory=dict)
     # When the callee can see the frame (F2): (frame_lo, the bytes at offsets frame_lo..-1 at the call, the
-    # offsets of the slots holding saved registers and the return address, which the callee leaves alone).
+    # offsets of the bytes that hold an entry callee-saved register or the link register). The callee may
+    # change every byte, those included; the offsets only tell the comparison which differences are a
+    # register-save layout difference (UNSUPPORTED) rather than a counterexample.
     frame: tuple[int, tuple, frozenset] | None = None
     # The frame is visible only because a frame address is stored in it (no argument points into it and no
     # earlier callee saw it): review F2-1.
@@ -449,13 +451,17 @@ class State:
     # Ids of terms that may hold an address in this function's frame although they are not computed from
     # the entry stack pointer: what a callee that could see the frame returned or left in memory.
     tainted: frozenset = frozenset()
-    saved_slots: frozenset = frozenset()    # frame offsets holding saved registers seen at such calls
+    # Accesses (address, bytes) through such values, and, at the first call that saw the frame, the frame bytes
+    # holding an entry callee-saved or link register ({offset: (register id, byte index)}). At the exit, the
+    # accesses are kept off the slots the function restores a register from (A7; _save_slot_facts).
+    tainted_access: tuple = ()
+    entry_regs_at: dict = field(default_factory=dict)
 
     def fork(self) -> "State":
         return State(dict(self.regs), dict(self.uniq), self.mem, self.addr, self.idx,
                      list(self.cond), list(self.events), list(self.trace), dict(self.visited),
                      ro_faults=list(self.ro_faults), frame_visible=self.frame_visible, tainted=self.tainted,
-                     saved_slots=self.saved_slots)
+                     tainted_access=self.tainted_access, entry_regs_at=self.entry_regs_at)
 
 
 @dataclass
@@ -570,6 +576,28 @@ def _leaf_ids(e: z3.ExprRef, limit: int = 20000) -> frozenset | None:
             continue
         todo.extend(x.children())
     return frozenset(out)
+
+
+def _frame_reads(e: z3.ExprRef, arrays: set[int], limit: int = 20000) -> set[int] | None:
+    """Offsets x with Select(A, x) in e for a constant x and A one of `arrays` (callee frame outputs); None
+    if e is too big to look through."""
+    out: set[int] = set()
+    seen: set[int] = set()
+    todo = [e]
+    while todo:
+        t = todo.pop()
+        i = t.get_id()
+        if i in seen:
+            continue
+        seen.add(i)
+        if len(seen) > limit:
+            return None
+        if z3.is_select(t) and t.arg(0).get_id() in arrays and z3.is_bv_value(t.arg(1)):
+            c = t.arg(1).as_long()
+            out.add(c - 2**64 if c >= 2**63 else c)
+            continue
+        todo.extend(t.children())
+    return out
 
 
 def _enum_check(s: z3.Solver):
@@ -1062,14 +1090,18 @@ class Executor:
         stored = not ptrs and not st.frame_visible and self._frame_address_stored(st, k, sp_call)
         if ptrs or st.frame_visible or stored:
             frame = self._visible_frame(st, k, sp_call, ptrs)
+            if not st.frame_visible:
+                ids = self._saved_ids
+                st.entry_regs_at = {x: (b.arg(0).get_id(), b.params()[1] // 8)
+                                    for x, b in zip(range(frame[0], 0), frame[1])
+                                    if z3.is_app_of(b, z3.Z3_OP_EXTRACT) and b.arg(0).get_id() in ids}
             st.frame_visible = True
         st.events.append(CallEvent(simplify(target), args, st.mem, frame_ptrs=ptrs, frame=frame,
                                    frame_stored_only=stored))
         if frame is None:
             st.mem = st.mem.after_call(k, sp_call, self.tag)
         else:
-            st.mem = st.mem.after_call(k, sp_call, self.tag, frame[0], frame[2])
-            st.saved_slots = st.saved_slots | frame[2]
+            st.mem = st.mem.after_call(k, sp_call, self.tag, frame[0])
         if frame is not None:
             # This callee could see the frame, so what it returns or leaves in memory may be an address in it.
             inp = self.inputs
@@ -1203,8 +1235,10 @@ class Executor:
                        ptrs: dict[int, int]) -> tuple[int, tuple, frozenset]:
         """(frame_lo, bytes, saved): the live frame callee k can see, from the stack pointer at the call
         (above the pushed return address on x86-64) up to the entry stack pointer; its bytes now; and the
-        offsets of the bytes that hold the entry values of callee-saved registers or the return address
-        (saved by this function: no C object, so the callee leaves them alone, A7)."""
+        offsets of the bytes that hold the entry values of callee-saved registers or the link register.
+        Those offsets are found by content, so a C local holding such a value (`__builtin_frame_address(1)`)
+        is among them (review F2-2): they only classify differences (equiv.Differ), and the callee may
+        write them like any other frame byte."""
         call_off = sp_offset(sp_call, self.inputs.sp0)
         if call_off is None:
             call_off = self._frame_offset(st, sp_call)
@@ -1274,16 +1308,14 @@ class Executor:
         solver can aim e.g. strm->state at the function's own spill slots, which no real caller can do.
 
         Not for values a callee that could see the frame handed back: those may be frame addresses (A7), though
-        not of the slots holding saved registers or the return address (this n-byte access stays off them)."""
+        not (x86-64) of the return address this function's call pushed (this n-byte access stays off it)."""
         if z3.is_bv_value(addr) or self._carries_sp(addr):
             return
         if self._may_hold_frame_address(st, addr):
-            sp0 = self.inputs.sp0
-            slots = [(x, x + 1) for x in sorted(st.saved_slots)]
+            st.tainted_access = st.tainted_access + ((addr, n),)
             if self.arch.call_pushes_return:
-                slots.append((0, self.arch.pointer_bytes))
-            for lo, hi in _merge_ranges(slots):
-                st.cond.append(z3.Not(z3.And(z3.ULT(addr, sp0 + hi), z3.ULT(sp0 + lo, addr + n))))
+                sp0 = self.inputs.sp0
+                st.cond.append(z3.Not(z3.And(z3.ULT(addr, sp0 + self.arch.pointer_bytes), z3.ULT(sp0, addr + n))))
             return
         c = z3.Not(self.inputs.in_stack_window(addr))
         if self.arch.call_pushes_return:
@@ -1328,9 +1360,40 @@ class Executor:
         return {n: self.reg(st, n) for n in sorted(names)}
 
     def _exit(self, st: State, kind: str, ret_target: z3.BitVecRef | None) -> PathResult:
-        return PathResult(list(st.cond), kind, self._observed_regs(st),
-                          None if ret_target is None else simplify(self._addr64(ret_target)),
-                          st.mem, list(st.events), list(st.trace), list(st.ro_faults))
+        regs = self._observed_regs(st)
+        target = None if ret_target is None else simplify(self._addr64(ret_target))
+        cond = list(st.cond) + self._save_slot_facts(st, kind, regs, target)
+        return PathResult(cond, kind, regs, target, st.mem, list(st.events), list(st.trace), list(st.ro_faults))
+
+    def _save_slot_facts(self, st: State, kind: str, regs: dict, target) -> list[z3.BoolRef]:
+        """A7 for addresses a callee that saw the frame handed back: they don't point at a slot where this
+        function saved a register. A slot counts as one only if, at the first call that saw the frame, it held
+        the entry value of a callee-saved or link register R, and R's value at this exit (the return target
+        for the link register) is read back from it. A C local that merely holds such a value (a
+        `__builtin_frame_address(1)`, review F2-2) is not restored into R, so accesses may still reach it."""
+        if not st.tainted_access or not st.entry_regs_at or kind != "return":
+            return []
+        outs = {self.inputs.frame_out(k).get_id() for k, ev in enumerate(st.events) if ev.frame}
+        finals = dict(regs)
+        if self.arch.link_reg and target is not None:
+            finals[self.arch.link_reg] = target
+        slots = []
+        for name, v in finals.items():
+            r = self.inputs.named.get(name)
+            if r is None:
+                continue
+            read = _frame_reads(v, outs)
+            if read is None:
+                continue
+            rid = r.get_id()
+            slots += [(x, x + 1) for x in read if st.entry_regs_at.get(x, (None,))[0] == rid]
+        if not slots:
+            return []
+        sp0, out = self.inputs.sp0, []
+        for addr, n in st.tainted_access:
+            for lo, hi in _merge_ranges(slots):
+                out.append(z3.Not(z3.And(z3.ULT(addr, sp0 + hi), z3.ULT(sp0 + lo, addr + n))))
+        return out
 
     def _tailcall(self, st: State, target: z3.BitVecRef) -> PathResult:
         args = self._call_args(st, target)
