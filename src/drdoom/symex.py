@@ -136,8 +136,7 @@ class Inputs:
         self.mem0 = self.mem0_raw
         # Read-only data is stated as facts about initial memory rather than built in as a chain of stores:
         # same meaning, but symbolic loads stay small instead of expanding into nested if-then-elses.
-        self.facts = [z3.Select(self.mem0_raw, z3.BitVecVal(addr + i, 64)) == z3.BitVecVal(byte, 8)
-                      for addr, data in rodata for i, byte in enumerate(data)]
+        self.facts = _byte_facts(self.mem0_raw, rodata)
         self._call_results: dict[int, z3.BitVecRef] = {}
         self._call_results_hi: dict[int, z3.BitVecRef] = {}
         self._call_mems: dict[int, z3.ArrayRef] = {}
@@ -191,6 +190,45 @@ class Inputs:
                 return data[addr - a]
         return None
 
+
+    def rodata_fact(self, addr: int, value: int) -> z3.BoolRef:
+        """The fact (one of self.facts) that initial memory holds `value` at the read-only address `addr`."""
+        return z3.Select(self.mem0_raw, z3.BitVecVal(addr, 64)) == z3.BitVecVal(value, 8)
+
+
+def _byte_facts(mem: z3.ArrayRef, rodata: list[tuple[int, bytes]]) -> list[z3.BoolRef]:
+    """[mem[addr] == byte] for every read-only byte. These are the terms `z3.Select(mem, z3.BitVecVal(a, 64))
+    == z3.BitVecVal(b, 8)` builds, in the same order, made through the C API: liblzma has 32,660 of them per
+    proof, and z3's Python wrapper took seconds for that."""
+    ctx = mem.ctx
+    ref, arr = ctx.ref(), mem.as_ast()
+    s64, s8 = z3.BitVecSort(64, ctx), z3.BitVecSort(8, ctx)
+    out = []
+    for base, data in rodata:
+        for i, byte in enumerate(data):
+            # Each intermediate term is wrapped, which holds a reference to it while the next one is made.
+            at = z3.BitVecNumRef(_z3c.Z3_mk_unsigned_int64(ref, (base + i) % 2**64, s64.ast), ctx)
+            got = z3.BitVecRef(_z3c.Z3_mk_select(ref, arr, at.as_ast()), ctx)
+            want = z3.BitVecNumRef(_z3c.Z3_mk_unsigned_int(ref, byte, s8.ast), ctx)
+            # The numeral first: Python runs `select == numeral` as numeral.__eq__ (see Memory.byte).
+            out.append(z3.BoolRef(_z3c.Z3_mk_eq(ref, want.as_ast(), got.as_ast()), ctx))
+    return out
+
+
+def mem_reads(fs: list[z3.ExprRef], mem0: z3.ArrayRef) -> list[z3.ExprRef]:
+    """Every address the formulas read from the array mem0 (initial memory, or another array)."""
+    seen: set[int] = set()
+    out: list[z3.ExprRef] = []
+    todo = list(fs)
+    while todo:
+        e = todo.pop()
+        if e.get_id() in seen or not z3.is_app(e):
+            continue
+        seen.add(e.get_id())
+        if z3.is_select(e) and e.arg(0).eq(mem0):
+            out.append(e.arg(1))
+        todo.extend(e.children())
+    return out
 
 
 # Lowest entry stack pointer (assumption A2; equiv.STACK_LO).
@@ -875,6 +913,7 @@ class Executor:
         self._extra_exits: list[PathResult] = []
         self._carry_cache: dict[int, tuple[z3.ExprRef, bool]] = {}
         self._leaf_cache: dict[int, tuple[z3.ExprRef, frozenset | None]] = {}
+        self._enum_assume: z3.BoolRef | None = None
         self._saved_ids: set[int] | None = None
         self._q_bases: set[int] | None = None
         self._sp_base = self.inputs.sp0.get_id()
@@ -1199,9 +1238,17 @@ class Executor:
                 return ("goto", None)
             return ("exit", self._tailcall(st, target))
         # Jump table: enumerate the feasible targets under the path condition.
+        #
+        # The read-only facts are not given to the solver up front (32,660 of them made every model take a
+        # minute to build, and z3's work budget does not count that). A query without them allows every value
+        # the full query allows, and more, so `unsat` still means no target is left. Each model is then checked
+        # against the read-only bytes it reads; where it disagrees those facts are added and the question asked
+        # again, so a target is only kept once it is feasible with all of them.
         s = budget(z3.Solver(), ENUM_RLIMIT)
         s.add(*st.cond)
         s.add(self._assumptions_for_enum())
+        reads = mem_reads([*st.cond, target], self.inputs.mem0_raw)
+        given: set[int] = set()         # read-only addresses whose fact the solver already has
         targets = []
         while len(targets) < 512:
             t0 = time.monotonic()
@@ -1215,7 +1262,12 @@ class Executor:
                 why = ("the wall-clock backstop fired: depends on machine load, not reproducible"
                        if hit_backstop(s, secs) else f"{res}, work budget {ENUM_RLIMIT:,} units")
                 raise Unsupported(f"jump-table targets at {insn.addr:#x}: the solver gave up ({why})")
-            v = s.model().eval(target, model_completion=True).as_long()
+            model = s.model()
+            missing = self._missing_facts(model, reads, given)
+            if missing:                 # each round gives at least one new fact, so this ends
+                s.add(*missing)
+                continue
+            v = model.eval(target, model_completion=True).as_long()
             targets.append(v)
             s.add(target != v)
         if len(targets) >= 512:
@@ -1232,7 +1284,26 @@ class Executor:
         return ("fork", forks)
 
     def _assumptions_for_enum(self):
-        return z3.And(*self.assume) if self.assume else z3.BoolVal(True)
+        """The assumptions without the read-only facts (_indirect adds those as it needs them)."""
+        if self._enum_assume is None:
+            facts = {f.get_id() for f in self.inputs.facts}
+            rest = [f for f in self.assume if f.get_id() not in facts]
+            self._enum_assume = z3.And(*rest) if rest else z3.BoolVal(True)
+        return self._enum_assume
+
+    def _missing_facts(self, model: z3.ModelRef, reads: list[z3.ExprRef], given: set[int]) -> list[z3.BoolRef]:
+        """The read-only facts `model` breaks at the initial-memory addresses `reads` (recorded in `given`)."""
+        out = []
+        for e in reads:
+            a = model.eval(e, model_completion=True).as_long()
+            want = self.inputs.rodata_value(a)
+            if want is None or a in given:
+                continue
+            got = model.eval(z3.Select(self.inputs.mem0_raw, z3.BitVecVal(a, 64)), model_completion=True)
+            if got.as_long() != want:
+                given.add(a)
+                out.append(self.inputs.rodata_fact(a, want))
+        return out
 
     # ---- calls and exits
 

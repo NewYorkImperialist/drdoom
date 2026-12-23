@@ -116,7 +116,7 @@ from drdoom import contract
 from drdoom.arch import Arch
 from drdoom.symex import (BACKSTOP_MS, CLOBBER, CLOBBER2, ENTRY, RESULT2, SET, SRET_PTR, STACK_FLOOR, STATIC_CHAIN,
                           STATIC_CHAIN_REG, Executor, Inputs, LoopFound, PathResult, Program, Signature, Unsupported,
-                          _work, args_by_signature, budget, clear_caches, hit_backstop, site_register_count)
+                          _work, args_by_signature, budget, clear_caches, hit_backstop, mem_reads, site_register_count)
 
 STACK_LO = STACK_FLOOR
 STACK_HI = 0x7FFF_FFFF_0000
@@ -790,7 +790,12 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                 twins.append((pa.cond + pb.cond, differ.twins))
 
     query = [*assume, z3.Or(*disjuncts) if len(disjuncts) > 1 else disjuncts[0]]
-    norm, normalised = _normalise(query)
+    # The read-only facts (the last of the assumptions) are `mem0[c] == byte` already: the normaliser leaves
+    # them as they are, and walking 32,660 of them took half a minute. They go around it.
+    head = len(assume) - len(inputs.facts)
+    norm, normalised = _normalise([*query[:head], query[-1]])
+    if normalised is not None:
+        normalised = [*normalised[:-1], *inputs.facts, normalised[-1]]
     s = budget(z3.Solver(), rlimit, timeout_ms)
     s.add(*(normalised or query))
     note = k if cuts else None
@@ -1152,22 +1157,6 @@ def _decode_array(expr) -> tuple[int, dict[int, int]]:
     return 0, entries
 
 
-def _mem_reads(fs: list[z3.ExprRef], mem0: z3.ArrayRef) -> list[z3.ExprRef]:
-    """Every address the formulas read from the array mem0 (initial memory, or another array)."""
-    seen: set[int] = set()
-    out: list[z3.ExprRef] = []
-    todo = list(fs)
-    while todo:
-        e = todo.pop()
-        if e.get_id() in seen or not z3.is_app(e):
-            continue
-        seen.add(e.get_id())
-        if z3.is_select(e) and e.arg(0).eq(mem0):
-            out.append(e.arg(1))
-        todo.extend(e.children())
-    return out
-
-
 def _extract(m: z3.ModelRef, inputs: Inputs, differs: list[str], query: list[z3.BoolRef],
              events=()) -> Counterexample:
     regs = {name: m.eval(bv, model_completion=True).as_long() for name, bv in inputs.named.items()}
@@ -1179,9 +1168,10 @@ def _extract(m: z3.ModelRef, inputs: Inputs, differs: list[str], query: list[z3.
         pass
     # List every byte the query reads explicitly, so the counterexample doesn't depend on a default value
     # (which a concrete replay can't apply to bytes that are already mapped, such as the image's headers).
-    for addr in _mem_reads(query, inputs.mem0_raw):
+    for addr in mem_reads(query, inputs.mem0_raw):
         a = m.eval(addr, model_completion=True).as_long()
-        mem.setdefault(a, m.eval(z3.Select(inputs.mem0_raw, a), model_completion=True).as_long())
+        if a not in mem:                # eval of a Select walks the whole model array: once per missing byte
+            mem[a] = m.eval(z3.Select(inputs.mem0_raw, a), model_completion=True).as_long()
     calls = {k: m.eval(v, model_completion=True).as_long() for k, v in inputs._call_results.items()}
     calls_hi = {k: m.eval(v, model_completion=True).as_long() for k, v in inputs._call_results_hi.items()}
     # What callees left in the frame (on the model's pair of paths, as the first version saw it): only the
@@ -1204,7 +1194,7 @@ def _extract(m: z3.ModelRef, inputs: Inputs, differs: list[str], query: list[z3.
     def reads(arrays: dict[int, z3.ArrayRef]) -> dict[int, dict[int, int]]:
         out: dict[int, dict[int, int]] = {}
         for k, arr in sorted(arrays.items()):
-            for addr in _mem_reads(query, arr):
+            for addr in mem_reads(query, arr):
                 a = m.eval(addr, model_completion=True).as_long()
                 out.setdefault(k, {}).setdefault(a, m.eval(z3.Select(arr, a), model_completion=True).as_long())
         return out
