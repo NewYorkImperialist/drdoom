@@ -508,19 +508,76 @@ def _bomb(n: int) -> str:
     return "\n".join(defs) + f"\nstatic const int big[] = {{ X{n} }};\nint f(int a) {{ return big[a]; }}\n"
 
 
+def _only_file_and_cpu_limits() -> None:
+    import resource
+    resource.setrlimit(resource.RLIMIT_FSIZE, (build.TOOL_MAX_FILE, build.TOOL_MAX_FILE))
+
+
 def test_memory_watchdog_kills_a_tool_past_the_limit(monkeypatch, tmp_path):
-    """macOS ignores memory rlimits: the watchdog in build._run must stop a tool that grows past the cap.
-    (2^22 initializer elements take clang about 480 MB; the cap here is 128 MiB.)"""
+    """The watchdog in build._run must stop a tool that grows past the cap, in whatever backend runs it (under
+    bwrap the tool is a child of bwrap in a session of its own). macOS ignores memory rlimits; on Linux
+    RLIMIT_AS would stop clang first (it cannot even map libLLVM under 128 MiB), so this test leaves that
+    limit off to reach the watchdog. (2^22 initializer elements take clang about 480 MB; cap 128 MiB.)"""
     if sandbox.pick() == sandbox.NONE:
         monkeypatch.setattr(sandbox, "current", lambda: sandbox.NONE)
     monkeypatch.setattr(build, "TOOL_MAX_MEM", 128 << 20)
+    monkeypatch.setattr(build, "_limits", _only_file_and_cpu_limits)
     src = tmp_path / "big.c"
     src.write_text(_bomb(22))
     t0 = time.monotonic()
-    with pytest.raises(build.BuildError, match="memory"):
+    with pytest.raises(build.BuildError, match="used more than 128 MiB of memory"):
         build._run([build.clang(), "--target=x86_64-elf", "-fsyntax-only", str(src)], "compile",
                    own=str(src), workdir=tmp_path, read=(src,))
     assert time.monotonic() - t0 < 30
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_group_memory_counts_descendants_that_left_the_group(tmp_path):
+    """bwrap --new-session / --unshare-pid: the real tool sits in another session and group than the process
+    drdoom started. group_memory follows the process tree too."""
+    child = ("import os, time; os.setsid(); b = bytearray(150 << 20); b[::4096] = bytes(len(b[::4096])); "
+             "open(os.environ['MARK'], 'w').write(str(os.getpid())); time.sleep(30)")
+    parent = ("import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', sys.argv[1]]); time.sleep(30)")
+    mark = tmp_path / "mark"
+    p = subprocess.Popen([sys.executable, "-c", parent, child], start_new_session=True,
+                         env={**os.environ, "MARK": str(mark)})
+    try:
+        deadline = time.monotonic() + 20
+        while not mark.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        while not mark.read_text() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert build.group_memory(p.pid) > 140 << 20
+    finally:
+        build._kill_group(p.pid)
+        p.wait()
+        if mark.exists() and mark.read_text():                 # the grandchild left the group
+            try:
+                os.kill(int(mark.read_text()), 9)
+            except ProcessLookupError:
+                pass
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_timeout_leaves_nothing_running_in_any_backend(monkeypatch, tmp_path):
+    """Whatever the tool started inside the sandbox dies with it (bwrap: pid namespace + die-with-parent)."""
+    if sandbox.pick() == sandbox.NONE:
+        pytest.skip("no OS sandbox on this machine")
+    with pytest.raises(build.BuildError, match="longer than"):
+        build._run(["/bin/sh", "-c", "sleep 61.7 & sleep 61.7"], "tool", timeout=1, workdir=tmp_path)
+    deadline = time.monotonic() + 5
+    def running() -> bool:
+        for d in os.listdir("/proc"):
+            try:
+                if d.isdigit() and b"61.7" in open(f"/proc/{d}/cmdline", "rb").read() \
+                        and not open(f"/proc/{d}/stat").read().rsplit(")", 1)[1].split()[0] == "Z":
+                    return True
+            except OSError:
+                pass
+        return False
+    while running() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not running()
 
 
 def _alive(pid: int) -> bool:
