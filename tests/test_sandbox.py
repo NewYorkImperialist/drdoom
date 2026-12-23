@@ -715,3 +715,27 @@ def test_inside_attacks_work_without_the_sandbox(lab):
         assert f"{PIN:#x}" in p.stdout and (d / "planted").exists(), p.stderr
     finally:
         us.close()
+
+
+# -- Linux leftovers from the review (M3: Landlock's write rights; M4: the probe must try the linker) ------
+
+@pytest.mark.parametrize("abi", [1, 2, 3, 4, 5, 6, 7])
+def test_landlock_work_folder_rights_make_no_links_or_special_files(abi):
+    handled, ro, rw = sandbox.landlock_rights(abi)
+    special = (sandbox._FS_MAKE_SYM | sandbox._FS_MAKE_FIFO | sandbox._FS_MAKE_SOCK | sandbox._FS_MAKE_CHAR
+               | sandbox._FS_MAKE_BLOCK | sandbox._FS_EXEC)
+    assert handled & special == special             # handled, so denied unless granted
+    assert rw & special == 0
+    assert rw & sandbox._FS_MAKE_REG and rw & sandbox._FS_WRITE_FILE and rw & sandbox._FS_MAKE_DIR
+    assert ro & ~(sandbox._FS_EXEC | sandbox._FS_READ_FILE | sandbox._FS_READ_DIR) == 0
+
+
+def test_probe_fails_when_the_linker_cannot_run(monkeypatch):
+    """lld picks its role from its name; a backend that starts clang but not ld.lld (the review's M4) must
+    not count as working."""
+    kind = next((k for k in BACKENDS if sandbox.available(k)), None)
+    if kind is None:
+        pytest.skip("no working backend here")
+    real_tool = build.tool
+    monkeypatch.setattr(build, "tool", lambda name: "/usr/bin/false" if name == "ld.lld" else real_tool(name))
+    assert not sandbox.available(kind)
