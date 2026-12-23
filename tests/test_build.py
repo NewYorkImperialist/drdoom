@@ -157,3 +157,12 @@ def test_child_limits_survive_a_refused_address_space_limit(monkeypatch):
             raise ValueError("not allowed")
     monkeypatch.setattr(resource, "setrlimit", setrlimit)
     build._limits()                  # must not raise: an exception here would fail every build
+
+
+def test_tools_fall_back_to_path(monkeypatch, tmp_path):
+    # Linux has no Homebrew: the tools must come from PATH.
+    monkeypatch.setattr(build, "LLVM_BIN", tmp_path / "none")
+    monkeypatch.setattr(build, "LLD", tmp_path / "none" / "ld.lld")
+    monkeypatch.setattr(build.shutil, "which", lambda name: f"/usr/bin/{name}")
+    assert build.tool("ld.lld") == "/usr/bin/ld.lld"
+    assert build.clang() == "/usr/bin/clang"

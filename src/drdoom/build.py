@@ -43,9 +43,16 @@ class Unsupported(Exception):
         self.rec = rec
 
 
+def tool(name: str) -> str:
+    """An LLVM tool: Homebrew's copy on macOS, else the one on PATH (Linux distributions)."""
+    for p in (LLVM_BIN / name, LLD if name == "ld.lld" else None):
+        if p is not None and p.exists():
+            return str(p)
+    return shutil.which(name) or name
+
+
 def clang() -> str:
-    c = LLVM_BIN / "clang"
-    return str(c) if c.exists() else (shutil.which("clang") or "clang")
+    return tool("clang")
 
 
 def macos_sdk() -> str:
@@ -173,16 +180,16 @@ def build_original(src: Path, arch: Arch, out: Path, fmt: str) -> Path:
         obj = out.with_suffix(".o")
         _run([clang(), f"--target={arch.clang_target_elf}", *COMMON_CFLAGS, "-fno-pic",
               *arch.extra_cflags, "-c", "-o", str(obj), str(src)], "compile (ELF)")
-        _run([str(LLD), "--no-pie", "-static", "--entry=0", "-o", str(out), str(obj)], "link (ELF)")
+        _run([tool("ld.lld"), "--no-pie", "-static", "--entry=0", "-o", str(out), str(obj)], "link (ELF)")
     else:
         raise ValueError(fmt)
     return out
 
 
 def strip(binary: Path, out: Path) -> Path:
-    tool = LLVM_BIN / "llvm-strip"
+    strip_tool = tool("llvm-strip")
     shutil.copy(binary, out)
-    _run([str(tool), "-x" if binary.suffix == ".dylib" else "--strip-all", str(out)], "strip")
+    _run([strip_tool, "-x" if binary.suffix == ".dylib" else "--strip-all", str(out)], "strip")
     return out
 
 
@@ -230,7 +237,7 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
                   *arch.extra_cflags, "-ferror-limit=20", "-fno-color-diagnostics"]
         _check_preprocessed(cflags, src, c_source)
         _run([*cflags, "-c", "-o", str(obj), str(src)], "compile recovered C", own=str(src))
-    cmd = [str(LLD), "--no-pie", "-static", f"--entry={func}", f"-Ttext={base:#x}",
+    cmd = [tool("ld.lld"), "--no-pie", "-static", f"--entry={func}", f"-Ttext={base:#x}",
            f"--image-base={base - 0x1000:#x}", "-o", str(exe), str(obj)]
     for name, addr in sorted(pinned.items()):
         cmd.append(f"--defsym={name}={addr:#x}")

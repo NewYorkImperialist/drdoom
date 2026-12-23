@@ -128,7 +128,7 @@ def test_apple_abi_guard(ir, bad):
 # -- building ---------------------------------------------------------------------------------
 
 def _uses_x18(path) -> bool:
-    out = subprocess.run([str(build.LLVM_BIN / "llvm-objdump"), "-d", str(path)], capture_output=True,
+    out = subprocess.run([build.tool("llvm-objdump"), "-d", str(path)], capture_output=True,
                          text=True, check=True).stdout
     return any(r in out for r in ("x18", "w18"))
 
@@ -188,11 +188,11 @@ def test_globals_are_addressed_directly():
     # A pinned extern global: adrp + ldr from the symbol itself, not through a GOT entry.
     src = "extern int gv;\nint f(int a) { return gv + a; }\n"
     rec = build.recompile(src, "f", AARCH64, {"gv": 0x4000}, base=0x10_0000, abi=APPLE)
-    out = subprocess.run([str(build.LLVM_BIN / "llvm-objdump"), "-d", str(rec.path)], capture_output=True,
+    out = subprocess.run([build.tool("llvm-objdump"), "-d", str(rec.path)], capture_output=True,
                          text=True, check=True).stdout
     assert "adrp" in out and ".got" not in out
     assert not any(".got" in s for s in subprocess.run(
-        [str(build.LLVM_BIN / "llvm-readelf"), "-S", str(rec.path)], capture_output=True, text=True).stdout.split())
+        [build.tool("llvm-readelf"), "-S", str(rec.path)], capture_output=True, text=True).stdout.split())
 
 
 # -- audit F8 demos (aarch64 Mach-O, identical C on both sides, real Apple-compiled callee) ---------
