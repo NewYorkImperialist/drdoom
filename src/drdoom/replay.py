@@ -165,6 +165,10 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         args = tuple(mu_.reg_read(ids[r]) & ((1 << (8 * n)) - 1) for r, n in zip(arch.arg_regs, sizes))
         if sig is not None and sig.variadic and arch.name == "x86_64":
             args += (mu_.reg_read(X86.UC_X86_REG_AL),)
+        if sig is not None and len(sig.arg_bytes) > len(arch.arg_regs):    # as symex._call_args
+            base = mu_.reg_read(ids[arch.sp]) + (8 if arch.call_pushes_return else 0)
+            for i, n in enumerate(sig.arg_bytes[len(arch.arg_regs):]):
+                args += (int.from_bytes(mu_.mem_read(base + 8 * i, 8), "little") & ((1 << (8 * n)) - 1),)
         run.events.append((address, args))
         ret = sc.call_results[k[0]] if k[0] < len(sc.call_results) else 0
         k[0] += 1

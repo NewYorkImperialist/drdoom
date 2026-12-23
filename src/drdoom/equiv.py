@@ -169,8 +169,11 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     assume = assumptions(arch, inputs)
     k = loop_bound
     while True:
-        ex_a = Executor(Program(arch, a.code, a.base), inputs, "A", callee_sigs, assume=assume, loop_bound=k)
-        ex_b = Executor(Program(arch, b.code, b.base), inputs, "B", callee_sigs, assume=assume, loop_bound=k)
+        two = sig.ret_bytes > 8
+        ex_a = Executor(Program(arch, a.code, a.base), inputs, "A", callee_sigs, assume=assume, loop_bound=k,
+                        ret_two_regs=two)
+        ex_b = Executor(Program(arch, b.code, b.base), inputs, "B", callee_sigs, assume=assume, loop_bound=k,
+                        ret_two_regs=two)
         try:
             paths_a = ex_a.run()
             paths_b = ex_b.run()

@@ -317,6 +317,32 @@ class Signature:
 
 # --------------------------------------------------------------------------- executor
 
+# Solver budgets inside symbolic execution are counted in z3 resource units, not seconds, so the same
+# function explores the same paths on a fast or a busy machine. (With a 2 s timeout, load turned answers into
+# "unknown", both sides of a branch were kept, and loop proofs could blow up.) Measured on the loop tests:
+# the hardest feasibility check used ~130k units. The wall-clock limit is only a backstop.
+FEASIBLE_RLIMIT = 2_000_000
+ENUM_RLIMIT = 10_000_000
+BACKSTOP_MS = 60_000
+
+
+def _mentions_sp_or_memory(e: z3.ExprRef, sp0: z3.ExprRef, limit: int = 20000) -> bool:
+    """Whether e contains sp0 or a memory read (an array select); True if e is too big to tell."""
+    seen, todo = set(), [e]
+    while todo:
+        x = todo.pop()
+        xid = x.get_id()
+        if xid in seen:
+            continue
+        seen.add(xid)
+        if len(seen) > limit:
+            return True
+        if x.eq(sp0) or z3.is_select(x):
+            return True
+        todo.extend(x.children())
+    return False
+
+
 def _enum_check(s: z3.Solver):
     """Solver check for jump-table enumeration (a seam for tests that inject `unknown`)."""
     return s.check()
@@ -326,10 +352,14 @@ class Executor:
     def __init__(self, program: Program, inputs: Inputs, tag: str,
                  callee_sigs: dict[int, Signature] | None = None,
                  max_paths: int = 256, max_steps: int = 20000,
-                 assume: list[z3.BoolRef] | None = None, loop_bound: int = 0):
+                 assume: list[z3.BoolRef] | None = None, loop_bound: int = 0, ret_two_regs: bool = False):
         """loop_bound K: each path may enter an instruction at most K+1 times. A path that would go past
         that is cut (its condition goes to `cuts`, and the proof leaves those inputs out). K = 0 means
-        loop-free only: the first back edge raises LoopFound."""
+        loop-free only: the first back edge raises LoopFound.
+
+        ret_two_regs: also record the second return register at exit (9-16 byte return values). Off by
+        default: in loops that register can hold a large expression nobody compares."""
+        self.ret_two_regs = ret_two_regs
         self.p = program
         self.loop_bound = loop_bound
         self.cuts: list[list[z3.BoolRef]] = []
@@ -629,7 +659,8 @@ class Executor:
     def _feasible(self, st: State, extra: z3.BoolRef) -> bool:
         if self._solver is None:
             self._solver = z3.Solver()
-            self._solver.set("timeout", 2000)
+            self._solver.set("rlimit", FEASIBLE_RLIMIT)
+            self._solver.set("timeout", BACKSTOP_MS)
             self._solver.add(*self.assume)
         s = self._solver
         s.push()
@@ -648,7 +679,8 @@ class Executor:
             return ("exit", self._tailcall(st, target))
         # Jump table: enumerate the feasible targets under the path condition.
         s = z3.Solver()
-        s.set("timeout", 10000)
+        s.set("rlimit", ENUM_RLIMIT)
+        s.set("timeout", BACKSTOP_MS)
         s.add(*st.cond)
         s.add(self._assumptions_for_enum())
         targets = []
@@ -698,6 +730,14 @@ class Executor:
             args.append(z3.ZeroExt(64 - nbytes * 8, z3.Extract(nbytes * 8 - 1, 0, v)) if nbytes < 8 else v)
         if sig is not None and sig.variadic and self.arch.name == "x86_64":
             args.append(z3.ZeroExt(56, self.reg(st, "AL")))
+        # Arguments past the registers sit in 8-byte stack slots from the stack pointer at the call (above
+        # the return address on x86-64, which `call` has already pushed; a tail call's stack has the
+        # caller's return address in the same place).
+        if sig is not None and len(sig.arg_bytes) > len(regs):
+            base = self.reg(st, self.arch.sp) + (8 if self.arch.call_pushes_return else 0)
+            for i, nbytes in enumerate(sig.arg_bytes[len(regs):]):
+                v = st.mem.load(base + 8 * i, nbytes)
+                args.append(z3.ZeroExt(64 - nbytes * 8, v) if nbytes < 8 else v)
         return args
 
     def _call(self, st: State, target: z3.BitVecRef) -> None:
@@ -707,7 +747,16 @@ class Executor:
         if callee is not None and callee.has_float:
             raise Unsupported(f"call to {t.as_long():#x} passes or returns floating-point values, "
                               "which the prover does not compare yet")
-        st.events.append(CallEvent(z3.simplify(target), self._call_args(st, target), st.mem))
+        args = self._call_args(st, target)
+        for i, v in enumerate(args):
+            if self._may_point_into_frame(st, v):
+                # The callee could read or write this function's locals through it (an out-parameter or a
+                # local buffer). The two versions lay out their frames differently and the frame is not
+                # compared, so neither direction would be checked (SOUNDNESS-AUDIT F2).
+                raise Unsupported(f"call {k} passes argument {i}, a pointer into this function's own stack "
+                                  "frame (an out-parameter or local buffer); the prover does not model what "
+                                  "the callee does with it yet")
+        st.events.append(CallEvent(z3.simplify(target), args, st.mem))
         st.mem = st.mem.after_call(k)
         sp = self.arch.sp
         if self.arch.call_pushes_return:          # the callee's `ret` pops what `call` pushed
@@ -729,8 +778,17 @@ class Executor:
             hi, n = self.inputs.call_result_hi(k), sig.ret_bytes - 8
             self.set_reg(st, self.arch.ret_reg2, z3.ZeroExt(64 - n * 8, z3.Extract(n * 8 - 1, 0, hi)) if n < 8 else hi)
 
+    def _may_point_into_frame(self, st: State, v: z3.BitVecRef) -> bool:
+        """Whether v could be an address in this function's stack window on this path. Values that are
+        built from neither the entry stack pointer nor memory can't be, which skips the solver."""
+        if not _mentions_sp_or_memory(v, self.inputs.sp0):
+            return False
+        return self._feasible(st, self.inputs.in_stack_window(v))
+
     def _observed_regs(self, st: State) -> dict[str, z3.BitVecRef]:
-        names = set(self.arch.callee_saved) | {self.arch.ret_reg} | ({self.arch.ret_reg2} - {""})
+        names = set(self.arch.callee_saved) | {self.arch.ret_reg}
+        if self.ret_two_regs and self.arch.ret_reg2:
+            names.add(self.arch.ret_reg2)
         return {n: self.reg(st, n) for n in sorted(names)}
 
     def _exit(self, st: State, kind: str, ret_target: z3.BitVecRef | None) -> PathResult:

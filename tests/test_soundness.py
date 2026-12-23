@@ -136,3 +136,37 @@ def test_f6_callee_second_half_is_shared(target):
     r, diffs, _ = prove_and_replay(orig, "f", bad, S(8, [8]), callee, ["g"], fuzz=0)
     assert r.verdict == COUNTEREXAMPLE and diffs, (r.verdict, r.reason, diffs)
 
+
+NINE = ("__attribute__((noinline)) long g(long a, long b, long c, long d, long e, long f, long h, long i, long j)"
+        " { return a + b + c + d + e + f + h + i + j; }\n")
+NINE_DECL = "long g(long a, long b, long c, long d, long e, long f, long h, long i, long j);\n"
+
+
+@pytest.mark.parametrize("target", ["aarch64-macho", "x86_64-elf"])
+def test_f3_stack_passed_arguments_are_compared(target):
+    """F3: arguments past the argument registers travel on the stack and were never compared."""
+    orig = original(NINE + "long f(long x) { return g(x, x, x, x, x, x, x, x, x) + 1; }\n", target)
+    callee = {orig.symbols["g"]: S(8, [8] * 9)}
+    bad = NINE_DECL + "long f(long x) { return g(x, x, x, x, x, x, x, x, x + 1) + 1; }\n"
+    r, diffs, _ = prove_and_replay(orig, "f", bad, S(8, [8]), callee, ["g"], fuzz=0)
+    assert r.verdict == COUNTEREXAMPLE, (r.verdict, r.reason)
+    good = NINE_DECL + "long f(long x) { return g(x, x, x, x, x, x, x, x, x) + 1; }\n"
+    r, _, fuzz_fail = prove_and_replay(orig, "f", good, S(8, [8]), callee, ["g"], fuzz=100)
+    assert r.verdict == PROVEN and not fuzz_fail, (r.verdict, r.reason, fuzz_fail)
+
+
+OUTPARAM = "__attribute__((noinline)) int g(int *p) { int old = *p; *p = 5; return old != 7; }\n"
+
+
+@pytest.mark.parametrize("target", ["aarch64-macho", "x86_64-elf"])
+@pytest.mark.parametrize("orig_body, bad_body", [
+    ("int x = 0; g(&x); return x;", "int x = 0; g(&x); return 0;"),      # ignores what g wrote
+    ("int x = 0; g(&x); return 7;", "int x = 7; g(&x); return 7;"),      # hands g a different value
+], ids=["callee_writes", "callee_reads"])
+def test_f2_pointer_to_local_is_not_proven(target, orig_body, bad_body):
+    """F2: a callee can read and write the caller's locals through a pointer; the prover saw neither."""
+    orig = original(OUTPARAM + f"int f(void) {{ {orig_body} }}\n", target)
+    callee = {orig.symbols["g"]: S(4, [8])}
+    r = prove(orig, "f", f"int g(int *p);\nint f(void) {{ {bad_body} }}\n", S(4, []), callee, ["g"])
+    assert r.verdict != PROVEN, (r.verdict, r.reason)
+
