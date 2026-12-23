@@ -1,0 +1,83 @@
+"""scribe.check reads the candidate C the way clang's tokenizer does, in the language mode the build pins, so
+a word the check searches for can't hide in what it takes for a literal, a comment or a directive's text.
+Offline: no clang, no network (the build-side halves of these are in tests/test_build.py)."""
+
+from __future__ import annotations
+
+import pytest
+
+from drdoom import build, scribe
+from drdoom.scribe import Callee, DataRef, ScribeRequest
+
+HEAD = "#include <stdint.h>\n#include <stddef.h>\n"
+BODY = "uint32_t f(uint32_t x) { return x + 1; }\n"
+
+
+def request() -> ScribeRequest:
+    return ScribeRequest(arch="aarch64", entry=0x1000, decompiled="", disassembly="",
+                         callees=(Callee(0x2000, "g", "uint32_t g(uint32_t x)"),),
+                         data_refs=(DataRef(0x3000, "DAT_3000", "uint32_t"),), strings=(),
+                         original_name="FUN_1000")
+
+
+def problems(c_source: str) -> list[str]:
+    out = scribe.ScribeOutput.model_validate({
+        "name": "f", "prototype": "uint32_t f(uint32_t x)", "c_source": c_source, "globals": [],
+        "callees_used": [], "notes": ""})
+    return scribe.check(request(), out)
+
+
+# --- the lexer follows the pinned language mode (security review 7, S2) --------------------------------
+
+SECOND = "#define SECOND(a, b) b\n"
+
+
+def test_the_lexer_and_the_build_use_the_same_c_dialect():
+    assert f"-std={scribe.C_STD}" in build.RECOMPILE_CFLAGS
+
+
+@pytest.mark.parametrize("src, word", [
+    # gnu17 has no digit separators: `0'a'` is the number 0, then the character literal 'a'. Read as the
+    # C23 number `0'a` instead, the `'` after it opened a literal that hid the rest of the line.
+    (SECOND + "SECOND(0'a', __attribute__((noinline, used, section(\".text.evil\")))) int f(int x) "
+              "{ return x + 1; }\n", "__attribute__"),
+    (SECOND + "int f(int x) { SECOND(0'a', volatile) int y = x; return SECOND(0'a', __builtin_popcount)(y); }\n",
+     "volatile"),
+    (SECOND + "int f(int x) { SECOND(0'a', volatile) int y = x; return SECOND(0'a', __builtin_popcount)(y); }\n",
+     "builtins"),
+    (SECOND + "typedef int SECOND(0'a', __attribute__((vector_size(16)))) v4;\n"
+              "int f(int x) { v4 a = {x, x, x, x}; a = a * a; return a[0] + a[3]; }\n", "vector_size"),
+])
+def test_no_digit_separators_in_gnu17(src, word):
+    p = problems("#include <stdint.h>\n" + src)
+    assert any(word in m for m in p), p
+
+
+@pytest.mark.parametrize("src", [
+    "uint32_t f(uint32_t x) { return x + 'a; }\n",                       # ' with no closing quote
+    "uint32_t f(uint32_t x) { return x + \"a; }\n",
+    "uint32_t f(uint32_t x) { return x + '\\'; }\n",                     # the quote is escaped
+    "#define Z \"x\\\\\n\n" + BODY,                                       # "x\ then a newline: no escape
+])
+def test_unterminated_literals_are_refused(src):
+    p = problems(HEAD + src)
+    assert any("unterminated" in m for m in p), p
+
+
+def test_escaped_newline_does_not_continue_a_string():
+    # Spliced, `"x\\` + newline + newline is `"x\` + newline: clang ends the (unterminated) string at the
+    # newline, so the next line is code, not more string.
+    src = HEAD + "#define Z \"x\\\\\n\n#define A __attribute__((used))\n" + BODY
+    assert "__attribute__" in scribe._code_text(src)
+    assert any("__attribute__" in m for m in problems(src))
+
+
+@pytest.mark.parametrize("src", [
+    "uint32_t f(uint32_t x) { return x + 'a' + '\\'' + '\\\\' + L'b' + u'c' + U'd' + u8'e'; }\n",
+    "uint32_t f(uint32_t x) { const char *s = \"a\\\"b\\\\\" \"it's\"; return x + (uint32_t)s[0]; }\n",
+    "uint32_t f(uint32_t x) { return x + 0x1fu + 07 + 1000000ull + (uint32_t)(1e-5 + 0x1p+3 + 1.e5); }\n",
+    "/* it's fine: don't worry */\n// can't hurt\n" + BODY,
+    "uint32_t f(uint32_t x) { const char *s = R\"d(a \"quoted\" ' text)d\"; return x + (uint32_t)s[0]; }\n",
+])
+def test_benign_literals_pass(src):
+    assert problems(HEAD + src) == []

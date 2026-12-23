@@ -593,15 +593,27 @@ def _directive_problems(c_source: str) -> list[str]:
     return problems
 
 
+# The C dialect the build compiles candidates in (build.RECOMPILE_CFLAGS pins -std=gnu17). The lexer below
+# follows it: no digit separators (C23 only: in gnu17 `0'a'` is the number 0 and then the literal 'a'), raw
+# strings (a GNU-mode extension), no trigraphs (off in GNU modes).
+C_STD = "gnu17"
+
 # One token-level pass, left to right: a pp-number, a raw string, a string or character literal, or a comment.
 # Literals are emptied and comments become a space, so a word inside them is not code, and a "/*" inside a
-# string can't hide the code after it. Raw strings: clang accepts R"d(...)d" in its default C mode.
+# string can't hide the code after it. Raw strings: clang accepts R"d(...)d" in gnu17. A string or character
+# literal ends at the end of its line, as in clang, even after a backslash (a backslash and a newline that
+# were a line splice are already gone); one that ends there unclosed is refused (`_literal_problems`).
 _LEXEME = re.compile(
-    r"(?P<num>(?<![\w.])\.?\d(?:[eEpP][+-]|'\w|[\w.])*)"
+    r"(?P<num>(?<![\w.])\.?\d(?:[eEpP][+-]|[\w.])*+)"
     r"|(?P<raw>(?<!\w)(?:u8|[uUL])?R\"(?P<delim>[^\s()\\\"]{0,16})\(.*?(?:\)(?P=delim)\"|\Z))"
-    r"|(?P<str>\"(?:\\.|[^\"\\\n])*\"?)"
-    r"|(?P<chr>'(?:\\.|[^'\\\n])*'?)"
+    r"|(?P<str>\"(?:\\[^\n]|[^\"\\\n])*+(?P<str_end>\")?)"
+    r"|(?P<chr>'(?:\\[^\n]|[^'\\\n])*+(?P<chr_end>')?)"
     r"|(?P<com>/\*.*?(?:\*/|\Z)|//[^\n]*)", re.S)
+
+
+def _spliced(c_source: str) -> str:
+    """c_source with clang's line ends (a lone carriage return ends a line too) and its lines spliced."""
+    return re.sub(r"\\[ \t\v\f]*\n", "", c_source.replace("\r\n", "\n").replace("\r", "\n"))
 
 
 def _code_text(c_source: str) -> str:
@@ -613,7 +625,17 @@ def _code_text(c_source: str) -> str:
         if m.group("com"):
             return " "
         return "0" if m.group("chr") else '""'
-    return _LEXEME.sub(sub, re.sub(r"\\[ \t]*\n", "", c_source.replace("\r\n", "\n")))
+    return _LEXEME.sub(sub, _spliced(c_source))
+
+
+def _literal_problems(c_source: str) -> list[str]:
+    """A string or character literal with no closing quote on its line: clang warns and reads on, and a check
+    that guessed differently where it ends would search the wrong text."""
+    for m in _LEXEME.finditer(_spliced(c_source)):
+        if (m.group("str") and not m.group("str_end")) or (m.group("chr") and not m.group("chr_end")):
+            return ["c_source has an unterminated string or character literal (a \" or ' with no closing quote "
+                    "on its line), which is not allowed; close it"]
+    return []
 
 
 # Rule 8: no attributes in any spelling. Callee prototypes reach the model with attributes stripped
@@ -888,4 +910,4 @@ def check(request: ScribeRequest, result: ScribeOutput) -> list[str]:
                           ("compiler builtins", r"\b__builtin_\w+")):
         if re.search(pattern, code):
             problems.append(f"c_source uses {word}, which is not allowed")
-    return problems + _attribute_problems(code) + _layout_problems(code)
+    return problems + _literal_problems(result.c_source) + _attribute_problems(code) + _layout_problems(code)

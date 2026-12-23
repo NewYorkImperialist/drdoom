@@ -262,3 +262,19 @@ def test_header_folder_lookup_needs_no_sandbox(monkeypatch):
         assert "-nostdinc" in build.frontend_flags(AARCH64)
     finally:
         build._resource_include.cache_clear()
+
+
+# -- the C dialect is pinned (security review 7, S2; rd11b): scribe's lexer assumes gnu17 ----------------
+
+@pytest.mark.parametrize("arch_name,abi", [("x86_64", ""), ("aarch64", ""), ("aarch64", "apple-arm64")])
+def test_recompile_pins_gnu17(arch_name, abi):
+    from drdoom.arch import ARCHES
+    flags = build.frontend_flags(ARCHES[arch_name], abi)
+    assert [f for f in flags if f.startswith("-std=")] == ["-std=gnu17"]
+
+
+def test_gnu17_has_no_digit_separators():
+    # As scribe's lexer reads it: `0'a'` is the number 0 and then the character literal 'a' (in C23 the `'`
+    # would be a digit separator and the next `'` would open a literal running to the end of the line).
+    src = "#define SECOND(a, b) b\nint f(int x) { return SECOND(0'a', x) + 1; }\n"
+    assert build.recompile(src, "f", AARCH64, {}).code

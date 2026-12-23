@@ -34,7 +34,11 @@ LLD = next((p for p in (Path("/opt/homebrew/opt/lld/bin/ld.lld"), Path("/usr/loc
 COMMON_CFLAGS = ["-O2", "-ffreestanding", "-fno-stack-protector", "-fno-asynchronous-unwind-tables",
                  "-fno-unwind-tables", "-fno-exceptions"]
 # No auto-vectorization on our side: vector code is slow to prove and the recovered C never needs it.
-RECOMPILE_CFLAGS = ["-fno-pic", "-fno-builtin", "-fno-inline-functions", "-fno-vectorize", "-fno-slp-vectorize"]
+# The dialect is pinned, not left to clang's default: scribe's candidate check tokenizes the C as gnu17 does
+# (scribe.C_STD: no C23 digit separators, GNU raw strings, no trigraphs), and must agree with clang about
+# where every literal and comment ends.
+RECOMPILE_CFLAGS = ["-std=gnu17", "-fno-pic", "-fno-builtin", "-fno-inline-functions", "-fno-vectorize",
+                    "-fno-slp-vectorize"]
 
 
 class BuildError(Exception):
