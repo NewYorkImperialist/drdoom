@@ -2,7 +2,7 @@
   "name": "drdoom",
   "displayName": "DrDoom",
   "version": "0.0.1",
-  "description": "Decompile stripped binaries into C that is formally proven equal to the machine code. Your agent writes the C; drdoom recompiles it with clang and proves it with Z3, or returns a concrete counterexample. No API key needed.",
+  "description": "Decompile stripped binaries into readable C, checked against the machine code. Your agent writes the C; drdoom recompiles it with clang and either proves it equivalent with Z3 (fully, or for loops up to a bound), finds a concrete counterexample, or falls back to random testing. Every function says which. No API key needed.",
   "author": {
     "name": "NewYorkImperialist",
     "url": "https://github.com/NewYorkImperialist"
@@ -32,7 +32,8 @@
         "mcp"
       ],
       "env": {
-        "UV_PROJECT_ENVIRONMENT": "${CLAUDE_PLUGIN_DATA}/venv"
+        "UV_PROJECT_ENVIRONMENT": "${CLAUDE_PLUGIN_DATA}/venv",
+        "DRDOOM_PLUGIN_ROOT": "${CLAUDE_PLUGIN_ROOT}"
       }
     }
   }

@@ -234,7 +234,7 @@ def test_unknown_falls_back_to_differential_testing(x86, tmp_path, monkeypatch):
     report, scribe, _ = run(x86, ["rotl32"], {"rotl32": [bad("rotl32"), good("rotl32")]}, tmp_path)
     (f,) = report.functions
     assert (f.verdict, f.repairs) == ("TESTED", 1)
-    assert "prover UNKNOWN (timeout)" in f.detail and "30/30 random runs agree" in f.detail
+    assert "prover UNKNOWN (timeout)" in f.detail and "30 of 30 random runs ran to completion and agree" in f.detail
     assert "COUNTEREXAMPLE from random testing" in scribe.feedback[0][1]
 
 
@@ -246,9 +246,12 @@ def test_bounded_fuzz_difference_goes_back_for_repair(x86, tmp_path, monkeypatch
     report, scribe, _ = run(x86, ["rotl32"], {"rotl32": [bad("rotl32"), good("rotl32")]}, tmp_path)
     (f,) = report.functions
     assert (f.verdict, f.repairs) == ("BOUNDED", 1)
-    assert "loops unrolled 8 times" in f.detail
-    assert "only covers loops up to 8 iterations" in scribe.feedback[0][1]
-    assert (tmp_path / "out" / "rotl32.smt2").read_text() == "(fake)"
+    assert "each loop runs at most 8 iterations" in f.detail
+    assert "covers only inputs on which each loop runs at most 8 iterations" in scribe.feedback[0][1]
+    cert = (tmp_path / "out" / "rotl32.smt2").read_text().splitlines()
+    assert cert[-1] == "(fake)" and cert[0].startswith("; recompiled with: ")        # the build is recorded
+    doc = json.loads((tmp_path / "out" / "report.json").read_text())
+    assert doc["cflags"] and doc["clang"] and doc["loop_bound"] == FAST.loop_bound
 
 
 def test_too_many_functions_stops_before_any_api_call(x86, tmp_path):

@@ -58,6 +58,9 @@ INSTALL = {
     "java": {"brew": "brew install --cask temurin@21", "apt": "sudo apt-get install -y openjdk-21-jdk",
              "dnf": "sudo dnf install -y java-21-openjdk-devel",
              "other": "install a JDK 21 from https://adoptium.net, or set JAVA_HOME to one"},
+    "bubblewrap": {"brew": "/usr/bin/sandbox-exec is missing: it ships with macOS",
+                   "apt": "sudo apt-get install -y bubblewrap", "dnf": "sudo dnf install -y bubblewrap",
+                   "other": "install bubblewrap (bwrap) from your distribution"},
     "z3": {"brew": "brew install z3", "apt": "sudo apt-get install -y z3", "dnf": "sudo dnf install -y z3",
            "other": "uv run z3 FILE   (the z3 command comes with uv sync)"},
 }
@@ -306,10 +309,33 @@ CREDENTIALS_NOTE = "only needed for drdoom prove; the plugin and drdoom mcp don'
 
 
 def check_credentials() -> Check:
+    """Optional: only the standalone `drdoom prove` calls the Claude API (it checks again before a run), so
+    their absence must not fail `drdoom setup` for plugin and `drdoom mcp` users."""
     c = _check_credentials()
     if not c.ok:
         c.note = CREDENTIALS_NOTE
+        c.optional = True
     return c
+
+
+# -- compiler sandbox ----------------------------------------------------------------
+
+
+def check_sandbox() -> Check:
+    """Whether clang can run in a sandbox here (drdoom refuses to compile without one unless told to)."""
+    from drdoom import sandbox
+    name = "Compiler sandbox"
+    if sandbox.opted_out():
+        return Check(name, True, f"off ({sandbox.OPT_OUT_ENV} or --no-sandbox): compiling without a sandbox")
+    kind = sandbox.pick()
+    if kind != sandbox.NONE:
+        return Check(name, True, kind)
+    tried = ", ".join(sandbox.candidates()) or "none for this OS"
+    note = "drdoom won't compile without one"
+    if sys.platform.startswith("linux"):
+        note += "; if bwrap is installed, unprivileged user namespaces may be disabled"
+    return Check(name, False, f"none works here (tried: {tried}; the probe also needs clang)",
+                 install_hint("bubblewrap"), note=note)
 
 
 def _check_credentials() -> Check:
@@ -451,6 +477,7 @@ def run_checks(ghidra_arg: str | None, cfg: _config.Config) -> tuple[list[Check]
     checks.append(check_java())
     found = find_ghidra(ghidra_arg, cfg)
     checks.append(check_ghidra(found))
+    checks.append(check_sandbox())
     checks.append(check_credentials())
     checks.append(check_z3_cli())
     return checks, found

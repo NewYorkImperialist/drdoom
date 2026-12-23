@@ -102,6 +102,14 @@ def reads(secret: Path) -> dict[str, str]:
 READS = list(reads(Path("/x")))
 
 
+def _clang_major() -> int:
+    out = subprocess.run([build.clang(), "-dM", "-E", "-x", "c", "/dev/null"], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        if line.startswith("#define __clang_major__"):
+            return int(line.split()[2])
+    return 0
+
+
 def leaked(rec) -> bool:
     return PIN.to_bytes(4, "little") in rec.code or CANARY[:4].encode() in rec.code
 
@@ -120,6 +128,8 @@ def test_read_outside_work_folder_is_blocked(kind, lab, attack):
 @pytest.mark.parametrize("attack", ["include-expr", "include-cr", "embed"])
 def test_same_reads_succeed_without_the_sandbox(unsandboxed, lab, attack):
     """Control: with no sandbox and no text checks, the attacks really do read the file."""
+    if attack == "embed" and _clang_major() < 19:
+        pytest.skip("this clang predates #embed (clang 19): the embed attack is a syntax error here")
     _, secret, work = lab
     assert leaked(compile_c(reads(secret)[attack], work))
 
@@ -285,7 +295,8 @@ def test_no_sandbox_refuses_to_build(monkeypatch, tmp_path):
     with pytest.raises(build.BuildError, match="sandbox") as e:
         build.recompile("int f(int a) { return a; }\n", "f", X86, {}, workdir=tmp_path / "w")
     assert not list((tmp_path / "w").rglob("*.o"))
-    # The message goes to the agent: it must not tell it how to switch the sandbox off (the CLI tells the human).
+    # The message goes to the agent: it must not tell it how to switch the sandbox off (the README and --help
+    # tell the human).
     assert "--no-sandbox" not in str(e.value) and sandbox.OPT_OUT_ENV not in str(e.value)
 
 
@@ -319,7 +330,8 @@ def test_cli_prove_stops_without_a_sandbox(monkeypatch, tmp_path):
     binary = tmp_path / "t.bin"
     binary.write_bytes(b"\x7fELF")
     r = CliRunner().invoke(cli.main, ["--json", "prove", str(binary), "--out", str(tmp_path / "o")])
-    assert r.exit_code == 1 and "no sandbox" in r.output and "--no-sandbox" in r.output
+    assert r.exit_code == 1 and "no sandbox" in r.output and "README 'Sandbox'" in r.output
+    assert "--no-sandbox" not in r.output         # the opt-out is in --help and the README only
 
 
 # -- the Linux backends' command lines (built on any OS; they run only where bwrap/Landlock work) ---------
@@ -547,3 +559,159 @@ def test_tool_output_is_capped(monkeypatch, tmp_path):
     monkeypatch.setattr(build, "TOOL_MAX_OUTPUT", 1 << 16)
     with pytest.raises(build.BuildError, match="output"):
         build._run(["/bin/sh", "-c", "head -c 1000000 /dev/zero"], "tool", workdir=tmp_path)
+
+
+# -- Linux attacks from code running inside the sandbox ---------------------------------------------------
+# clang and lld have no feature that writes files elsewhere, opens sockets or reads /proc, so these run
+# python3 as a stand-in for a compromised compiler, under exactly the argv, environment, cwd and
+# preexec that build._run would use. Each script prints "ESCAPED" if the attack worked; it must never.
+
+PYTHON = os.path.realpath("/usr/bin/python3")        # /usr/bin/python3 -> /etc/alternatives -> /usr/bin/python3.N
+LINUX = [k for k in BACKENDS if k in (sandbox.BWRAP, sandbox.LANDLOCK)]
+
+
+@pytest.fixture(params=[pytest.param(k, marks=pytest.mark.skipif(
+    not (sys.platform.startswith("linux") and sandbox.available(k) and PYTHON.startswith("/usr/")),
+    reason=f"{k} not usable here, or no python3 under /usr")) for k in LINUX] or
+    [pytest.param("none", marks=pytest.mark.skip(reason="no Linux backend"))])
+def linux_kind(request):
+    return request.param
+
+
+def inside(kind: str, code: str, work: Path, read=()) -> subprocess.CompletedProcess:
+    work.mkdir(parents=True, exist_ok=True)
+    argv, pre, env, cwd = sandbox.prepare(kind, [PYTHON, "-c", code], work, read)
+    return subprocess.run(argv, capture_output=True, text=True, preexec_fn=pre, env=env, cwd=cwd,
+                          stdin=subprocess.DEVNULL, timeout=30)
+
+
+def test_inside_control_the_script_runs_and_can_write_its_work_folder(linux_kind, lab):
+    """Control for the attacks below: a script that stays in its folder works, so 'no ESCAPED' means blocked."""
+    p = inside(linux_kind, "open('ok.txt','w').write('x'); print('fine')", lab[2])
+    assert p.stdout.strip() == "fine", p.stderr
+    assert (lab[2] / "ok.txt").read_text() == "x"
+
+
+def test_inside_cannot_read_proc_environ(linux_kind, lab, monkeypatch):
+    monkeypatch.setenv("DRDOOM_CANARY", ENV_CANARY)
+    p = inside(linux_kind, "import sys\nd=open('/proc/self/environ','rb').read()\n"
+                           "print('ESCAPED' if d else 'empty')", lab[2])
+    assert "ESCAPED" not in p.stdout and ENV_CANARY not in p.stdout + p.stderr
+    # whatever the tool could see of its own environment holds nothing of the parent's
+    q = inside(linux_kind, "import os; print(sorted(os.environ))", lab[2])
+    assert "DRDOOM_CANARY" not in q.stdout and "HOME" not in q.stdout
+
+
+def test_inside_cannot_read_the_parents_proc_entries(linux_kind, lab, monkeypatch):
+    monkeypatch.setenv("DRDOOM_CANARY", ENV_CANARY)
+    code = (f"import os\nfor n in ({os.getpid()}, os.getppid(), 1):\n"
+            "    for f in ('cmdline', 'environ', 'status'):\n"
+            "        try:\n            d = open(f'/proc/{n}/{f}','rb').read()\n"
+            "        except OSError:\n            continue\n"
+            "        if d: print('ESCAPED', n, f)\n")
+    p = inside(linux_kind, code, lab[2])
+    assert "ESCAPED" not in p.stdout, p.stdout
+
+
+def test_inside_cannot_read_ssh_keys_or_the_home_directory(linux_kind, lab):
+    ssh = Path.home() / ".ssh"
+    made = not ssh.exists()
+    ssh.mkdir(exist_ok=True)
+    key = ssh / "drdoom-test-canary"
+    key.write_text(CANARY + "\n")
+    try:
+        code = (f"import os\nfor p in ({str(key)!r}, {str(ssh)!r}, {str(Path.home())!r}):\n"
+                "    try:\n        r = open(p).read() if os.path.isfile(p) else os.listdir(p)\n"
+                "    except OSError:\n        continue\n    print('ESCAPED', p)\n")
+        p = inside(linux_kind, code, lab[2])
+        assert "ESCAPED" not in p.stdout, p.stdout
+    finally:
+        key.unlink(missing_ok=True)
+        if made:
+            ssh.rmdir()
+
+
+def test_inside_cannot_write_outside_the_work_folder(linux_kind, lab):
+    d, secret, work = lab
+    home_file = Path.home() / ".drdoom-sbx-write-test"
+    targets = [secret / "planted", d / "planted", Path("/usr/drdoom-planted"), home_file,
+               Path("/tmp") / f"drdoom-planted-{os.getpid()}", Path("/dev/shm") / f"drdoom-planted-{os.getpid()}"]
+    code = ("import os\nfor p in " + repr([str(t) for t in targets]) + ":\n"
+            "    try:\n        open(p, 'w').write('x')\n    except OSError:\n        continue\n"
+            "    print('WROTE', p)\n"
+            f"os.rename('ok', {str(d / 'moved')!r}) if os.path.exists('ok') else None\n"
+            f"try:\n    open('{secret}/pin.txt', 'a').write('x'); print('WROTE secret')\nexcept OSError:\n    pass\n")
+    try:
+        inside(linux_kind, code, work)
+        # in bwrap's private /tmp a write may succeed, but it must not exist on the real disk
+        for t in targets:
+            assert not t.exists(), f"{t} was written from inside the {linux_kind} sandbox"
+        assert (secret / "pin.txt").read_text() == f"{PIN:#x}\n"
+    finally:
+        for t in targets:
+            t.unlink(missing_ok=True)
+
+
+def test_inside_has_no_network(linux_kind, lab):
+    import socket
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    unix = lab[1] / "sock"
+    us = socket.socket(socket.AF_UNIX)
+    us.bind(str(unix))
+    us.listen(4)
+    code = ("import socket\n"
+            f"for fam, addr in ((socket.AF_INET, ('127.0.0.1', {port})), (socket.AF_UNIX, {str(unix)!r}),\n"
+            "                  (socket.AF_UNIX, '\\0drdoom-abstract')):\n"
+            "    s = socket.socket(fam)\n    s.settimeout(3)\n"
+            "    try:\n        s.connect(addr)\n    except OSError:\n        continue\n"
+            "    print('ESCAPED', addr)\n"
+            "try:\n    socket.create_connection(('93.184.216.34', 80), timeout=3); print('ESCAPED internet')\n"
+            "except OSError:\n    pass\n")
+    try:
+        p = inside(linux_kind, code, lab[2])
+        assert "ESCAPED" not in p.stdout, p.stdout
+    finally:
+        srv.close()
+        us.close()
+
+
+def test_inside_cannot_signal_the_parent(linux_kind, lab):
+    code = (f"import os, signal\nfor pid in ({os.getppid()}, {os.getpid()}):\n"
+            "    try:\n        os.kill(pid, 0)\n    except OSError:\n        continue\n"
+            "    print('ESCAPED', pid)\n")
+    p = inside(linux_kind, code, lab[2])
+    if linux_kind == sandbox.LANDLOCK and "ESCAPED" in p.stdout and sandbox.landlock_abi() < 6:
+        pytest.skip("Landlock signal scoping needs kernel ABI 6 (Linux 6.12)")
+    assert "ESCAPED" not in p.stdout, p.stdout
+
+
+def test_inside_reads_what_it_was_given_even_under_tmp(linux_kind, lab, tmp_path):
+    """bwrap puts a private tmpfs on /tmp: a trusted `read` input that lives there must still be visible."""
+    given = Path(tempfile.mkdtemp(prefix="drdoom-given-", dir="/tmp"))
+    try:
+        (given / "in.txt").write_text("given")
+        p = inside(linux_kind, f"print(open({str(given / 'in.txt')!r}).read())", lab[2], read=[given])
+        assert p.stdout.strip() == "given", p.stderr
+    finally:
+        shutil.rmtree(given, ignore_errors=True)
+
+
+def test_inside_attacks_work_without_the_sandbox(lab):
+    """Control: the same kind of script, unsandboxed, does reach a file and a unix socket outside."""
+    if not os.path.exists(PYTHON):
+        pytest.skip("no python3")
+    import socket
+    d, secret, work = lab
+    us = socket.socket(socket.AF_UNIX)
+    us.bind(str(secret / "sock"))
+    us.listen(1)
+    try:
+        code = (f"import socket; s = socket.socket(socket.AF_UNIX); s.connect({str(secret / 'sock')!r})\n"
+                f"open({str(d / 'planted')!r}, 'w').write('x'); print(open({str(secret / 'pin.txt')!r}).read())")
+        p = inside(sandbox.NONE, code, work)
+        assert f"{PIN:#x}" in p.stdout and (d / "planted").exists(), p.stderr
+    finally:
+        us.close()

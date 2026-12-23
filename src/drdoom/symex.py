@@ -17,10 +17,12 @@ Soundness notes (the trusted base, see equiv.py for the assumptions):
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 
 import pypcode
 import z3
+from z3 import z3core as _z3c
 
 from drdoom import sleigh_fixes
 from drdoom.arch import Arch
@@ -195,7 +197,50 @@ def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return [(lo, hi) for lo, hi in out]
 
 
+# --------------------------------------------------------------------------- term caches
+# Most of symbolic execution is z3's Python wrapper creating objects (spike/rd18/PROVER-SPEED.md), so the
+# hottest pure functions are memoised. Each cache keeps its inputs alive, so an id is never reused while its
+# entry exists; z3 hash-conses terms, so equal terms share an id. They only skip work: every term is the one
+# the plain call would build. equiv.check clears them per proof, so a proof builds its terms in the same
+# order whatever the process proved before (term order can change how much work the solver needs).
+_SIMPLIFY: dict[int, tuple] = {}
+_JOIN: dict[tuple, tuple] = {}
+_CACHE_MAX = 500_000
+
+
+def clear_caches() -> None:
+    _SIMPLIFY.clear()
+    _JOIN.clear()
+
+
+def simplify(e: z3.ExprRef) -> z3.ExprRef:
+    """simplify(e), memoised by term."""
+    k = e.get_id()
+    hit = _SIMPLIFY.get(k)
+    if hit is not None:
+        return hit[1]
+    out = z3.simplify(e)
+    if len(_SIMPLIFY) >= _CACHE_MAX:
+        _SIMPLIFY.clear()
+    _SIMPLIFY[k] = (e, out)
+    return out
+
+
 def join_bytes(parts: list[z3.BitVecRef]) -> z3.BitVecRef:
+    """_join_bytes(parts), memoised on the identity of the part objects: a register's byte list holds the
+    same objects until the next write, and registers are read far more often than written."""
+    key = tuple(map(id, parts))
+    hit = _JOIN.get(key)
+    if hit is not None:
+        return hit[1]
+    out = _join_bytes(parts)
+    if len(_JOIN) >= _CACHE_MAX:
+        _JOIN.clear()
+    _JOIN[key] = (tuple(parts), out)
+    return out
+
+
+def _join_bytes(parts: list[z3.BitVecRef]) -> z3.BitVecRef:
     """Concatenate little-endian bytes, merging adjacent extracts of one value back into that value.
 
     z3.simplify would turn concat(extract(63,8,x+5), extract(7,0,x+5)) into concat(extract(63,8,x+5),
@@ -221,8 +266,8 @@ def join_bytes(parts: list[z3.BitVecRef]) -> z3.BitVecRef:
         else:
             pieces.append(z3.Extract(hi, lo, src))
     if len(pieces) == 1:
-        return pieces[0] if not z3.is_app_of(pieces[0], z3.Z3_OP_EXTRACT) else z3.simplify(pieces[0])
-    return z3.simplify(z3.Concat(*reversed(pieces)))
+        return pieces[0] if not z3.is_app_of(pieces[0], z3.Z3_OP_EXTRACT) else simplify(pieces[0])
+    return simplify(z3.Concat(*reversed(pieces)))
 
 
 # --------------------------------------------------------------------------- memory
@@ -250,11 +295,14 @@ class Memory:
         self.stores = stores                 # ((addr, byte, split addr), ...) newest last
         self.below = below                   # after a call: (stack pointer at the call, this version's fresh bytes)
         self.frame = frame                   # after a call that saw the frame: (frame_lo, outputs, saved slots)
+        # byte() memo: simplified address id -> (address, value). Every field above is fixed when the Memory is
+        # made (store and after_call build new ones), so byte(a) depends on a alone.
+        self._bytes: dict[int, tuple] = {}
 
     def store(self, addr: z3.BitVecRef, value: z3.BitVecRef, nbytes: int) -> "Memory":
         new = list(self.stores)
         for i in range(nbytes):
-            a = z3.simplify(addr + i)
+            a = simplify(addr + i)
             new.append((a, z3.Extract(8 * i + 7, 8 * i, value) if nbytes > 1 else value, _split(a)))
         return Memory(self.inputs, self.base, self.prev, tuple(new), self.below, self.frame)
 
@@ -263,24 +311,37 @@ class Memory:
         """The memory after call k, made by version `tag` with the stack pointer sp_call at the call.
         frame_lo: the callee could see the live frame [frame_lo, 0) (offsets from the entry stack pointer),
         apart from the saved-register slots `saved`."""
-        below = (z3.simplify(sp_call), z3.Array(f"{tag}_call{k}_below", BV64, z3.BitVecSort(8)))
+        below = (simplify(sp_call), z3.Array(f"{tag}_call{k}_below", BV64, z3.BitVecSort(8)))
         frame = None if frame_lo is None else (frame_lo, self.inputs.frame_out(k), saved)
         return Memory(self.inputs, self.inputs.call_mem(k), self, (), below, frame)
 
     def byte(self, a: z3.BitVecRef) -> z3.BitVecRef:
-        a = z3.simplify(a)
+        a = simplify(a)
+        hit = self._bytes.get(a.get_id())    # a Memory never changes: same address, same byte
+        if hit is not None:
+            return hit[1]
         concrete = a.as_long() if z3.is_bv_value(a) else None
         base, off = _split(a)
         # Store-chain lookup: nest Ifs oldest -> newest so the newest store is outermost. Two addresses
         # with the same symbolic base (or both constant) are equal exactly when their offsets are.
-        fallback = self._base_byte(a, concrete)
-        expr = fallback
+        # If(a == sa, sv, expr) is built through the C API: the same terms z3.If and == make (the operands
+        # already have equal sorts, 64-bit addresses and 8-bit bytes), without the wrapper's checks. Python
+        # evaluates `a == sa` as sa.__eq__(a) when sa is a numeral and a is not (BitVecNumRef subclasses
+        # BitVecRef), so the operands are swapped then, as z3.If(a == sa, ...) would have them.
+        expr = self._base_byte(a, concrete)
+        ctx = a.ctx
+        cref, aa = ctx.ref(), a.as_ast()
         for sa, sv, (sbase, soff) in self.stores:     # oldest first, so the newest ends up outermost
             if sbase == base:
                 if soff == off:
                     expr = sv
                 continue
-            expr = z3.If(a == sa, sv, expr)
+            if sbase is None:                         # (base is not None here: they differ)
+                c = z3.BoolRef(_z3c.Z3_mk_eq(cref, sa.as_ast(), aa), ctx)
+            else:
+                c = z3.BoolRef(_z3c.Z3_mk_eq(cref, aa, sa.as_ast()), ctx)
+            expr = z3.BitVecRef(_z3c.Z3_mk_ite(cref, c.as_ast(), sv.as_ast(), expr.as_ast()), ctx)
+        self._bytes[a.get_id()] = (a, expr)
         return expr
 
     def _base_byte(self, a: z3.BitVecRef, concrete: int | None) -> z3.BitVecRef:
@@ -304,7 +365,7 @@ class Memory:
             return self.prev.byte(a)
         expr = z3.If(inp.in_stack_window(a), self.prev.byte(a), z3.Select(self.base, a))
         if self.frame is not None:
-            d = z3.simplify(a - inp.sp0)
+            d = simplify(a - inp.sp0)
             seen = z3.And(d >= self.frame[0], d < 0, *[d != x for x in sorted(self.frame[2])])
             expr = z3.If(seen, z3.Select(self.frame[1], d), expr)
         below = z3.And(z3.ULE(inp.sp0 - inp.stack_max, a), z3.ULT(a, sp_call))
@@ -318,7 +379,7 @@ class Memory:
 def sp_offset(a: z3.BitVecRef, sp0: z3.BitVecRef) -> int | None:
     """c when a is syntactically sp0 + c (or sp0) for a constant |c| < 2**32, else None. Under A2 such an
     address never wraps around, so comparisons between them can be decided on c."""
-    base, off = _split(z3.simplify(a))
+    base, off = _split(simplify(a))
     if base != sp0.get_id():
         return None
     off = off - 2**64 if off >= 2**63 else off
@@ -408,13 +469,49 @@ class Signature:
 
 # --------------------------------------------------------------------------- executor
 
-# Solver budgets inside symbolic execution are counted in z3 resource units, not seconds, so the same
-# function explores the same paths on a fast or a busy machine. (With a 2 s timeout, load turned answers into
-# "unknown", both sides of a branch were kept, and loop proofs could blow up.) Measured on the loop tests:
-# the hardest feasibility check used ~130k units. The wall-clock limit is only a backstop.
+# Solver budgets are counted in z3 resource units ("rlimit"), not seconds, so the same function explores
+# the same paths, and gets the same verdict, on a fast or a busy machine. (With a 2 s timeout, load turned
+# answers into "unknown", both sides of a branch were kept, and loop proofs could blow up.) Measured on the
+# x86-64 prover tests (spike/rd18/PROVER-SPEED.md, about 5M units per CPU second on an M1): the hardest
+# feasibility check used ~110k units, the hardest jump-table enumeration ~108k. Counts are reproducible for a
+# fixed z3 build in a fresh process; other z3 versions can need several times more or less.
+# The wall-clock limit is only a far-off backstop for a solver that stops counting; when it fires the answer
+# depends on load, and equiv reports it as such.
 FEASIBLE_RLIMIT = 2_000_000
+# All branch-pruning checks of one executor run together (~40 CPU s on an M1). Past it the run stops asking
+# and keeps both sides of every branch, as an unknown answer does: loop-heavy functions (zlib longest_match:
+# 317 of 325 checks used up their 2M) then fail fast, and the same way every time, instead of grinding on.
+FEASIBLE_TOTAL_RLIMIT = 200_000_000
 ENUM_RLIMIT = 10_000_000
-BACKSTOP_MS = 60_000
+BACKSTOP_MS = 30 * 60_000
+
+
+def budget(s: z3.Solver, rlimit: int, backstop_ms: int | None = None) -> z3.Solver:
+    """Give solver s a work budget of `rlimit` units per check (z3 counts it from the start of each check)
+    and the wall-clock backstop. z3 takes both as unsigned 32-bit numbers."""
+    s.set("rlimit", max(1, min(int(rlimit), 2**32 - 1)))
+    s.set("timeout", max(1, min(int(backstop_ms or BACKSTOP_MS), 2**32 - 1)))
+    return s
+
+
+def _work(s: z3.Solver) -> int:
+    """z3's resource counter (shared by every solver of the context): the difference around a check is the
+    work that check did."""
+    try:
+        return int(s.statistics().get_key_value("rlimit count"))
+    except (z3.Z3Exception, KeyError):
+        return 0
+
+
+def hit_backstop(s: z3.Solver, seconds: float, backstop_ms: int | None = None) -> bool:
+    """Whether s's last `unknown`, after a check that took `seconds`, came from the wall clock (not
+    reproducible) rather than its work budget. z3 says `timeout` for the wall clock, but `canceled` both for
+    it and, sometimes, for a used-up budget: then only a check that ran about as long as the backstop counts."""
+    try:
+        why = s.reason_unknown()
+    except z3.Z3Exception:
+        return False
+    return why == "timeout" or (why == "canceled" and seconds * 1000 >= 0.95 * (backstop_ms or BACKSTOP_MS))
 
 # The largest live frame a callee may see (F2): every byte of it is compared at the call.
 MAX_VISIBLE_FRAME = 4096
@@ -494,6 +591,10 @@ class Executor:
         self.cuts: list[list[z3.BoolRef]] = []
         self.looped = False             # some path entered an instruction twice
         self._solver: z3.Solver | None = None
+        self.backstop = False           # a check hit the wall-clock backstop (equiv reports it)
+        self.feasible_units = 0         # z3 work spent on feasibility checks in this run
+        self.feasible_checks = 0
+        self.feasible_capped = False    # FEASIBLE_TOTAL_RLIMIT ran out: later pruning checks were skipped
         self.assume = assume or []
         self.arch = program.arch
         self.inputs = inputs
@@ -528,7 +629,7 @@ class Executor:
         raise Unsupported(f"varnode in space {space}")
 
     def write(self, st: State, vn, value: z3.BitVecRef) -> None:
-        value = z3.simplify(value)
+        value = simplify(value)
         assert value.size() == vn.size * 8, (value.size(), vn.size)
         space = self._space(vn)
         if space == "register":
@@ -573,11 +674,11 @@ class Executor:
                 if st.cut:
                     self.cuts.append(list(st.cond))
                     if len(done) + len(self.cuts) > self.max_paths:
-                        raise Unsupported(f"more than {self.max_paths} paths")
+                        raise self._too_big(f"more than {self.max_paths} paths")
                     break
                 steps += 1
                 if steps > self.max_steps:
-                    raise Unsupported("step limit reached")
+                    raise self._too_big("step limit reached")
                 insn = self.p.insn(st.addr)
                 if st.idx >= len(insn.ops):           # fall through to the next instruction
                     self._goto(st, insn.addr + insn.length)
@@ -594,14 +695,20 @@ class Executor:
                 if kind == "exit":
                     done.append(payload)
                     if len(done) > self.max_paths:
-                        raise Unsupported(f"more than {self.max_paths} paths")
+                        raise self._too_big(f"more than {self.max_paths} paths")
                     break
                 if kind == "goto":
                     continue
         done.extend(self._extra_exits)
         if len(done) > self.max_paths:
-            raise Unsupported(f"more than {self.max_paths} paths")
+            raise self._too_big(f"more than {self.max_paths} paths")
         return done
+
+    def _too_big(self, what: str) -> Unsupported:
+        if self.feasible_capped:
+            what += (f" (branch pruning stopped after its work budget of {FEASIBLE_TOTAL_RLIMIT:,} z3 units, "
+                     f"{self.feasible_checks} checks)")
+        return Unsupported(what)
 
     def _goto(self, st: State, addr: int) -> None:
         n = st.visited.get(addr, 0)
@@ -738,7 +845,7 @@ class Executor:
         else:
             q = a / b
             overflow = z3.SignExt(n, z3.Extract(n - 1, 0, q)) != q
-        cond = z3.simplify(z3.Or(b == 0, overflow))
+        cond = simplify(z3.Or(b == 0, overflow))
         if z3.is_false(cond):
             return
         fault = st.fork()
@@ -781,7 +888,7 @@ class Executor:
         return ("exit", self._tailcall(st, z3.BitVecVal(addr, 64)))
 
     def _cbranch(self, st: State, insn: Insn, op):
-        cond = z3.simplify(self.read(st, op.inputs[1]) != 0)
+        cond = simplify(self.read(st, op.inputs[1]) != 0)
         if z3.is_true(cond):
             return self._branch(st, insn, op, op.inputs[0])
         if z3.is_false(cond):
@@ -791,9 +898,9 @@ class Executor:
         if self.looped and self.loop_bound:
             # Inside loops, unrolling multiplies paths that can't happen (e.g. a vector loop entered for
             # n < 4): drop a side the path condition rules out. Unknown keeps both sides.
-            if not self._feasible(st, cond):
+            if not self._feasible(st, cond, optional=True):
                 return None
-            if not self._feasible(st, z3.Not(cond)):
+            if not self._feasible(st, z3.Not(cond), optional=True):
                 return self._branch(st, insn, op, op.inputs[0])
         taken = st.fork()
         taken.cond.append(cond)
@@ -840,22 +947,36 @@ class Executor:
 
     def _path_solver(self) -> z3.Solver:
         if self._solver is None:
-            self._solver = z3.Solver()
-            self._solver.set("rlimit", FEASIBLE_RLIMIT)
-            self._solver.set("timeout", BACKSTOP_MS)
+            self._solver = budget(z3.Solver(), FEASIBLE_RLIMIT)
             self._solver.add(*self.assume)
         return self._solver
 
-    def _feasible(self, st: State, extra: z3.BoolRef) -> bool:
+    def _path_check(self, s: z3.Solver):
+        """s.check() on the path solver, counted against this run's feasibility work (FEASIBLE_TOTAL_RLIMIT)."""
+        r0, t0 = _work(s), time.monotonic()
+        r = s.check()
+        self.feasible_units += _work(s) - r0
+        self.feasible_checks += 1
+        if r == z3.unknown and hit_backstop(s, time.monotonic() - t0):
+            self.backstop = True        # unknown is handled soundly, but this run's outcome depends on load
+        return r
+
+    def _feasible(self, st: State, extra: z3.BoolRef, optional: bool = False) -> bool:
+        """Can this path continue with `extra`? (unknown: yes.) An optional check (branch pruning, where
+        "yes" only keeps a path) is skipped, answering yes, once this run's checks have used up
+        FEASIBLE_TOTAL_RLIMIT; the others (where "yes" refuses the proof) are always asked."""
+        if optional and self.feasible_units >= FEASIBLE_TOTAL_RLIMIT:
+            self.feasible_capped = True
+            return True
         s = self._path_solver()
         s.push()
         s.add(*st.cond, extra)
-        r = s.check()
+        r = self._path_check(s)
         s.pop()
         return r != z3.unsat
 
     def _indirect(self, st: State, insn: Insn, target: z3.BitVecRef, tail: bool):
-        target = z3.simplify(self._addr64(target))
+        target = simplify(self._addr64(target))
         if z3.is_bv_value(target):
             addr = target.as_long()
             if self.p.contains(addr):
@@ -863,20 +984,22 @@ class Executor:
                 return ("goto", None)
             return ("exit", self._tailcall(st, target))
         # Jump table: enumerate the feasible targets under the path condition.
-        s = z3.Solver()
-        s.set("rlimit", ENUM_RLIMIT)
-        s.set("timeout", BACKSTOP_MS)
+        s = budget(z3.Solver(), ENUM_RLIMIT)
         s.add(*st.cond)
         s.add(self._assumptions_for_enum())
         targets = []
         while len(targets) < 512:
+            t0 = time.monotonic()
             res = _enum_check(s)
+            secs = time.monotonic() - t0
             if res == z3.unsat:
                 break
             if res != z3.sat:
                 # Stopping here would drop the remaining targets, and the inputs reaching them, from the
                 # proof: the paths would no longer cover every input.
-                raise Unsupported(f"jump-table targets at {insn.addr:#x}: the solver gave up ({res})")
+                why = ("the wall-clock backstop fired: depends on machine load, not reproducible"
+                       if hit_backstop(s, secs) else f"{res}, work budget {ENUM_RLIMIT:,} units")
+                raise Unsupported(f"jump-table targets at {insn.addr:#x}: the solver gave up ({why})")
             v = s.model().eval(target, model_completion=True).as_long()
             targets.append(v)
             s.add(target != v)
@@ -900,8 +1023,8 @@ class Executor:
 
     def _call_args(self, st: State, target: z3.BitVecRef) -> list[z3.BitVecRef]:
         sig = None
-        if z3.is_bv_value(z3.simplify(target)):
-            sig = self.callee_sigs.get(z3.simplify(target).as_long())
+        if z3.is_bv_value(simplify(target)):
+            sig = self.callee_sigs.get(simplify(target).as_long())
         args = []
         regs = self.arch.arg_regs
         sizes = sig.arg_bytes if sig else [8] * len(regs)
@@ -927,7 +1050,7 @@ class Executor:
 
     def _call(self, st: State, target: z3.BitVecRef) -> None:
         k = len(st.events)
-        t = z3.simplify(target)
+        t = simplify(target)
         args = self._call_args(st, target)
         self._check_call(st, t, k, args)
         sp_call = self.reg(st, self.arch.sp)
@@ -936,7 +1059,7 @@ class Executor:
         if ptrs or st.frame_visible:
             frame = self._visible_frame(st, k, sp_call, ptrs)
             st.frame_visible = True
-        st.events.append(CallEvent(z3.simplify(target), args, st.mem, frame_ptrs=ptrs, frame=frame))
+        st.events.append(CallEvent(simplify(target), args, st.mem, frame_ptrs=ptrs, frame=frame))
         if frame is None:
             st.mem = st.mem.after_call(k, sp_call, self.tag)
         else:
@@ -958,7 +1081,7 @@ class Executor:
         for name in self.arch.vector_caller_saved:
             vn = self.regs[name]
             self.set_reg(st, name, z3.BitVec(f"{self.tag}_clobber{k}_{name}", vn.size * 8))
-        sig = self.callee_sigs.get(z3.simplify(target).as_long()) if z3.is_bv_value(z3.simplify(target)) else None
+        sig = self.callee_sigs.get(simplify(target).as_long()) if z3.is_bv_value(simplify(target)) else None
         ret = self.inputs.call_result(k)
         if sig is not None and 0 < sig.ret_bytes < 8:
             ret = z3.ZeroExt(64 - sig.ret_bytes * 8, z3.Extract(sig.ret_bytes * 8 - 1, 0, ret))
@@ -1022,17 +1145,17 @@ class Executor:
     def _frame_offset(self, st: State, v: z3.BitVecRef) -> int | None:
         """c if v equals sp0 + c for one constant c on this path (syntactically, or by the solver: e.g.
         `orr x1, x19, #4` on an aligned frame address), else None."""
-        d = z3.simplify(v - self.inputs.sp0)
+        d = simplify(v - self.inputs.sp0)
         if not z3.is_bv_value(d):
             s = self._path_solver()
             s.push()
             try:
                 s.add(*st.cond)
-                if s.check() != z3.sat:
+                if self._path_check(s) != z3.sat:      # always asked: None can refuse the proof
                     return None
                 c0 = s.model().eval(d, model_completion=True)
                 s.add(d != c0)
-                if s.check() != z3.unsat:
+                if self._path_check(s) != z3.unsat:
                     return None
                 d = c0
             finally:
@@ -1151,7 +1274,7 @@ class Executor:
             off = off - 2**64 if off >= 2**63 else off
             if abs(off) < 2**32:        # sp + small constant: above every range (assumption A2)
                 return
-        hit = z3.simplify(z3.Or(*[z3.ULT(addr - start, size) for start, size in spans]))
+        hit = simplify(z3.Or(*[z3.ULT(addr - start, size) for start, size in spans]))
         if not z3.is_false(hit):
             st.ro_faults.append((hit, len(st.events)))
 
@@ -1170,13 +1293,13 @@ class Executor:
 
     def _exit(self, st: State, kind: str, ret_target: z3.BitVecRef | None) -> PathResult:
         return PathResult(list(st.cond), kind, self._observed_regs(st),
-                          None if ret_target is None else z3.simplify(self._addr64(ret_target)),
+                          None if ret_target is None else simplify(self._addr64(ret_target)),
                           st.mem, list(st.events), list(st.trace), list(st.ro_faults))
 
     def _tailcall(self, st: State, target: z3.BitVecRef) -> PathResult:
         args = self._call_args(st, target)
-        self._check_call(st, z3.simplify(target), len(st.events), args, tail=True)
-        st.events.append(CallEvent(z3.simplify(target), args, st.mem, tail=True))
+        self._check_call(st, simplify(target), len(st.events), args, tail=True)
+        st.events.append(CallEvent(simplify(target), args, st.mem, tail=True))
         return self._exit(st, "tailcall", None)
 
 
