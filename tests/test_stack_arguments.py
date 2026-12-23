@@ -94,7 +94,7 @@ def test_stack_argument_after_alignment_padding_is_compared(target):
     assert r.verdict == PROVEN and r.relaxed == [], (r.verdict, r.reason, r.relaxed)
     r = run(target, TW, TW.replace("(__int128)x * 3", "(__int128)x * 3 + 1"), S(8, [8, 8]))
     if target == "aarch64-elf":
-        assert r.verdict == PROVEN and any("stack arguments" in x for x in r.relaxed), (r.verdict, r.relaxed)
+        assert r.verdict == PROVEN and any("stack argument" in x for x in r.relaxed), (r.verdict, r.relaxed)
     else:
         assert r.verdict == COUNTEREXAMPLE and "stack" in r.reason, (r.verdict, r.reason)
 
@@ -110,7 +110,7 @@ def _loc(v: int, x7: bool) -> str:
 
 def test_locals_above_the_stack_pointer_at_a_call_with_few_arguments_are_labelled():
     r = check_asm(AARCH64, _loc(1, False), _loc(2, False), S(8, []), {})
-    assert r.verdict == PROVEN and any("stack arguments" in x for x in r.relaxed), (r.verdict, r.reason, r.relaxed)
+    assert r.verdict == PROVEN and any("stack argument" in x for x in r.relaxed), (r.verdict, r.reason, r.relaxed)
     r = check_asm(AARCH64, _loc(1, False), _loc(1, False), S(8, []), {})
     assert r.verdict == PROVEN and r.relaxed == [], (r.verdict, r.reason, r.relaxed)
 

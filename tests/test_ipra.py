@@ -89,7 +89,7 @@ def test_argument_kept_across_a_call_differs_on_hardware(target):
 def test_argument_kept_across_a_call_is_labelled(target):
     _, r = run_arg(target, 4)
     assert r.verdict == PROVEN, (r.verdict, r.reason)
-    assert any("-fipa-ra" in x and "argument register" in x for x in r.relaxed), r.relaxed
+    assert any("-fipa-ra" in x and "C calling convention" in x for x in r.relaxed), r.relaxed
     assert any("call 1" in d and "before call 0" in d for d in r.relaxed_detail), r.relaxed_detail
 
 

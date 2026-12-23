@@ -145,10 +145,11 @@ def test_x8_at_a_callee_declared_without_struct_return_is_not_plain_proven():
     assert r.verdict == PROVEN and r.relaxed == [], (r.verdict, r.reason, r.relaxed)
 
 
-def test_x8_at_a_callee_whose_own_proof_bounds_its_reads_is_not_compared():
-    """A trusted callee declared to return no struct: its own proof shows it doesn't depend on x8. No label."""
+def test_x8_at_a_trusted_callee_is_not_plain_proven():
+    """A trusted callee declared to return no struct: its own proof bounds what the recovered callee reads, not
+    what the original one does (it may pass x8 on: review PARTB R2). Labelled like any other callee."""
     r = check_asm(AARCH64, PTR_A, PTR_B, S(8, [8, 8]), {G: S(8, [], trusted=True)})
-    assert r.verdict == PROVEN and r.relaxed == [], (r.verdict, r.reason, r.relaxed)
+    assert r.verdict != PROVEN or any("x8" in x for x in r.relaxed), (r.verdict, r.reason, r.relaxed)
 
 
 def test_x8_still_holding_its_entry_value_is_left_out_with_a_label():

@@ -25,11 +25,13 @@ Assumptions (part of the trusted base, recorded in every certificate):
       above are separate unknowns per version, unless the Signature trusts the declared type (a proof that
       needs that is labelled by the pipeline).
   A5. (x86-64) The direction flag is clear at entry.
-  A6. Addresses not computed from the entry stack pointer (pointers loaded from memory or returned by callees,
-      plus offsets) don't point into the function's stack window, unless a callee that was given a pointer
-      into the frame produced them.
+  A6. Accesses through addresses not computed from the entry stack pointer (pointer arguments, pointers
+      loaded from memory or returned by callees, plus offsets) touch no byte of the function's stack window,
+      nor (x86-64) the return address its call pushed, unless a callee that may have reached the frame (A7)
+      produced the address.
   A7. A callee that may reach the caller's frame (a frame address is in an argument register, in the
-      struct-return or static-chain register (x8; R10 or x18), in a declared stack argument, or anywhere in
+      struct-return or static-chain register (x8, for every callee, whatever its signature or proof says;
+      R10 or x18), in a declared stack argument, in an undeclared stack slot, or anywhere in
       the live frame, at this call or an earlier one) may read and write every byte of the live frame, from
       its stack pointer at the call up to the caller's entry stack pointer, saved-register slots included,
       and leaves the same bytes there in both versions. It reaches the frame no other way. It doesn't write
@@ -45,7 +47,9 @@ Assumptions (part of the trusted base, recorded in every certificate):
       the caller doesn't read back undeclared outgoing stack-argument slots after a call (compiled code
       never reads its outgoing argument area back).
   A9. Memory is total: no load or store faults, except a store into read-only data or code (symex.py).
-  A10. The original follows the ABI at its calls: when it passes a callee a caller-saved register that an
+  A10. The original follows the C calling convention at its calls (results come back in the result
+      registers only, not, as Swift or LLVM's fastcc may return them, in further argument registers), and
+      when it passes a callee a caller-saved register that an
       earlier call left untouched, either the callee doesn't read it, or the calls since the register was last
       set are direct calls that left it unchanged, so it still holds its value from before them (compilers
       that allocate registers across functions, such as GCC's -fipa-ra, keep live values in caller-saved
@@ -54,35 +58,43 @@ Assumptions (part of the trusted base, recorded in every certificate):
       before those calls can differ between the versions, the proof is labelled "clobber"); the second result
       register likewise when both versions pass on what the same earlier call left there (if it is part of
       that call's result, the two are equal: that call's target and inputs are compared). On arm64 the same
-      goes for x8 when it holds what an earlier call left there. Likewise a direct callee's result register
+      goes for x8 when it holds what an earlier call left there; and through a tail call. Likewise a direct callee's result register
       after the call holds its result (A4) or, if it returns nothing, possibly its value from before the call:
       labelled "result" when a pair of paths uses that result and the versions held different values there.
   A11. At a call whose stack arguments no signature fully describes (no signature, a function-pointer type
       from the recovered C, a variadic callee's extra arguments, a signature its callee's own proof doesn't
       bound: Signature.trusted), the callee reads only stack-argument bytes
       the original stored at a constant offset from the stack pointer, in the run of 8-byte slots from the
-      first undeclared one (one empty slot allowed, for alignment padding; at most 32 slots). Those bytes are
-      compared (compiled code stores every stack argument it passes, right above the stack pointer).
+      first undeclared one, below the entry stack pointer, with at most three empty slots in a row (alignment
+      padding, up to a 32-byte alignment). Those bytes are compared (compiled code stores every stack
+      argument it passes, right above the stack pointer). A run longer than 128 slots is refused.
 Relaxations (only with a label: Result.relaxed names them, the certificate header lists each place):
   "entry": at a call whose callee has no signature, an argument register the original never writes, past
       the function's own declared parameters, is the caller's junk and is not compared (trusts the declared
       parameter count).
   "ret2": at such a call, the second result register still holding what an earlier callee left there is
-      not compared when that callee's signature gives a result of at most 8 bytes (trusts that declaration).
+      not compared when that callee's signature gives a result of at most 8 bytes or returns a struct
+      through memory (trusts that declaration; and A10, labelled "clobber" when it matters).
   "site": at a call through a function pointer whose type the recovered C gives (check's site_sigs), the
       argument registers past the type's count, and the bits above a narrow argument, are not compared
-      (trusts the type). Its stack arguments are compared; its result width is not used.
+      (trusts the type); also when the original's callee there has a signature of its own, for the arguments
+      of that signature past the type's count. Its stack arguments are compared; its result width is not
+      used.
   "sret": (arm64) a function declared to return a struct through x8 has x0 left out at its return.
-  "x8": (arm64) at a call whose callee is not declared sret (or has no signature), and whose own proof doesn't
-      bound what it reads (Signature.trusted), x8 (where a struct-returning callee takes its result pointer) is
-      not compared, unless it holds a frame address (then the frame model applies, as for any argument
-      register) or what an earlier call left there (A10). Its value at entry, in a function not declared to
-      return a struct through x8, is the caller's junk only if that declaration is right: labelled too.
+  "x8": (arm64) at a call whose callee is not declared sret (or has no signature; also when its own proof
+      was done: Signature.trusted doesn't bound what the original callee reads in x8), x8 (where a
+      struct-returning callee takes its result pointer) is not compared, unless it holds a frame address
+      (then the frame model applies, as for any argument register) or what an earlier call left there (A10).
+  "x8 entry": (arm64) at such a call, x8 still holding its value at entry, in a function not declared to
+      return a struct through x8, is the caller's junk only if that declaration is right (the pipeline never
+      declares one; if it is wrong, x8 is the caller's struct-return address, passed on): not compared.
   "stack": at an A11 call where the original leaves its last argument register unset (and doesn't pass its
-      own last parameter there), the A11 bytes are not compared: by the registers the callee takes no stack
-      arguments, unless a struct is passed in memory (or, on Apple arm64, the call is variadic).
-  "clobber": at a call whose callee has no signature, a register the original left untouched across earlier
-      calls is not compared, and its values from before those calls differ between the versions (A10).
+      own last parameter there), the A11 bytes are not compared: the callee is assumed to read no stack
+      argument. Wrong if an argument went on the stack anyway: a struct passed in memory, an __int128 or
+      long double, a floating-point argument past the vector registers, an Apple arm64 variadic argument.
+  "clobber": a register the original left untouched across earlier calls is not compared (at a call whose
+      callee has no signature, or past a call-site type's count; the second result register; x8; also at a
+      tail call), and its values from before those calls differ between the versions (A10).
   "result": a direct callee's result register is taken to hold its result after the call, and the versions held
       different values there before it (A10).
 Struct returns (Signature.sret): x86-64 compares RAX (the struct's address) and not RDX; at a call to an
@@ -266,6 +278,7 @@ class Differ:
         self._event_probes: dict[int, z3.BitVecRef] = {}
         self.twins: list[Twin] = []
         self._results_in: dict[int, tuple] = {}
+        self._events_a: list = []               # the original's call events of the pair being compared
 
     def event_probe(self, k: int) -> z3.BitVecRef:
         if k not in self._event_probes:
@@ -277,6 +290,7 @@ class Differ:
 
     def parts(self, pa: PathResult, pb: PathResult) -> list[tuple[str, z3.BoolRef]]:
         self.twins = []
+        self._events_a = pa.events
         out = self._crash_parts(pa, pb)
         self._result_twins(pa, pb, out)
         return out
@@ -401,14 +415,22 @@ class Differ:
             who = f"call {kk}" + (f" (to {t.as_long():#x})" if t is not None and z3.is_bv_value(t) else "")
             if o[i] == CLOBBER:
                 return True, kept
-            return True, [("ret2", f"call {k}: {reg} is what {who} left there; that callee's signature gives a "
-                           "result of at most 8 bytes, so it is assumed to hold no part of it", None)] + kept
+            what = ("returns a struct through memory" if self._sret_callee(kk)
+                    else "gives a result of at most 8 bytes")
+            return True, [("ret2", f"call {k}: {reg} is what {who} left there; that callee's signature {what}, so "
+                           "it is assumed to hold no part of its result", None)] + kept
         if o[i] == ENTRY and not self.sig.variadic and i >= len(self.sig.arg_bytes):
             n = len(self.sig.arg_bytes)
             return True, [("entry", f"call {k}: {reg} still holds its value at entry and is past this function's "
                            f"{n} declared parameter(s), so the callee (no known signature) is assumed not to read it",
                            None)]
         return False, []
+
+    def _sret_callee(self, kk) -> bool:
+        """Whether the original's call kk is to a callee declared to return a struct through memory."""
+        evs = self._events_a
+        sig = evs[kk].sig if kk is not None and kk < len(evs) else None
+        return sig is not None and sig.sret
 
     def _kept(self, k: int, reg: str, by_a, by_b, y) -> list[tuple[str, str, z3.BoolRef]]:
         """A register the original passes to call k untouched since earlier calls left it (by_a: CallEvent.
@@ -476,6 +498,20 @@ class Differ:
                     self.twins.append(Twin(key, detail, cond))
                 elif not x.eq(y):
                     self.twins.append(Twin(key, detail, x != y))
+        if eb.site is not None and site is None:
+            # The original's callee has a signature of its own: what the rewrite's type leaves out of it is read
+            # from the rewrite's registers and stack by that signature, and left out only with the label "site"
+            # (review PARTB R5).
+            osig = ea.sig or ea.site
+            yfull = args_by_signature(self.arch, osig, eb.raw, lambda: eb.al,
+                                      lambda i, nb: eb.mem.load(eb.stack_at + 8 * i, nb)) if osig else []
+            nregs = len(self.arch.arg_regs)
+            for i in range(len(ys), min(len(xs), len(yfull))):
+                if i in pa or i in pb or xs[i].eq(yfull[i]):
+                    continue
+                where = self.arch.arg_regs[i] if i < nregs else f"argument {i}"
+                self.twins.append(Twin("site", f"call {k}: {where} is not compared (past the {len(ys)} argument(s) "
+                                       "its function-pointer type declares)", xs[i] != yfull[i]))
         if site is not None:
             m = site_register_count(self.arch, site)
             for j in range(m, len(self.arch.arg_regs)):
@@ -556,12 +592,16 @@ class Differ:
                 self.twins.append(Twin(key, detail, cond))
             return []
         if not ea.sret_ptr.eq(eb.sret_ptr):
+            if ea.sret_origin == ENTRY and not self.sig.sret:
+                # The caller's junk if this function's declaration (no struct returned through x8) is right. If
+                # it is wrong, this is the caller's struct-return address, passed on (review PARTB R1): the
+                # pipeline never declares a function sret, so this rests on the recovered C's return type.
+                self.twins.append(Twin("x8 entry", f"call {k}: x8 is not compared (it still holds its value at "
+                                       "entry, and this function is declared to return no struct through x8, so "
+                                       "it is assumed to hold nothing the callee reads)", ea.sret_ptr != eb.sret_ptr))
+                return []
             why = ("is not declared to return a struct" if ea.reg_origin is None and ea.site is None
                    else "has no known signature")
-            if ea.sret_origin == ENTRY and not self.sig.sret:
-                # The caller's junk if this function's declaration (no struct returned through x8) is right.
-                why += (", and x8 still holds its value at entry in a function not declared to return a struct "
-                        "through x8")
             self.twins.append(Twin("x8", f"call {k}: x8 is not compared (the callee {why}, so it is assumed not "
                                    "to return one through x8)", ea.sret_ptr != eb.sret_ptr))
         return []
@@ -831,17 +871,20 @@ def _relaxation_labels(arch: Arch, sig: Signature) -> dict[str, str]:
     return {
         "entry": ("callees with no known signature read no argument register the original leaves untouched past "
                   f"this function's {len(sig.arg_bytes)} declared parameter(s)"),
-        "ret2": (f"callees whose signature gives a result of at most 8 bytes leave no part of it in "
-                 f"{arch.ret_reg2}"),
+        "ret2": (f"callees whose signature gives a result of at most 8 bytes, or a struct returned through memory, "
+                 f"leave no part of their result in {arch.ret_reg2}"),
         "site": ("callees reached through a function pointer read only the arguments its function-pointer type "
                  "in the recovered C declares, at the declared widths"),
         "sret": "this function returns its struct only through x8 (x0 holds no part of its result)",
         "x8": "callees not declared to return a struct through x8 don't read x8",
-        "stack": ("callees whose arguments fit in the argument registers the original sets up take no stack "
-                  "arguments (no struct passed in memory)"),
-        "clobber": ("callees with no known signature don't read an argument register the original left untouched "
-                    "across earlier calls (wrong if the compiler kept a value there across those calls, as GCC's "
-                    "-fipa-ra does)"),
+        "x8 entry": ("this function returns no struct through memory, as its declared return type says (so x8, "
+                     "where its caller would put the address for one, holds nothing its callees read)"),
+        "stack": ("callees read no stack argument at calls where the original leaves its last argument register "
+                  "unset (wrong if an argument went on the stack anyway: a struct passed in memory, an __int128 "
+                  "or long double, a floating-point argument past the vector registers)"),
+        "clobber": ("a register the original left untouched across earlier calls holds nothing the next callee "
+                    "reads, as the C calling convention says (wrong if the compiler kept a value there across "
+                    "those calls, as GCC's -fipa-ra does)"),
         "result": (f"callees write their result to {arch.ret_reg}"
                    + (f" (and {arch.ret_reg2}, for a 16-byte result)" if arch.ret_reg2 else "")
                    + " rather than leave the value it held before the call (wrong for a callee that returns "
@@ -988,7 +1031,7 @@ def backstop_text(timeout_ms: int | None) -> str:
 # Clauses of the assumptions above that apply only to x86-64 (an assumption that starts "(x86-64)" is left out
 # whole). Removed on other architectures, so the rest of each assumption stays intact.
 _X86_ONLY_CLAUSES = (", nor, on x86-64, at the return address the call pushed", "that return address (x86-64) or at ",
-                     " or that return address")
+                     " or that return address", ", nor (x86-64) the return address its call pushed")
 
 
 def _assumption_text(arch: Arch) -> list[str]:

@@ -330,12 +330,14 @@ match:
   say) has every argument register compared, except junk the calling convention
   says it can't use (see the trusted base) and, with a label, a register the
   original never writes past the function's own declared parameters, or the second
-  result register after a callee declared to return at most 8 bytes. On arm64
-  every callee is also given x8 (where a function returning a struct takes the
-  address to fill): compared for a callee declared to return a struct, otherwise
-  left out with a label (a frame address in it counts as one in any argument
-  register; x8 still holding what an earlier call left there is treated like
-  the junk above). A function returning a struct through memory
+  result register after a callee declared to return at most 8 bytes (or a struct
+  through memory). On arm64 every callee is also given x8 (where a function
+  returning a struct takes the address to fill), whatever its prototype or proof
+  says: compared for a callee declared to return a struct, otherwise left out with
+  a label (a frame address in it counts as one in any argument register; x8 still
+  holding what an earlier call left there is treated like the junk above; x8 still
+  holding its entry value is left out with its own label, since it is junk only if
+  the function really returns no struct, as its recovered C says). A function returning a struct through memory
   (x86-64 RDI, arm64 x8) is compared by that memory and, on x86-64, by RAX, which
   must hand the address back; on arm64 x0 is undefined and is left out with a
   label;
@@ -376,7 +378,8 @@ A proof is only as good as what it rests on. DrDoom assumes:
 - Pointer arguments do not point into the callee's own stack frame, or (on x86-64)
   at the return address its call pushed. The same holds for every address the
   function did not compute from its own stack pointer: pointers loaded from memory
-  or returned by callees, plus any offset from them. (No real caller can hand a
+  or returned by callees, plus any offset from them. No byte of an access through
+  such an address lands there. (No real caller can hand a
   function a pointer into a stack frame that does not exist yet.) The one exception
   is below.
 - Callees are unknown functions of what they can observe: their results depend only
@@ -415,7 +418,9 @@ A proof is only as good as what it rests on. DrDoom assumes:
 - A callee may overwrite the stack slots of the arguments its prototype declares.
   The caller doesn't read its other outgoing stack-argument slots back after a call
   (compiled code never does).
-- The original follows the calling convention at its calls: when it passes a callee a
+- The original follows the C calling convention at its calls (results come back only
+  in the result registers; Swift and LLVM's fastcc can return values in further
+  registers, which DrDoom would take for junk), and when it passes a callee a
   caller-saved register that an earlier call left untouched, either the callee doesn't
   read it, or the calls in between are direct calls that left the register unchanged,
   so it still holds its value from before them. (Compilers that allocate registers
@@ -425,8 +430,9 @@ A proof is only as good as what it rests on. DrDoom assumes:
   has no known prototype, such registers are not compared; if their values from before
   those calls can differ between the two versions, the proof is labelled. The same
   goes for the second result register when both versions pass on what the same earlier
-  call left there, and on arm64 for x8 (where a function returning a struct takes the
-  address to fill). Likewise a callee's result register is taken to hold its result
+  call left there, for registers past a function-pointer type's count, for tail calls,
+  and on arm64 for x8 (where a function returning a struct takes the address to
+  fill). Likewise a callee's result register is taken to hold its result
   after the call; a callee that returns nothing may have left the value from before the
   call there instead, so if the proof uses that result and the two versions held
   different values in the register before the call, the proof is labelled.
@@ -435,11 +441,14 @@ A proof is only as good as what it rests on. DrDoom assumes:
   Ghidra or from recovered C that was not proven, which may miss a parameter), the
   callee reads
   only stack-argument bytes the original stored at fixed places right above the
-  stack pointer, in one run of 8-byte slots (one empty slot allowed, for alignment
-  padding; at most 32). Those bytes are compared. If the original leaves its last
-  argument register unset, they are left out with a label instead (then only a
-  struct passed in memory, or an Apple arm64 variadic call, puts arguments on the
-  stack).
+  stack pointer, in one run of 8-byte slots below the function's entry stack pointer
+  (at most three empty slots in a row, the padding for a 32-byte alignment). Those
+  bytes are compared; a call with a run longer than 128 slots is not proven. If the
+  original leaves its last argument register unset, they are left out with a label
+  instead: the callee is assumed to read no stack argument, which is wrong if an
+  argument went on the stack anyway (a struct passed in memory, an `__int128` or
+  `long double`, a floating-point argument past the vector registers, an Apple arm64
+  variadic argument).
 - Memory is always there: a load through any pointer returns a value, and a store through
   any pointer succeeds. Nothing faults except the two crashes described under
   [What "equivalent" means](#what-equivalent-means): an x86 divide error and a store into

@@ -37,3 +37,9 @@ def test_x86_only_text_is_left_out_on_arm64_and_kept_on_x86():
     assert "nor, on x86-64, at the return address the call pushed" in x["A3"]
     assert "that return address (x86-64) or at a slot the caller saved" in x["A7"]
     assert set(x) - set(a) == {"A5"}
+
+
+def test_a6_is_per_byte_and_its_x86_clause_is_left_out_on_arm64():
+    a, x = by_number(AARCH64), by_number(X86_64)
+    assert "touch no byte of the function's stack window, unless a callee" in a["A6"], a["A6"]
+    assert "nor (x86-64) the return address its call pushed" in x["A6"], x["A6"]
