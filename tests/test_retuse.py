@@ -345,3 +345,12 @@ def test_x86_reads_after_partial_writes(after, want):
 def test_aarch64_reads_after_writes(after, want):
     assert return_use(AARCH64, 0x2000, _a64_caller(*after)).width == want
 
+
+@pytest.mark.parametrize("name", VOID_FUNCS)
+def test_void_function_not_demanded(vimage, name):
+    # The demanded-bits analysis kills a register at its write, so only the zero idiom could fool it.
+    int_callers = ["c_flush_pending", "c_flush_pending0", "c_tr_init", "c_zmemzero"]
+    opened = {vimage.symbols[n]: 0xFFFFFFFF for n in int_callers}
+    opened[vimage.symbols["c_tr_flush_bits"]] = 0
+    d = DemandAnalysis(vimage.arch, _funcs(vimage), opened).ret_demand(vimage.symbols[name])
+    assert d.sites and d.mask == 0

@@ -263,7 +263,7 @@ def _demand_inputs(op, d: int) -> list[int]:
     sizes = [8 * v.size for v in ins]
     full_in = [_low(s) for s in sizes]
     oc = op.opcode
-    if d == 0:
+    if d == 0 or _zero_idiom(op):                   # nothing demanded, or `x ^ x`: a constant
         return [0] * len(ins)
     const = [v.space.name == "const" for v in ins]
     if oc in _BITWISE:
