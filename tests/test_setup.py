@@ -34,7 +34,7 @@ def no_network(monkeypatch):
 @pytest.fixture
 def fast_checks(monkeypatch):
     ok = lambda name: (lambda *a, **k: dsetup.Check(name, True, "stub"))  # noqa: E731
-    for fn, name in (("check_python", "Python >= 3.12"), ("check_clang", "clang"), ("check_lld", "ld.lld"),
+    for fn, name in (("check_python", "Python 3.12"), ("check_clang", "clang"), ("check_lld", "ld.lld"),
                      ("check_macos_sdk", "macOS SDK"), ("check_java", "JDK 21+"),
                      ("check_credentials", "Claude credentials"), ("check_z3_cli", "z3 command")):
         monkeypatch.setattr(dsetup, fn, ok(name))
