@@ -40,7 +40,7 @@ def _pair(orig: binfmt.Image, func: str, recovered_c: str, sig: Signature | None
 
 def prove(orig: binfmt.Image, func: str, recovered_c: str, sig: Signature | None = None,
           callee_sigs: dict[int, Signature] | None = None, pinned_names: list[str] = (),
-          timeout_ms: int = 60000, abi: str | None = None) -> equiv.Result:
+          timeout_ms: int | None = None, abi: str | None = None) -> equiv.Result:
     return _pair(orig, func, recovered_c, sig, callee_sigs, pinned_names, abi).prove(timeout_ms)
 
 

@@ -29,8 +29,8 @@ from dataclasses import dataclass, field
 import z3
 
 from drdoom.arch import Arch
-from drdoom.symex import (STACK_FLOOR, Executor, Inputs, LoopFound, PathResult, Program, Signature,
-                          Unsupported)
+from drdoom.symex import (BACKSTOP_MS, STACK_FLOOR, Executor, Inputs, LoopFound, PathResult, Program, Signature,
+                          Unsupported, budget, hit_backstop)
 
 STACK_LO = STACK_FLOOR
 STACK_HI = 0x7FFF_FFFF_0000
@@ -41,6 +41,14 @@ PROVEN, BOUNDED, COUNTEREXAMPLE, UNKNOWN, UNSUPPORTED, LOOP = (
 
 DEFAULT_LOOP_BOUND = 8
 MAX_LOOP_PAIRS = 1024           # path pairs (A x B) allowed before a loop proof retries with a smaller bound
+
+# Work budgets (z3 rlimit units, see symex.FEASIBLE_RLIMIT; about 5M units per CPU second on an M1), so a
+# verdict does not depend on machine load. Margins over the largest use measured on the prover tests
+# (spike/rd18/PROVER-SPEED.md): final query 5x (x86 copy_bytes, ~186M), cut 400x, the rest 2x-100x.
+MAIN_RLIMIT = 1_000_000_000     # the equivalence query (~200 CPU s on an idle M1); `rlimit` overrides it
+CUT_RLIMIT = 50_000_000         # can any input reach a cut path (unknown: the verdict stays BOUNDED)
+FRIENDLY_RLIMIT = 50_000_000    # a nicer counterexample (used up: the plain model is reported)
+LEMMA_RLIMIT = 10_000_000       # one normaliser lemma in check_lemmas
 
 
 def bound_text(k: int) -> str:
@@ -81,6 +89,9 @@ class Result:
     original_smt2: str | None = None
     lemmas_smt2: str | None = None
     assumptions: list[str] = field(default_factory=list)
+    # Some solver call stopped at the wall-clock backstop instead of its work budget: the outcome may depend on
+    # machine load (the reason says so when it decided the verdict). Never set when budgets decide.
+    backstop: bool = False
 
 
 def assumptions(arch: Arch, inputs: Inputs) -> list[z3.BoolRef]:
@@ -196,12 +207,15 @@ def _crash_calls(faults) -> z3.BitVecRef:
 def check(arch: Arch, a: Version, b: Version, sig: Signature,
           callee_sigs: dict[int, Signature] | None = None,
           rodata: list[tuple[int, bytes]] | None = None,
-          timeout_ms: int = 60000, loop_bound: int = DEFAULT_LOOP_BOUND,
-          readonly: list[tuple[int, int]] | None = None) -> Result:
+          timeout_ms: int | None = None, loop_bound: int = DEFAULT_LOOP_BOUND,
+          readonly: list[tuple[int, int]] | None = None, rlimit: int = MAIN_RLIMIT) -> Result:
     """PROVEN, BOUNDED (loops: proven for inputs within the loop bound), COUNTEREXAMPLE, UNKNOWN,
     UNSUPPORTED, or LOOP (only with loop_bound=0).
 
     readonly: [lo, hi) ranges where a store crashes (read-only data and code); default: the rodata ranges.
+    rlimit: the final query's work budget in z3 resource units (UNKNOWN when used up). timeout_ms: the
+    wall-clock backstop for each solver call (default BACKSTOP_MS, far off); every check has a work budget,
+    so the verdict does not depend on machine load unless the backstop fires, which the reason then says.
 
     With loops, each version is unrolled until some instruction would run more than K+1 times; paths that
     go further are cut. Paths partition the inputs, so asking for a difference among the complete paths
@@ -214,6 +228,7 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     inputs = Inputs(arch, rodata or [], readonly=readonly)
     assume = assumptions(arch, inputs)
     k = loop_bound
+    rung_backstop = False
     while True:
         two = sig.ret_bytes > 8
         ex_a = Executor(Program(arch, a.code, a.base), inputs, "A", callee_sigs, assume=assume, loop_bound=k,
@@ -221,8 +236,11 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
         ex_b = Executor(Program(arch, b.code, b.base), inputs, "B", callee_sigs, assume=assume, loop_bound=k,
                         ret_two_regs=two)
         try:
-            paths_a = ex_a.run()
-            paths_b = ex_b.run()
+            try:
+                paths_a = ex_a.run()
+                paths_b = ex_b.run()
+            finally:
+                rung_backstop = rung_backstop or ex_a.backstop or ex_b.backstop
             if k > 1 and (ex_a.cuts or ex_b.cuts) and len(paths_a) * len(paths_b) > MAX_LOOP_PAIRS:
                 k //= 2                 # the query would be too big for the solver: unroll less
                 continue
@@ -233,7 +251,7 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
             if k > 1 and (ex_a.looped or ex_b.looped) and ("paths" in str(e) or "step limit" in str(e)):
                 k //= 2
                 continue
-            return Result(UNSUPPORTED, str(e), seconds=time.monotonic() - t0)
+            return Result(UNSUPPORTED, str(e), seconds=time.monotonic() - t0, backstop=rung_backstop)
     cuts = ex_a.cuts + ex_b.cuts
     if not paths_a or not paths_b:
         return Result(UNKNOWN, f"every path of {'A' if not paths_a else 'B'} runs past the loop bound ({k})",
@@ -250,46 +268,58 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
 
     query = [*assume, z3.Or(*disjuncts) if len(disjuncts) > 1 else disjuncts[0]]
     norm, normalised = _normalise(query)
-    s = z3.Solver()
-    s.set("timeout", timeout_ms)
+    s = budget(z3.Solver(), rlimit, timeout_ms)
     s.add(*(normalised or query))
     note = k if cuts else None
-    smt2 = _certificate(s, arch, a, b, normalised is not None, note)
+    smt2 = _certificate(s, arch, a, b, normalised is not None, note, rlimit)
     res = s.check()
     used_norm = normalised is not None
     if res == z3.sat and normalised is not None and not _satisfies(s.model(), query):
         # Can't happen if the normaliser is right (its rewrites are identities); never trust it over the
         # original query.
-        s = z3.Solver()
-        s.set("timeout", timeout_ms)
+        s = budget(z3.Solver(), rlimit, timeout_ms)
         s.add(*query)
-        smt2 = _certificate(s, arch, a, b, False, note)
+        smt2 = _certificate(s, arch, a, b, False, note, rlimit)
         used_norm = False
         res = s.check()
     secs = time.monotonic() - t0
     paths = (len(paths_a), len(paths_b))
+    backstop = rung_backstop
     if res == z3.unsat:
         extra = {}
         verdict, reason, bound = PROVEN, "", None
-        if cuts and _feasible(assume, cuts, timeout_ms):
-            verdict, reason, bound = BOUNDED, bound_text(k), k
+        if cuts:
+            reach, cut_backstop = _feasible(assume, cuts, timeout_ms)
+            backstop = backstop or cut_backstop
+            if reach:
+                verdict, reason, bound = BOUNDED, bound_text(k), k
         if used_norm and norm is not None:
             o = z3.Solver()
             o.add(*query)
-            extra = dict(original_smt2=_certificate(o, arch, a, b, False, note),
+            extra = dict(original_smt2=_certificate(o, arch, a, b, False, note, rlimit),
                          lemmas_smt2=lemma_certificate(norm, f"{a.label} vs {b.label} ({arch.name})"))
         return Result(verdict, reason, paths=paths, seconds=secs, smt2=smt2,
-                      assumptions=_assumption_text(arch), bound=bound, **extra)
+                      assumptions=_assumption_text(arch), bound=bound, backstop=backstop, **extra)
     if res == z3.unknown:
-        return Result(UNKNOWN, s.reason_unknown(), paths=paths, seconds=secs, smt2=smt2)
-    m = _friendly_model(s, arch, inputs)
+        if hit_backstop(s):
+            return Result(UNKNOWN, backstop_text(timeout_ms), paths=paths, seconds=secs, smt2=smt2, backstop=True)
+        why = s.reason_unknown()
+        if "resource" in why:
+            why = f"the solver used up its work budget ({rlimit:,} z3 rlimit units) on the equivalence query"
+        return Result(UNKNOWN, why, paths=paths, seconds=secs, smt2=smt2, backstop=backstop)
+    m = _friendly_model(s, arch, inputs, rlimit)
     differs = []
     for pa, pb, parts in explain:
         if z3.is_true(m.eval(z3.And(*pa.cond, *pb.cond), model_completion=True)):
             differs = [name for name, c in parts if z3.is_true(m.eval(c, model_completion=True))]
             break
     return Result(COUNTEREXAMPLE, ", ".join(differs), paths=paths, seconds=secs, smt2=smt2,
-                  counterexample=_extract(m, inputs, differs, query))
+                  counterexample=_extract(m, inputs, differs, query), backstop=backstop)
+
+
+def backstop_text(timeout_ms: int | None) -> str:
+    return (f"the wall-clock backstop ({(timeout_ms or BACKSTOP_MS) / 1000:g} s) stopped the solver before its "
+            "work budget ran out: this answer depends on machine load and is not reproducible")
 
 
 def _assumption_text(arch: Arch) -> list[str]:
@@ -297,9 +327,10 @@ def _assumption_text(arch: Arch) -> list[str]:
     return [ln for ln in lines if arch.name == "x86_64" or "x86-64" not in ln]
 
 
-def _friendly_model(s: z3.Solver, arch: Arch, inputs: Inputs) -> z3.ModelRef:
+def _friendly_model(s: z3.Solver, arch: Arch, inputs: Inputs, rlimit: int = MAIN_RLIMIT) -> z3.ModelRef:
     """A model of the (sat) query, preferring argument values below 2**47 if there is one. Same claim,
-    but a counterexample the emulator can replay: x86-64 Unicorn truncates non-canonical addresses."""
+    but a counterexample the emulator can replay: x86-64 Unicorn truncates non-canonical addresses.
+    Optional, so it gets its own small budget; when that runs out the plain model is used."""
     m = s.model()
     named = {k.lower(): v for k, v in inputs.named.items()}
     low = [z3.ULT(named[r.lower()], 1 << 47) for r in arch.arg_regs if r.lower() in named]
@@ -307,20 +338,24 @@ def _friendly_model(s: z3.Solver, arch: Arch, inputs: Inputs) -> z3.ModelRef:
         return m
     s.push()
     s.add(*low)
+    s.set("rlimit", FRIENDLY_RLIMIT)
     try:
         if s.check() == z3.sat:
             m = s.model()
     finally:
         s.pop()
+        s.set("rlimit", max(1, min(rlimit, 2**32 - 1)))
     return m
 
 
-def _feasible(assume: list[z3.BoolRef], cuts: list[list[z3.BoolRef]], timeout_ms: int) -> bool:
-    """Can any input reach a cut path? (unknown counts as yes: the claim then stays BOUNDED)."""
-    s = z3.Solver()
-    s.set("timeout", min(timeout_ms, 20000))
+def _feasible(assume: list[z3.BoolRef], cuts: list[list[z3.BoolRef]],
+              timeout_ms: int | None = None) -> tuple[bool, bool]:
+    """(can any input reach a cut path?, the answer came from the wall-clock backstop). Unknown counts as
+    yes: the claim then stays BOUNDED."""
+    s = budget(z3.Solver(), CUT_RLIMIT, timeout_ms)
     s.add(*assume, z3.Or(*[z3.And(*c) for c in cuts]))
-    return s.check() != z3.unsat
+    r = s.check()
+    return r != z3.unsat, r == z3.unknown and hit_backstop(s)
 
 
 def _satisfies(m: z3.ModelRef, fs: list[z3.BoolRef]) -> bool:
@@ -328,12 +363,14 @@ def _satisfies(m: z3.ModelRef, fs: list[z3.BoolRef]) -> bool:
 
 
 def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: bool,
-                 bound: int | None = None) -> str:
+                 bound: int | None = None, rlimit: int = MAIN_RLIMIT) -> str:
     header = [
         f"; drdoom equivalence certificate ({arch.name})",
         f"; A = {a.label} @ {a.base:#x} ({len(a.code)} bytes), B = {b.label} @ {b.base:#x} ({len(b.code)} bytes)",
         "; The query asks for an entry state where A and B behave differently.",
         "; unsat = no such state exists = equivalent (under the assumptions in drdoom/equiv.py).",
+        f"; Asked of z3 {z3.get_version_string()} with a work budget of {rlimit:,} rlimit units (counts differ "
+        "between z3 versions).",
     ]
     if bound is not None:
         header += [f"; BOUNDED: {bound_text(bound)}.",
@@ -951,15 +988,14 @@ def lemma_certificate(n: _Normaliser, about: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def check_lemmas(text: str, timeout_ms: int = 10000) -> tuple[int, list[str]]:
+def check_lemmas(text: str, timeout_ms: int | None = None, rlimit: int = LEMMA_RLIMIT) -> tuple[int, list[str]]:
     """Re-check a lemma certificate block by block; returns (lemmas checked, the ones not unsat, each named
-    with its answer: "... (sat)" is a refuted lemma, "... (unknown)" one the solver could not decide in
-    timeout_ms)."""
+    with its answer: "... (sat)" is a refuted lemma, "... (unknown)" one the solver could not decide within
+    its work budget of rlimit units; timeout_ms is only a wall-clock backstop)."""
     blocks = re.findall(r"; lemma: (.*?)\n\(push 1\)\n(.*?)\n\(pop 1\)", text, re.S)
     bad = []
     for name, body in blocks:
-        s = z3.Solver()
-        s.set("timeout", timeout_ms)
+        s = budget(z3.Solver(), rlimit, timeout_ms)
         s.from_string(body)
         r = s.check()
         if r != z3.unsat:

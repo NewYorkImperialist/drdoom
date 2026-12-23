@@ -340,13 +340,33 @@ class Signature:
 
 # --------------------------------------------------------------------------- executor
 
-# Solver budgets inside symbolic execution are counted in z3 resource units, not seconds, so the same
-# function explores the same paths on a fast or a busy machine. (With a 2 s timeout, load turned answers into
-# "unknown", both sides of a branch were kept, and loop proofs could blow up.) Measured on the loop tests:
-# the hardest feasibility check used ~130k units. The wall-clock limit is only a backstop.
+# Solver budgets are counted in z3 resource units ("rlimit"), not seconds, so the same function explores
+# the same paths, and gets the same verdict, on a fast or a busy machine. (With a 2 s timeout, load turned
+# answers into "unknown", both sides of a branch were kept, and loop proofs could blow up.) Measured on the
+# x86-64 prover tests (spike/rd18/PROVER-SPEED.md, about 5M units per CPU second on an M1): the hardest
+# feasibility check used ~110k units, the hardest jump-table enumeration ~108k. Counts are reproducible for a
+# fixed z3 build in a fresh process; other z3 versions can need several times more or less.
+# The wall-clock limit is only a far-off backstop for a solver that stops counting; when it fires the answer
+# depends on load, and equiv reports it as such.
 FEASIBLE_RLIMIT = 2_000_000
 ENUM_RLIMIT = 10_000_000
-BACKSTOP_MS = 60_000
+BACKSTOP_MS = 30 * 60_000
+
+
+def budget(s: z3.Solver, rlimit: int, backstop_ms: int | None = None) -> z3.Solver:
+    """Give solver s a work budget of `rlimit` units per check (z3 counts it from the start of each check)
+    and the wall-clock backstop. z3 takes both as unsigned 32-bit numbers."""
+    s.set("rlimit", max(1, min(int(rlimit), 2**32 - 1)))
+    s.set("timeout", max(1, min(int(backstop_ms or BACKSTOP_MS), 2**32 - 1)))
+    return s
+
+
+def hit_backstop(s: z3.Solver) -> bool:
+    """Whether s's last `unknown` came from the wall clock (not reproducible) rather than its work budget."""
+    try:
+        return s.reason_unknown() in ("timeout", "canceled")
+    except z3.Z3Exception:
+        return False
 
 
 def _may_carry_sp(e: z3.ExprRef, sp0: z3.ExprRef, limit: int = 20000) -> bool:
@@ -398,6 +418,7 @@ class Executor:
         self.cuts: list[list[z3.BoolRef]] = []
         self.looped = False             # some path entered an instruction twice
         self._solver: z3.Solver | None = None
+        self.backstop = False           # a check hit the wall-clock backstop (equiv reports it)
         self.assume = assume or []
         self.arch = program.arch
         self.inputs = inputs
@@ -735,14 +756,14 @@ class Executor:
 
     def _feasible(self, st: State, extra: z3.BoolRef) -> bool:
         if self._solver is None:
-            self._solver = z3.Solver()
-            self._solver.set("rlimit", FEASIBLE_RLIMIT)
-            self._solver.set("timeout", BACKSTOP_MS)
+            self._solver = budget(z3.Solver(), FEASIBLE_RLIMIT)
             self._solver.add(*self.assume)
         s = self._solver
         s.push()
         s.add(*st.cond, extra)
         r = s.check()
+        if r == z3.unknown and hit_backstop(s):
+            self.backstop = True        # sound (both sides kept), but this run's paths depend on load
         s.pop()
         return r != z3.unsat
 
@@ -755,9 +776,7 @@ class Executor:
                 return ("goto", None)
             return ("exit", self._tailcall(st, target))
         # Jump table: enumerate the feasible targets under the path condition.
-        s = z3.Solver()
-        s.set("rlimit", ENUM_RLIMIT)
-        s.set("timeout", BACKSTOP_MS)
+        s = budget(z3.Solver(), ENUM_RLIMIT)
         s.add(*st.cond)
         s.add(self._assumptions_for_enum())
         targets = []
@@ -768,7 +787,9 @@ class Executor:
             if res != z3.sat:
                 # Stopping here would drop the remaining targets, and the inputs reaching them, from the
                 # proof: the paths would no longer cover every input.
-                raise Unsupported(f"jump-table targets at {insn.addr:#x}: the solver gave up ({res})")
+                why = ("the wall-clock backstop fired: depends on machine load, not reproducible"
+                       if hit_backstop(s) else f"{res}, work budget {ENUM_RLIMIT:,} units")
+                raise Unsupported(f"jump-table targets at {insn.addr:#x}: the solver gave up ({why})")
             v = s.model().eval(target, model_completion=True).as_long()
             targets.append(v)
             s.add(target != v)

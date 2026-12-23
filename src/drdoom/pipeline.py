@@ -77,7 +77,9 @@ class ScribeLike(Protocol):
 @dataclass
 class Options:
     max_repairs: int = 3
-    timeout_ms: int = 60000           # solver timeout per equivalence check
+    # Wall-clock backstop per solver call (None: equiv.BACKSTOP_MS, far off). Verdicts come from work budgets
+    # (equiv.MAIN_RLIMIT and friends), so they do not depend on machine load unless this fires.
+    timeout_ms: int | None = None
     fuzz_proven: int = 200            # random runs cross-checking a PROVEN verdict
     fuzz_tested: int = 500            # random runs of differential testing when there is no proof
     loop_bound: int = equiv.DEFAULT_LOOP_BOUND   # K for BOUNDED proofs of loops (0: loop-free only)
