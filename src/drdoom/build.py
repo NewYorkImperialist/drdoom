@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from drdoom import binfmt
+from drdoom.contract import APPLE_ARM64
 from drdoom.arch import Arch
 from drdoom.equiv import RECOMPILED_BASE
 
@@ -233,8 +234,7 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
             raise ValueError(f"abi {abi!r} needs an aarch64 original, not {arch.name}")
         unsupported = _compile_apple_arm64(src, obj, work, arch)
     else:
-        cflags = [clang(), f"--target={arch.clang_target_elf}", *COMMON_CFLAGS, *RECOMPILE_CFLAGS,
-                  *arch.extra_cflags, "-ferror-limit=20", "-fno-color-diagnostics"]
+        cflags = frontend_flags(arch, abi)
         _check_preprocessed(cflags, src, c_source)
         _run([*cflags, "-c", "-o", str(obj), str(src)], "compile recovered C", own=str(src))
     cmd = [tool("ld.lld"), "--no-pie", "-static", f"--entry={func}", f"-Ttext={base:#x}",
@@ -329,6 +329,38 @@ def _check_preprocessed(cflags: list[str], src: Path, c_source: str) -> None:
                          "(no inline assembly or include probes)", "")
 
 
+def frontend_flags(arch: Arch, abi: str = "") -> list[str]:
+    """The clang command (without inputs and outputs) that compiles recovered C for the original's ABI:
+    Apple's arm64 target for "apple-arm64" (its IR is then retargeted), else `arch.clang_target_elf`."""
+    if abi == APPLE_ARM64:
+        if arch.name != "aarch64":
+            raise ValueError(f"abi {abi!r} needs an aarch64 original, not {arch.name}")
+        return [clang(), *_APPLE_DRIVER, *COMMON_CFLAGS, *RECOMPILE_CFLAGS, *arch.extra_cflags,
+                "-ferror-limit=20", "-fno-color-diagnostics"]
+    return [clang(), f"--target={arch.clang_target_elf}", *COMMON_CFLAGS, *RECOMPILE_CFLAGS,
+            *arch.extra_cflags, "-ferror-limit=20", "-fno-color-diagnostics"]
+
+
+def emit_ir(c_source: str, arch: Arch, abi: str = "", workdir: Path | None = None, stem: str = "facts") -> str:
+    """clang's LLVM IR for untrusted C, before any optimisation pass: the ABI as the frontend lowered it
+    (`abi_facts` reads it). Same compiler, flags and checks as `recompile` (clean text, preprocessed text,
+    opened files, no inline assembly), for the same target (Apple arm64 for "apple-arm64")."""
+    c_source = _clean_source(c_source)
+    work = Path(workdir or tempfile.mkdtemp(prefix="drdoom-"))
+    work.mkdir(parents=True, exist_ok=True)
+    src = work / f"{stem}.c"
+    src.write_text(c_source)
+    front = frontend_flags(arch, abi)
+    _check_preprocessed(front, src, c_source)
+    ll = work / f"{stem}.ll"
+    _run([*front, "-Xclang", "-disable-llvm-passes", "-fno-discard-value-names", "-S", "-emit-llvm",
+          "-o", str(ll), str(src)], "compile recovered C to LLVM IR", own=str(src))
+    ir = ll.read_text()
+    if _IR_ASM.search(ir):
+        raise BuildError("the compiled C contains inline assembly, which is not allowed", "")
+    return ir
+
+
 # ------------------------------------------------------------------ Apple arm64 by IR retargeting
 #
 # Apple's arm64 ABI differs from Linux AAPCS64 at call boundaries: callers extend char/short arguments to
@@ -350,8 +382,7 @@ _IR_ASM = re.compile(r'^module asm\b|\basm\s+(?:sideeffect\s+|alignstack\s+|inte
 def _compile_apple_arm64(src: Path, obj: Path, work: Path, arch: Arch) -> str | None:
     """C -> Apple-target IR (frontend only) -> retargeted IR -> ELF object (optimised once, here).
     Returns why the code can't follow Apple's ABI, or None."""
-    front = [clang(), *_APPLE_DRIVER, *COMMON_CFLAGS, *RECOMPILE_CFLAGS, *arch.extra_cflags,
-             "-ferror-limit=20", "-fno-color-diagnostics"]
+    front = frontend_flags(arch, APPLE_ARM64)
     _check_preprocessed(front, src, src.read_text())
     apple_ll = work / f"{src.stem}.apple.ll"
     _run([*front, "-Xclang", "-disable-llvm-passes", "-S", "-emit-llvm", "-o", str(apple_ll), str(src)],

@@ -50,9 +50,11 @@ from drdoom.decompile import DecompiledFunction
 from drdoom.outdir import OutDir, OutputError
 from drdoom.pipeline import (
     BOUNDED,
+    BOUNDED_ASSUMING,
     COUNTEREXAMPLE,
     FAILED,
     PROVEN,
+    PROVEN_ASSUMING,
     PROVER_BUG,
     TESTED,
     UNKNOWN,
@@ -96,8 +98,10 @@ def _check_sizes(**fields: Any) -> None:
             raise ToolError(f"{key} is {len(value):,} characters; the limit is {limits[key]:,}.{hint}")
 
 
-FINAL = (PROVEN, BOUNDED, TESTED, UNKNOWN)         # verdicts a function can rest at
-_RANK = {PROVEN: 4, BOUNDED: 3, TESTED: 2, UNKNOWN: 1}   # a weaker result never replaces a stronger one
+FINAL = (PROVEN, PROVEN_ASSUMING, BOUNDED, BOUNDED_ASSUMING, TESTED, UNKNOWN)   # verdicts a function can rest at
+# A weaker result never replaces a stronger one; a proof that relies on declared types ranks below one that doesn't.
+_RANK = {PROVEN: 6, PROVEN_ASSUMING: 5, BOUNDED: 4, BOUNDED_ASSUMING: 3, TESTED: 2, UNKNOWN: 1}
+DONE = tuple(v.lower() for v in FINAL)             # statuses that need no more work
 _STATUS_OF_KIND = {"counterexample": "counterexample", "build error": "build_error", "lint": "rejected"}
 _LABEL_OF_KIND = {"counterexample": "COUNTEREXAMPLE", "build error": "BUILD ERROR", "lint": "REJECTED"}
 
@@ -149,7 +153,7 @@ def agent_rules() -> str:
 @dataclass
 class FunctionState:
     rep: FunctionReport | None = None      # the current result (best final verdict, else the last attempt)
-    status: str = "todo"                   # todo | proven | tested | unknown | counterexample | build_error
+    status: str = "todo"                   # todo | proven | proven_assuming | bounded | ... | counterexample | build_error
     attempts: int = 0                      #   | rejected | prover_bug
     feedback: str = ""                     # the last attempt's repair feedback ("" if it passed)
     stem: str | None = None                # file stem of <stem>.c / <stem>.smt2 in out_dir
@@ -211,7 +215,7 @@ class Session:
             i = order.index(after) + 1
             order = order[i:] + order[:i]
         for e in order:
-            if e != after and self.states[e].status not in ("proven", "tested", "unknown"):
+            if e != after and self.states[e].status not in DONE:
                 return e
         return None
 
@@ -244,7 +248,8 @@ class Session:
         ctx = pipeline.CheckContext(self.image, self.base, Path(self.work.name), self.options, self._ret_use,
                                     contract.abi_of(self.image))
         try:
-            check = pipeline.check_candidate(ctx, rep, rnd, request, cand, code, callee_sigs)
+            check = pipeline.check_candidate(ctx, rep, rnd, request, cand, code, callee_sigs,
+                                             original_prototype=f.signature or "")
         except Exception as err:  # noqa: BLE001 - report it to the agent; the server keeps going
             log.exception("check_candidate crashed on %#x", e)
             rep.verdict, rep.detail = FAILED, f"internal error: {type(err).__name__}: {err}"
@@ -299,7 +304,9 @@ class Session:
             return
         try:
             if cproto.prototype_name(cand.prototype) == cand.name:
-                self.pipe.sigs[e] = cproto.parse_prototype(cand.prototype)
+                sig = pipeline.callee_signature(rep)
+                if sig is not None:
+                    self.pipe.sigs[e] = sig
                 self.pipe.recovered[e] = (cand.name, cand.prototype)
         except cproto.PrototypeError:
             pass
@@ -363,7 +370,7 @@ class Session:
             accepted = rep.verdict in pipeline.ACCEPTED
             rep.c_file = (str(self.out.file(f"{st.stem}.c", None if accepted else pipeline.ATTEMPTS))
                           if st.stem else None)
-            if rep.certificate and st.stem and rep.verdict in (PROVEN, BOUNDED):
+            if rep.certificate and st.stem and rep.verdict in pipeline.CERTIFIED:
                 rep.certificate = str(self.out.file(f"{st.stem}.smt2"))
                 rep.certificate_extra = {k: str(self.out.file(st.stem + k)) for k in rep.certificate_extra
                                          if k in pipeline.CERT_SUFFIXES[1:]}
@@ -372,7 +379,9 @@ class Session:
             if rep.verdict != PROVER_BUG and _NAME_OK.fullmatch(rep.name) and _plain_prototype(rep.prototype):
                 try:
                     if cproto.prototype_name(rep.prototype) == rep.name:
-                        self.pipe.sigs[e] = cproto.parse_prototype(rep.prototype)
+                        sig = pipeline.callee_signature(rep)
+                        if sig is not None:
+                            self.pipe.sigs[e] = sig
                         self.pipe.recovered[e] = (rep.name, rep.prototype)
                 except cproto.PrototypeError:
                     pass
@@ -389,7 +398,7 @@ _NONE = type(None)
 # Every FunctionReport field but `entry`, with the JSON types report.json may hold for it.
 _REPORT_FIELDS: dict[str, Any] = {
     "orig_name": str, "name": str, "prototype": str, "signature": (dict, _NONE), "verdict": str,
-    "detail": str, "attempts": int, "repairs": int, "model": str, "cost_usd": (int, float), "tokens": dict,
+    "label": str, "assumes": list, "abi": (dict, _NONE), "detail": str, "attempts": int, "repairs": int, "model": str, "cost_usd": (int, float), "tokens": dict,
     "prover": (dict, _NONE), "counterexample": (dict, _NONE), "fuzz": (dict, _NONE), "c_file": (str, _NONE),
     "certificate": (str, _NONE), "certificate_extra": dict, "notes": str, "rounds": list}
 _ROUND_FIELDS = {"round": int, "stage": str, "outcome": str, "detail": str}
@@ -621,8 +630,9 @@ def create_server(store: Store | None = None) -> MCPServer:
         """Load a binary and analyze it with Ghidra (first call per binary takes seconds to minutes; later
         calls are instant). Returns every function drdoom can prove, in call-graph order (callees before
         their callers): recover them in this order so each caller sees its callees' recovered names and
-        prototypes. Status per function: todo, proven, tested, unknown, counterexample, build_error,
-        rejected, prover_bug."""
+        prototypes. Status per function: todo, proven, proven_assuming, bounded, bounded_assuming, tested,
+        unknown, counterexample, build_error, rejected, prover_bug. The _assuming ones are proven only if
+        callers and callees use values as the declared types say (the label names the types)."""
         _check_sizes(binary=binary, out_dir=out_dir)
         with store.lock:
             s = store.open(binary, out_dir)
@@ -663,8 +673,8 @@ def create_server(store: Store | None = None) -> MCPServer:
             pos = s.order.index(e) + 1
             head = [f"function {e:#x} {s.funcs[e].name}: {pos} of {len(s.order)} in call-graph order; "
                     f"status {st.status}" + (f" after {st.attempts} attempt(s)" if st.attempts else "")]
-            if st.status in ("proven", "tested", "unknown") and st.rep:
-                head.append(f"Already {st.rep.verdict} as {st.rep.prototype}"
+            if st.status in DONE and st.rep:
+                head.append(f"Already {st.rep.label or st.rep.verdict} as {st.rep.prototype}"
                             + (" (restored from report.json, not re-checked)" if st.restored else "")
                             + ". Resubmitting is allowed; a weaker result will not replace it.")
             elif st.feedback:
@@ -767,7 +777,10 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
         "verdict": rep.verdict if check.done else _LABEL_OF_KIND.get(check.kind, "FAILED"),
         "status": st.status, "detail": rep.detail, "prover": rep.prover,
         "signature": rep.signature, "fuzz": rep.fuzz}
-    head = f"{data['verdict']}: {rep.name} for {s.funcs[e].name} @ {e:#x} (attempt {st.attempts})"
+    if rep.label:
+        data.update(label=rep.label, assumes=list(rep.assumes))
+    shown = rep.label if check.done and rep.label else data["verdict"]
+    head = f"{shown}: {rep.name} for {s.funcs[e].name} @ {e:#x} (attempt {st.attempts})"
     if check.done:
         data.update(c_file=rep.c_file, certificate=rep.certificate,
                     certificate_extra=rep.certificate_extra or None, next=f"{nxt:#x}" if nxt is not None else None)
@@ -779,6 +792,14 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
             body = (f"The compiled C equals the machine code for every input within the loop bound "
                     f"({rep.detail}).\nWrote {rep.c_file} and {rep.certificate}.\n"
                     f"Callers now get: {rep.prototype}")
+        elif rep.verdict in (PROVEN_ASSUMING, BOUNDED_ASSUMING):
+            within = " within the loop bound" if rep.verdict == BOUNDED_ASSUMING else ""
+            body = (f"Proven{within}, but only under an assumption drdoom cannot check: {'; '.join(rep.assumes)}. "
+                    "Compared in full, the two versions differ in bits that this type says are unused "
+                    "(e.g. the upper bits of the return register); the proof holds if every caller and callee "
+                    f"uses the values as these types say ({rep.detail}). Accepted with this label, never as "
+                    f"plain PROVEN.\nWrote {rep.c_file} and {rep.certificate}.\n"
+                    f"Callers now get: {rep.prototype}")
         elif rep.verdict == PROVER_BUG:
             body = (f"{rep.detail}\nThis is a drdoom bug, not a problem with your C: nothing was recorded as "
                     "proven. Please report it, and move on.")
@@ -786,7 +807,7 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
             body = (f"No proof: {rep.detail}. Accepted as {rep.verdict}; wrote {rep.c_file}.\n"
                     f"Callers now get: {rep.prototype}")
         if st.rep is not rep:
-            body += f"\n(The earlier {st.rep.verdict} result for this function stands.)"
+            body += f"\n(The earlier {st.rep.label or st.rep.verdict} result for this function stands.)"
         return _result(f"{head}\n\n{body}\n\n{nxt_text}", data)
 
     data.update(feedback=check.feedback, lint=check.lint or None, build_log=check.build_log or None,
