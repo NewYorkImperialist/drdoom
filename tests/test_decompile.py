@@ -1,22 +1,22 @@
 """Ghidra integration: analyze stripped builds of the spike target and check what the LLM will be given.
 
-Skipped unless PyGhidra is installed (`uv sync --extra ghidra`) and a Ghidra install is found
-($GHIDRA_INSTALL_DIR, else the local install below).
+Skipped unless PyGhidra is installed (`uv sync --extra ghidra`) and a Ghidra install is found the way
+`drdoom setup` finds one: $GHIDRA_INSTALL_DIR, then `ghidra_dir` in $DRDOOM_HOME/config.toml, then a Ghidra
+that `drdoom setup` downloaded into $DRDOOM_HOME/ghidra.
 """
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import pytest
 
-from drdoom import binfmt, build
+from drdoom import binfmt, build, config
 from drdoom import decompile as dc
+from drdoom import setup as dsetup
 from drdoom.arch import AARCH64, X86_64
 from drdoom.decompile import DecompiledFunction, call_graph_order
 
-LOCAL_GHIDRA = Path("/Users/jaydenlin/dev/re/turing-complete/tools/ghidra-12.1.4/ghidra_12.1.4_PUBLIC")
 TARGET_C = Path(__file__).parent.parent / "spike" / "target.c"
 NAMES = ["clamp", "abs_diff", "rotl32", "is_pow2", "sat16", "move_point", "header_sum", "next_state",
          "scaled_clamp", "bump", "str_len", "checksum", "copy_bytes"]
@@ -24,10 +24,11 @@ TARGETS = {"aarch64-macho": (AARCH64, "macho", "target.dylib"), "x86_64-elf": (X
 
 
 def _ghidra_dir() -> Path | None:
-    for cand in (os.environ.get("GHIDRA_INSTALL_DIR"), LOCAL_GHIDRA):
-        if cand and dc.find_ghidra(cand):
-            return Path(cand)
-    return None
+    try:
+        cfg = config.load()
+    except Exception:  # noqa: BLE001 - an unreadable config means no configured Ghidra: skip, don't error
+        cfg = config.Config()
+    return dsetup.find_ghidra(None, cfg).path
 
 
 GHIDRA = _ghidra_dir()
