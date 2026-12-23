@@ -1,0 +1,37 @@
+"""equiv._assumption_text: the assumptions recorded with a proof, whole, for the proof's architecture. Text that
+applies only to x86-64 is left out on arm64 by clause, never by line, so no arm64 assumption loses a part."""
+
+from __future__ import annotations
+
+from drdoom import equiv
+from drdoom.arch import AARCH64, X86_64
+
+
+def by_number(arch) -> dict[str, str]:
+    return {t.split(".", 1)[0]: t for t in equiv._assumption_text(arch)}
+
+
+def test_every_assumption_is_one_entry():
+    x86 = by_number(X86_64)
+    assert list(x86) == [f"A{i}" for i in range(1, len(x86) + 1)], list(x86)
+    assert all("\n" not in t and "  " not in t for t in x86.values())
+
+
+def test_arm64_a7_and_a8_are_complete():
+    a = by_number(AARCH64)
+    a7 = a["A7"]
+    assert a7.startswith("A7. A callee that may reach the caller's frame"), a7
+    assert "don't point at a slot the caller saved a register in (one holding the register's entry value at " \
+           "the call, from which the register is restored at exit)." in a7, a7
+    assert "saved-register slots included, and leaves the same bytes there in both versions." in a7, a7
+    assert a["A8"].endswith("(compiled code never reads its outgoing argument area back)."), a["A8"]
+
+
+def test_x86_only_text_is_left_out_on_arm64_and_kept_on_x86():
+    a, x = by_number(AARCH64), by_number(X86_64)
+    assert not any("x86-64" in t for t in a.values()), [t for t in a.values() if "x86-64" in t]
+    assert "A5" not in a and x["A5"].startswith("A5. (x86-64)")
+    assert a["A3"].endswith("(callers don't pass pointers into a callee's future frame)."), a["A3"]
+    assert "nor, on x86-64, at the return address the call pushed" in x["A3"]
+    assert "that return address (x86-64) or at a slot the caller saved" in x["A7"]
+    assert set(x) - set(a) == {"A5"}

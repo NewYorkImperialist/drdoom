@@ -784,10 +784,26 @@ def backstop_text(timeout_ms: int | None) -> str:
             "work budget ran out: this answer depends on machine load and is not reproducible")
 
 
+# Clauses of the assumptions above that apply only to x86-64 (an assumption that starts "(x86-64)" is left out
+# whole). Removed on other architectures, so the rest of each assumption stays intact.
+_X86_ONLY_CLAUSES = (", nor, on x86-64, at the return address the call pushed", "that return address (x86-64) or at ")
+
+
 def _assumption_text(arch: Arch) -> list[str]:
-    text = __doc__.split("Assumptions")[1].split("\nRelaxations")[0]
-    lines = [ln.strip() for ln in text.splitlines()[1:] if ln.strip()]
-    return [ln for ln in lines if arch.name == "x86_64" or "x86-64" not in ln]
+    """The assumptions in this module's docstring that apply to `arch`, one whole assumption per entry."""
+    text = __doc__.split("\nAssumptions")[1].split("\nRelaxations")[0].split("\n", 1)[1]
+    out = []
+    for item in re.split(r"\n(?=\s*A\d+\.)", text):
+        item = " ".join(item.split())
+        if not item:
+            continue
+        if arch.name != "x86_64":
+            if item.split(" ", 1)[1].startswith("(x86-64)"):
+                continue
+            for clause in _X86_ONLY_CLAUSES:
+                item = item.replace(clause, "")
+        out.append(item)
+    return out
 
 
 def _keep_saved(inputs: Inputs, paths: list[PathResult]) -> list[z3.BoolRef]:
