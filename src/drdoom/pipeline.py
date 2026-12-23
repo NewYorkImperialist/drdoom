@@ -400,7 +400,8 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
         rec = build.recompile(result.c_source, result.name, ctx.image.arch, pinned,
                               workdir=ctx.work / f"{rep.entry:x}-{rnd}", base=ctx.base)
     except build.BuildError as e:
-        rep.rounds.append(Round(rnd, "build", "build error", f"{e.msg}\n{e.log}".strip()))
+        # The log is already filtered (build.filter_log); report.json keeps only its error lines.
+        rep.rounds.append(Round(rnd, "build", "build error", f"{e.msg}\n{build.summarize_log(e.log)}".strip()))
         return Check(False, "build error", f"BUILD ERROR: {e.msg}.\n{e.log}".strip(),
                      build_log=f"{e.msg}\n{e.log}".strip())
     pair = verify.Pair(ctx.image, rep.entry, code, rec, sig, callee_sigs, result.name)

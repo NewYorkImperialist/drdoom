@@ -135,6 +135,16 @@ def test_repair_after_build_error(x86, tmp_path):
     assert "error:" in feedback
 
 
+def test_report_json_keeps_a_short_build_summary_not_the_log(x86, tmp_path):
+    broken = answer("clamp", "int clamp(int v, int a, int b) { return v + ; }")
+    report, scribe, _ = run(x86, ["clamp"], {"clamp": [broken, good("clamp")]}, tmp_path)
+    (_, feedback), = scribe.feedback
+    assert "return v + ;" in feedback                          # the repair text has the quoted line
+    rnd = json.loads((tmp_path / "out" / "report.json").read_text())["functions"][0]["rounds"][0]
+    assert rnd["stage"] == "build" and "error: expected expression" in rnd["detail"]
+    assert "return v + ;" not in rnd["detail"] and "/" not in rnd["detail"]
+
+
 def test_repair_after_lint_problem(x86, tmp_path):
     noisy = answer("clamp", "#include <string.h>\n" + CASES["clamp"][1])
     report, scribe, _ = run(x86, ["clamp"], {"clamp": [noisy, good("clamp")]}, tmp_path)

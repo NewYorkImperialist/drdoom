@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
 import tempfile
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -42,23 +44,100 @@ def macos_sdk() -> str:
 
 TOOL_TIMEOUT_S = 120                  # wall clock per clang / lld call
 TOOL_MAX_FILE = 64 << 20              # largest file a tool may write (a huge static array, #embed, ...)
+TOOL_MAX_MEM = 4 << 30                # address space per tool (Linux; macOS does not enforce RLIMIT_AS)
 
 
 def _limits() -> None:                # runs in the child before exec
     import resource
     resource.setrlimit(resource.RLIMIT_FSIZE, (TOOL_MAX_FILE, TOOL_MAX_FILE))
     resource.setrlimit(resource.RLIMIT_CPU, (TOOL_TIMEOUT_S, TOOL_TIMEOUT_S))
+    try:
+        # On macOS RLIMIT_AS is RLIMIT_RSS, which the kernel ignores and setrlimit refuses to lower: keep
+        # the other limits and the wall-clock timeout there. An exception here would fail every build.
+        resource.setrlimit(resource.RLIMIT_AS, (TOOL_MAX_MEM, TOOL_MAX_MEM))
+    except (ValueError, OSError):
+        pass
 
 
-def _run(cmd: list[str], what: str) -> str:
+# -- compiler output ----------------------------------------------------------------------------
+# It goes back to the agent (or the API) and into report.json, so only what is about the candidate's
+# own file is kept: a diagnostic located in any other file can quote that file's lines.
+
+MAX_LOG = 4000                        # characters of filtered compiler output kept
+MAX_LOG_LINE = 400                    # characters per line
+_DIAG = re.compile(r"^(?P<file>[^\s:][^:\n]*?):\d+(?::\d+)?: "
+                   r"(?:fatal error|error|warning|note|remark): ")
+_ABS_DIR = re.compile(r"(?<![\w.~-])/(?:[^\s/:'\"`()<>]+/)+")   # an absolute directory prefix
+
+
+def _printable(s: str) -> str:
+    """Controls (ESC, BEL, C1) and characters that hide or reorder text escaped; newlines and tabs kept."""
+    out = []
+    for ch in s:
+        o = ord(ch)
+        if ch in "\n\t":
+            out.append(ch)
+        elif o < 0x20 or 0x7F <= o <= 0x9F:
+            out.append(f"\\x{o:02x}")
+        elif o > 0x7F and (unicodedata.category(ch) in ("Cf", "Co", "Cn", "Zl", "Zp")):
+            out.append(f"\\u{{{o:04x}}}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def filter_log(raw: str, own: str | None = None) -> str:
+    """Compiler/linker output made safe to show and store: diagnostics located in files other than `own`
+    (the candidate's source) dropped with their quoted lines, directory prefixes of host paths removed,
+    control and hidden characters escaped, lines and the total capped."""
+    own_dir = str(Path(own).parent) + os.sep if own else None
+    kept: list[str] = []
+    keep, omitted = True, 0
+    for line in raw.splitlines():
+        m = _DIAG.match(line)
+        if m:
+            keep = own is None or m.group("file") == own
+            omitted += not keep
+        elif line.startswith("In file included from") or line.startswith("                 from "):
+            continue
+        elif line[:1] not in (" ", "\t", ""):
+            keep = True                                  # ld.lld:, clang:, ">>> ", "N errors generated."
+        if not keep:
+            continue
+        if own_dir:
+            line = line.replace(own_dir, "")
+        line = _ABS_DIR.sub("", line)
+        if len(line) > MAX_LOG_LINE:
+            line = line[:MAX_LOG_LINE] + f" ... ({len(line) - MAX_LOG_LINE} more characters)"
+        kept.append(line)
+    if omitted:
+        kept.append(f"({omitted} diagnostic(s) located in other files omitted)")
+    text = _printable("\n".join(kept))
+    if len(text) > MAX_LOG:
+        text = text[:MAX_LOG] + f"\n... ({len(text) - MAX_LOG} more characters)"
+    return text
+
+
+def summarize_log(log: str, max_lines: int = 5, width: int = 200) -> str:
+    """The error lines of a (filtered) log, for report.json: no quoted source, a few lines at most."""
+    errors = [ln for ln in log.splitlines() if re.search(r"\b(?:fatal error|error): ", ln)]
+    if not errors:
+        errors = [ln for ln in log.splitlines() if ln.strip()][:1]
+    out = [ln[:width] for ln in errors[:max_lines]]
+    if len(errors) > max_lines:
+        out.append(f"... and {len(errors) - max_lines} more errors")
+    return "\n".join(out)
+
+
+def _run(cmd: list[str], what: str, own: str | None = None) -> str:
     # stdin from /dev/null: `#include "/dev/stdin"` must not read the MCP server's protocol pipe.
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+        p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
                            timeout=TOOL_TIMEOUT_S, preexec_fn=_limits)
     except subprocess.TimeoutExpired:
         raise BuildError(f"{what} failed: took longer than {TOOL_TIMEOUT_S} s", "") from None
     if p.returncode != 0:
-        raise BuildError(f"{what} failed", p.stderr[-4000:])
+        raise BuildError(f"{what} failed", filter_log(p.stderr, own))
     return p.stdout
 
 
@@ -122,18 +201,18 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
     exe = work / f"{func}.elf"
     cflags = [clang(), f"--target={arch.clang_target_elf}", *COMMON_CFLAGS, *RECOMPILE_CFLAGS,
               *arch.extra_cflags, "-ferror-limit=20", "-fno-color-diagnostics"]
-    pre = _run([*cflags, "-E", "-P", str(src)], "preprocess recovered C")
+    pre = _run([*cflags, "-E", "-P", str(src)], "preprocess recovered C", own=str(src))
     # Include probes are evaluated by the preprocessor and vanish from its output: check the raw text too.
     m = _PP_FORBIDDEN.search(pre) or _PROBE.search(c_source.replace("\\\n", ""))
     if m:
         raise BuildError(f"after preprocessing, the C uses {m.group(0)!r}, which is not allowed "
                          "(no inline assembly or include probes)", "")
-    _run([*cflags, "-c", "-o", str(obj), str(src)], "compile recovered C")
+    _run([*cflags, "-c", "-o", str(obj), str(src)], "compile recovered C", own=str(src))
     cmd = [str(LLD), "--no-pie", "-static", f"--entry={func}", f"-Ttext={base:#x}",
            f"--image-base={base - 0x1000:#x}", "-o", str(exe), str(obj)]
     for name, addr in sorted(pinned.items()):
         cmd.append(f"--defsym={name}={addr:#x}")
-    _run(cmd, "link recovered C")
+    _run(cmd, "link recovered C", own=str(src))
     image = binfmt.load(exe)
     if func not in image.functions:
         raise BuildError(f"function {func!r} not found after linking", "")
