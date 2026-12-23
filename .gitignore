@@ -25,3 +25,4 @@ drdoom-out/
 # zlib prover survey (downloaded source, outputs)
 spike/zlib/vendor/
 spike/zlib/out/
+spike/mutation/out/
