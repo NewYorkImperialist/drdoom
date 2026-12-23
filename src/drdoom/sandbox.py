@@ -347,7 +347,7 @@ def macos_profile(cmd: list[str], workdir: str | None, read: list[str] = (), run
     tools = toolchain_roots(cmd)
     system_read = ["/usr/lib", "/System/Library", "/System/Volumes/Preboot/Cryptexes", "/System/Cryptexes",
                    "/Library/Apple/System/Library", "/Library/Apple/usr/libexec/oah", "/private/var/db/dyld",
-                   "/private/var/db/timezone", "/opt/homebrew/etc/clang"]
+                   "/private/var/db/timezone", "/opt/homebrew/etc/clang", "/usr/local/etc/clang"]
     run_all = sorted({*run, *(os.path.realpath(p) for p in run)})
     readable = [*tools, *system_read, *read, *run_all, *([workdir] if workdir else [])]
 

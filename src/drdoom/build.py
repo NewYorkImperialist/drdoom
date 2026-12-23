@@ -24,8 +24,11 @@ from drdoom.contract import APPLE_ARM64
 from drdoom.arch import Arch
 from drdoom.equiv import RECOMPILED_BASE
 
-LLVM_BIN = Path("/opt/homebrew/opt/llvm/bin")
-LLD = Path("/opt/homebrew/opt/lld/bin/ld.lld")
+# Homebrew's LLVM and lld: /opt/homebrew on Apple silicon, /usr/local on Intel Macs.
+LLVM_BIN = next((p for p in (Path("/opt/homebrew/opt/llvm/bin"), Path("/usr/local/opt/llvm/bin")) if p.exists()),
+                Path("/opt/homebrew/opt/llvm/bin"))
+LLD = next((p for p in (Path("/opt/homebrew/opt/lld/bin/ld.lld"), Path("/usr/local/opt/lld/bin/ld.lld"))
+            if p.exists()), Path("/opt/homebrew/opt/lld/bin/ld.lld"))
 
 # Flags shared by original test builds and recompiled functions, so "same compiler" is a fair claim.
 COMMON_CFLAGS = ["-O2", "-ffreestanding", "-fno-stack-protector", "-fno-asynchronous-unwind-tables",
@@ -536,9 +539,28 @@ def _clean_source(c_source: str) -> str:
 
 @functools.lru_cache(maxsize=None)
 def _resource_include(cc: str) -> Path:
-    """clang's own header folder (stdint.h, stddef.h, stdbool.h): the only files a candidate may open."""
-    out = _run([cc, "-print-resource-dir"], "query clang's resource folder").strip()
+    """clang's own header folder (stdint.h, stddef.h, stdbool.h): the only files a candidate may open, and
+    the only folder its #include searches (`frontend_flags`). Asked without the sandbox: the query reads no
+    input (like `clang --version`), and the folder goes into report.json's flags even when compiling is
+    refused."""
+    try:
+        p = subprocess.run([cc, "-print-resource-dir"], capture_output=True, text=True, timeout=30,
+                           stdin=subprocess.DEVNULL, env=sandbox.CHILD_ENV)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise BuildError(f"query clang's resource folder failed: {e}", "") from None
+    out = p.stdout.strip()
+    if p.returncode != 0 or not out:
+        raise BuildError("query clang's resource folder failed", filter_log(p.stderr))
     return Path(out).resolve() / "include"
+
+
+def _header_flags(cc: str) -> list[str]:
+    """Search clang's own freestanding headers and nothing else: no /usr/include (a distribution's clang
+    finds the C library's stdint.h there, which the opened-files check then refuses), no SDK."""
+    try:
+        return ["-nostdinc", "-isystem", str(_resource_include(cc))]
+    except BuildError:
+        return ["-nostdinc"]              # then <stdint.h> is "not found", which says what is wrong
 
 
 def _dependencies(deps: str | Path) -> list[str]:
@@ -610,10 +632,10 @@ def frontend_flags(arch: Arch, abi: str = "") -> list[str]:
     if abi == APPLE_ARM64:
         if arch.name != "aarch64":
             raise ValueError(f"abi {abi!r} needs an aarch64 original, not {arch.name}")
-        return [clang(), *_APPLE_DRIVER, *COMMON_CFLAGS, *RECOMPILE_CFLAGS, *arch.extra_cflags,
-                "-ferror-limit=20", "-fno-color-diagnostics"]
-    return [clang(), f"--target={arch.clang_target_elf}", *COMMON_CFLAGS, *RECOMPILE_CFLAGS,
-            *arch.extra_cflags, "-ferror-limit=20", "-fno-color-diagnostics"]
+        return [clang(), *_APPLE_DRIVER, *_header_flags(clang()), *COMMON_CFLAGS, *RECOMPILE_CFLAGS,
+                *arch.extra_cflags, "-ferror-limit=20", "-fno-color-diagnostics"]
+    return [clang(), f"--target={arch.clang_target_elf}", *_header_flags(clang()), *COMMON_CFLAGS,
+            *RECOMPILE_CFLAGS, *arch.extra_cflags, "-ferror-limit=20", "-fno-color-diagnostics"]
 
 
 def emit_ir(c_source: str, arch: Arch, abi: str = "", workdir: Path | None = None, stem: str = "facts") -> str:

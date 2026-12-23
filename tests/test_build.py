@@ -1,6 +1,7 @@
 """The recompile step is hardened against C that tries to escape it (security review F2)."""
 
 import pytest
+from pathlib import Path
 
 from drdoom import build, sandbox
 from drdoom.arch import AARCH64
@@ -216,3 +217,33 @@ def test_gcc_dependency_is_no_existence_oracle(outside, tmp_path, text_checks_on
 
 def test_link_ignores_dependent_libraries():
     assert "--no-dependent-libraries" in build.LLD_FLAGS
+
+
+# -- headers: only clang's own freestanding ones, never the system's (Ubuntu's clang found /usr/include) ----
+
+@pytest.mark.parametrize("arch_name,abi", [("x86_64", ""), ("aarch64", ""), ("aarch64", "apple-arm64")])
+def test_only_clangs_own_header_folder_is_searched(arch_name, abi):
+    """The include search list (clang -### shows the folders the driver adds) holds clang's resource
+    folder and nothing else: no /usr/include, /usr/local/include or SDK, on any OS."""
+    import shlex
+    import subprocess
+    from drdoom.arch import ARCHES
+    flags = build.frontend_flags(ARCHES[arch_name], abi)
+    p = subprocess.run([*flags, "-###", "-c", "-x", "c", "/dev/null", "-o", "/dev/null"], capture_output=True,
+                       text=True, stdin=subprocess.DEVNULL)
+    cc1 = shlex.split(next(ln for ln in p.stderr.splitlines() if '"-cc1"' in ln))
+    own = build._resource_include(build.clang())
+    dirs = [cc1[i + 1] for i, a in enumerate(cc1[:-1])
+            if a in ("-isystem", "-internal-isystem", "-internal-externc-isystem", "-I", "-idirafter",
+                     "-iquote", "-isysroot")]
+    assert dirs and all(Path(d).resolve() == own for d in dirs), dirs
+
+
+def test_header_folder_lookup_needs_no_sandbox(monkeypatch):
+    # frontend_flags goes into report.json's build record, which is written even when compiling is refused.
+    monkeypatch.setattr(sandbox, "pick", lambda: sandbox.NONE)
+    build._resource_include.cache_clear()
+    try:
+        assert "-nostdinc" in build.frontend_flags(AARCH64)
+    finally:
+        build._resource_include.cache_clear()
