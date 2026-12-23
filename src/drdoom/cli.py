@@ -35,14 +35,48 @@ def _print_check(out: Output, c: _setup.Check) -> None:
     if out.json:
         return
     line = Text()
-    line.append("  ✓ " if c.ok else "  ✗ ", style="bold green" if c.ok else "bold red")
+    if c.ok:
+        line.append("  ✓ ", style="bold green")
+    elif c.optional:
+        line.append("  - ", style="bold yellow")
+    else:
+        line.append("  ✗ ", style="bold red")
     line.append(f"{c.name:<24}", style="bold")
     if c.detail:
         line.append(c.detail, style="dim" if c.ok else "")
+    if not c.ok and c.note:
+        line.append(f"  ({c.note})", style="dim")
     out.console.print(line, soft_wrap=True)
-    if not c.ok and c.hint:
-        for h in c.hint.splitlines():
-            out.console.print(Text(f"      fix: {h}", style="yellow"), soft_wrap=True)
+
+
+def _print_fixes(out: Output, checks: list[_setup.Check]) -> None:
+    """What is missing, and the command that fixes each, after the check list."""
+    if out.json:
+        return
+    need = _setup.missing(checks)
+    extra = [c for c in checks if not c.ok and c.optional]
+    out.console.print()
+    if not need:
+        out.console.print(Text("All checks passed.", style="bold green"))
+    else:
+        n = len(need)
+        out.console.print(Text(f"Missing {n} thing{'s' if n > 1 else ''}. To fix:",
+                               style="bold red"))
+        _print_fix_list(out, need)
+    if extra:
+        out.console.print(Text("Optional:", style="bold yellow"))
+        _print_fix_list(out, extra)
+    if need:
+        out.console.print(Text("Then run drdoom setup again.", style="dim"))
+
+
+def _print_fix_list(out: Output, checks: list[_setup.Check]) -> None:
+    width = max(len(c.name) for c in checks) + 2
+    for c in checks:
+        lines = c.hint.splitlines() or ["(no automatic fix: see the line above)"]
+        for i, h in enumerate(lines):
+            label = c.name if i == 0 else ""
+            out.console.print(Text(f"  {label:<{width}}{h}", style="yellow"), soft_wrap=True)
 
 
 def _offer_ghidra_download(out: Output, yes: bool) -> tuple[Path, str] | None:
@@ -123,14 +157,13 @@ def setup(ctx: click.Context, ghidra_path: Path | None, yes: bool) -> None:
     if not by_name["Claude credentials"].ok:
         out.persona(Events.missing_credentials)
 
-    ok = all(c.ok for c in checks)
-    if not out.json:
-        out.console.print()
-        out.console.print(Text("All checks passed." if ok else "Some checks failed.",
-                               style="bold green" if ok else "bold red"))
+    ok = not _setup.missing(checks)
+    _print_fixes(out, checks)
     out.emit_json({
         "command": "setup", "ok": ok,
         "checks": [c.to_dict() for c in checks],
+        "missing": [{"name": c.name, "fix": c.hint.splitlines(), "note": c.note}
+                    for c in _setup.missing(checks)],
         "ghidra_dir": str(found.path) if found.path else None,
         "config_path": str(_config.config_path()), "config_saved": saved_config,
         "messages": out.messages, "errors": out.errors,

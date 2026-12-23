@@ -47,6 +47,7 @@ def fast_checks(monkeypatch):
     monkeypatch.setattr(dsetup, "check_modules", lambda: [dsetup.Check("python module z3", True)])
     monkeypatch.setattr(dsetup, "check_java", ok("JDK 21+"))
     monkeypatch.setattr(dsetup, "check_credentials", ok("Claude credentials"))
+    monkeypatch.setattr(dsetup, "check_z3_cli", ok("z3 command"))
 
 
 def make_ghidra(parent: Path, version: str = "9.9.1", name: str | None = None) -> Path:
@@ -293,6 +294,62 @@ def test_setup_json_and_quiet(tmp_path, monkeypatch, fast_checks):
     assert "[placeholder]" not in quiet.output and "██" not in quiet.output
     assert "Claude credentials" in quiet.stdout
     assert "ant auth login   # or set ANTHROPIC_API_KEY" in quiet.stdout
+
+
+def test_setup_lists_what_is_missing_with_one_fix_each(tmp_path, monkeypatch, fast_checks):
+    monkeypatch.setenv("GHIDRA_INSTALL_DIR", str(make_ghidra(tmp_path, "8.8")))
+    monkeypatch.setattr(dsetup, "check_clang",
+                        lambda: dsetup.Check("clang", False, "not found", "brew install llvm"))
+    monkeypatch.setattr(dsetup, "check_java",
+                        lambda: dsetup.Check("JDK 21+", False, "no java found",
+                                             "brew install --cask temurin@21", note="Ghidra needs it"))
+    monkeypatch.setattr(dsetup, "check_z3_cli",
+                        lambda: dsetup.Check("z3 command", False, "not on PATH", "brew install z3",
+                                             optional=True))
+    r = run(["--quiet", "setup"])
+    assert r.exit_code == 1
+    tail = r.stdout.split("Missing 2 things. To fix:")[1]
+    fixes, optional = tail.split("Optional:")
+    assert [ln.split()[0] for ln in fixes.strip().splitlines()] == ["clang", "JDK"]
+    assert "brew install llvm" in fixes and "brew install --cask temurin@21" in fixes
+    assert "brew install z3" in optional and "Then run drdoom setup again." in optional
+    assert "(Ghidra needs it)" in r.stdout
+
+    doc = json.loads(run(["--json", "setup"]).stdout)
+    assert [m["name"] for m in doc["missing"]] == ["clang", "JDK 21+"]
+    assert doc["missing"][0]["fix"] == ["brew install llvm"]
+
+
+def test_setup_optional_check_does_not_fail(tmp_path, monkeypatch, fast_checks):
+    monkeypatch.setenv("GHIDRA_INSTALL_DIR", str(make_ghidra(tmp_path, "8.8")))
+    monkeypatch.setattr(dsetup, "check_z3_cli",
+                        lambda: dsetup.Check("z3 command", False, "not on PATH", "brew install z3",
+                                             optional=True))
+    r = run(["--quiet", "setup"])
+    assert r.exit_code == 0, r.output
+    assert "All checks passed." in r.stdout and "brew install z3" in r.stdout
+    assert json.loads(run(["--json", "setup"]).stdout)["missing"] == []
+
+
+@pytest.mark.parametrize("platform, which, pm", [
+    ("darwin", set(), "brew"), ("linux", {"apt-get"}, "apt"), ("linux", {"dnf"}, "dnf"),
+    ("linux", set(), "other"), ("win32", set(), "other")])
+def test_install_hints_follow_the_platform(monkeypatch, platform, which, pm):
+    monkeypatch.setattr(dsetup.sys, "platform", platform)
+    monkeypatch.setattr(dsetup.shutil, "which", lambda name: f"/usr/bin/{name}" if name in which else None)
+    assert dsetup.package_manager() == pm
+    for tool in dsetup.INSTALL:
+        assert dsetup.install_hint(tool) == dsetup.INSTALL[tool][pm]
+    if pm == "apt":
+        assert dsetup.install_hint("java") == "sudo apt-get install -y openjdk-21-jdk"
+
+
+def test_missing_credentials_say_when_they_matter(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    monkeypatch.setattr(dsetup.shutil, "which", lambda name: None)
+    c = dsetup.check_credentials()
+    assert not c.ok and not c.optional and "drdoom prove" in c.note
 
 
 def test_credentials_hint_when_ant_missing(monkeypatch):
