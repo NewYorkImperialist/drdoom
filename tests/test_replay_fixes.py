@@ -324,3 +324,32 @@ def test_frame_address_in_an_undeclared_register_of_both_versions_is_still_writt
     b = STRAY.replace("  mov eax, dword ptr [rsp+8]\n", "  mov eax, 5\n")
     fz = pair(STRAY.format(call=CALL_H), b.format(call=CALL_H), Signature(4, []), {H: Signature(0, [4])}).fuzz(50)
     assert not fz.ok and "return value" in fz.failure[0], fz
+
+
+# ------------------------------------------------------------------------------------------------ X7, X10
+
+TWO_PTRS = "  push rbx\n  mov rbx, rsi\n{nop}  call rdi\n  mov edi, {arg}\n  call rbx\n  pop rbx\n  ret\n"
+
+
+def test_two_calls_through_pointers_agree():
+    """X7: void f(void (*p)(void), void (*q)(int)) { p(); q(1); }. The second call has no Signature, so all
+    argument registers are compared; the ones the code doesn't set hold what the first callee left, which is
+    the same in both versions (it was per-version junk: a difference on every run)."""
+    a, b = TWO_PTRS.format(nop="", arg=1), TWO_PTRS.format(nop="  nop\n", arg=1)
+    fz = pair(a, b, Signature(0, [8, 8])).fuzz(100)
+    assert fz.ok and fz.enough, fz
+    wrong = pair(a, TWO_PTRS.format(nop="", arg=2), Signature(0, [8, 8])).fuzz(50)
+    assert not wrong.ok and "calls" in wrong.failure[0], wrong
+
+
+def test_pointer_call_returning_two_registers():
+    """X10: struct pair f(struct pair (*fp)(void)) { return fp(); }, as a tail call and as call + ret. A callee
+    with no Signature leaves the second result register shared by both versions, like the first."""
+    tail_a, tail_b = "  mov rax, rdi\n  jmp rax\n", "  mov r11, rdi\n  jmp r11\n"
+    call_a = "  push rbx\n  call rdi\n  pop rbx\n  ret\n"
+    call_b = "  push rbx\n  mov r11, rdi\n  call r11\n  pop rbx\n  ret\n"
+    for a, b in ((tail_a, tail_b), (call_a, call_b)):
+        fz = pair(a, b, Signature(16, [8])).fuzz(60)
+        assert fz.ok and fz.enough, fz
+    wrong = pair(call_a, "  push rbx\n  call rdi\n  inc rdx\n  pop rbx\n  ret\n", Signature(16, [8])).fuzz(30)
+    assert not wrong.ok and "second register" in wrong.failure[0], wrong
