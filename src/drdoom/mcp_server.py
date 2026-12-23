@@ -345,7 +345,7 @@ class Session:
             return
         try:
             if cproto.prototype_name(cand.prototype) == cand.name:
-                sig = pipeline.callee_signature(rep)
+                sig = pipeline.caller_signature(rep)
                 if sig is not None:
                     self.pipe.sigs[e] = sig
                 self.pipe.recovered[e] = (cand.name, cand.prototype)
@@ -447,7 +447,7 @@ class Session:
             if rep.verdict != PROVER_BUG and _NAME_OK.fullmatch(rep.name) and _plain_prototype(rep.prototype):
                 try:
                     if cproto.prototype_name(rep.prototype) == rep.name:
-                        sig = pipeline.callee_signature(rep)
+                        sig = pipeline.caller_signature(rep)
                         if sig is not None:
                             self.pipe.sigs[e] = sig
                         self.pipe.recovered[e] = (rep.name, rep.prototype)

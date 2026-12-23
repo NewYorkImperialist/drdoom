@@ -2,10 +2,13 @@
 
 Claim checked: for every entry state allowed by the assumptions below, both functions produce the same
 observable behaviour:
-  * the same sequence of calls (target, arguments at the callee's declared widths, and every byte of memory
-    the callee can see outside the caller's stack window),
+  * the same sequence of calls (target, arguments at the widths the callee's Signature gives, every byte of
+    memory the callee can see outside the caller's stack window, and the part of the frame it can reach),
   * the same exit kind (return or tail call) and return target,
-  * the same return value at the declared return width,
+  * the same return value at the width the function's Signature gives,
+(The pipeline's strict pass, policy U3, gives every argument register and stack slot 8 bytes and the whole
+return register; a narrow callee result is then shared only in the bytes the ABI makes the callee define,
+see symex.Signature.)
   * the same values in every callee-saved register (and the stack pointer),
   * the same contents of every memory byte outside the caller's stack window.
 
@@ -15,15 +18,24 @@ Assumptions (part of the trusted base, recorded in every certificate):
       [sp - stack_max, sp) does not overlap either binary image.
   A3. No integer argument register points into the stack window (callers don't pass pointers into a
       callee's future frame), nor, on x86-64, at the return address the call pushed.
-  A4. Callees behave as functions of what they can observe (same inputs -> same results).
+  A4. Callees behave as functions of what they can observe (same inputs -> same results). Of a callee's
+      result register, only the bytes its Signature says the callee defines are such a function; the bits
+      above are separate unknowns per version, unless the Signature trusts the declared type (a proof that
+      needs that is labelled by the pipeline).
   A5. (x86-64) The direction flag is clear at entry.
   A6. Addresses not computed from the entry stack pointer (pointers loaded from memory or returned by callees,
       plus offsets) don't point into the function's stack window, unless a callee that was given a pointer
       into the frame produced them.
-  A7. A callee given a pointer into the caller's frame reaches the frame only through such pointers and
-      doesn't depend on their numeric values; it may read and write the caller's live frame except the
-      slots holding saved registers and the return address. Frame addresses it hands back point into
-      that frame, not at those slots.
+  A7. A callee that may reach the caller's frame (a frame address is in an argument register, a declared
+      stack argument, or anywhere in the live frame, at this call or an earlier one) may read and write
+      every byte of the live frame, from its stack pointer at the call up to the caller's entry stack
+      pointer, saved-register slots included, and leaves the same bytes there in both versions. It doesn't
+      write the caller's return address or anything above the entry stack pointer. Frame addresses it
+      hands back don't point at that return address (x86-64) or at a slot the caller saved a register in
+      (one holding the register's entry value at the call, from which the register is restored at exit).
+  A8. A callee may overwrite the stack-argument slots its signature declares (the ABI gives them to it);
+      the caller doesn't read back undeclared outgoing stack-argument slots after a call (compiled code
+      never reads its outgoing argument area back).
 """
 
 from __future__ import annotations
@@ -35,6 +47,7 @@ from dataclasses import dataclass, field
 
 import z3
 
+from drdoom import contract
 from drdoom.arch import Arch
 from drdoom.symex import (BACKSTOP_MS, STACK_FLOOR, Executor, Inputs, LoopFound, PathResult, Program, Signature,
                           Unsupported, _work, budget, clear_caches, hit_backstop)
@@ -59,9 +72,8 @@ LEMMA_RLIMIT = 10_000_000       # one normaliser lemma in check_lemmas
 
 
 def bound_text(k: int) -> str:
-    """What a BOUNDED(k) verdict covers."""
-    return (f"loops unrolled {k} time{'s' if k != 1 else ''}: equal on every input where neither version runs any instruction "
-            f"more than {k + 1} times")
+    """What a BOUNDED(k) verdict covers (contract.bounded_text: one wording everywhere)."""
+    return contract.bounded_text(k)
 
 
 @dataclass
@@ -113,18 +125,24 @@ def assumptions(arch: Arch, inputs: Inputs) -> list[z3.BoolRef]:
     loads or receives from callees, not only its inputs. It is not applied to what a callee that was given a
     pointer into the frame returned or left in memory: such a callee may hand back addresses in the frame.
 
-    A7, out-parameters and local buffers (symex.Executor._frame_pointers, spike/rd2/CALLEE-MODELS.md, the
-    "frame" policy): a callee given a pointer into the caller's frame
-      * reaches the frame only through pointers it was given (by this call or an earlier one), and behaves
-        the same wherever the frame is: it doesn't depend on the numeric value of a frame address (C's own
-        rule; the standard assumption of compiler verification);
-      * may read and write any byte of the caller's live frame, from the stack pointer at the call to the
-        entry stack pointer, except the slots where the caller saved callee-saved registers and its return
-        address (no C object lives there). Those bytes are compared at the call (relative to the entry
-        stack pointer, so both versions must lay out their frames alike there; if they don't, the verdict
-        is UNSUPPORTED), and what the callee leaves there is the same in both versions;
-      * only hands back (as its result or in memory) frame addresses inside that frame, not at the saved
-        slots.
+    A7, out-parameters and local buffers (symex.Executor._frame_pointers, _frame_address_stored,
+    spike/rd2/CALLEE-MODELS.md, the "frame" policy). The frame model is used for a callee when a frame address
+    is in any argument register (at full width), in a stack argument its signature declares, or in any byte
+    of the live frame (an undeclared stack argument, a field of an object it reaches), or when an earlier
+    callee could reach the frame (it may have kept the pointer). Such a callee
+      * may read and write every byte of the caller's live frame, from the stack pointer at the call to the
+        entry stack pointer, the slots holding saved callee-saved registers and the link register included.
+        Those bytes are compared at the call (relative to the entry stack pointer, so both versions must lay
+        out their frames alike there; if they don't, the verdict is UNSUPPORTED), and what the callee leaves
+        there is the same in both versions. Both versions share sp0, so the callee gets the same frame
+        addresses in both;
+      * doesn't write the caller's return address (x86-64: the slot at the entry stack pointer) or anything
+        above the entry stack pointer;
+      * doesn't hand back (as its result or in memory) the address of that return address (x86-64), nor of
+        a slot where the caller saved a register: one that held the entry value of a callee-saved or link
+        register R at the first such call and that R is restored from at the exit (symex
+        _save_slot_facts). Found by how the slot is used, not by its content alone, so a C local holding
+        such a value (`__builtin_frame_address(1)`) is not one.
     Nothing here trusts the recovered C."""
     sp0 = inputs.sp0
     a = [
@@ -204,7 +222,7 @@ class Differ:
                 out.append((f"call {k} argument {i}", x != y))
         for i in sorted((set(pa) | set(pb)) - set(range(n))):
             out.extend(self._frame_pointer_parts(k, i, pa.get(i), pb.get(i), declared=False))
-        out.extend(self._frame_parts(k, ea.frame, eb.frame))
+        out.extend(self._frame_parts(k, ea, eb))
         out.append((f"call {k} memory seen by callee", self.mem_differs(ea.mem, eb.mem, self.event_probe(k))))
         return out
 
@@ -223,12 +241,17 @@ class Differ:
         return [(tag + f"call {k} argument {i}: a pointer into the stack frame in one version only", z3.BoolVal(True))]
 
     @staticmethod
-    def _frame_parts(k: int, fa, fb) -> list[tuple[str, z3.BoolRef]]:
+    def _frame_parts(k: int, ea, eb) -> list[tuple[str, z3.BoolRef]]:
         """The live frame callee k can see (F2): its bytes, relative to the entry stack pointer."""
+        fa, fb = ea.frame, eb.frame
         if fa is None and fb is None:
             return []
         if fa is None or fb is None:
-            return [(f"call {k}: the callee can see the stack frame in one version only", z3.BoolVal(True))]
+            # Visible in one version only because that version keeps a frame address in its frame (a spill,
+            # a local holding &other): a layout difference, unless the address is passed as an argument.
+            only = (ea if fa is not None else eb).frame_stored_only
+            return [((LAYOUT if only else "") + f"call {k}: the callee can see the stack frame in one version only",
+                     z3.BoolVal(True))]
         if fa[0] != fb[0]:
             return [(LAYOUT + f"call {k}: the callee sees stack frames of different sizes ({-fa[0]} vs "
                      f"{-fb[0]} bytes)", z3.BoolVal(True))]
@@ -238,7 +261,11 @@ class Differ:
         out = []
         for x, va, vb in zip(range(fa[0], 0), fa[1], fb[1]):
             if not va.eq(vb):
-                out.append((f"call {k} stack frame byte at entry sp{x:+d}", va != vb))
+                # A byte holding an entry callee-saved register in both versions (found by content): the
+                # versions save registers in a different order (review F2-5a). Not a counterexample replay
+                # could show, so a layout difference.
+                tag = LAYOUT if x in fa[2] else ""
+                out.append((tag + f"call {k} stack frame byte at entry sp{x:+d}", va != vb))
         return out
 
     def _parts(self, pa: PathResult, pb: PathResult) -> list[tuple[str, z3.BoolRef]]:
@@ -423,7 +450,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         if split_why:
             why += f"; {split_why}"
         return Result(UNKNOWN, why, paths=paths, seconds=secs, smt2=smt2, backstop=backstop)
-    m = _friendly_model(s, arch, inputs, sig, rlimit)
+    m = _friendly_model(s, arch, inputs, sig, rlimit, _keep_saved(inputs, paths_a))
     differs, events = [], []
     for pa, pb, parts in explain:
         if z3.is_true(m.eval(z3.And(*pa.cond, *pb.cond), model_completion=True)):
@@ -545,8 +572,26 @@ def _assumption_text(arch: Arch) -> list[str]:
     return [ln for ln in lines if arch.name == "x86_64" or "x86-64" not in ln]
 
 
+def _keep_saved(inputs: Inputs, paths: list[PathResult]) -> list[z3.BoolRef]:
+    """Preferences for _friendly_model: callees that saw the frame leave the bytes holding saved registers as
+    they were. The model lets a callee change them (A7 no longer excludes them), but such a counterexample
+    can't be replayed."""
+    out = []
+    for p in paths:
+        keep, saved = [], frozenset()
+        for k, ev in enumerate(p.events):
+            if ev.frame:
+                lo, before, now = ev.frame
+                saved = saved | now        # after the first such call the slots hold that callee's output
+                keep += [z3.Select(inputs.frame_out(k), z3.BitVecVal(x, 64)) == before[x - lo]
+                         for x in sorted(saved) if x >= lo]
+        if keep:
+            out.append(z3.Implies(z3.And(*p.cond), z3.And(*keep)))
+    return out
+
+
 def _friendly_model(s: z3.Solver, arch: Arch, inputs: Inputs, sig: Signature | None = None,
-                   rlimit: int = MAIN_RLIMIT) -> z3.ModelRef:
+                   rlimit: int = MAIN_RLIMIT, keep: list[z3.BoolRef] | None = None) -> z3.ModelRef:
     """A model of the (sat) query, preferring argument values below 2**47 if there is one. Same claim,
     but a counterexample the emulator can replay: x86-64 Unicorn truncates non-canonical addresses.
     Arguments declared 4 bytes or narrower are preferred below 2**32 first: their upper half is junk the
@@ -560,7 +605,8 @@ def _friendly_model(s: z3.Solver, arch: Arch, inputs: Inputs, sig: Signature | N
     narrow = [z3.ULT(named[r.lower()], 1 << 32) for r, n in zip(regs, sig.arg_bytes if sig else []) if n <= 4]
     s.set("rlimit", FRIENDLY_RLIMIT)
     try:
-        for prefs in ([*low, *narrow], low):
+        tries = ([*low, *narrow, *keep], [*low, *keep], keep) if keep else ()
+        for prefs in (*tries, [*low, *narrow], low):
             if not prefs:
                 continue
             s.push()
@@ -659,10 +705,12 @@ def _extract(m: z3.ModelRef, inputs: Inputs, differs: list[str], query: list[z3.
     # bytes they changed. Writing the others back is pointless, and wrong where replay stands in for a value
     # the model chose, such as a saved return address the CPU can't jump to.
     frame_out: dict[int, dict[int, int]] = {}
+    saved: frozenset = frozenset()
     for k, ev in enumerate(events):
         if not ev.frame:
             continue
-        lo, before, saved = ev.frame
+        lo, before, now = ev.frame
+        saved = saved | now                # slots that held saved registers at an earlier call too
         for x, old in zip(range(lo, 0), before):
             if x in saved:
                 continue

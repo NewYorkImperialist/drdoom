@@ -310,7 +310,17 @@ match:
   e.g. PROVEN (assumes return type int);
 - the sequence of calls: each call's target and arguments, and the memory visible
   to the callee at the time of the call (including the function's own stack frame,
-  once a callee has been handed a pointer into it);
+  once a callee may reach it). Arguments are compared whole: every argument
+  register (only the declared ones when the callee's own recovered C was proven,
+  which bounds what it reads) and every stack argument, at 8 bytes. If the two
+  differ only where the callee's prototype says it doesn't look, the proof is
+  repeated with the declared arguments and labelled, e.g. PROVEN (assumes argument
+  types of g);
+- what a callee returns is the same in both versions only in the bits its ABI makes
+  it define (the declared width; Apple arm64: 32 bits for char and short). The bits
+  above are unknown and may differ between the versions. If a proof needs them to
+  be zero, as the prototype says, it is labelled, e.g. PROVEN (assumes result types
+  of g);
 - callee-saved registers and the stack pointer on return;
 - the return target;
 - all memory outside the function's own stack frame.
@@ -346,17 +356,31 @@ A proof is only as good as what it rests on. DrDoom assumes:
   function a pointer into a stack frame that does not exist yet.) The one exception
   is below.
 - Callees are unknown functions of what they can observe: their results depend only
-  on their arguments and the memory visible to them.
-- Out-parameters and local buffers (`int v; get(&v);`): a callee reaches the
-  caller's stack frame only through pointers into it that it was given, and doesn't
-  depend on where the frame sits in memory (C's own rule). DrDoom lets such a callee
-  read and write the caller's whole live frame, except the slots holding saved
-  registers and the return address. It compares every byte the callee can see there,
-  and the callee changes the frame the same way in both versions. Addresses such a
-  callee hands back (its result, or pointers it left in memory) may point into that
-  frame. If the two versions lay out their frames differently where the callee can
-  look, the prover gives up and the function falls back to differential testing
-  (TESTED at best).
+  on their arguments and the memory visible to them. A plain PROVEN takes nothing
+  from a callee's prototype beyond where its arguments and result sit and how wide
+  its result is at most: not how many argument registers it reads (unless the
+  callee's own recovered C was proven), not their widths, and not that the unused
+  bits of its result are zero. Prototypes of callees whose recovered C
+  was not proven are not used for comparison at all (Ghidra's prototype is).
+- Out-parameters and local buffers (`int v; get(&v);`): a callee may reach the
+  caller's stack frame when a pointer into it is in an argument register, in a
+  declared stack argument, or stored anywhere in the live frame (an undeclared or
+  variadic stack argument, a field of a struct it gets), or when an earlier callee
+  could reach it. DrDoom then lets the callee read and write the caller's whole live
+  frame, from the callee's stack pointer up, saved-register slots included. It
+  compares every byte the callee can see there, and the callee changes the frame the
+  same way in both versions. It assumes the callee doesn't write the caller's return
+  address or anything above the caller's entry stack pointer. Addresses such a callee
+  hands back (its result, or pointers it left in memory) may point into the frame,
+  but not at a slot where the caller saved a register it restores on return.
+  If the two versions put the passed pointers, the frame's size or the saved
+  registers at different places, the prover gives up and the function falls back to
+  differential testing (TESTED at best). Other differences in frame bytes the callee
+  can see (a dead spill, say) are still reported as counterexamples.
+
+- A callee may overwrite the stack slots of the arguments its prototype declares.
+  The caller doesn't read its other outgoing stack-argument slots back after a call
+  (compiled code never does).
 
 The proof is about the recovered C **as compiled by clang with the recorded
 flags**. A different compiler, different flags, or undefined behavior that another
