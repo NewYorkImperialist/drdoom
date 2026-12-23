@@ -406,6 +406,7 @@ class Executor:
         self.callee_sigs = callee_sigs or {}
         self.max_paths = max_paths
         self.max_steps = max_steps
+        self._undefined = 0             # undefined values made so far (sleigh_fixes.UNDEFINED)
 
     # ---- varnode access
     def _space(self, vn) -> str:
@@ -609,6 +610,12 @@ class Executor:
             self._call(st, self._addr64(r(0)))
         elif o == OP.CALLOTHER:
             name = ins[0].getUserDefinedOpName() if hasattr(ins[0], "getUserDefinedOpName") else "?"
+            if name == sleigh_fixes.UNDEFINED and out is not None:
+                # A result the CPU leaves undefined (sleigh_fixes): fresh for every execution, and separate in
+                # each version, so nothing proven can depend on it.
+                self._undefined += 1
+                self.write(st, out, z3.BitVec(f"{self.tag}_undefined{self._undefined}_{insn.addr:x}", out.size * 8))
+                return None
             impl = USEROPS.get(name)
             if impl is None or out is None:
                 raise Unsupported(f"CALLOTHER {name} at {insn.addr:#x} ({self.p.disasm(insn.addr)})")

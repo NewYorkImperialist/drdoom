@@ -9,7 +9,8 @@ P-code of these instructions:
   AArch64 LDAPR/LDAPRB/LDAPRH Wt                      zero bits 63:32 of Xt (§1.2)
   AArch64 SBCS/NGCS with wzr (32-bit)                 N and Z from the result, not from the zero register (§1.3)
   x86-64  LZCNT with destination = source             CF from the source before it is overwritten (§1.4)
-  x86-64  BSF/BSR                                     a zero source leaves the destination unchanged (P3)
+  x86-64  BSF/BSR                                     a zero source leaves the destination unchanged (P3);
+                                                      for r32, bits 63:32 are undefined (review R10)
   x86-64  BSF/BSR/TZCNT                               closed forms instead of a loop over the bits
 
 Instructions are matched by mnemonic and operands from the disassembler, and the rewrite then checks
@@ -39,6 +40,23 @@ class Varnode:
     space: Space
     offset: int
     size: int
+
+
+@dataclass(frozen=True)
+class UserOp:
+    """The first input of a CALLOTHER the fixes add: names a user op the executor implements itself."""
+    name: str
+    space: Space = Space("const")
+    offset: int = 0
+    size: int = 4
+
+    def getUserDefinedOpName(self) -> str:      # noqa: N802 - pypcode's spelling
+        return self.name
+
+
+# A value the CPU leaves undefined: the executor gives each execution its own fresh value, separately in
+# each version, so no proof can depend on it.
+UNDEFINED = "drdoom_undefined"
 
 
 @dataclass(frozen=True)
@@ -152,6 +170,10 @@ def _bit_scan(ops: list, mnem: str) -> list:
     BSF/BSR: `ZF = x == 0; t = ZF == 1; if (t) goto <write>; <loop>; dst = n [; Rdst = zext(dst)]`.
     A zero source leaves the destination unchanged (AMD documents it; Rosetta and Intel parts do it), so
     the zero test now jumps past the end of the instruction. TZCNT has no zero test.
+
+    The 32-bit forms (the ones ending in `Rdst = zext(dst)`) differ between CPUs at a zero source: Intel
+    and Unicorn clear bits 63:32 of Rdst, Rosetta 2 keeps them (review R10). There the zero test jumps to
+    `Rdst = concat(undefined, dst)`: the low half is kept, the high half is undefined.
     """
     if not ops or ops[0].opcode != OP.COPY or ops[0].inputs[0].space.name != "const" or ops[0].output is None:
         return ops
@@ -188,6 +210,15 @@ def _bit_scan(ops: list, mnem: str) -> list:
     if mnem == "tzcnt":
         return prefix + calc + tail
     k = len(prefix)
+    size = ops[k].inputs[0].size
     end = k + 1 + len(calc) + len(tail)
-    skip = Op(OP.CBRANCH, (_const(end - k, ops[k].inputs[0].size),) + tuple(ops[k].inputs[1:]), None)
+    zext = tail[-1] if tail and tail[-1].opcode == OP.INT_ZEXT else None
+    if zext is not None and zext.output.size == 8 and zext.inputs[0].size == 4:
+        # if (zero) goto Z; <calc>; <tail>; goto end; Z: u = undefined; Rdst = concat(u, dst)
+        undef = Varnode(_UNIQUE, _TMP + 0x400, 4)
+        zero = [Op(OP.CALLOTHER, (UserOp(UNDEFINED),), undef), Op(OP.PIECE, (undef, zext.inputs[0]), zext.output)]
+        skip = Op(OP.CBRANCH, (_const(end + 1 - k, size),) + tuple(ops[k].inputs[1:]), None)
+        done = Op(OP.BRANCH, (_const(1 + len(zero), size),), None)
+        return prefix + [skip] + calc + tail + [done] + zero
+    skip = Op(OP.CBRANCH, (_const(end - k, size),) + tuple(ops[k].inputs[1:]), None)
     return prefix + [skip] + calc + tail
