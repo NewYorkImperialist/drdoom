@@ -15,8 +15,9 @@ For each function, callees first (so callers see their callees' recovered names 
 Verdicts: PROVEN, BOUNDED, TESTED, UNKNOWN (no proof and fuzzing inconclusive), COUNTEREXAMPLE (gave up with a
 known difference), FAILED (never built, or an API/schema error), REFUSED (Claude declined), PROVER_BUG.
 
-Outputs in `out_dir`: `<name>.c` per function, `<name>.smt2` certificate per PROVEN or BOUNDED function, and
-`report.json`.
+Outputs in `out_dir` (an `outdir.OutDir`: no writes through symlinks, atomic replace): `<name>.c` per
+accepted function (PROVEN, BOUNDED, TESTED, UNKNOWN), `attempts/<name>.c` for the rest, a `<name>.smt2`
+certificate per PROVEN or BOUNDED function, and `report.json`.
 """
 
 from __future__ import annotations
@@ -29,10 +30,11 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
-from drdoom import binfmt, build, cproto, equiv, retuse, verify
+from drdoom import binfmt, build, cproto, equiv, outdir, retuse, verify
 from drdoom import decompile as _decompile
 from drdoom import scribe as _scribe
 from drdoom.decompile import DecompiledFunction
+from drdoom.outdir import OutDir, OutputError
 from drdoom.persona import Events, Output
 from drdoom.scribe import (Callee, CallUsage, DataRef, ScribeError, ScribeRefusal, ScribeRequest,
                            ScribeResult, StringRef)
@@ -41,6 +43,8 @@ from drdoom.symex import Signature
 PROVEN, BOUNDED, TESTED, UNKNOWN, COUNTEREXAMPLE, FAILED, REFUSED, PROVER_BUG = (
     "PROVEN", "BOUNDED", "TESTED", "UNKNOWN", "COUNTEREXAMPLE", "FAILED", "REFUSED", "PROVER_BUG")
 VERDICTS = (PROVEN, BOUNDED, TESTED, UNKNOWN, COUNTEREXAMPLE, FAILED, REFUSED, PROVER_BUG)
+ACCEPTED = (PROVEN, BOUNDED, TESTED, UNKNOWN)    # written as <name>.c; anything else goes to attempts/
+ATTEMPTS = "attempts"
 
 
 class PipelineError(Exception):
@@ -116,19 +120,25 @@ def certificate_extra(res: equiv.Result) -> dict[str, str]:
     return out
 
 
-def write_certificate(rep: FunctionReport, cert: Path) -> None:
-    """Write rep's certificate to cert (<stem>.smt2) and its companions next to it; keep the paths in rep."""
-    stem = cert.name[: -len(".smt2")]
-    cert.write_text(rep.certificate)
+def write_certificate(rep: FunctionReport, out: OutDir, stem: str) -> Path:
+    """Write rep's certificate to <stem>.smt2 in `out` and its companions next to it; keep the paths in rep."""
+    cert = out.write_text(f"{stem}.smt2", rep.certificate)
     rep.certificate = str(cert)
     for suffix in CERT_SUFFIXES[1:]:
-        path = cert.with_name(stem + suffix)
         text = rep.certificate_extra.get(suffix)
         if text is None:
-            path.unlink(missing_ok=True)
+            out.unlink(stem + suffix)
         else:
-            path.write_text(text)
-            rep.certificate_extra[suffix] = str(path)
+            rep.certificate_extra[suffix] = str(out.write_text(stem + suffix, text))
+    return cert
+
+
+def c_header(verdict: str, name: str, orig_name: str, entry: int) -> str:
+    """The first line of a saved .c file. Names come from the agent and the binary: nothing in them may end
+    the comment early or break the line."""
+    def safe(s: str) -> str:
+        return build._printable(s).replace("\n", " ").replace("*/", "* /")[:200]
+    return f"/* drdoom: {verdict}. {safe(name)} recovered from {safe(orig_name)} @ {entry:#x} */\n"
 
 
 @dataclass
@@ -464,11 +474,13 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
 # ------------------------------------------------------------------------------------- the run
 
 class Pipeline:
-    def __init__(self, binary: Path, out_dir: Path, scribe: ScribeLike, output: Output, *,
+    def __init__(self, binary: Path, out_dir: Path | OutDir, scribe: ScribeLike, output: Output, *,
                  analyze: Callable[[Path], dict[int, DecompiledFunction]] | None = None,
                  options: Options | None = None):
         self.binary = Path(binary)
-        self.out_dir = Path(out_dir)
+        # A plain path is one the user chose; the CLI's default (./drdoom-out/<binary>) comes as an OutDir.
+        self.outdir = out_dir if isinstance(out_dir, OutDir) else OutDir.trusted(out_dir)
+        self.out_dir = self.outdir.path
         self.scribe = scribe
         self.out = output
         self.analyze = analyze or (lambda b: _decompile.analyze(b))
@@ -485,13 +497,16 @@ class Pipeline:
             raise PipelineError(f"could not read {self.binary}: {e}") from e
         self.image = image
         self.base = build.recompile_base(image)
+        try:
+            self.outdir.ensure()
+        except OutputError as e:
+            raise PipelineError(str(e)) from None
         self.out.persona(Events.run_start, target=self.binary.name)
         self.funcs = self.analyze(self.binary)
         wanted = set(select(self.funcs, image, functions))
         order = [e for e in _decompile.call_graph_order(self.funcs) if e in wanted]
         report = RunReport(str(self.binary), image.arch.name, getattr(self.scribe, "model", ""),
                            getattr(self.scribe, "effort", None), str(self.out_dir))
-        self.out_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="drdoom-work-") as work:
             self.work = Path(work)
             for i, entry in enumerate(order, 1):
@@ -531,10 +546,10 @@ class Pipeline:
             self.out.persona(Events.unsupported)
 
     def _write_report(self, report: RunReport) -> None:
-        (self.out_dir / "report.json").write_text(json.dumps(report.to_dict(), indent=2, default=str) + "\n")
+        self.outdir.write_text("report.json", json.dumps(report.to_dict(), indent=2, default=str) + "\n")
 
     def _file_stem(self, name: str, entry: int) -> str:
-        stem = _c_ident(name)
+        stem = outdir.file_stem(name)
         if stem in self._files:
             stem = f"{stem}_{entry:x}"
         self._files.add(stem)
@@ -614,13 +629,11 @@ class Pipeline:
 
     def _save(self, rep: FunctionReport, f: DecompiledFunction, result: ScribeResult) -> None:
         stem = self._file_stem(result.name or f.name, f.entry)
-        header = f"/* drdoom: {rep.verdict}. {result.name} recovered from {f.name} @ {f.entry:#x} */\n"
-        path = self.out_dir / f"{stem}.c"
-        path.write_text(header + result.c_source.rstrip() + "\n")
-        rep.c_file = str(path)
+        header = c_header(rep.verdict, result.name, f.name, f.entry)
+        sub = None if rep.verdict in ACCEPTED else ATTEMPTS
+        rep.c_file = str(self.outdir.write_text(f"{stem}.c", header + result.c_source.rstrip() + "\n", sub=sub))
         if rep.certificate:
-            cert = self.out_dir / f"{stem}.smt2"
-            write_certificate(rep, cert)
+            cert = write_certificate(rep, self.outdir, stem)
             rep.detail = f"certificate {cert.name}; {rep.detail}"
         # Callers get this function's recovered name and prototype, even when it isn't proven.
         try:
@@ -631,7 +644,7 @@ class Pipeline:
             pass
 
 
-def run(binary: Path, out_dir: Path, scribe: ScribeLike, output: Output, *, functions: Sequence[str] = (),
+def run(binary: Path, out_dir: Path | OutDir, scribe: ScribeLike, output: Output, *, functions: Sequence[str] = (),
         analyze: Callable[[Path], dict[int, DecompiledFunction]] | None = None,
         options: Options | None = None) -> RunReport:
     """Prove `functions` (default: all) of `binary`; see the module docstring."""

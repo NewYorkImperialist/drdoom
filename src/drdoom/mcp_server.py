@@ -23,6 +23,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import logging
+import os
 import queue
 import re
 import sys
@@ -39,11 +40,12 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import BaseModel, Field
 
-from drdoom import __version__, binfmt, build, cproto, pipeline
+from drdoom import __version__, binfmt, build, cproto, outdir, pipeline
 from drdoom import config as _config
 from drdoom import decompile as _decompile
 from drdoom import setup as _setup
 from drdoom.decompile import DecompiledFunction
+from drdoom.outdir import OutDir, OutputError
 from drdoom.pipeline import (
     BOUNDED,
     COUNTEREXAMPLE,
@@ -126,7 +128,7 @@ class FunctionState:
 class Session:
     """One binary: its analysis, the functions' states, and where results go."""
     binary: Path
-    out_dir: Path
+    out: OutDir
     image: binfmt.Image
     sha256: str
     funcs: dict[int, DecompiledFunction]
@@ -140,10 +142,14 @@ class Session:
     def __post_init__(self) -> None:
         self.base = build.recompile_base(self.image)
         # Pipeline holds the callee bookkeeping (recovered names/prototypes -> what callers see).
-        self.pipe = pipeline.Pipeline(self.binary, self.out_dir, scribe=None, output=None)  # type: ignore[arg-type]
+        self.pipe = pipeline.Pipeline(self.binary, self.out, scribe=None, output=None)  # type: ignore[arg-type]
         self.pipe.image, self.pipe.funcs = self.image, self.funcs
         for e in self.order:
             self.states.setdefault(e, FunctionState())
+
+    @property
+    def out_dir(self) -> Path:
+        return self.out.path
 
     # -- lookups ---------------------------------------------------------------------------
 
@@ -234,28 +240,28 @@ class Session:
         return rep, check, st
 
     def _save(self, e: int, rep: FunctionReport, cand: ScribeResult) -> None:
-        """Write <stem>.c (and <stem>.smt2 when PROVEN); callers get the recovered name and prototype."""
+        """Write <stem>.c for an accepted verdict, else attempts/<stem>.c (and <stem>.smt2 when PROVEN or
+        BOUNDED); callers get the recovered name and prototype."""
         f, st = self.funcs[e], self.states[e]
-        stem = pipeline._c_ident(cand.name or f.name)
+        stem = outdir.file_stem(cand.name or f.name)
         taken = {s.stem for k, s in self.states.items() if k != e}
         if stem in taken:
             stem = f"{stem}_{e:x}"
-        self.out_dir.mkdir(parents=True, exist_ok=True)
         if st.stem and st.stem != stem:
+            self.out.unlink(f"{st.stem}.c", sub=pipeline.ATTEMPTS)
             for ext in (".c", *pipeline.CERT_SUFFIXES):
-                (self.out_dir / f"{st.stem}{ext}").unlink(missing_ok=True)
+                self.out.unlink(f"{st.stem}{ext}")
         st.stem = stem
-        header = f"/* drdoom: {rep.verdict}. {cand.name} recovered from {f.name} @ {e:#x} */\n"
-        path = self.out_dir / f"{stem}.c"
-        path.write_text(header + cand.c_source.rstrip() + "\n")
-        rep.c_file = str(path)
-        cert = self.out_dir / f"{stem}.smt2"
+        accepted = rep.verdict in pipeline.ACCEPTED
+        text = pipeline.c_header(rep.verdict, cand.name, f.name, e) + cand.c_source.rstrip() + "\n"
+        rep.c_file = str(self.out.write_text(f"{stem}.c", text, sub=None if accepted else pipeline.ATTEMPTS))
+        self.out.unlink(f"{stem}.c", sub=pipeline.ATTEMPTS if accepted else None)
         if rep.certificate:
-            pipeline.write_certificate(rep, cert)
+            cert = pipeline.write_certificate(rep, self.out, stem)
             rep.detail = f"certificate {cert.name}; {rep.detail}"
         else:
             for suffix in pipeline.CERT_SUFFIXES:
-                (self.out_dir / f"{stem}{suffix}").unlink(missing_ok=True)
+                self.out.unlink(f"{stem}{suffix}")
         if rep.verdict == PROVER_BUG:
             return
         try:
@@ -281,17 +287,16 @@ class Session:
         return d
 
     def write_report(self) -> Path:
-        self.out_dir.mkdir(parents=True, exist_ok=True)
-        path = self.out_dir / "report.json"
-        path.write_text(json.dumps(self.report_dict(), indent=2, default=str) + "\n")
-        return path
+        return self.out.write_text("report.json", json.dumps(self.report_dict(), indent=2, default=str) + "\n")
 
     def restore(self) -> int:
         """Pick up an earlier server's results for the same bytes from report.json; returns how many."""
-        path = self.out_dir / "report.json"
+        raw = self.out.read_text("report.json")
         try:
-            doc = json.loads(path.read_text())
-        except (OSError, ValueError):
+            doc = json.loads(raw) if raw is not None else None
+        except ValueError:
+            return 0
+        if not isinstance(doc, dict):
             return 0
         if doc.get("sha256") != self.sha256 or doc.get("source") != "drdoom mcp":
             return 0
@@ -356,10 +361,13 @@ class Store:
     """Sessions by binary path; Ghidra analyses by file hash (analyze once per server per binary)."""
 
     def __init__(self, analyze: Analyzer | None = None, options: Options | None = None,
-                 ghidra_dir: str | None = None):
+                 ghidra_dir: str | None = None, out_root: Path | str | None = None):
         self._analyze = analyze
         self.options = options or Options()
         self.ghidra_dir = ghidra_dir
+        # Outputs go under out_root (the user's choice, `drdoom mcp --out-root`), else ./drdoom-out. A tool
+        # call's out_dir can only name a folder below it.
+        self.out_root = Path(os.path.realpath(os.path.expanduser(str(out_root)))) if out_root else None
         self.main_thread = MainThread()
         self.sessions: dict[Path, Session] = {}
         self.analyses: dict[str, dict[int, DecompiledFunction]] = {}
@@ -383,6 +391,18 @@ class Store:
             log.exception("Ghidra analysis of %s failed", binary)
             raise ToolError(f"Ghidra analysis of {binary.name} failed: {type(e).__name__}: {e}") from None
 
+    def out_for(self, binary: Path, out_dir: str | None) -> OutDir:
+        """The confined output directory for `binary`: <root>/<out_dir>, default <root>/<binary name>."""
+        if self.out_root is not None:
+            base, prefix = self.out_root, []
+        else:
+            base, prefix = Path(os.path.realpath(os.getcwd())), [outdir.DEFAULT_ROOT]
+        try:
+            parts = outdir.relative_parts(out_dir) if out_dir else [outdir.component(binary.name)]
+            return OutDir(base, prefix + parts)
+        except OutputError as e:
+            raise ToolError(str(e)) from None
+
     def open(self, binary: str, out_dir: str | None = None) -> Session:
         path = Path(binary).expanduser()
         if not path.is_absolute():
@@ -390,11 +410,16 @@ class Store:
         path = path.resolve()
         if not path.is_file():
             raise ToolError(f"no such file: {path} (pass an absolute path)")
-        out = Path(out_dir).expanduser().resolve() if out_dir else None
+        out = self.out_for(path, out_dir) if out_dir else None
         s = self.sessions.get(path)
         sha = _decompile.sha256_file(path)
-        if s is not None and s.sha256 == sha and (out is None or out == s.out_dir):
+        if s is not None and s.sha256 == sha and (out is None or out == s.out):
             return s
+        out = out or self.out_for(path, None)
+        try:
+            out.ensure()                    # refuse a planted symlink before any analysis
+        except OutputError as e:
+            raise ToolError(str(e)) from None
         try:
             image = binfmt.load(path)
         except Exception as e:  # noqa: BLE001 - lief raises many kinds
@@ -405,11 +430,10 @@ class Store:
         funcs = self.analyses[sha]
         provable = set(pipeline.select(funcs, image, ()))
         order = [e for e in _decompile.call_graph_order(funcs) if e in provable]
-        out = out or (Path.cwd() / "drdoom-out" / path.name).resolve()
         s = Session(path, out, image, sha, funcs, order, self.options)
         restored = s.restore()
         if restored:
-            log.info("restored %d function results from %s", restored, out / "report.json")
+            log.info("restored %d function results from %s", restored, out.file("report.json"))
         self.sessions[path] = s
         return s
 
@@ -466,9 +490,11 @@ def create_server(store: Store | None = None) -> MCPServer:
     @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
                                              idempotent_hint=True, open_world_hint=False))
     def drdoom_open(binary: BinaryArg, out_dir: Annotated[str | None, Field(
-            description="Where <name>.c, <name>.smt2 certificates and report.json go. Default: "
-                        "./drdoom-out/<binary name> under the server's working directory. Results already in "
-                        "<out_dir>/report.json for the same binary are picked up.")] = None) -> CallToolResult:
+            description="A folder name under the output root (./drdoom-out under the server's working "
+                        "directory unless the server was started with --out-root) for <name>.c, <name>.smt2 "
+                        "certificates and report.json. Relative, no '..'. Default: the binary's file name. "
+                        "Results already in its report.json for the same binary are picked up.")] = None
+                    ) -> CallToolResult:
         """Load a binary and analyze it with Ghidra (first call per binary takes seconds to minutes; later
         calls are instant). Returns every function drdoom can prove, in call-graph order (callees before
         their callers): recover them in this order so each caller sees its callees' recovered names and
@@ -567,7 +593,10 @@ def create_server(store: Store | None = None) -> MCPServer:
                                     callees_used=list(callees_used or []), notes=notes, entry=e, model="mcp")
             except ValueError as err:
                 raise ToolError(f"bad arguments: {err}") from None
-            rep, check, st = s.prove(e, cand)
+            try:
+                rep, check, st = s.prove(e, cand)
+            except OutputError as err:
+                raise ToolError(f"could not write the output: {err}") from None
             return _prove_result(s, e, rep, check, st)
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
@@ -577,7 +606,10 @@ def create_server(store: Store | None = None) -> MCPServer:
         totals, and the output directory. Writes report.json there."""
         with store.lock:
             s = store.get(binary)
-            path = s.write_report()
+            try:
+                path = s.write_report()
+            except OutputError as err:
+                raise ToolError(f"could not write the report: {err}") from None
             counts = _counts(s)
             text = (f"{s.binary}: {len(s.order)} functions; {_counts_line(counts)}\n"
                     f"Output: {s.out_dir} (report: {path.name})\n\n{_table(s)}")
@@ -630,10 +662,10 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
     return _result(f"{head}\n\n{check.feedback}\n\n{tail}", data)
 
 
-def main(ghidra_dir: str | None = None) -> None:
+def main(ghidra_dir: str | None = None, out_root: str | None = None) -> None:
     logging.basicConfig(stream=sys.stderr, level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    store = Store(ghidra_dir=ghidra_dir)
+    store = Store(ghidra_dir=ghidra_dir, out_root=out_root)
     server = create_server(store)
     worker = threading.Thread(target=server.run, args=("stdio",), name="mcp-server", daemon=True)
     worker.start()

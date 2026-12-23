@@ -141,8 +141,9 @@ def setup(ctx: click.Context, ghidra_path: Path | None, yes: bool) -> None:
 # -- prove / conquer ---------------------------------------------------------------
 
 
-def _default_out_dir(binary: Path) -> Path:
-    return Path("drdoom-out") / binary.name
+def _default_out_dir(binary: Path):
+    from drdoom.outdir import OutDir
+    return OutDir.default(binary.name)
 
 
 class _Abort(Exception):
@@ -204,7 +205,8 @@ def prove(ctx: click.Context, binary: Path, functions: tuple[str, ...],
     options = pipeline.Options()
     if loop_bound is not None:
         options.loop_bound = loop_bound
-    out_dir = out_dir or _default_out_dir(binary)
+    from drdoom.outdir import OutDir, OutputError
+    out_dir = OutDir.trusted(out_dir) if out_dir else _default_out_dir(binary)
     out.run_header(str(binary), str(out_dir), model)
     doc: dict = {"command": "prove", "binary": str(binary), "functions": list(functions),
                  "out": str(out_dir), "model": model}
@@ -224,7 +226,7 @@ def prove(ctx: click.Context, binary: Path, functions: tuple[str, ...],
             "counts": report.counts, "cost_usd": report.cost_usd, "tokens": report.tokens})
         if any(f.verdict == pipeline.PROVER_BUG for f in report.functions):
             code = 1
-    except (_Abort, pipeline.PipelineError) as e:
+    except (_Abort, pipeline.PipelineError, OutputError) as e:
         out.error(str(e))
         doc["status"] = "error"
         code = 1
@@ -251,13 +253,17 @@ def conquer(ctx: click.Context, binary: Path) -> None:
 @main.command("mcp")
 @click.option("--ghidra", "ghidra_path", type=click.Path(file_okay=False, path_type=Path),
               help="Ghidra install to use (default: GHIDRA_INSTALL_DIR, then the config).")
-def mcp_command(ghidra_path: Path | None) -> None:
+@click.option("--out-root", "out_root", type=click.Path(file_okay=False, path_type=Path),
+              help="Directory all outputs go under (default: ./drdoom-out). Tool calls can only pick a "
+                   "folder inside it.")
+def mcp_command(ghidra_path: Path | None, out_root: Path | None) -> None:
     """Serve drdoom's tools over MCP (stdio) for Claude Code, Codex, Cursor or any MCP client.
 
     The client's agent writes the C; drdoom analyzes, checks and proves it. No API key needed.
     Logs go to stderr; stdout carries only the MCP protocol."""
     from drdoom import mcp_server
-    mcp_server.main(ghidra_dir=str(ghidra_path) if ghidra_path else None)
+    mcp_server.main(ghidra_dir=str(ghidra_path) if ghidra_path else None,
+                    out_root=str(out_root) if out_root else None)
 
 
 @main.command()
