@@ -372,7 +372,11 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         fetch = access == uc.UC_MEM_FETCH_UNMAPPED
         if fetch:
             fetch_failed[0] = address
-        if x86 and X86_TOP_ALIAS in pages and not fetch:
+        if x86 and X86_TOP_ALIAS in pages:
+            if fetch:
+                # A jump there is a call (never executed), finished by the restart in the loop below. Mapping
+                # the page for the fetch sometimes crashes Unicorn outright (a segfault, not an error).
+                return False
             limit(LIMIT_TOP_PAGE, f"access at {address:#x} is in the page Unicorn can't serve reliably "
                                   "(x86-64 top of memory)")
         try:
