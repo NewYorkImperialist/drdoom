@@ -295,3 +295,18 @@ def test_clang_and_lld_are_found_where_the_build_looks(monkeypatch, tmp_path):
     monkeypatch.setattr(build, "tool", lambda name: name)
     monkeypatch.setattr(dsetup.shutil, "which", lambda name: None)
     assert not dsetup.check_clang().ok and not dsetup.check_lld().ok
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_macos_sandbox_failure_says_whether_sandbox_exec_is_there(monkeypatch, present):
+    monkeypatch.delenv(sandbox.OPT_OUT_ENV, raising=False)
+    monkeypatch.setattr(dsetup.sys, "platform", "darwin")
+    monkeypatch.setattr(sandbox, "pick", lambda: sandbox.NONE)
+    monkeypatch.setattr(dsetup, "_sandbox_probe_tool", lambda: "/opt/homebrew/opt/llvm/bin/clang")
+    monkeypatch.setattr(dsetup, "_sandbox_exec_present", lambda: present)
+    [c] = dsetup.sandbox_checks()
+    assert not c.ok and "won't compile" in c.note
+    if present:
+        assert "present but failed" in c.detail and c.hint == ""
+    else:
+        assert "is missing" in c.hint

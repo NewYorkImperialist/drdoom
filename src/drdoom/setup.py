@@ -418,6 +418,10 @@ def _sandbox_probe_tool() -> str | None:
     return sandbox._probe_tool()
 
 
+def _sandbox_exec_present() -> bool:
+    return os.path.exists("/usr/bin/sandbox-exec")
+
+
 def _userns_blocked_by_apparmor() -> bool:
     """Ubuntu 23.10+ blocks the unprivileged user namespaces bubblewrap needs through AppArmor."""
     try:
@@ -440,9 +444,11 @@ def check_sandbox() -> Check:
         return Check(name, False, f"not tested: the test compiles with clang, which was not found (tried: {tried})",
                      install_hint("clang"), note=NO_SANDBOX_EFFECT)
     if not sys.platform.startswith("linux"):
-        present = sys.platform == "darwin" and os.path.exists("/usr/bin/sandbox-exec")
-        return Check(name, False, f"none works here (tried: {tried}{', which is present but failed' if present else ''})",
-                     "" if present else install_hint("bubblewrap"), note=NO_SANDBOX_EFFECT)
+        if sys.platform == "darwin" and _sandbox_exec_present():
+            return Check(name, False, f"none works here: {tried} is present but failed to run clang", "",
+                         note=NO_SANDBOX_EFFECT)
+        return Check(name, False, f"none works here (tried: {tried})", install_hint("bubblewrap"),
+                     note=NO_SANDBOX_EFFECT)
     if not _bwrap_installed():
         landlock = "" if sandbox.landlock_abi() else "; Landlock, the fallback, needs Linux 5.13 or newer"
         return Check(name, False, f"none works here: bubblewrap is not installed{landlock} (tried: {tried})",
