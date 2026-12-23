@@ -118,3 +118,44 @@ def test_slower_plain_loop_is_not_a_counterexample():
                           "sp": 0x7000_0000_0000, "x30": 0x5000_0000_0000}, lambda a: a & 0xFF, [])
     diffs, conclusive = pair.run(sc)
     assert not diffs and conclusive, diffs
+
+
+class _StopAfterSymex(Exception):
+    pass
+
+
+@pytest.mark.parametrize("name, k", [("copy_bytes", 1), ("checksum", 4), ("str_len", 8)])
+def test_loop_bound_is_chosen_bottom_up(monkeypatch, name, k):
+    """K is chosen by trying 1, 2, 4, 8 and stopping at the first bound that is too big (path counts only
+    grow with K), so no time goes into exploring bounds above it. Top-down (8, 4, 2, 1) spent 95% of
+    copy_bytes' symbolic execution on bounds it then threw away (spike/rd18/PROVER-SPEED.md). Same K."""
+    from drdoom import symex
+    o = original(TARGET, "x86_64-elf")
+    sig, good, _ = LOOP_CASES[name]
+    pair = _pair(o, name, H + good, sig, {}, [])
+    runs, made = [], {}
+    real_run = symex.Executor.run
+
+    def run(self):
+        try:
+            paths = real_run(self)
+        except symex.Unsupported:
+            runs.append((self.loop_bound, self.tag, None))
+            raise
+        runs.append((self.loop_bound, self.tag, len(paths)))
+        made[self.loop_bound, self.tag] = [id(p) for p in paths]
+        return paths
+
+    def stop(self, pa, pb):
+        raise _StopAfterSymex(id(pa), id(pb))
+
+    monkeypatch.setattr(symex.Executor, "run", run)
+    monkeypatch.setattr(equiv.Differ, "parts", stop)
+    with pytest.raises(_StopAfterSymex) as e:
+        pair.prove()
+    tried = sorted({b for b, _, _ in runs})
+    too_big = [b for b in tried if b > k]
+    assert len(too_big) <= 1 and max(tried) <= 2 * k, runs
+    # the query is built from the paths of bound k
+    ia, ib = e.value.args
+    assert ia in made[k, "A"] and ib in made[k, "B"], (runs, k)

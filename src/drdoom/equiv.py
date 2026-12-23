@@ -219,17 +219,26 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
 
     With loops, each version is unrolled until some instruction would run more than K+1 times; paths that
     go further are cut. Paths partition the inputs, so asking for a difference among the complete paths
-    only is asking about exactly the inputs on which both versions stay within the bound. If the path
-    count explodes (or the pairs pass MAX_LOOP_PAIRS), K is halved and the check retried (down to 1); the verdict names the K used."""
+    only is asking about exactly the inputs on which both versions stay within the bound. K is the largest of
+    loop_bound, loop_bound/2, ..., 1 whose path count does not explode (nor the pairs pass MAX_LOOP_PAIRS);
+    the verdict names the K used."""
     t0 = time.monotonic()
     if sig.has_float:
         return Result(UNSUPPORTED, "the prototype has floating-point or vector values, which the prover "
                       "does not compare yet", seconds=0.0)
     inputs = Inputs(arch, rodata or [], readonly=readonly)
     assume = assumptions(arch, inputs)
-    k = loop_bound
-    rung_backstop = False
-    while True:
+    # The bounds are tried bottom-up (1, 2, 4, ..., loop_bound) and the first one that is too big ends the
+    # search. Path counts only grow with K: a path either finishes within K, and then exists unchanged at
+    # every larger K, or is cut and continues there. So a bound above a too-big one is too big as well and
+    # this picks the K that trying loop_bound first and halving would pick, without exploring the bounds it
+    # throws away (95% of copy_bytes' symbolic execution, spike/rd18/PROVER-SPEED.md). The choice of K
+    # never affects soundness: the claim states the K it holds for.
+    rungs = [loop_bound]
+    while rungs[-1] > 1:
+        rungs.append(rungs[-1] // 2)
+    chosen, rung_backstop = None, False
+    for k in reversed(rungs):
         two = sig.ret_bytes > 8
         ex_a = Executor(Program(arch, a.code, a.base), inputs, "A", callee_sigs, assume=assume, loop_bound=k,
                         ret_two_regs=two)
@@ -241,17 +250,21 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
                 paths_b = ex_b.run()
             finally:
                 rung_backstop = rung_backstop or ex_a.backstop or ex_b.backstop
-            if k > 1 and (ex_a.cuts or ex_b.cuts) and len(paths_a) * len(paths_b) > MAX_LOOP_PAIRS:
-                k //= 2                 # the query would be too big for the solver: unroll less
-                continue
-            break
         except LoopFound as e:
             return Result(LOOP, str(e), seconds=time.monotonic() - t0)
         except Unsupported as e:
-            if k > 1 and (ex_a.looped or ex_b.looped) and ("paths" in str(e) or "step limit" in str(e)):
-                k //= 2
-                continue
+            if chosen is not None and (ex_a.looped or ex_b.looped) and ("paths" in str(e) or "step limit" in str(e)):
+                break                   # too big: the previous bound is the answer
             return Result(UNSUPPORTED, str(e), seconds=time.monotonic() - t0, backstop=rung_backstop)
+        if not ex_a.cuts and not ex_b.cuts:
+            chosen = (k, ex_a, ex_b, paths_a, paths_b)
+            break                       # nothing reached the bound: every larger K explores these same paths
+        if len(paths_a) * len(paths_b) > MAX_LOOP_PAIRS:
+            if chosen is None:          # already at the smallest bound: the query is asked anyway
+                chosen = (k, ex_a, ex_b, paths_a, paths_b)
+            break                       # the query would be too big for the solver: unroll less
+        chosen = (k, ex_a, ex_b, paths_a, paths_b)
+    k, ex_a, ex_b, paths_a, paths_b = chosen
     cuts = ex_a.cuts + ex_b.cuts
     if not paths_a or not paths_b:
         return Result(UNKNOWN, f"every path of {'A' if not paths_a else 'B'} runs past the loop bound ({k})",
