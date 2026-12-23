@@ -21,7 +21,7 @@ import sys
 import tempfile
 import urllib.request
 import zipfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -69,10 +69,27 @@ def _uv_command(verb: str, *args: str) -> str | None:
     return " ".join([head, "--extra", "ghidra", *args])
 
 
+def _drdoom_on_path() -> bool:
+    """Whether typing ``drdoom`` in a terminal runs this drdoom: the ``drdoom`` on PATH is the script this process
+    started from, or sits next to this Python (a venv, pipx or ``uv tool`` install)."""
+    hit = shutil.which("drdoom")
+    if not hit:
+        return False
+    real = os.path.realpath(hit)
+    if sys.argv and sys.argv[0] and os.path.realpath(sys.argv[0]) == real:
+        return True
+    return os.path.dirname(real) == os.path.dirname(os.path.abspath(sys.executable))
+
+
 def drdoom_command(*args: str) -> str:
     """How to run ``drdoom <args>`` in a terminal, for the way this drdoom was started: the plugin's ``uv run``
-    line, ``uv run --project <checkout>`` from a checkout (no ``drdoom`` on PATH then), else plain ``drdoom``."""
-    return _uv_command("run", "drdoom", *args) or " ".join(["drdoom", *args])
+    line, ``uv run --project <checkout>`` from a checkout (no ``drdoom`` on PATH then), plain ``drdoom`` when
+    that is this drdoom, else ``<this python> -m drdoom``."""
+    cmd = _uv_command("run", "drdoom", *args)
+    if cmd:
+        return cmd
+    head = "drdoom" if _drdoom_on_path() else f"{shlex.quote(sys.executable)} -m drdoom"
+    return " ".join([head, *args])
 
 
 def sync_command() -> str:
@@ -81,30 +98,48 @@ def sync_command() -> str:
 
 
 def package_manager() -> str:
-    """"brew" on macOS, "apt" or "dnf" on Linux when present, else "other": picks the install commands."""
+    """"brew" on macOS; on Linux the first of apt, dnf, pacman, zypper, apk that is present; else "other".
+    It picks the install commands."""
     if sys.platform == "darwin":
         return "brew"
     if sys.platform.startswith("linux"):
-        for pm, tool in (("apt", "apt-get"), ("dnf", "dnf")):
+        for pm, tool in (("apt", "apt-get"), ("dnf", "dnf"), ("pacman", "pacman"), ("zypper", "zypper"),
+                         ("apk", "apk")):
             if shutil.which(tool):
                 return pm
     return "other"
 
 
+def _linux_commands(package: str) -> dict[str, str]:
+    """The install command for `package` with each Linux package manager drdoom knows."""
+    return {"apt": f"sudo apt-get install -y {package}", "dnf": f"sudo dnf install -y {package}",
+            "pacman": f"sudo pacman -S --needed {package}", "zypper": f"sudo zypper install -y {package}",
+            "apk": f"sudo apk add {package}"}
+
+
+_DISTROS = {"apt": "Debian, Ubuntu", "dnf": "Fedora, RHEL", "pacman": "Arch", "zypper": "openSUSE",
+            "apk": "Alpine"}
+
+
+def _every_distro(package: str) -> str:
+    """One line per common distribution, for a Linux whose package manager wasn't recognised."""
+    cmds = _linux_commands(package)
+    width = max(len(c) for c in cmds.values())
+    return "\n".join(f"{cmds[pm]:<{width}}   # {names}" for pm, names in _DISTROS.items())
+
+
 INSTALL = {
-    "clang": {"brew": "brew install llvm", "apt": "sudo apt-get install -y clang",
-              "dnf": "sudo dnf install -y clang",
+    "clang": {"brew": "brew install llvm", **_linux_commands("clang"),
               "other": "install clang from https://releases.llvm.org"},
-    "lld": {"brew": "brew install lld", "apt": "sudo apt-get install -y lld",
-            "dnf": "sudo dnf install -y lld",
+    "lld": {"brew": "brew install lld", **_linux_commands("lld"),
             "other": "install lld (the LLVM linker) from https://releases.llvm.org"},
     "java": {"brew": "brew install --cask temurin@21", "apt": "sudo apt-get install -y openjdk-21-jdk",
-             "dnf": "sudo dnf install -y java-21-openjdk-devel",
+             "dnf": "sudo dnf install -y java-21-openjdk-devel", "pacman": "sudo pacman -S --needed jdk21-openjdk",
+             "zypper": "sudo zypper install -y java-21-openjdk-devel", "apk": "sudo apk add openjdk21",
              "other": "install a JDK 21 from https://adoptium.net, or set JAVA_HOME to one"},
     "bubblewrap": {"brew": "/usr/bin/sandbox-exec is missing: it ships with macOS",
-                   "apt": "sudo apt-get install -y bubblewrap", "dnf": "sudo dnf install -y bubblewrap",
-                   "other": "install bubblewrap (bwrap) from your distribution"},
-    "z3": {"brew": "brew install z3", "apt": "sudo apt-get install -y z3", "dnf": "sudo dnf install -y z3",
+                   **_linux_commands("bubblewrap"), "other": _every_distro("bubblewrap")},
+    "z3": {"brew": "brew install z3", **_linux_commands("z3"),
            "other": "uv run z3 FILE   (the z3 command comes with uv sync --extra ghidra)"},
 }
 
@@ -151,14 +186,18 @@ def check_python() -> Check:
                  "" if ok else f"uv python install 3.12 && {sync_command()}")
 
 
-def _find_tool(preferred: str, name: str) -> str | None:
-    if os.access(preferred, os.X_OK):
-        return preferred
-    return shutil.which(name)
+def _find_tool(name: str) -> str | None:
+    """The copy of an LLVM tool that the build will run (build.tool: Homebrew's LLVM under /opt/homebrew or
+    /usr/local, else PATH), or None if there is none."""
+    from drdoom import build
+    path = build.tool(name)
+    if os.path.isabs(path):
+        return path if os.access(path, os.X_OK) else None
+    return shutil.which(path)
 
 
 def check_clang() -> Check:
-    path = _find_tool("/opt/homebrew/opt/llvm/bin/clang", "clang")
+    path = _find_tool("clang")
     if not path:
         return Check("clang", False, "not found", install_hint("clang"))
     r = _run([path, "--version"])
@@ -167,7 +206,7 @@ def check_clang() -> Check:
 
 
 def check_lld() -> Check:
-    path = _find_tool("/opt/homebrew/opt/lld/bin/ld.lld", "ld.lld")
+    path = _find_tool("ld.lld")
     if not path:
         return Check("ld.lld", False, "not found", install_hint("lld"))
     return Check("ld.lld", True, path)
@@ -293,6 +332,8 @@ class GhidraFind:
     version: str | None
     source: str | None
     rejected: list[str]
+    # (source, path, why) for each path that was tried and isn't a Ghidra install, in the order tried
+    bad: list[tuple[str, Path, str]] = field(default_factory=list)
 
 
 def managed_ghidra_root() -> Path:
@@ -313,15 +354,18 @@ def find_ghidra(ghidra_arg: str | None, cfg: _config.Config) -> GhidraFind:
         for child in sorted(root.iterdir(), reverse=True):
             if child.is_dir() and not child.name.startswith("."):
                 candidates.append((str(root), child))
-    rejected = []
+    rejected: list[str] = []
+    bad: list[tuple[str, Path, str]] = []
     for source, path in candidates:
         hit = resolve_ghidra_dir(path)
         if hit:
-            return GhidraFind(hit[0], hit[1], source, rejected)
-        rejected.append(f"{source}={path} ({_why_not_ghidra(path)})")
+            return GhidraFind(hit[0], hit[1], source, rejected, bad)
+        why = _why_not_ghidra(path)
+        rejected.append(f"{source}={path} ({why})")
+        bad.append((source, path, why))
         if source == "--ghidra":
             break  # an explicit path is not silently replaced by another one
-    return GhidraFind(None, None, None, rejected)
+    return GhidraFind(None, None, None, rejected, bad)
 
 
 def _why_not_ghidra(path: Path) -> str:
@@ -334,6 +378,7 @@ def _why_not_ghidra(path: Path) -> str:
 
 
 USER_GHIDRA_SOURCES = ("--ghidra", "GHIDRA_INSTALL_DIR")
+CONFIG_GHIDRA_SOURCE = "config ghidra_dir"
 
 
 def wrong_user_ghidra(found: GhidraFind) -> str | None:
@@ -341,11 +386,51 @@ def wrong_user_ghidra(found: GhidraFind) -> str | None:
     found: then setup says so instead of offering a download."""
     if found.path is not None:
         return None
-    for r in found.rejected:
-        source = r.split("=", 1)[0]
+    for source, _path, _why in found.bad:
         if source in USER_GHIDRA_SOURCES:
             return source
     return None
+
+
+def wrong_config_ghidra(found: GhidraFind, cfg: _config.Config) -> str | None:
+    """When no Ghidra was found and the config's ghidra_dir isn't one: "user" if the user set that line, "setup"
+    if an earlier drdoom setup saved it (and may replace it). Else None."""
+    if found.path is not None or not any(source == CONFIG_GHIDRA_SOURCE for source, _, _ in found.bad):
+        return None
+    return "setup" if cfg.ghidra_dir == cfg.ghidra_dir_saved_by_setup else "user"
+
+
+def ghidra_setting_problems(found: GhidraFind, cfg: _config.Config) -> list[str]:
+    """One message for each Ghidra path the user gave (--ghidra, GHIDRA_INSTALL_DIR, the config's ghidra_dir)
+    that isn't a Ghidra install: what is wrong with it and how to fix it. setup prints them after the check
+    list, before any download question. A wrong config line next to a Ghidra that was found is left to
+    remember_ghidra's message."""
+    out = []
+    for source, path, why in found.bad:
+        if source == "--ghidra":
+            out.append(f"--ghidra {path} {why}. Give the Ghidra folder (the one that holds "
+                       "Ghidra/application.properties, or the folder it was unzipped into), or leave --ghidra out "
+                       "to have setup offer a download.")
+        elif source == "GHIDRA_INSTALL_DIR":
+            msg = f"GHIDRA_INSTALL_DIR is set to {path}, which {why}"
+            if found.path is None:
+                msg += (", so setup doesn't offer a download over it. Point it at your Ghidra folder (`export "
+                        "GHIDRA_INSTALL_DIR=/path/to/ghidra_<version>_PUBLIC`), or remove it (`unset "
+                        f"GHIDRA_INSTALL_DIR`) and run `{drdoom_command('setup')}` again to download one.")
+            else:
+                msg += (f": drdoom skips it and uses {found.path}. Point it at a Ghidra folder, or remove it "
+                        "(`unset GHIDRA_INSTALL_DIR`).")
+            out.append(msg)
+        elif source == CONFIG_GHIDRA_SOURCE and found.path is None:
+            where = _config.config_path()
+            if wrong_config_ghidra(found, cfg) == "setup":
+                out.append(f"ghidra_dir = {path} in {where} {why} (an earlier drdoom setup saved it). Setup "
+                           "replaces it with the Ghidra it downloads.")
+            else:
+                out.append(f"ghidra_dir = {path} in {where} {why}. Fix that line, or run "
+                           f"`{drdoom_command('setup', '--ghidra', '/path/to/ghidra')}` to use a Ghidra you have. "
+                           "A download leaves your line as it is.")
+    return out
 
 
 def check_ghidra(found: GhidraFind) -> Check:
@@ -360,6 +445,63 @@ def check_ghidra(found: GhidraFind) -> Check:
         hint = ("# GHIDRA_INSTALL_DIR is set to a path that isn't Ghidra: fix it, or unset it\n"
                 "unset GHIDRA_INSTALL_DIR\n" + hint)
     return Check("Ghidra", False, detail, hint)
+
+
+def _source_text(source: str | None) -> str:
+    if source == "--ghidra":
+        return "from --ghidra"
+    if source == "download":
+        return "downloaded"
+    if source and source.startswith("/"):
+        return f"found in {source}"
+    return f"found via {source}"
+
+
+@dataclass
+class ConfigUpdate:
+    saved: bool
+    message: str = ""     # what was saved, or why the config was left as it is; "" when nothing to say
+
+
+def remember_ghidra(cfg: _config.Config, found: GhidraFind, explicit: bool) -> ConfigUpdate:
+    """Save the Ghidra that setup found or downloaded as the config's ghidra_dir, so the plugin's MCP server
+    (started by Claude Code, which may not see GHIDRA_INSTALL_DIR) and `drdoom mcp` find it.
+
+    `explicit` (--ghidra) always saves, and the path then counts as the user's. Otherwise only an empty
+    ghidra_dir, or one an earlier setup saved and nobody has edited since, is replaced: a path the user set
+    is never overwritten, even one that is not a Ghidra install."""
+    if found.path is None:
+        return ConfigUpdate(False)
+    new, where = str(found.path), _config.config_path()
+    old = cfg.ghidra_dir
+    old_hit = resolve_ghidra_dir(Path(old)) if old else None
+    same = old_hit is not None and old_hit[0] == found.path
+    by_setup = old is not None and old == cfg.ghidra_dir_saved_by_setup
+    if explicit:
+        if same and cfg.ghidra_dir_saved_by_setup is None:
+            return ConfigUpdate(False)
+        cfg.ghidra_dir, cfg.ghidra_dir_saved_by_setup = new, None
+        _config.save(cfg)
+        return ConfigUpdate(True, f"Saved ghidra_dir = {new} to {where} (from --ghidra).")
+    if same:
+        return ConfigUpdate(False)
+    how = _source_text(found.source)
+    if old is None or by_setup:
+        cfg.ghidra_dir = cfg.ghidra_dir_saved_by_setup = new
+        _config.save(cfg)
+        if old is None:
+            return ConfigUpdate(True, f"Saved ghidra_dir = {new} to {where} ({how}), so the plugin and drdoom mcp "
+                                      "find Ghidra without GHIDRA_INSTALL_DIR.")
+        return ConfigUpdate(True, f"Updated ghidra_dir in {where}: {old} -> {new} ({how}; an earlier drdoom setup "
+                                  "had saved the old one).")
+    msg = f"Kept ghidra_dir = {old} in {where}: you set it, so drdoom setup doesn't change it."
+    if old_hit is None:
+        msg += f" It is not a Ghidra install, so drdoom skips it and uses {new} ({how})."
+    else:
+        msg += (f" This run uses {new} ({how}); the plugin and drdoom mcp use the config's one unless they see "
+                "GHIDRA_INSTALL_DIR.")
+    msg += f" To save {new} instead, run `{drdoom_command('setup', '--ghidra', shlex.quote(new))}`."
+    return ConfigUpdate(False, msg)
 
 
 # -- credentials -------------------------------------------------------------------
@@ -397,6 +539,35 @@ def check_credentials() -> Check:
 # -- compiler sandbox ----------------------------------------------------------------
 
 
+NO_SANDBOX_EFFECT = ("without one drdoom won't compile: every drdoom_prove in the plugin returns SETUP_ERROR "
+                     "and drdoom prove stops")
+LANDLOCK_EFFECT = ("without it drdoom uses Landlock: the same file rules, but no namespaces, so the compiler can "
+                   "still see which files exist outside its folder (not read them)")
+APPARMOR_FIX = "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"
+
+
+def _bwrap_installed() -> bool:
+    return shutil.which("bwrap") is not None
+
+
+def _sandbox_probe_tool() -> str | None:
+    """The clang the sandbox probe runs (the probe fails without one)."""
+    from drdoom import sandbox
+    return sandbox._probe_tool()
+
+
+def _sandbox_exec_present() -> bool:
+    return os.path.exists(SANDBOX_EXEC_PATH)
+
+
+def _userns_blocked_by_apparmor() -> bool:
+    """Ubuntu 23.10+ blocks the unprivileged user namespaces bubblewrap needs through AppArmor."""
+    try:
+        return Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").read_text().strip() == "1"
+    except OSError:
+        return False
+
+
 def check_sandbox() -> Check:
     """Whether clang can run in a sandbox here (drdoom refuses to compile without one unless told to)."""
     from drdoom import sandbox
@@ -408,17 +579,51 @@ def check_sandbox() -> Check:
         return Check(name, True, f"{kind}: clang and lld run inside it, so C written for a hostile binary "
                                  "can't read or change your files (README: Sandbox)")
     tried = ", ".join(sandbox.candidates()) or "none for this OS"
-    note = "drdoom won't compile without one"
-    if sys.platform.startswith("linux"):
-        note += "; if bwrap is installed, unprivileged user namespaces may be disabled"
-    return Check(name, False, f"none works here (tried: {tried}; the probe also needs clang)",
-                 sandbox_hint(), note=note)
+    if not _sandbox_probe_tool():
+        return Check(name, False, f"not tested: the test compiles with clang, which was not found (tried: {tried})",
+                     install_hint("clang"), note=NO_SANDBOX_EFFECT)
+    if not sys.platform.startswith("linux"):
+        if sys.platform == "darwin" and _sandbox_exec_present():
+            return Check(name, False, f"none works here: {tried} is present but failed to run clang",
+                         sandbox_hint(), note=NO_SANDBOX_EFFECT)
+        return Check(name, False, f"none works here (tried: {tried})", sandbox_hint(), note=NO_SANDBOX_EFFECT)
+    if not _bwrap_installed():
+        landlock = "" if sandbox.landlock_abi() else "; Landlock, the fallback, needs Linux 5.13 or newer"
+        return Check(name, False, f"none works here: bubblewrap is not installed{landlock} (tried: {tried})",
+                     install_hint("bubblewrap"), note=NO_SANDBOX_EFFECT)
+    if _userns_blocked_by_apparmor():
+        return Check(name, False, "bubblewrap is installed, but AppArmor blocks the unprivileged user namespaces it "
+                     f"needs, as on Ubuntu 23.10+ (tried: {tried})",
+                     "# give /usr/bin/bwrap an AppArmor profile that allows userns (README, Sandbox)\n"
+                     f"# or, system-wide (turns this Ubuntu protection off for every program): {APPARMOR_FIX}",
+                     note=NO_SANDBOX_EFFECT)
+    return Check(name, False, f"none works here: bubblewrap is installed but failed (tried: {tried})", "",
+                 note="unprivileged user namespaces are probably disabled (README, Sandbox); " + NO_SANDBOX_EFFECT)
+
+
+def check_bubblewrap(kind: str) -> Check | None:
+    """On Linux with a working sandbox but no bubblewrap, an optional row suggesting it (Landlock is weaker)."""
+    if not sys.platform.startswith("linux") or _bwrap_installed():
+        return None
+    from drdoom import sandbox
+    if kind != sandbox.LANDLOCK:
+        return None
+    return Check("bubblewrap", False, "not installed", install_hint("bubblewrap"), note=LANDLOCK_EFFECT,
+                 optional=True)
+
+
+def sandbox_checks() -> list[Check]:
+    """The sandbox row, plus the optional bubblewrap suggestion on Linux when only Landlock works."""
+    from drdoom import sandbox
+    main = check_sandbox()
+    extra = check_bubblewrap(sandbox.pick()) if main.ok and not sandbox.opted_out() else None
+    return [main] + ([extra] if extra else [])
 
 
 def sandbox_hint() -> str:
     """The fix when no compiler sandbox works. On macOS sandbox-exec ships with the OS, so when it is there it
     failed, and the hint says why instead of calling it missing."""
-    if sys.platform == "darwin" and os.path.exists(SANDBOX_EXEC_PATH):
+    if sys.platform == "darwin" and _sandbox_exec_present():
         return f"{SANDBOX_EXEC_PATH} is there but failed: {sandbox_exec_failure()}"
     if sys.platform == "darwin":
         return f"{SANDBOX_EXEC_PATH} is missing: it ships with macOS"
@@ -592,7 +797,7 @@ def run_checks(ghidra_arg: str | None, cfg: _config.Config) -> tuple[list[Check]
     checks.append(check_java())
     found = find_ghidra(ghidra_arg, cfg)
     checks.append(check_ghidra(found))
-    checks.append(check_sandbox())
+    checks += sandbox_checks()
     checks.append(check_credentials())
     checks.append(check_z3_cli())
     return checks, found

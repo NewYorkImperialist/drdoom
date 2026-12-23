@@ -28,6 +28,7 @@ import logging
 import os
 import queue
 import re
+import secrets
 import shutil
 import sys
 import tempfile
@@ -44,7 +45,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import BaseModel, Field
 
-from drdoom import __version__, binfmt, build, contract, cproto, outdir, pipeline, sandbox
+from drdoom import __version__, binfmt, build, contract, cproto, gaps, outdir, pipeline, sandbox
 from drdoom import config as _config
 from drdoom import decompile as _decompile
 from drdoom import setup as _setup
@@ -87,6 +88,10 @@ MAX_LIST = 512            # entries in globals / callees_used
 MAX_PATH = 4096           # binary, out_dir
 PAGE_SIZE = 50            # function rows per drdoom_open / drdoom_status result unless `limit` says otherwise
 MAX_PAGE = 1000
+# drdoom_function splits longer material into parts: Claude Code warns about results over about 10,000 tokens
+# and moves very long ones to a file instead of showing them.
+FUNCTION_PART_CHARS = 40_000
+MAX_GAP_ROWS = 200        # gaps between functions listed in a result's `gaps` (the text names at most 20)
 
 
 def _check_sizes(**fields: Any) -> None:
@@ -281,6 +286,27 @@ class Session:
                 "bound": (rep.prover or {}).get("bound") if rep and st.status.startswith("bounded") else None,
                 "attempts": st.attempts, "name": rec[0] if rec else None,
                 "prototype": rec[1] if rec else None, "restored": st.restored}
+
+    def coverage(self) -> tuple[str, list[dict[str, Any]]]:
+        """What of the code sections the listed functions don't hold: a sentence for the agent, and each gap
+        (padding or unlisted code). ("", []) when the file's section table can't be read."""
+        cached = getattr(self, "_coverage", None)
+        if cached is None:
+            try:
+                sections = gaps.exec_sections(self.binary)
+            except Exception:  # noqa: BLE001 - lief raises many kinds; no section table, no gap report
+                log.exception("could not read the sections of %s", self.binary)
+                sections = []
+            if not sections:
+                cached = ("", [])
+            else:
+                bodies = [r for f in self.funcs.values() for r in f.body]
+                found = gaps.find_gaps(self.image.read, self.image.arch.name, sections, bodies)
+                thunks = sum(1 for f in self.funcs.values() if (f.is_thunk or f.is_external) and f.body
+                             and any(lo <= f.entry < hi for lo, hi in sections))
+                cached = (gaps.summary(found, thunks), [g.to_dict() for g in found])
+            self._coverage = cached
+        return cached
 
     def build(self) -> dict[str, Any]:
         """The build the proofs are about (`pipeline.build_record`), plus the loop bound."""
@@ -989,6 +1015,49 @@ OffsetArg = Annotated[int, Field(description="First row of the function list to 
                                              "a result with more rows gives `next_offset`.")]
 LimitArg = Annotated[int | None, Field(description=f"Rows of the function list to return (default {PAGE_SIZE}, "
                                                    f"at most {MAX_PAGE}). `counts` always covers every function.")]
+PartArg = Annotated[int, Field(description="Which part to return, for a function whose material is too long for one "
+                                           "result (the first part says how many there are). Default 1.")]
+
+
+def split_parts(body: str, limit: int = FUNCTION_PART_CHARS, fence: tuple[str, str] | None = None) -> list[str]:
+    """`body` cut at line ends into pieces of at most `limit` characters (a line longer than a piece is cut
+    inside and goes on at the start of the next piece).
+
+    `fence` is the (BEGIN, END) marker pair around the binary's text (render_request). When a cut falls inside
+    a marked block, the piece is closed with END and the next one reopened with BEGIN, so the binary's text
+    is never shown unmarked; the added markers count towards `limit`."""
+    begin, end = fence or ("", "")
+    room = limit - (len(begin) + len(end) + 2 if fence else 0)
+    if room <= 0:
+        raise ValueError("limit too small for the markers")
+    parts: list[str] = []
+    cur: list[str] = []
+    size = 0
+    inside = False
+
+    def cut() -> None:
+        nonlocal cur, size
+        parts.append("\n".join(cur + ([end] if fence and inside else [])))
+        cur, size = ([begin] if fence and inside else []), 0
+
+    def add(line: str) -> None:
+        nonlocal size, inside
+        if size and size + len(line) + 1 > room:
+            cut()
+        cur.append(line)
+        size += len(line) + 1
+        if fence and line == begin:
+            inside = True
+        elif fence and line == end:
+            inside = False
+
+    for line in body.split("\n"):
+        while len(line) > room:
+            add(line[:room])
+            line = line[room:]
+        add(line)
+    parts.append("\n".join(cur))
+    return parts
 
 
 def create_server(store: Store | None = None) -> MCPServer:
@@ -1014,7 +1083,8 @@ def create_server(store: Store | None = None) -> MCPServer:
         _assuming ones are proven only if callers and callees use values as the declared types say. A
         SETUP ERROR (Ghidra, Java) is not a problem with the binary: show the user the command it names.
         Long lists come in pages (`offset`, `limit`, `next_offset`); file paths in other results are relative
-        to `out_dir`."""
+        to `out_dir`. `gaps` lists the code-section bytes outside every listed function: padding (nop, int3,
+        zero fill), or unlisted code that no result covers; the notes say which."""
         _check_sizes(binary=binary, out_dir=out_dir)
         limit = _page_limit(offset, limit)
         with store.lock:
@@ -1028,6 +1098,8 @@ def create_server(store: Store | None = None) -> MCPServer:
                 notes.append(f"{restored} result(s) marked restored were read back from report.json (signed by "
                              "drdoom on this machine); they were not re-checked in this session. Resubmit a "
                              "function to check it again.")
+            covered, gap_rows = s.coverage()
+            notes.append(covered)
             notes = [n for n in notes if n]
             note = "".join(f"{n}\n" for n in notes)
             head = (f"{s.binary} ({s.image.arch.name}): {len(s.order)} functions, callees first. "
@@ -1036,15 +1108,17 @@ def create_server(store: Store | None = None) -> MCPServer:
             return _result(f"{head}\n{_table(s, page.offset, page.stop)}\n\n{nxt_text}",
                            {"binary": str(s.binary), "arch": s.image.arch.name,
                             "out_dir": str(s.out_dir), "counts": counts, "notes": notes,
+                            "gaps": gap_rows[:MAX_GAP_ROWS],
                             "next": f"{nxt:#x}" if nxt is not None else None, "next_step": nxt_text,
                             **page.fields(s)},
                            message=f"{head}{nxt_text}")
 
     @server.tool(annotations=ro, structured_output=False)       # prose: JSON would only escape it
-    def drdoom_function(binary: BinaryArg, function: FunctionArg) -> str:
+    def drdoom_function(binary: BinaryArg, function: FunctionArg, part: PartArg = 1) -> str:
         """Everything needed to write C for one function: target and calling convention, the callees with
         the exact names and prototypes your C must declare and call, the global data and strings it
         references (with the addresses to give in `globals`), Ghidra's decompilation and the disassembly.
+        A very long function comes in parts: the first says how many, and `part` picks one; read them all.
         Write the C following drdoom_rules, then submit it with drdoom_prove."""
         _check_sizes(binary=binary, function=function)
         with store.lock:
@@ -1052,7 +1126,8 @@ def create_server(store: Store | None = None) -> MCPServer:
             e = s.entry(function)
             st = s.states[e]
             request, _ = s.request(e)
-            body = render_request(request).rstrip()
+            nonce = secrets.token_hex(6)
+            body = render_request(request, nonce=nonce).rstrip()
             last = body.rsplit("\n", 1)
             if last[-1].startswith("Recover this function as C"):
                 body = last[0].rstrip()
@@ -1066,9 +1141,19 @@ def create_server(store: Store | None = None) -> MCPServer:
             elif st.feedback:
                 first = st.feedback.splitlines()[0]
                 head.append(f"Last attempt ({st.rep.name if st.rep else '?'}): {first}")
-            body = "\n".join(head) + "\n\n" + body + (
-                f"\n\nWrite C for this function following drdoom_rules, then call drdoom_prove(binary, "
-                f"function=\"{e:#x}\", name, prototype, c_source, globals, callees_used).")
+            pieces = split_parts(body, fence=(f"BEGIN-BINARY-DATA-{nonce}", f"END-BINARY-DATA-{nonce}"))
+            n = len(pieces)
+            if not 1 <= part <= n:
+                raise ToolError(f"function {e:#x} has {n} part{'s' if n > 1 else ''}; part must be 1 to {n}.")
+            if n > 1:
+                more = (f" Call drdoom_function(binary, function=\"{e:#x}\", part={part + 1}) for the next part."
+                        if part < n else "")
+                head.append(f"This function's material is long: part {part} of {n}.{more} Read every part "
+                            "before writing the C.")
+            body = "\n".join(head) + "\n\n" + pieces[part - 1]
+            if part == n:
+                body += (f"\n\nWrite C for this function following drdoom_rules, then call drdoom_prove(binary, "
+                         f"function=\"{e:#x}\", name, prototype, c_source, globals, callees_used).")
             return body
 
     @server.tool(annotations=ro, structured_output=False)
@@ -1162,7 +1247,8 @@ def create_server(store: Store | None = None) -> MCPServer:
     def drdoom_status(binary: BinaryArg, offset: OffsetArg = 0, limit: LimitArg = None) -> CallToolResult:
         """Progress for a binary: every function in call-graph order with its status, `verdict_text` (the
         verdict as it must be shown, with its loop bound K or assumption) and recovered name, totals, the
-        output directory, and `caveat` (say it with the results). Writes report.json and SUMMARY.md there
+        output directory, `coverage` (whether code outside the listed functions is only padding) and `caveat`
+        (say it with the results). Writes report.json and SUMMARY.md there
         (always for every function; the list in this result comes in pages: `offset`, `limit`,
         `next_offset`)."""
         _check_sizes(binary=binary)
@@ -1176,13 +1262,15 @@ def create_server(store: Store | None = None) -> MCPServer:
             except OutputError as err:
                 raise ToolError(f"could not write the report: {err}") from None
             counts = _counts(s)
+            covered, gap_rows = s.coverage()
             head = (f"{s.binary}: {len(s.order)} functions; {_counts_line(counts)}\n"
                     f"Output: {s.out_dir} (report: {path.name}, summary: {summary.name})\n"
-                    f"{page.note('drdoom_status')}")
+                    + (f"{covered}\n" if covered else "") + f"{page.note('drdoom_status')}")
             return _result(*_with_notes(
                 f"{head}\n{_table(s, page.offset, page.stop)}\n\n{CAVEAT}",
                 {"binary": str(s.binary), "out_dir": str(s.out_dir), "report": s.rel(path),
-                 "summary": s.rel(summary), "counts": counts, "caveat": CAVEAT, **page.fields(s)},
+                 "summary": s.rel(summary), "counts": counts, "coverage": covered or None,
+                 "gaps": gap_rows[:MAX_GAP_ROWS], "caveat": CAVEAT, **page.fields(s)},
                 f"{head}{CAVEAT}", []))
 
     return server
@@ -1211,6 +1299,11 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
         "verdict": rep.verdict if check.done else _LABEL_OF_KIND.get(check.kind, "FAILED"),
         "status": st.status, "detail": rep.detail, "prover": rep.prover,
         "signature": rep.signature, "fuzz": rep.fuzz}
+    if check.done:
+        # Only report.json needs the widths and the prover's path count and time once a function is done.
+        del data["signature"]
+        if rep.prover:
+            data["prover"] = {k: v for k, v in rep.prover.items() if k not in ("paths", "seconds")}
     if rep.label:
         data.update(label=rep.label, assumes=list(rep.assumes))
     if check.done and rep.verdict in (BOUNDED, BOUNDED_ASSUMING):

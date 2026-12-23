@@ -102,6 +102,14 @@ class Config:
     ghidra_dir: str | None = None
     model: str = DEFAULT_MODEL
     effort: str = DEFAULT_EFFORT
+    # The ghidra_dir that `drdoom setup` saved on its own (found or downloaded). While ghidra_dir still
+    # equals it, setup may replace it; a ghidra_dir the user set or edited is never replaced.
+    ghidra_dir_saved_by_setup: str | None = None
+
+
+_STR_KEYS = ("ghidra_dir", "model", "effort", "ghidra_dir_saved_by_setup")
+_COMMENTS = {"ghidra_dir_saved_by_setup": "# the ghidra_dir drdoom setup saved itself: while ghidra_dir equals it, "
+                                          "drdoom setup may update it (edit ghidra_dir and setup leaves it alone)"}
 
 
 def load() -> Config:
@@ -112,12 +120,9 @@ def load() -> Config:
     with path.open("rb") as f:
         data = tomllib.load(f)
     cfg = Config()
-    if isinstance(data.get("ghidra_dir"), str) and data["ghidra_dir"]:
-        cfg.ghidra_dir = data["ghidra_dir"]
-    if isinstance(data.get("model"), str) and data["model"]:
-        cfg.model = data["model"]
-    if isinstance(data.get("effort"), str) and data["effort"]:
-        cfg.effort = data["effort"]
+    for key in _STR_KEYS:
+        if isinstance(data.get(key), str) and data[key]:
+            setattr(cfg, key, data[key])
     return cfg
 
 
@@ -145,6 +150,8 @@ def dumps(cfg: Config) -> str:
     for key, value in asdict(cfg).items():
         if value is None:
             continue
+        if key in _COMMENTS:
+            lines.append(_COMMENTS[key])
         lines.append(f"{key} = {_toml_str(str(value))}")
     return "\n".join(lines) + "\n"
 
