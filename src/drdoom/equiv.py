@@ -85,7 +85,7 @@ Assumptions (part of the trusted base, recorded in every certificate):
       out with the label "fargs"), or XMM i of an x86-64 variadic call when AL > i (compared). A caller of
       this function reads its vector result registers only as its declared return type says (declared void,
       they are left out with the label "fret"). A callee's float result is a function of what it
-      can observe (A4), and the rest of every caller-saved vector register is junk after a call; arm64
+      can observe (A4; with no signature, the low 8 bytes of each vector result register are its result), and the rest of every caller-saved vector register is junk after a call; arm64
       callees preserve d8-d15 (the low 8 bytes of v8-v15), and so must this function (compared at exit).
       Vector (SIMD) values, long double, half precision, binary128 and complex types are refused.
 Relaxations (only with a label: Result.relaxed names them, the certificate header lists each place):

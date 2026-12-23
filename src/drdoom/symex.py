@@ -1468,8 +1468,8 @@ class Executor:
             inp = self.inputs
             st.tainted = st.tainted | {x.get_id() for x in (inp.call_mem(k), inp.frame_out(k), inp.call_result(k),
                                                             inp.call_result_hi(k))}
-            fr = (csig or site).float_ret if (csig or site) is not None else ()
-            st.tainted = st.tainted | {inp.call_fresult(k, i).get_id() for i, _ in fr}
+            st.tainted = st.tainted | {inp.call_fresult(k, i).get_id()
+                                       for i, _ in self._float_results(csig or site)}
         sp = self.arch.sp
         if self.arch.call_pushes_return:          # the callee's `ret` pops what `call` pushed
             self.set_reg(st, sp, self.reg(st, sp) + 8)
@@ -1480,7 +1480,7 @@ class Executor:
         chains[self.arch.ret_reg] = self._chain(st, self.arch.ret_reg, k, direct)
         for name in self.arch.vector_arg_regs:
             chains[name] = self._chain(st, name, k, direct)
-        fret = rsig.float_ret if rsig is not None else ()
+        fret = self._float_results(rsig)
         if direct:
             # What a callee that returns nothing would leave in the result registers: their values before the
             # call, if it doesn't touch them (CallEvent.ret_pre). Not for a callee whose own proof shows it
@@ -1547,6 +1547,14 @@ class Executor:
             if n < 8:
                 hi = callee_result(hi, n, sig, z3.BitVec(f"{self.tag}_call{k}_ret_hi_junk", 64))
             self.set_reg(st, self.arch.ret_reg2, hi)
+
+    def _float_results(self, rsig: Signature | None) -> tuple[tuple[int, int], ...]:
+        """(vector register index, bytes) of a callee's floating-point result: its signature's, or, for a
+        callee with no signature, the low 8 bytes of every vector result register (XMM0-1 / v0-v3), as both
+        integer result registers are its result then (A4, A13)."""
+        if rsig is not None:
+            return rsig.float_ret
+        return tuple((i, 8) for i in range(len(self.arch.vector_ret_regs)))
 
     def _check_call(self, st: State, t: z3.BitVecRef, k: int, args: list[z3.BitVecRef],
                     tail: bool = False, site: Signature | None = None) -> None:

@@ -40,7 +40,7 @@ def test_float_argument_through_pointer_is_compared(target, case):
     assert not reasons and not sig.has_float, (sig, reasons)
     r = prove(o, "f", rec_c, sig)
     assert r.verdict == equiv.COUNTEREXAMPLE, (r.verdict, r.reason, r.relaxed)
-    assert "call 0 vector register" in r.reason and ("XMM0" in r.reason or "q0" in r.reason), r.reason
+    assert "call 0 vector register" in r.reason, r.reason
 
 
 def test_same_float_argument_through_pointer_is_proven():
@@ -53,3 +53,20 @@ def test_same_float_argument_through_pointer_is_proven():
         sig, reasons = abi_facts.signature(facts.definition, o.arch, contract.abi_of(o))
         r = prove(o, "f", rec_c, sig)
         assert r.verdict == equiv.PROVEN, (target, r.verdict, r.reason, r.relaxed)
+
+
+@pytest.mark.parametrize("target", ("x86_64-elf", "aarch64-macho"))
+def test_float_result_of_a_call_with_no_signature_is_shared(target):
+    """A callee with no signature (a function pointer here, its type not passed to the prover) returns its
+    result in XMM0 / v0 as much as in RAX / x0: the low 8 bytes are the same in both versions (A4), not
+    each version's junk, so identical code is a proof (it was a false counterexample)."""
+    src = "long f(double (*fp)(double), double x) { return (long)fp(x * 2); }\n"
+    o = original(src, target)
+    r = prove(o, "f", src, abi_facts.signature(abi_facts.facts_of(src, "f", o.arch, contract.abi_of(o)).definition,
+                                               o.arch, contract.abi_of(o))[0])
+    assert r.verdict == equiv.PROVEN and not r.relaxed, (r.verdict, r.reason, r.relaxed)
+    wrong = "long f(double (*fp)(double), double x) { return (long)fp(x * 2) + (x > 1.0); }\n"
+    r = prove(o, "f", wrong, abi_facts.signature(abi_facts.facts_of(wrong, "f", o.arch,
+                                                                    contract.abi_of(o)).definition,
+                                                 o.arch, contract.abi_of(o))[0])
+    assert r.verdict == equiv.COUNTEREXAMPLE, (r.verdict, r.reason)

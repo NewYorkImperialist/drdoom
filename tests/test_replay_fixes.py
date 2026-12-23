@@ -233,18 +233,41 @@ def test_wrong_double_result_is_a_counterexample_not_tested():
     orig = "double f(double x) { return x / 2; }\n"
     rep, _ = check("x86_64-elf", orig, "double f(double x) { return x * 7 + 1; }\n", "double f(double x)")
     assert rep.verdict == pipeline.COUNTEREXAMPLE, (rep.verdict, rep.detail)
-    assert "float return value" in rep.counterexample["differs"], rep.counterexample
+    # The prover models doubles now (spike/floats/PLAN.md step 4): its counterexample, and a proof for the twin.
+    assert "floating-point return value" in rep.counterexample["differs"], rep.counterexample
     twin, _ = check("x86_64-elf", orig, "double f(double x) { return x * 0.5; }\n", "double f(double x)")
-    assert twin.verdict == pipeline.TESTED, (twin.verdict, twin.detail)
+    assert twin.verdict == pipeline.PROVEN, (twin.verdict, twin.detail)
 
 
-def test_float_value_left_uncompared_is_unknown_not_tested():
-    from drdoom import pipeline
+def test_wrong_double_result_is_never_tested_when_the_prover_gives_up(monkeypatch):
+    """The same with the prover giving up (forced): prove_u3's pair carries no float layout, so fuzzing can't
+    compare the double and the verdict is UNKNOWN, never TESTED."""
+    import z3
+
+    from drdoom import equiv, pipeline
     from tests.test_types_from_ir import check
+    monkeypatch.setattr(equiv, "_fp_check", lambda s: z3.unknown)
+    monkeypatch.setattr(equiv, "_main_check", lambda s: z3.unknown)
+    orig = "double f(double x) { return x / 2; }\n"
+    for rec in ("double f(double x) { return x * 7 + 1; }\n", "double f(double x) { return x * 0.5; }\n"):
+        rep, _ = check("x86_64-elf", orig, rec, "double f(double x)")
+        assert rep.verdict in (pipeline.UNKNOWN, pipeline.COUNTEREXAMPLE), (rep.verdict, rep.detail)
+        assert rep.verdict == pipeline.COUNTEREXAMPLE or "not compared" in rep.detail, rep.detail
+
+
+def test_float_value_left_uncompared_is_unknown_not_tested(monkeypatch):
+    """When the prover gives up (forced here: it proves this identical pair), fuzzing that can't compare a
+    float value gives UNKNOWN, not TESTED."""
+    import z3
+
+    from drdoom import equiv, pipeline
+    from tests.test_types_from_ir import check
+    monkeypatch.setattr(equiv, "_fp_check", lambda s: z3.unknown)
+    monkeypatch.setattr(equiv, "_main_check", lambda s: z3.unknown)
     src = "long f(double (*fp)(double), double x) { return (long)fp(x * 2); }\n"
     rep, _ = check("x86_64-elf", src, src, "long f(double (*fp)(double), double x)")
     assert rep.verdict == pipeline.UNKNOWN, (rep.verdict, rep.detail)
-    assert "function pointer passes floating-point arguments" in rep.detail, rep.detail
+    assert "floating-point values are not compared" in rep.detail, rep.detail
     assert pipeline.verdict_text(rep) == "UNKNOWN (floating-point values not compared)"
 
 
