@@ -81,3 +81,35 @@ def test_escaped_newline_does_not_continue_a_string():
 ])
 def test_benign_literals_pass(src):
     assert problems(HEAD + src) == []
+
+
+# --- directives are found in the tokenized text (security review 7, S3) --------------------------------
+
+
+@pytest.mark.parametrize("src", [
+    # A "/*" ... "*/" string pair read as one comment hid the #include between them.
+    'static const char *const hide_a = "/*";\n#include <emmintrin.h>\nstatic const char *const hide_b = "*/";\n',
+    "static const int hide_a = '/*';\n#include <emmintrin.h>\nstatic const int hide_b = '*/';\n",
+    'static const char *const hide_a = "//", *hide_b = "/*";\n#include <emmintrin.h>\n// */\n',
+])
+def test_comment_markers_in_literals_hide_no_directive(src):
+    p = problems(HEAD + src + BODY)
+    assert any("emmintrin.h" in m and "not allowed" in m for m in p), p
+
+
+@pytest.mark.parametrize("src", [
+    "/* a comment\n   over two lines */ #pragma once\n",        # clang: the # starts its line, a directive
+    '#define S "%:"\n%:include "/etc/hosts"\n',
+    "/* \" */\n#include <emmintrin.h>\n",                        # a quote in a comment opens no string
+])
+def test_directives_after_comments_and_literals_are_seen(src):
+    assert any("not allowed" in m for m in problems(HEAD + src + BODY))
+
+
+@pytest.mark.parametrize("src", [
+    'static const char *const s = "#include <emmintrin.h> /*";\n',
+    "static const char *const s = R\"x(\n#include <emmintrin.h>\n)x\";\n",   # inside a raw string: no directive
+    "#define HASH(x) #x\n#if defined(HASH) /* # */\n#endif\n",
+])
+def test_no_directive_inside_literals(src):
+    assert problems(HEAD + src + BODY) == []

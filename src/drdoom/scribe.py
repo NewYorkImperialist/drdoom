@@ -566,9 +566,6 @@ class Scribe:
 
 # --- cheap local checks -------------------------------------------------------------------
 
-_COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
-
-
 _DIRECTIVE = re.compile(r"^\s*#\s*(\w*)(.*)$", re.M)
 # No #pragma: some make clang or lld open files (build._clean_source refuses them, _Pragma too).
 _ALLOWED_DIRECTIVES = {"", "include", "define", "undef", "if", "ifdef", "ifndef", "elif", "elifdef",
@@ -576,12 +573,11 @@ _ALLOWED_DIRECTIVES = {"", "include", "define", "undef", "if", "ifdef", "ifndef"
 
 
 def _directive_problems(c_source: str) -> list[str]:
-    """Every preprocessor line, after joining continued lines and removing comments, must be an allowed
-    directive, and an #include must name an allowed header literally (no macro, #embed, #import, ...)."""
-    code = c_source.replace("\\\n", "").replace("%:", "#")
-    code = _COMMENT.sub(" ", code)
+    """Every preprocessor line, after joining continued lines and removing comments (as clang's tokenizer
+    finds them, so a "/*" in a string starts none), must be an allowed directive, and an #include must name
+    an allowed header literally (no macro, #embed, #import, ...)."""
     problems = []
-    for name, rest in _DIRECTIVE.findall(code):
+    for name, rest in _DIRECTIVE.findall(_directive_text(c_source)):
         if name not in _ALLOWED_DIRECTIVES:
             problems.append(f"#{name} is not allowed")
         elif name == "include":
@@ -626,6 +622,17 @@ def _code_text(c_source: str) -> str:
             return " "
         return "0" if m.group("chr") else '""'
     return _LEXEME.sub(sub, _spliced(c_source))
+
+
+def _directive_text(c_source: str) -> str:
+    """c_source as clang's tokenizer sees it, for finding directives: spliced lines joined, comments one
+    space, raw strings (which can span lines) empty, `%:` (the digraph for `#`) as `#`. Other literals stay:
+    one never spans a line, and an #include's quoted header name is one."""
+    def sub(m: re.Match) -> str:
+        if m.group("com"):
+            return " "
+        return '""' if m.group("raw") else m.group(0)
+    return _LEXEME.sub(sub, _spliced(c_source)).replace("%:", "#")
 
 
 def _literal_problems(c_source: str) -> list[str]:

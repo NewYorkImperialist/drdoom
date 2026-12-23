@@ -324,8 +324,9 @@ def test_variadic_apple_puts_varargs_on_the_stack_and_is_unsupported():
 
 
 def test_variadic_definition():
-    d = facts("#include <stdarg.h>\nint f(int n, ...) { va_list ap; va_start(ap, n); int x = va_arg(ap, int);"
-              " va_end(ap); return x; }", "f", X).definition
+    # What <stdarg.h> expands to: the build opens no header but <stdint.h>, <stddef.h> and <stdbool.h>.
+    d = facts("typedef __builtin_va_list va_list;\nint f(int n, ...) { va_list ap; __builtin_va_start(ap, n);"
+              " int x = __builtin_va_arg(ap, int); __builtin_va_end(ap); return x; }", "f", X).definition
     assert d.variadic and d.variadic_start == 1 and d.sets_al
 
 

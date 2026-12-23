@@ -606,19 +606,26 @@ def _dependencies(deps: str | Path) -> list[str]:
     return files
 
 
+# The headers a candidate may open, in clang's own header folder: the three it may include and the pieces
+# clang's stddef.h is split into (__stddef_size_t.h, ..., which of them depends on the __need_* macros).
+_OPENABLE_HEADER = re.compile(r"(?:stdint|stddef|stdbool|__stddef_\w+)\.h")
+
+
 def _check_opened_files(cc: str, src: Path, deps: str, cwd: Path) -> None:
     """Every file the preprocessor opened (#include, #embed, however spelled) must be the candidate itself
-    or one of clang's own headers. This asks clang what it read instead of guessing from the text.
-    `deps` is the dependency list's text; relative names in it are relative to `cwd`, the tool's folder."""
+    or clang's own <stdint.h>, <stddef.h> or <stdbool.h> (with the files those include). Not the rest of
+    clang's header folder: its intrinsics headers declare vector types and builtins the C may not use.
+    This asks clang what it read instead of guessing from the text. `deps` is the dependency list's text;
+    relative names in it are relative to `cwd`, the tool's folder."""
     allowed = _resource_include(cc)
     own = src.resolve()
     for f in _dependencies(deps):
         p = Path(f) if Path(f).is_absolute() else (cwd / f)
         p = p.resolve()
-        if p == own or p.is_relative_to(allowed):
+        if p == own or (p.parent == allowed and _OPENABLE_HEADER.fullmatch(p.name)):
             continue
-        raise BuildError("the C opened a file other than itself and the compiler's own headers, which is not "
-                         "allowed (only <stdint.h>, <stddef.h> and <stdbool.h> may be included)", "")
+        raise BuildError("the C opened a file other than itself and the compiler's own <stdint.h>, <stddef.h> "
+                         "and <stdbool.h>, which is not allowed (only those three headers may be included)", "")
 
 
 def _check_preprocessed(cflags: list[str], src: Path, c_source: str) -> None:

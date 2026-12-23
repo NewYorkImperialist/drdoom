@@ -278,3 +278,21 @@ def test_gnu17_has_no_digit_separators():
     # would be a digit separator and the next `'` would open a literal running to the end of the line).
     src = "#define SECOND(a, b) b\nint f(int x) { return SECOND(0'a', x) + 1; }\n"
     assert build.recompile(src, "f", AARCH64, {}).code
+
+
+# -- of clang's own headers only the three allowed ones open (security review 7, S3) ----------------------
+
+@pytest.mark.parametrize("header,arch_name", [("emmintrin.h", "x86_64"), ("immintrin.h", "x86_64"),
+                                              ("arm_neon.h", "aarch64"), ("stdatomic.h", "aarch64"),
+                                              ("float.h", "aarch64")])
+def test_other_compiler_headers_are_refused(header, arch_name, text_checks_only):
+    from drdoom.arch import ARCHES
+    with pytest.raises(build.BuildError, match="opened a file other than itself"):
+        build.recompile(f"#include <{header}>\n" + OK, "f", ARCHES[arch_name], {})
+
+
+def test_the_allowed_headers_and_what_they_include_open():
+    src = ("#define __need_wint_t\n#include <stddef.h>\n#include <stdint.h>\n#include <stddef.h>\n"
+           "#include <stdbool.h>\nstruct s { int a; int b; };\n"
+           "int32_t f(int32_t a) { bool t = a > 0; return a + (int32_t)offsetof(struct s, b) + t; }\n")
+    assert build.recompile(src, "f", AARCH64, {}).code
