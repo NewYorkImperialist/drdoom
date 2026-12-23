@@ -140,7 +140,7 @@ Every drdoom_prove result has a `next_step` field: follow it.
 When you report results, use the verdict names with what they depend on (each status row has \
 `verdict_text`). PROVEN and BOUNDED hold under drdoom's stated assumptions, and BOUNDED only up to its loop \
 bound K. A label such as "PROVEN (assumes return type int)" must be shown with its assumption. TESTED and \
-UNKNOWN are not proofs: never call them proven or verified; UNKNOWN means nothing was checked. PROVER_BUG and \
+UNKNOWN are not proofs: never call them proven or verified; UNKNOWN means too little was checked to count. PROVER_BUG and \
 FAILED are drdoom problems, not problems with the C. A SETUP_ERROR (compiler sandbox, clang, Ghidra, Java) is \
 not a problem with the C either: stop and tell the user the fix it names.\
 """
@@ -1116,12 +1116,16 @@ def create_server(store: Store | None = None) -> MCPServer:
           callers and callees use values as the types in `assumes` say. If the original really returns a
           wider value, declare it and resubmit.
         - TESTED: no proof; random tests found no difference.
-        - UNKNOWN: no proof and no conclusive test: nothing was checked (kept under attempts/).
-        - PROVER_BUG: a drdoom bug, not your C. Tell the user and move on.
+        - UNKNOWN: no proof, and too few random runs ran to completion to count as TESTED (`detail` says how
+          many and why the others said nothing): not checked (kept under attempts/).
+        - PROVER_BUG: a drdoom bug, not your C (for example a difference inside a BOUNDED proof's loop
+          bound). Tell the user and move on.
         Not done:
         - COUNTEREXAMPLE / BUILD ERROR / REJECTED: `feedback` says what differs (concrete inputs at your
-          prototype's widths, bytes behind pointers, callee results) or what failed. Fix the C and call again
-          with the whole translation unit; after 3 fixes (4 attempts), move on.
+          prototype's widths, bytes behind pointers, callee results) or what failed. If the emulator couldn't
+          replay the prover's inputs, or replayed them without a difference (`counterexample.replay_conclusive`,
+          `replay_reason`), the prover's description still holds. Fix the C and call again with the whole
+          translation unit; after 3 fixes (4 attempts), move on.
         - FAILED: a drdoom internal error. Tell the user and move on.
         - SETUP_ERROR: this machine can't compile (no clang, no compiler sandbox, a broken header setup). Not
           your C and not counted as an attempt: stop and tell the user the fix in `message`.
@@ -1247,9 +1251,10 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
             step = ("This is a drdoom bug, not a problem with your C: nothing was recorded as proven. Tell the user "
                     f"and move on. {nxt_text}")
         elif rep.verdict == UNKNOWN:
-            body = (f"Not checked: {rep.detail}. Kept as UNKNOWN (no proof and no conclusive test). {wrote}\n"
+            body = (f"Not checked: {rep.detail}. Kept as UNKNOWN (no proof, and too few random test runs ran to "
+                    f"completion). {wrote}\n"
                     f"Callers now get: {rep.prototype}")
-            step = (f"Kept as UNKNOWN: nothing about it was checked. Report it to the user as unchecked, never as "
+            step = (f"Kept as UNKNOWN: too little about it was checked. Report it to the user as unchecked, never as "
                     f"tested or proven. {nxt_text}")
         else:   # TESTED
             body = (f"No proof: {rep.detail}. Accepted as TESTED (random testing found no difference). {wrote}\n"
