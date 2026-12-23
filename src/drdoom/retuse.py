@@ -753,3 +753,62 @@ def address_taken(arch: Arch, functions: dict[int, CodeRange],
                 found.add(v)
     return found
 
+# =========================================================================== constants in code
+
+_SHIFT = 0x4000_0000          # a second, page-aligned placement of the code, far from the first
+_FOLD = {_OP.INT_ADD: lambda a, b: a + b, _OP.INT_SUB: lambda a, b: a - b, _OP.INT_OR: lambda a, b: a | b,
+         _OP.INT_AND: lambda a, b: a & b, _OP.INT_XOR: lambda a, b: a ^ b,
+         _OP.INT_LEFT: lambda a, b: a << b if b < 64 else 0}
+
+
+def _code_values(lifter: _Lifter, start: int, code: bytes) -> set[int]:
+    """Values the code at `start` uses or computes from constants alone (linear sweep): constant operands,
+    direct memory addresses, and what COPY/extension/ADD/SUB/OR/AND/XOR/shift-left make of them (arm64
+    movz+movk, adrp+add). A register keeps its constant into the following instructions until it is written
+    with something else."""
+    vals: set[int] = set()
+    known: dict[tuple[str, int, int], int] = {}
+
+    def value(vn) -> int | None:
+        if vn.space.name == "const":
+            return vn.offset & FULL
+        for (sp, off, size), v in known.items():       # the varnode itself, or a part of a known register (w0)
+            if sp == vn.space.name and off <= vn.offset and vn.offset + vn.size <= off + size:
+                return (v >> (8 * (vn.offset - off))) & _low(8 * vn.size)
+        return None
+
+    for _, _, ops in lifter.insns(CodeRange(start, code)):
+        for k in [k for k in known if k[0] == "unique"]:
+            del known[k]
+        for op in ops:
+            ins = []
+            for vn in op.inputs:
+                if vn.space.name in ("const", "ram"):
+                    vals.add(vn.offset & FULL)
+                ins.append(value(vn))
+            out = op.output
+            if out is None or out.space.name not in ("register", "unique"):
+                continue
+            key = (out.space.name, out.offset, out.size)
+            v = None
+            if op.opcode in (_OP.COPY, _OP.INT_ZEXT) and ins and ins[0] is not None:
+                v = ins[0]
+            elif op.opcode in _FOLD and len(ins) == 2 and None not in ins:
+                v = _FOLD[op.opcode](*ins)
+            # a write to one register also changes the registers overlapping it
+            for k in [k for k in known if k[0] == key[0] and k[1] < key[1] + key[2] and key[1] < k[1] + k[2]]:
+                del known[k]
+            if v is not None:
+                v &= _low(8 * out.size)
+                known[key] = v
+                vals.add(v)
+    return vals
+
+
+def placed_constants(arch: Arch, start: int, code: bytes) -> tuple[set[int], set[int]]:
+    """(absolute, relative): values the code computes from constants that are the same wherever the code is
+    placed (immediates, movz/movk), and those that move with it (PC-relative: lea [rip+..], adr, adrp+add).
+    Found by lifting the code at `start` and again at `start` + a large page-aligned shift."""
+    lifter = _Lifter(arch)
+    here, there = _code_values(lifter, start, code), _code_values(lifter, start + _SHIFT, code)
+    return here & there, {v for v in here if (v + _SHIFT) & FULL in there}

@@ -32,6 +32,7 @@ for a labelled one), and `report.json` (with the compiler and flags the proofs a
 
 from __future__ import annotations
 
+import bisect
 import dataclasses
 import json
 import re
@@ -958,6 +959,56 @@ def _refuted_return_label(ctx: CheckContext, entry: int, plan: Plan, proof: Proo
     return ""
 
 
+NEAR = 0x1000                   # a literal and the constant clang made of it (an address plus an offset it folded)
+
+
+def address_literal_problems(image: binfmt.Image, entry: int, code: bytes, c_source: str,
+                             rec: build.Recompiled) -> list[str]:
+    """Integer literals in the C that are addresses in the original image (BINFMT-REVIEW F5), as repair text.
+
+    The recompiled code runs against the original at its link address, so a number that equals an address of
+    the original can make the proof hold only there: the original reaches the address relative to its own
+    code (adrp+add, lea [rip+...], a rebased pointer), which moves when the loader places the binary elsewhere,
+    and the number does not. A literal counts when it is an address in the image (binfmt.address_literals) and
+    the recompiled code really uses it, or an address within NEAR of it, as an absolute constant. It is kept
+    when the original function's code has that constant as an absolute operand too and never computes it
+    relative to its own address: then the original is no more movable than the C (a non-PIC binary)."""
+    hits = binfmt.address_literals(c_source, image)
+    if not hits:
+        return []
+    arch = image.arch
+    in_image = [(lo, hi) for lo, hi in image.ranges()]
+    rec_abs, _ = retuse.placed_constants(arch, rec.base, rec.code)
+    rec_addrs = sorted(c for c in rec_abs if c >= 0x1000 and any(lo <= c < hi for lo, hi in in_image))
+    orig_abs, orig_rel = retuse.placed_constants(arch, entry, code)
+    names = {}
+    for n, a in sorted(image.symbols.items(), key=lambda t: t[1]):
+        names.setdefault(a, n)
+    starts = sorted(names)
+    problems, seen = [], set()
+    for text, value, _ in hits:
+        if value < 0x1000:
+            continue                    # an ordinary small number, even where a symbol sits at it (address 0)
+        used = [c for c in rec_addrs if abs(c - value) < NEAR]
+        bad = [c for c in used if not (c in orig_abs and c not in orig_rel)]
+        if not bad or value in seen:
+            continue
+        seen.add(value)
+        # The nearest symbol at or below the address: what the C should name instead.
+        i = bisect.bisect_right(starts, value) - 1
+        sym = names[starts[i]] if i >= 0 else ""
+        where = (f"the address of `{sym}`" if sym and starts[i] == value else
+                 f"`{sym}` + {value - starts[i]:#x}" if sym else "an address inside the original binary")
+        problems.append(
+            f"the C writes {build._printable(text)[:40]} = {value:#x}, which is {build._printable(where)[:80]} in the "
+            f"original binary, as a plain number. The proof runs the binary at its link address, so a literal "
+            f"address could make the proof hold only there: once the binary is loaded at another address the "
+            f"original's reference moves and the number does not. Use the symbol or global instead: declare the "
+            f"object it points into as an extern (report it in `globals` with its address from <data_refs> or "
+            f"<strings>, or call the function by its listed callee name) and index or offset from it.")
+    return problems
+
+
 def _reject(rep: FunctionReport, rnd: int, problems: list[str], when: str = "compiling") -> Check:
     text = "\n".join(f"- {p}" for p in problems)
     rep.rounds.append(Round(rnd, "lint", "rejected", text))
@@ -993,6 +1044,14 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
         rep.rounds.append(Round(rnd, "build", "build error", f"{e.msg}\n{build.summarize_log(e.log)}".strip()))
         return Check(False, "build error", f"BUILD ERROR: {e.msg}.\n{e.log}".strip(),
                      build_log=f"{e.msg}\n{e.log}".strip())
+
+    # A literal address would make the proof hold only at the original's load address (BINFMT-REVIEW F5).
+    try:
+        literal = address_literal_problems(ctx.image, rep.entry, code, result.c_source, rec)
+    except Exception:  # noqa: BLE001 - a lifting failure in this check must not hide the C's other problems
+        literal = []
+    if literal:
+        return _reject(rep, rnd, literal, "proving")
 
     # What the prover compares comes from clang's IR of this C, never from the prototype text; the prototype
     # field (what callers will be shown) must say the same as the definition.
