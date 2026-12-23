@@ -30,7 +30,7 @@ import z3
 
 from drdoom.arch import Arch
 from drdoom.symex import (BACKSTOP_MS, STACK_FLOOR, Executor, Inputs, LoopFound, PathResult, Program, Signature,
-                          Unsupported, budget, clear_caches, hit_backstop)
+                          Unsupported, _work, budget, clear_caches, hit_backstop)
 
 STACK_LO = STACK_FLOOR
 STACK_HI = 0x7FFF_FFFF_0000
@@ -88,6 +88,8 @@ class Result:
     # Together with smt2 they make the proof checkable without trusting drdoom (see lemma_certificate).
     original_smt2: str | None = None
     lemmas_smt2: str | None = None
+    # PROVEN one path pair at a time (the whole query ran out of budget): one block per pair, see check_pairs.
+    pairs_smt2: str | None = None
     assumptions: list[str] = field(default_factory=list)
     # Some solver call stopped at the wall-clock backstop instead of its work budget: the outcome may depend on
     # machine load (the reason says so when it decided the verdict). Never set when budgets decide.
@@ -294,7 +296,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     s.add(*(normalised or query))
     note = k if cuts else None
     smt2 = _certificate(s, arch, a, b, normalised is not None, note, rlimit)
-    res = s.check()
+    res = _main_check(s)
     used_norm = normalised is not None
     if res == z3.sat and normalised is not None and not _satisfies(s.model(), query):
         # Can't happen if the normaliser is right (its rewrites are identities); never trust it over the
@@ -303,10 +305,25 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         s.add(*query)
         smt2 = _certificate(s, arch, a, b, False, note, rlimit)
         used_norm = False
-        res = s.check()
+        res = _main_check(s)
+    backstop = rung_backstop
+    pairs_smt2, split_why = None, ""
+    q = normalised if used_norm else query
+    if (res == z3.unknown and not hit_backstop(s) and len(disjuncts) > 1 and z3.is_or(q[-1])
+            and q[-1].num_args() == len(disjuncts)):
+        # The whole query ran out of budget: ask it one path pair at a time (spike/rd12/SOLVERS.md).
+        split = _per_pair(q[:-1], list(q[-1].children()), query, disjuncts, rlimit, timeout_ms)
+        if split.result == z3.unsat:
+            res = z3.unsat
+            pairs_smt2 = pairs_certificate(smt2, q[:-1], list(q[-1].children()),
+                                           f"{a.label} vs {b.label} ({arch.name})")
+        elif split.result == z3.sat:
+            res, s = z3.sat, split.solver
+        else:
+            split_why = split.why
+            backstop = backstop or split.backstop
     secs = time.monotonic() - t0
     paths = (len(paths_a), len(paths_b))
-    backstop = rung_backstop
     if res == z3.unsat:
         extra = {}
         verdict, reason, bound = PROVEN, "", None
@@ -320,14 +337,16 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             o.add(*query)
             extra = dict(original_smt2=_certificate(o, arch, a, b, False, note, rlimit),
                          lemmas_smt2=lemma_certificate(norm, f"{a.label} vs {b.label} ({arch.name})"))
-        return Result(verdict, reason, paths=paths, seconds=secs, smt2=smt2,
+        return Result(verdict, reason, paths=paths, seconds=secs, smt2=smt2, pairs_smt2=pairs_smt2,
                       assumptions=_assumption_text(arch), bound=bound, backstop=backstop, **extra)
     if res == z3.unknown:
         if hit_backstop(s):
             return Result(UNKNOWN, backstop_text(timeout_ms), paths=paths, seconds=secs, smt2=smt2, backstop=True)
         why = s.reason_unknown()
-        if "resource" in why:
+        if "resource" in why or split_why:
             why = f"the solver used up its work budget ({rlimit:,} z3 rlimit units) on the equivalence query"
+        if split_why:
+            why += f"; {split_why}"
         return Result(UNKNOWN, why, paths=paths, seconds=secs, smt2=smt2, backstop=backstop)
     m = _friendly_model(s, arch, inputs, rlimit)
     differs = []
@@ -337,6 +356,102 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             break
     return Result(COUNTEREXAMPLE, ", ".join(differs), paths=paths, seconds=secs, smt2=smt2,
                   counterexample=_extract(m, inputs, differs, query), backstop=backstop)
+
+
+def _main_check(s: z3.Solver):
+    """The whole equivalence query's check (a seam for tests)."""
+    return s.check()
+
+
+def _pair_check(s: z3.Solver):
+    """One path pair's check when the query is split (a seam for tests)."""
+    return s.check()
+
+
+@dataclass
+class _PairSplit:
+    result: object                      # z3.unsat (every pair), z3.sat (solver holds the model) or z3.unknown
+    solver: z3.Solver | None = None
+    why: str = ""
+    backstop: bool = False
+
+
+def _per_pair(assume: list[z3.BoolRef], pairs: list[z3.BoolRef], query: list[z3.BoolRef],
+              original_pairs: list[z3.BoolRef], rlimit: int, timeout_ms: int | None) -> _PairSplit:
+    """assume AND (pairs[0] OR ...), asked one pair at a time: unsat iff every pair is unsat. Each pair gets a
+    fresh solver (z3's incremental mode can be far slower on hard bit-vector queries, spike/rd18), and all
+    pairs together get one more budget of rlimit units, spent in order, so the outcome is reproducible.
+    pairs may be normalised; a model is only trusted if it satisfies the original query (else that pair is
+    asked again in its original form for a counterexample, and the pair is never counted as proven)."""
+    left, undecided, backstop = rlimit, 0, False
+
+    def ask(fa, fd):
+        nonlocal left
+        s = budget(z3.Solver(), left, timeout_ms)
+        s.add(*fa, fd)
+        w0 = _work(s)
+        r = _pair_check(s)
+        left -= max(_work(s) - w0, 1)
+        return r, s
+
+    for i, d in enumerate(pairs):
+        if left <= 0:
+            undecided += len(pairs) - i
+            break
+        r, s = ask(assume, d)
+        if r == z3.unsat:
+            continue
+        if r == z3.sat:
+            if _satisfies(s.model(), query):
+                return _PairSplit(z3.sat, s)
+            if not d.eq(original_pairs[i]) and left > 0:     # can't happen if the normaliser is right
+                r, s = ask(query[:-1], original_pairs[i])
+                if r == z3.sat and _satisfies(s.model(), query):
+                    return _PairSplit(z3.sat, s)
+        undecided += 1
+        backstop = backstop or (r == z3.unknown and hit_backstop(s))
+    if not undecided:
+        return _PairSplit(z3.unsat)
+    return _PairSplit(z3.unknown, why=f"asked one path pair at a time, {undecided} of {len(pairs)} pairs stayed "
+                  "undecided", backstop=backstop)
+
+
+def pairs_certificate(main_smt2: str, assume: list[z3.BoolRef], pairs: list[z3.BoolRef], about: str) -> str:
+    """The split proof: the shared declarations and assumptions once, then one (push)/(pop) block per path
+    pair. Each (check-sat) must answer unsat; the pairs are, in order, the arguments of the final `or` in the
+    main certificate, so together they cover it. check_pairs re-checks the blocks one by one in fresh solvers
+    (z3's incremental mode can be slow on these); any SMT-LIB solver can also run the file as it is."""
+    decls = [ln for ln in main_smt2.splitlines() if ln.startswith(("(declare-fun", "(declare-const",
+                                                                  "(declare-sort", "(define-sort"))]
+    lines = [
+        f"; drdoom per-pair certificate for {about}",
+        f"; {len(pairs)} path pairs. The main certificate (<name>.smt2) asks assumptions AND (pair 0 OR ... OR",
+        "; pair n-1); the whole query ran out of its work budget, so each pair was asked on its own. Every",
+        "; block below must answer unsat: an OR is unsat exactly when each of its parts is.",
+        f"; Asked of z3 {z3.get_version_string()}.",
+        "(set-logic QF_ABV)",
+        *decls,
+        *[f"(assert {f.sexpr()})" for f in assume],
+    ]
+    for i, d in enumerate(pairs):
+        lines += [f"; pair {i}", "(push 1)", f"(assert {d.sexpr()})", "(check-sat)", "(pop 1)"]
+    return "\n".join(lines) + "\n"
+
+
+def check_pairs(text: str, rlimit: int = MAIN_RLIMIT, timeout_ms: int | None = None) -> tuple[int, list[str]]:
+    """Re-check a per-pair certificate: each block in a fresh solver with the shared prelude. Returns (pairs
+    checked, the ones not unsat, each named with its answer)."""
+    head, _, _ = text.partition("\n; pair 0\n")
+    prelude = "\n".join(ln for ln in head.splitlines() if not ln.startswith("(set-logic"))
+    blocks = re.findall(r"; pair (\d+)\n\(push 1\)\n(.*?)\n\(check-sat\)\n\(pop 1\)", text, re.S)
+    bad = []
+    for i, body in blocks:
+        s = budget(z3.Solver(), rlimit, timeout_ms)
+        s.from_string(prelude + "\n" + body)
+        r = s.check()
+        if r != z3.unsat:
+            bad.append(f"pair {i} ({r})")
+    return len(blocks), bad
 
 
 def backstop_text(timeout_ms: int | None) -> str:

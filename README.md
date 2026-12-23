@@ -263,6 +263,7 @@ files sit next to it, and nothing about the rewriting has to be taken on trust:
 | `<name>.smt2` | The normalised query: is there an input where the two versions differ? | `unsat` |
 | `<name>.original.smt2` | The same query before normalisation. | `unsat` (may be slow; this is why normalisation exists) |
 | `<name>.lemmas.smt2` | One small lemma per rewrite, each in its own `(push)`/`(pop)` block. | `unsat` for every block |
+| `<name>.pairs.smt2` | Only when the whole query ran out of its work budget and was then proven one path pair at a time: the shared assumptions once, then one `(push)`/`(pop)` block per pair of paths (the parts of the query's final `or`, in order). | `unsat` for every block |
 
 ```bash
 z3 clamp.smt2                         # unsat

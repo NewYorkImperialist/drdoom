@@ -116,7 +116,8 @@ class FunctionReport:
     fuzz: dict | None = None
     c_file: str | None = None
     certificate: str | None = None
-    # PROVEN via the normaliser: {".original.smt2": ..., ".lemmas.smt2": ...} (text, then file paths)
+    # PROVEN via the normaliser: {".original.smt2": ..., ".lemmas.smt2": ...} (text, then file paths); proven
+    # one path pair at a time: also ".pairs.smt2"
     certificate_extra: dict[str, str] = field(default_factory=dict)
     notes: str = ""
     abi: dict | None = None           # ABI facts of the C: the function and every call, indirect ones too
@@ -128,7 +129,7 @@ class FunctionReport:
         return d
 
 
-CERT_SUFFIXES = (".smt2", ".original.smt2", ".lemmas.smt2")
+CERT_SUFFIXES = (".smt2", ".original.smt2", ".lemmas.smt2", ".pairs.smt2")
 
 
 def certificate_extra(res: equiv.Result) -> dict[str, str]:
@@ -137,6 +138,8 @@ def certificate_extra(res: equiv.Result) -> dict[str, str]:
         out[".original.smt2"] = res.original_smt2
     if res.lemmas_smt2:
         out[".lemmas.smt2"] = res.lemmas_smt2
+    if res.pairs_smt2:                # proven one path pair at a time (equiv.check_pairs re-checks it)
+        out[".pairs.smt2"] = res.pairs_smt2
     return out
 
 
