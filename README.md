@@ -127,10 +127,10 @@ Every finished function has exactly one verdict:
 | **PROVEN** | Full SMT proof of equivalence, with a certificate: loop-free code, or loops that always end within the bound. Holds under the [trusted base and assumptions](#trusted-base-and-assumptions). |
 | **BOUNDED (K=8)** | Proven for every input on which each loop runs at most K iterations (no instruction runs more than K+1 times), with a certificate; inputs that loop longer are not covered by the proof. Default K = 8. The verdict always states K. |
 | **PROVEN (assumes …)** / **BOUNDED (K=…, assumes …)** | Proven only if callers and callees use values as the named declared types say (for example the return type's width). Compared in full, the two differ in bits those types leave unused. Never shown as plain PROVEN. |
-| **TESTED** | No proof. The two versions agreed under differential testing on fuzzed inputs. |
-| **UNKNOWN** | No proof and no conclusive test run (every random run crashed or ran out of steps). Nothing was checked. Its C is kept under `attempts/`, not next to the accepted files. |
+| **TESTED** | No proof. The two versions agreed under differential testing on fuzzed inputs, with at least 50 runs that ran to completion. |
+| **UNKNOWN** | No proof, and fewer than 50 random runs ran to completion (the rest faulted, ran out of steps, or touched memory the emulator can't model; the detail says which). Not checked. Its C is kept under `attempts/`, not next to the accepted files. |
 | **COUNTEREXAMPLE** | The two versions behave differently. Comes with a concrete input that shows the difference on both. |
-| **PROVER_BUG** | The prover said PROVEN, but testing found a difference. A DrDoom bug: nothing is recorded as proven. |
+| **PROVER_BUG** | The prover said PROVEN, or BOUNDED and the input stayed within the bound, but testing found a difference. A DrDoom bug: nothing is recorded as proven. |
 
 TESTED is weaker evidence than PROVEN, and DrDoom reports it as such; UNKNOWN is no evidence at all.
 In the plugin, a function also shows `build_error`, `rejected` or `failed` while it isn't done, and a
@@ -149,8 +149,9 @@ is halved and the check retried, and the verdict reports the K that was used.
 A loop with a fixed trip count that always ends within the bound has no cut
 paths, and gets a full PROVEN.
 
-BOUNDED functions are also fuzzed. A difference there is on inputs past the
-bound, so it is a real counterexample and goes back to Claude for repair.
+BOUNDED functions are also fuzzed. A difference on inputs past the bound is a
+real counterexample and goes back to Claude for repair. A difference on inputs
+that stayed within the bound contradicts the proof, so it is a PROVER_BUG.
 
 ## Supported targets
 
@@ -244,11 +245,14 @@ function is PROVEN and the query is saved as a certificate.
 **Test.** If the solver can't decide in time, DrDoom falls back to differential
 testing: it runs the original and recompiled functions in the
 [Unicorn](https://www.unicorn-engine.org/) emulator on fuzzed inputs and compares
-their observables. If they always agree, the function is TESTED.
+their observables. If they always agree and at least 50 runs ran to completion,
+the function is TESTED; with fewer it is UNKNOWN.
 
 **Counterexample.** If the solver or the fuzzer finds an input where the two
 versions differ, DrDoom records that input and replays it on both versions to
-confirm the difference.
+confirm the difference. If the replay can't run the input, or runs it and sees no
+difference (something the emulator doesn't model), the feedback says so and the
+prover's description stands.
 
 **Repair.** The counterexample, the failing C, and the observed difference go back
 to Claude, which revises the C. The new version goes through Recompile and Prove

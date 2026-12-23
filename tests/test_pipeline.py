@@ -23,7 +23,7 @@ from tests.fakes import FakeScribe, answer, fake_analyze
 from tests.helpers import original
 from tests.test_prover import CASES, TARGET
 
-FAST = pipeline.Options(timeout_ms=30000, fuzz_proven=20, fuzz_tested=30)
+FAST = pipeline.Options(timeout_ms=30000, fuzz_proven=20, fuzz_tested=60)   # TESTED needs verify.MIN_CONCLUSIVE
 ALL = ["clamp", "abs_diff", "rotl32", "scaled_clamp", "bump"]
 
 
@@ -234,15 +234,17 @@ def test_unknown_falls_back_to_differential_testing(x86, tmp_path, monkeypatch):
     report, scribe, _ = run(x86, ["rotl32"], {"rotl32": [bad("rotl32"), good("rotl32")]}, tmp_path)
     (f,) = report.functions
     assert (f.verdict, f.repairs) == ("TESTED", 1)
-    assert "prover UNKNOWN (timeout)" in f.detail and "30 of 30 random runs ran to completion and agree" in f.detail
+    assert "prover UNKNOWN (timeout)" in f.detail and "60 of 60 random runs ran to completion and agree" in f.detail
     assert "COUNTEREXAMPLE from random testing" in scribe.feedback[0][1]
 
 
 def test_bounded_fuzz_difference_goes_back_for_repair(x86, tmp_path, monkeypatch):
-    """A BOUNDED proof says nothing past the bound, so a fuzz difference is a counterexample, not a
-    prover bug; the repaired version ends BOUNDED with its certificate."""
+    """A BOUNDED proof says nothing past the bound, so a fuzz difference past it is a counterexample, not a
+    prover bug; the repaired version ends BOUNDED with its certificate. (rotl32 has no loop, so the failing
+    run is made to count as past the bound; tests/test_replay_verdicts.py covers one inside it.)"""
     monkeypatch.setattr(verify.Pair, "prove", lambda self, timeout_ms=0, loop_bound=0: equiv.Result(
         equiv.BOUNDED, equiv.bound_text(8), smt2="(fake)", bound=8))
+    monkeypatch.setattr(verify.FuzzReport, "within_bound", lambda self, bound: False)
     report, scribe, _ = run(x86, ["rotl32"], {"rotl32": [bad("rotl32"), good("rotl32")]}, tmp_path)
     (f,) = report.functions
     assert (f.verdict, f.repairs) == ("BOUNDED", 1)
