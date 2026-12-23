@@ -144,8 +144,9 @@ class Differ:
             if self.sig.ret_bytes > 8:
                 r2, n2 = self.arch.ret_reg2, self.sig.ret_bytes - 8
                 out.append(("return value (second register)", _width(pa.regs[r2], n2) != _width(pb.regs[r2], n2)))
-        for name in self.arch.callee_saved:
-            out.append((f"callee-saved {name}", pa.regs[name] != pb.regs[name]))
+        if pa.kind != "fault":          # at a trap only the calls made and memory written so far are observable
+            for name in self.arch.callee_saved:
+                out.append((f"callee-saved {name}", pa.regs[name] != pb.regs[name]))
         out.append(("memory", self.mem_differs(pa.mem, pb.mem, self.probe)))
         return out
 

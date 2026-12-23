@@ -170,3 +170,42 @@ def test_f2_pointer_to_local_is_not_proven(target, orig_body, bad_body):
     r = prove(orig, "f", f"int g(int *p);\nint f(void) {{ {bad_body} }}\n", S(4, []), callee, ["g"])
     assert r.verdict != PROVEN, (r.verdict, r.reason)
 
+
+@pytest.mark.parametrize("orig_c, bad_c, sig", [
+    # a = LONG_MIN, b = -1: the original returns LONG_MIN, the rewrite's idiv traps (#DE).
+    ("long f(long a, long b) { return (b == -1) ? -a : a / b; }\n", "long f(long a, long b) { return a / b; }\n",
+     S(8, [8, 8])),
+    # b = 0: the original returns 0xffffffff, the rewrite's div traps.
+    ("unsigned f(unsigned a, unsigned b) { return b ? a / b : 0xffffffffu; }\n",
+     "unsigned f(unsigned a, unsigned b) { return a / b; }\n", S(4, [4, 4])),
+], ids=["idiv_overflow", "div_by_zero"])
+def test_f7_x86_division_trap_is_not_proven(orig_c, bad_c, sig):
+    """F7: x86 div/idiv trap on a zero divisor or a quotient that doesn't fit; Z3's division never does."""
+    orig = original(orig_c, "x86_64-elf")
+    r = prove(orig, "f", bad_c, sig)
+    assert r.verdict != PROVEN, (r.verdict, r.reason)
+
+
+@pytest.mark.parametrize("orig_c, bad_c, sig", [
+    # clang -O2 emits `idivl (%rsi)` for the rewrite: the trap is on an instruction that also reads memory.
+    ("int f(int a, int *b) { return *b ? a / *b : -1; }\n",
+     "int f(int a, int *b) { return a / *b; }\n", S(4, [4, 8])),
+    ("unsigned f(unsigned a, unsigned b) { return b ? a / b : 0xffffffffu; }\n",
+     "unsigned f(unsigned a, unsigned b) { return a / b; }\n", S(4, [4, 4])),
+], ids=["idiv_memory_operand", "div_by_zero"])
+def test_f7_division_trap_counterexample_replays(orig_c, bad_c, sig):
+    """The trap counterexample must reproduce in the emulator, also when the divisor is read from memory."""
+    orig = original(orig_c, "x86_64-elf")
+    r, diffs, _ = prove_and_replay(orig, "f", bad_c, sig, {}, [])
+    assert r.verdict == COUNTEREXAMPLE, (r.verdict, r.reason)
+    assert diffs, "the divide-trap counterexample did not replay"
+
+
+@pytest.mark.parametrize("c, sig", [
+    ("long f(long a, long b) { return a / b; }\n", S(8, [8, 8])),
+    ("unsigned f(unsigned a, unsigned b) { return a % b + 1; }\n", S(4, [4, 4])),
+])
+def test_f7_same_division_is_still_proven(c, sig):
+    """Both versions trap on exactly the same inputs: still PROVEN."""
+    r = prove(original(c, "x86_64-elf"), "f", c, sig)
+    assert r.verdict == PROVEN, (r.verdict, r.reason)

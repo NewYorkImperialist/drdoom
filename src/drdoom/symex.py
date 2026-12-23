@@ -277,7 +277,7 @@ class CallEvent:
 @dataclass
 class PathResult:
     cond: list[z3.BoolRef]
-    kind: str                       # "return" | "tailcall"
+    kind: str                       # "return" | "tailcall" | "fault" (x86 divide trap)
     regs: dict[str, z3.BitVecRef]  # final values of the registers the check compares
     ret_target: z3.BitVecRef | None
     mem: Memory
@@ -496,7 +496,10 @@ class Executor:
             addr = self._addr64(r(1))
             st.mem = st.mem.store(addr, r(2), ins[2].size)
         elif o in _BINOPS:
-            self.write(st, out, _BINOPS[o](r(0), r(1)))
+            a, b = r(0), r(1)
+            if o in (OP.INT_DIV, OP.INT_SDIV) and self.arch.name == "x86_64":
+                self._division_fault(st, insn, o, a, b)
+            self.write(st, out, _BINOPS[o](a, b))
         elif o in _CMPOPS:
             self.write(st, out, _bool(_CMPOPS[o](r(0), r(1))))
         elif o == OP.INT_ZEXT:
@@ -575,6 +578,26 @@ class Executor:
         else:
             raise Unsupported(f"P-code op {o.name} at {insn.addr:#x}")
         return None
+
+    def _division_fault(self, st: State, insn: Insn, o, a: z3.BitVecRef, b: z3.BitVecRef) -> None:
+        """x86 DIV/IDIV divide a double-width value and trap (#DE) on a zero divisor or a quotient that
+        doesn't fit the half-width destination; Z3's division never traps. Fork a "fault" exit for the
+        inputs that trap; this path continues for the rest. (Ghidra lifts only DIV/IDIV with INT_DIV/SDIV
+        in 64-bit code.)"""
+        n = a.size() // 2
+        if o == OP.INT_DIV:
+            q = z3.UDiv(a, b)
+            overflow = z3.Extract(a.size() - 1, n, q) != 0
+        else:
+            q = a / b
+            overflow = z3.SignExt(n, z3.Extract(n - 1, 0, q)) != q
+        cond = z3.simplify(z3.Or(b == 0, overflow))
+        if z3.is_false(cond):
+            return
+        fault = st.fork()
+        fault.cond.append(cond)
+        self._extra_exits.append(self._exit(fault, "fault", None))
+        st.cond.append(z3.Not(cond))
 
     def _addr64(self, v: z3.BitVecRef) -> z3.BitVecRef:
         return v if v.size() == 64 else z3.ZeroExt(64 - v.size(), v)

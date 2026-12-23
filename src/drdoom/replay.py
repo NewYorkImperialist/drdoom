@@ -248,8 +248,11 @@ def _is_memory_access(arch: Arch, mu, ids: dict[str, int]) -> bool:
     except Exception:  # noqa: BLE001 - unreadable or undecodable: not a plain memory access
         return False
     ops = {op.opcode for op in tx.ops}
+    # x86 DIV/IDIV with a memory operand: the exception is the divide trap (#DE), a fault of the code,
+    # which the prover models (symex._division_fault).
+    divides = {pypcode.OpCode.INT_DIV, pypcode.OpCode.INT_SDIV, pypcode.OpCode.INT_REM, pypcode.OpCode.INT_SREM}
     return (bool(ops & {pypcode.OpCode.LOAD, pypcode.OpCode.STORE})
-            and pypcode.OpCode.CALLOTHER not in ops)
+            and pypcode.OpCode.CALLOTHER not in ops and not ops & divides)
 
 
 def conclusive(a: Run, b: Run) -> bool:
