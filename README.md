@@ -344,9 +344,24 @@ DrDoom reads untrusted binaries and compiles C written by a language model, so:
 - **What the compiler may do.** Only `<stdint.h>`, `<stddef.h>` and `<stdbool.h>` may be
   included, every preprocessor line is checked, and inline assembly, compiler builtins
   and include probes are rejected after preprocessing. clang and lld run with no stdin,
-  a time limit and file-size limits.
-- **Where output goes.** `./drdoom-out/<binary>/` (C, certificates, `report.json`).
-  Ghidra's analysis cache goes to a per-user cache directory.
+  a time limit and file-size limits. Compiler messages about any file other than the
+  C itself are dropped before they reach the agent, and `report.json` keeps only the
+  error lines.
+- **Where output goes.** `./drdoom-out/<binary>/` (C, certificates, `report.json`);
+  attempts that weren't accepted go to its `attempts/` folder. The agent can only
+  pick a folder inside `./drdoom-out` (start the server with `drdoom mcp --out-root DIR`
+  to move it). DrDoom refuses to write through a symbolic link there, so an archive
+  can't redirect output into your files. Ghidra's analysis cache goes to a per-user
+  cache directory.
+- **Saved progress.** The plugin's `report.json` is signed with a key in `~/.drdoom`
+  and is only picked up again if the signature matches, so a `report.json` that came
+  with a download can't mark functions as proven. Picked-up results are labelled
+  "restored, not re-checked".
+- **Limits.** Binaries over 512 MiB, or whose segments need more than 1 GiB of memory,
+  are refused. Ghidra gets an hour for analysis and an hour for decompiling
+  (`DRDOOM_ANALYSIS_MAX_SECONDS` changes both). `drdoom prove` stops before starting if
+  more than 200 functions would be proved (`--max-functions`). Tool arguments have
+  size limits (C source: 256 KiB).
 - **Cost.** In the plugin, your own Claude Code session writes the C on your plan. The
   standalone CLI calls the Claude API with your key and shows the running cost.
 
