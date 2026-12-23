@@ -29,7 +29,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
-from drdoom import binfmt, build, cproto, equiv, retuse, verify
+from drdoom import binfmt, build, contract, cproto, equiv, retuse, verify
 from drdoom import decompile as _decompile
 from drdoom import scribe as _scribe
 from drdoom.decompile import DecompiledFunction
@@ -333,6 +333,10 @@ class CheckContext:
     options: Options
     # entry -> how many bytes of its return value callers read (retuse); None skips the void check
     return_use: Callable[[int], retuse.ReturnUse] | None = None
+    abi: str = ""                     # contract.abi_of(image); "" = work it out from the image
+
+    def __post_init__(self) -> None:
+        self.abi = self.abi or contract.abi_of(self.image)
 
 
 def return_use_lookup(image: binfmt.Image, funcs: dict) -> Callable[[int], retuse.ReturnUse]:
@@ -396,15 +400,22 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
                          lint=[text])
     pinned = {c.name: c.address for c in request.callees}
     pinned.update(result.pinned(request))
+    unsupported = ""
     try:
         rec = build.recompile(result.c_source, result.name, ctx.image.arch, pinned,
-                              workdir=ctx.work / f"{rep.entry:x}-{rnd}", base=ctx.base)
+                              workdir=ctx.work / f"{rep.entry:x}-{rnd}", base=ctx.base, abi=ctx.abi)
+    except build.Unsupported as e:
+        # Built, but not the way the original's ABI lays these arguments out: no proof, testing only.
+        rec, unsupported = e.rec, e.reason
     except build.BuildError as e:
         rep.rounds.append(Round(rnd, "build", "build error", f"{e.msg}\n{e.log}".strip()))
         return Check(False, "build error", f"BUILD ERROR: {e.msg}.\n{e.log}".strip(),
                      build_log=f"{e.msg}\n{e.log}".strip())
     pair = verify.Pair(ctx.image, rep.entry, code, rec, sig, callee_sigs, result.name)
-    res = pair.prove(ctx.options.timeout_ms, ctx.options.loop_bound)
+    if unsupported:
+        res = equiv.Result(equiv.UNSUPPORTED, unsupported)
+    else:
+        res = pair.prove(ctx.options.timeout_ms, ctx.options.loop_bound)
     rep.prover = _prover_dict(res)
 
     if res.verdict == equiv.COUNTEREXAMPLE:
@@ -607,7 +618,8 @@ class Pipeline:
         """(done, kind of problem, repair feedback) for one scribe answer; fills in `rep`."""
         if getattr(self, "_ret_use", None) is None:
             self._ret_use = return_use_lookup(self.image, self.funcs)
-        ctx = CheckContext(self.image, self.base, self.work, self.opt, self._ret_use)
+        ctx = CheckContext(self.image, self.base, self.work, self.opt, self._ret_use,
+                           contract.abi_of(self.image))
         c = check_candidate(ctx, rep, rnd, request, result, code, callee_sigs, event=self.out.persona)
         return c.done, c.kind, c.feedback
 

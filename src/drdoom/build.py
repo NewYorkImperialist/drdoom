@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import re
 import shutil
 import subprocess
@@ -28,6 +29,16 @@ class BuildError(Exception):
         super().__init__(f"{msg}\n{log}" if log else msg)
         self.msg = msg
         self.log = log
+
+
+class Unsupported(Exception):
+    """The C built, but drdoom can't compile it the way the original's ABI requires, so a proof would not
+    mean anything. `rec` is still built (with the nearest ABI drdoom has) for differential testing."""
+
+    def __init__(self, reason: str, rec: "Recompiled"):
+        super().__init__(reason)
+        self.reason = reason
+        self.rec = rec
 
 
 def clang() -> str:
@@ -108,11 +119,16 @@ class Recompiled:
 
 
 def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
-              workdir: Path | None = None, base: int = RECOMPILED_BASE) -> Recompiled:  # noqa: E501
+              workdir: Path | None = None, base: int = RECOMPILED_BASE, abi: str = "") -> Recompiled:
     """Compile one function's C in its own translation unit and link it at `base`.
 
     `pinned` maps every external symbol the C uses (callees, globals) to its address in the original binary,
     so the recompiled code calls and reads exactly what the original does.
+
+    `abi` is the original's calling convention (`contract.abi_of`). "apple-arm64" compiles the C for Apple's
+    arm64 target and retargets the IR to ELF (`_compile_apple_arm64`); anything else (or "") compiles
+    straight for `arch.clang_target_elf`. Raises `Unsupported` (with the built code) when the C needs an
+    Apple ABI rule the retargeted build can't follow.
     """
     work = Path(workdir or tempfile.mkdtemp(prefix="drdoom-"))
     work.mkdir(parents=True, exist_ok=True)
@@ -120,15 +136,16 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
     src.write_text(c_source)
     obj = work / f"{func}.o"
     exe = work / f"{func}.elf"
-    cflags = [clang(), f"--target={arch.clang_target_elf}", *COMMON_CFLAGS, *RECOMPILE_CFLAGS,
-              *arch.extra_cflags, "-ferror-limit=20", "-fno-color-diagnostics"]
-    pre = _run([*cflags, "-E", "-P", str(src)], "preprocess recovered C")
-    # Include probes are evaluated by the preprocessor and vanish from its output: check the raw text too.
-    m = _PP_FORBIDDEN.search(pre) or _PROBE.search(c_source.replace("\\\n", ""))
-    if m:
-        raise BuildError(f"after preprocessing, the C uses {m.group(0)!r}, which is not allowed "
-                         "(no inline assembly or include probes)", "")
-    _run([*cflags, "-c", "-o", str(obj), str(src)], "compile recovered C")
+    unsupported = None
+    if abi == "apple-arm64":
+        if arch.name != "aarch64":
+            raise ValueError(f"abi {abi!r} needs an aarch64 original, not {arch.name}")
+        unsupported = _compile_apple_arm64(src, obj, work, arch)
+    else:
+        cflags = [clang(), f"--target={arch.clang_target_elf}", *COMMON_CFLAGS, *RECOMPILE_CFLAGS,
+                  *arch.extra_cflags, "-ferror-limit=20", "-fno-color-diagnostics"]
+        _check_preprocessed(cflags, src, c_source)
+        _run([*cflags, "-c", "-o", str(obj), str(src)], "compile recovered C")
     cmd = [str(LLD), "--no-pie", "-static", f"--entry={func}", f"-Ttext={base:#x}",
            f"--image-base={base - 0x1000:#x}", "-o", str(exe), str(obj)]
     for name, addr in sorted(pinned.items()):
@@ -138,4 +155,210 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
     if func not in image.functions:
         raise BuildError(f"function {func!r} not found after linking", "")
     addr, code = image.function_bytes(func)
-    return Recompiled(image, code, addr, exe)
+    rec = Recompiled(image, code, addr, exe)
+    if unsupported:
+        raise Unsupported(unsupported, rec)
+    return rec
+
+
+def _check_preprocessed(cflags: list[str], src: Path, c_source: str) -> None:
+    pre = _run([*cflags, "-E", "-P", str(src)], "preprocess recovered C")
+    # Include probes are evaluated by the preprocessor and vanish from its output: check the raw text too.
+    m = _PP_FORBIDDEN.search(pre) or _PROBE.search(c_source.replace("\\\n", ""))
+    if m:
+        raise BuildError(f"after preprocessing, the C uses {m.group(0)!r}, which is not allowed "
+                         "(no inline assembly or include probes)", "")
+
+
+# ------------------------------------------------------------------ Apple arm64 by IR retargeting
+#
+# Apple's arm64 ABI differs from Linux AAPCS64 at call boundaries: callers extend char/short arguments to
+# 32 bits and callees rely on it, callees extend small return values, stack arguments are packed at their
+# natural size, and variadic arguments always go on the stack. The frontend records the first two in the
+# IR (signext/zeroext attributes), so compiling the C for the Apple target and handing the IR to the ELF
+# backend gives code that follows them while ELF linking and loading stay as they are. The last two are
+# decided by the backend from the triple, so C that needs them is refused (`apple_abi_problem`).
+
+APPLE_ARM64_TARGET = "arm64-apple-macos13"
+RETARGET_TRIPLE = "aarch64-unknown-linux-gnu"
+# No config file (Homebrew's adds -isysroot to the macOS SDK) and no system headers: like the ELF build,
+# only clang's own freestanding headers (stdint.h, stddef.h, stdbool.h) are found.
+_APPLE_DRIVER = ["--no-default-config", "-nostdlibinc", "-target", APPLE_ARM64_TARGET]
+_IR_ASM = re.compile(r'^module asm\b|\basm\s+(?:sideeffect\s+|alignstack\s+|inteldialect\s+|unwind\s+)*"',
+                     re.M)
+
+
+def _compile_apple_arm64(src: Path, obj: Path, work: Path, arch: Arch) -> str | None:
+    """C -> Apple-target IR (frontend only) -> retargeted IR -> ELF object (optimised once, here).
+    Returns why the code can't follow Apple's ABI, or None."""
+    front = [clang(), *_APPLE_DRIVER, *COMMON_CFLAGS, *RECOMPILE_CFLAGS, *arch.extra_cflags,
+             "-ferror-limit=20", "-fno-color-diagnostics"]
+    _check_preprocessed(front, src, src.read_text())
+    apple_ll = work / f"{src.stem}.apple.ll"
+    _run([*front, "-Xclang", "-disable-llvm-passes", "-S", "-emit-llvm", "-o", str(apple_ll), str(src)],
+         "compile recovered C")
+    ir = apple_ll.read_text()
+    if _IR_ASM.search(ir):
+        raise BuildError("the compiled C contains inline assembly, which is not allowed", "")
+    problem = apple_abi_problem(ir)
+    ll = work / f"{src.stem}.ll"
+    ll.write_text(retarget_ir(ir, linux_datalayout()))
+    _run([clang(), f"--target={arch.clang_target_elf}", *COMMON_CFLAGS, *RECOMPILE_CFLAGS, "-ffixed-x18",
+          "-mno-outline-atomics", "-Wno-unused-command-line-argument", "-fno-color-diagnostics",
+          "-c", "-o", str(obj), str(ll)], "compile recovered C (retargeted IR)")
+    return problem
+
+
+@functools.lru_cache(maxsize=None)
+def linux_datalayout() -> str:
+    """The data layout clang uses for RETARGET_TRIPLE (asked, not hard-coded: it changes between LLVMs)."""
+    out = _run([clang(), f"--target={RETARGET_TRIPLE}", "-S", "-emit-llvm", "-o", "-", "-x", "c", "/dev/null"],
+               "query the ELF data layout")
+    m = re.search(r'^target datalayout = "([^"]*)"', out, re.M)
+    if not m:
+        raise BuildError("could not read clang's ELF data layout", out[-2000:])
+    return m.group(1)
+
+
+_LINKAGE = (r"(?:private|internal|available_externally|linkonce_odr|linkonce|weak_odr|weak|common|appending|"
+            r"extern_weak|external)")
+# Intrinsics (`@llvm.*`) are not symbols and stay as they are.
+_FUNC_HEAD = re.compile(rf"^(define|declare)(\s+{_LINKAGE}(?=\s))?+(?=\s)(?!\s+(?:dso_local|dso_preemptable)\b)"
+                        r"(?![^\n]*\s@llvm\.)", re.M)
+_GLOBAL_HEAD = re.compile(rf"^(@(?:\"[^\"\n]*\"|[-\w.$]+)\s*=)(\s+{_LINKAGE}(?=\s))?+(?=\s)"
+                          rf"(?!\s+(?:dso_local|dso_preemptable)\b)", re.M)
+_LOCAL = re.compile(r"\s+(?:private|internal)$")
+
+
+def retarget_ir(ir: str, datalayout: str) -> str:
+    """Make Apple-target IR compile as ELF code that addresses memory the way the original does.
+
+    - triple and data layout -> Linux (the layout differs in symbol mangling, Mach-O's leading `_`);
+    - drop the `PIC Level` / `PIE Level` module flags (Darwin code is always PIC; ours links static);
+    - mark every non-local function and global `dso_local`, else references to externs go through the
+      GOT, unlike the original's direct `adrp`;
+    - add `+reserve-x18` to each function's target features (a function's own feature list replaces the
+      command line's, so `-ffixed-x18` alone does not reach it).
+    """
+    ir = re.sub(r'^target triple = "[^"\n]*"', f'target triple = "{RETARGET_TRIPLE}"', ir, flags=re.M)
+    ir = re.sub(r'^target datalayout = "[^"\n]*"', f'target datalayout = "{datalayout}"', ir, flags=re.M)
+    dropped = set(re.findall(r'^(![0-9]+) = !\{i32 [0-9]+, !"(?:PIC|PIE) Level", [^\n]*\}\n', ir, re.M))
+    if dropped:
+        ir = re.sub(r'^(![0-9]+) = !\{i32 [0-9]+, !"(?:PIC|PIE) Level", [^\n]*\}\n', "", ir, flags=re.M)
+
+        def flags(m: re.Match) -> str:
+            keep = [x.strip() for x in m.group(1).split(",") if x.strip() and x.strip() not in dropped]
+            return "!llvm.module.flags = !{" + ", ".join(keep) + "}"
+        ir = re.sub(r"^!llvm\.module\.flags = !\{([^}\n]*)\}", flags, ir, flags=re.M)
+
+    def mark(m: re.Match) -> str:
+        linkage = m.group(2) or ""
+        return m.group(0) if _LOCAL.search(linkage) else f"{m.group(1)}{linkage} dso_local"
+    ir = _FUNC_HEAD.sub(mark, ir)
+    ir = _GLOBAL_HEAD.sub(mark, ir)
+
+    def x18(m: re.Match) -> str:
+        feats = m.group(1)
+        return m.group(0) if "+reserve-x18" in feats.split(",") else f'"target-features"="+reserve-x18,{feats}"'
+    return re.sub(r'"target-features"="([^"\n]*)"', x18, ir)
+
+
+APPLE_STACK_ARGS = ("Apple arm64 passes these arguments on the stack differently from the build drdoom can "
+                    "make; not proven yet")
+_GPR_MAX = 8                 # x0-x7
+_FPR_MAX = 8                 # v0-v7
+
+
+def _balanced(s: str, i: int) -> int:
+    """Index just past the bracket group opening at s[i]."""
+    depth = 0
+    for j in range(i, len(s)):
+        c = s[j]
+        if c in "([{<":
+            depth += 1
+        elif c in ")]}>":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+    raise ValueError("unbalanced brackets in IR")
+
+
+def _split_top(s: str) -> list[str]:
+    parts, depth, cur = [], 0, []
+    for c in s:
+        if c in "([{<":
+            depth += 1
+        elif c in ")]}>":
+            depth -= 1
+        if c == "," and depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(c)
+    if "".join(cur).strip():
+        parts.append("".join(cur).strip())
+    return parts
+
+
+_SCALAR_FP = re.compile(r"(?:half|bfloat|float|double|fp128|x86_fp80|ppc_fp128)\b")
+
+
+def _registers(args: list[str]) -> tuple[int, int]:
+    """(integer registers, FP/SIMD registers) an argument list needs, rounding up for anything unclear."""
+    gpr = fpr = 0
+    for a in args:
+        if a == "..." or re.search(r"\bsret\b", a):          # sret pointer: x8, not an argument register
+            continue
+        if a.startswith("["):
+            m = re.match(r"\[\s*(\d+)\s+x\s+(\S+?)\s*\]", a)
+            n, elt = (int(m.group(1)), m.group(2)) if m else (8, "i64")
+            if _SCALAR_FP.match(elt) or elt.startswith("<"):
+                fpr += n
+            else:
+                gpr += n + (gpr % 2 if n == 2 else 0)
+        elif a.startswith("<") or _SCALAR_FP.match(a):
+            fpr += 1
+        elif a.startswith("{"):
+            gpr += max(1, len(_split_top(a[1:_balanced(a, 0) - 1])))
+        else:
+            m = re.match(r"i(\d+)\b", a)
+            n = max(1, -(-int(m.group(1)) // 64)) if m else 1
+            gpr += n + (gpr % 2 if n == 2 else 0)               # 16-byte values take an even register pair
+    return gpr, fpr
+
+
+_CALL = re.compile(r"\b(?:call|invoke)\b(.*?)\s([@%](?:\"[^\"\n]*\"|[-\w.$]+))\(")
+_DEFINE = re.compile(r"^define\b[^\n]*?\s(@(?:\"[^\"\n]*\"|[-\w.$]+))\(", re.M)
+
+
+def apple_abi_problem(ir: str) -> str | None:
+    """Why IR compiled for Apple arm64 can't be retargeted faithfully, or None.
+
+    Variadic calls and definitions (Apple puts every variadic argument on the stack) and argument lists
+    that spill to the stack (Apple packs small stack arguments at their natural size) are what the ELF
+    backend lays out differently.
+    """
+    sites: list[tuple[str, str, str]] = []            # (what, name, argument list)
+    for m in _DEFINE.finditer(ir):
+        i = m.end() - 1
+        sites.append(("definition of", m.group(1), ir[i + 1:_balanced(ir, i) - 1]))
+    for line in ir.splitlines():
+        if not line.startswith(" "):                  # instructions are indented; strings can't span lines
+            continue
+        for m in _CALL.finditer(line):
+            name = m.group(2)
+            if name.startswith("@llvm."):
+                continue
+            i = m.end() - 1
+            args = line[i + 1:_balanced(line, i) - 1]
+            if "..." in m.group(1):
+                return f"{APPLE_STACK_ARGS} (variadic call to {name.lstrip('@%')})"
+            sites.append(("call to", name, args))
+    for what, name, args in sites:
+        parts = _split_top(args)
+        if "..." in parts:
+            return f"{APPLE_STACK_ARGS} (variadic {what.split()[0]} {name.lstrip('@%')})"
+        gpr, fpr = _registers(parts)
+        if gpr > _GPR_MAX or fpr > _FPR_MAX:
+            return f"{APPLE_STACK_ARGS} ({what} {name.lstrip('@%')} has stack arguments)"
+    return None

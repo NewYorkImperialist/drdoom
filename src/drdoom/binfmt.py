@@ -33,6 +33,7 @@ class Image:
     rodata: list[tuple[int, bytes]]          # read-only, non-code bytes (jump tables, constants, strings)
     functions: dict[str, Function] = field(default_factory=dict)
     symbols: dict[str, int] = field(default_factory=dict)   # every named symbol (functions and data)
+    fmt: str = "elf"                         # container format: "elf" or "macho"
 
     def read(self, addr: int, n: int) -> bytes:
         for s in self.segments:
@@ -107,7 +108,7 @@ def _load_elf(path: Path, b: lief.ELF.Binary, arch: Arch) -> Image:
             syms[sym.name] = sym.value
         if sym.type == lief.ELF.Symbol.TYPE.FUNC and sym.value and sym.size:
             funcs[sym.name] = Function(sym.name, sym.value, sym.size)
-    return Image(path, arch, segs, rodata, funcs, syms)
+    return Image(path, arch, segs, rodata, funcs, syms, "elf")
 
 
 def _load_macho(path: Path, b: lief.MachO.Binary, arch: Arch) -> Image:
@@ -142,7 +143,7 @@ def _load_macho(path: Path, b: lief.MachO.Binary, arch: Arch) -> Image:
         funcs[name] = Function(name, a, end - a)
     syms = {(s.name[1:] if s.name.startswith("_") else s.name): s.value
             for s in b.symbols if s.name and s.value}
-    return Image(path, arch, segs, rodata, funcs, syms)
+    return Image(path, arch, segs, rodata, funcs, syms, "macho")
 
 
 def merged_rodata(*images: Image) -> list[tuple[int, bytes]]:
