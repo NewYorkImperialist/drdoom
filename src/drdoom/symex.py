@@ -455,6 +455,15 @@ class CallEvent:
     reg_origin: tuple[str, ...] | None = None
     # Of a CLOBBER/CLOBBER2 register: {argument register index: (index of the call that left it, target)}.
     clobbered_by: dict = field(default_factory=dict)
+    # A call through a function pointer whose type the recovered C gives (Part B item 2, Executor.site_sigs):
+    # that Signature; args were read by it. None otherwise.
+    site: "Signature | None" = None
+    # What another version's call-site Signature needs to read this event's arguments its way
+    # (equiv.Differ): every argument register at full width, x86-64 AL zero-extended (else None), and the
+    # address of the first stack-argument slot.
+    raw: tuple = ()
+    al: "z3.BitVecRef | None" = None
+    stack_at: "z3.BitVecRef | None" = None
 
 
 ENTRY, CLOBBER, CLOBBER2, SET = "entry", "clobber", "clobber2", "set"
@@ -534,6 +543,34 @@ class Signature:
     ret_ext: str = field(default="", compare=False)
     ret_junk: bool = field(default=False, compare=False)
     trusted: bool = field(default=False, compare=False)
+
+
+def args_by_signature(arch: Arch, sig: Signature | None, regs, al, load) -> list[z3.BitVecRef]:
+    """A call's arguments as `sig` declares them (None: every argument register at 8 bytes): regs, the argument
+    registers' values at full width; al(), x86-64 AL zero-extended to 64 bits; load(i, nbytes), stack slot i.
+    Only the declared width counts, but every argument stays 64 bits wide: the two versions may call
+    different targets at the same call index (one with a signature, one without), and their arguments must
+    still be comparable."""
+    names = arch.arg_regs
+    sizes = sig.arg_bytes if sig else [8] * len(names)
+    if sig is not None and sig.variadic:
+        sizes = list(sizes) + [8] * (len(names) - len(sizes))
+    out = [z3.ZeroExt(64 - n * 8, z3.Extract(n * 8 - 1, 0, v)) if n < 8 else v for v, n in zip(regs, sizes)]
+    if sig is not None and sig.variadic and arch.name == "x86_64":
+        out.append(al())
+    # Arguments past the registers sit in 8-byte stack slots from the stack pointer at the call (above the
+    # return address on x86-64, which `call` has already pushed; a tail call's stack has the caller's return
+    # address in the same place).
+    if sig is not None and len(sig.arg_bytes) > len(names):
+        for i, n in enumerate(sig.arg_bytes[len(names):]):
+            v = load(i, n)
+            out.append(z3.ZeroExt(64 - n * 8, v) if n < 8 else v)
+    return out
+
+
+def site_register_count(arch: Arch, sig: Signature) -> int:
+    """How many argument registers `sig` declares (all of them for a variadic callee)."""
+    return len(arch.arg_regs) if sig.variadic else min(len(sig.arg_bytes), len(arch.arg_regs))
 
 
 def callee_result(v: z3.BitVecRef, nbytes: int, sig: Signature, junk: z3.BitVecRef | None,
@@ -684,13 +721,17 @@ class Executor:
     def __init__(self, program: Program, inputs: Inputs, tag: str,
                  callee_sigs: dict[int, Signature] | None = None,
                  max_paths: int = 256, max_steps: int = 20000,
-                 assume: list[z3.BoolRef] | None = None, loop_bound: int = 0, ret_two_regs: bool = False):
+                 assume: list[z3.BoolRef] | None = None, loop_bound: int = 0, ret_two_regs: bool = False,
+                 site_sigs: dict[int, Signature] | None = None):
         """loop_bound K: each path may enter an instruction at most K+1 times. A path that would go past
         that is cut (its condition goes to `cuts`, and the proof leaves those inputs out). K = 0 means
         loop-free only: the first back edge raises LoopFound.
 
         ret_two_regs: also record the second return register at exit (9-16 byte return values). Off by
-        default: in loops that register can hold a large expression nobody compares."""
+        default: in loops that register can hold a large expression nobody compares.
+
+        site_sigs: {address of a call-through-pointer instruction in this code: the Signature of the pointer's
+        type} (Part B item 2): such a call's arguments are read by it, unless the target is a known callee."""
         self.ret_two_regs = ret_two_regs
         self.p = program
         self.loop_bound = loop_bound
@@ -707,6 +748,7 @@ class Executor:
         self.tag = tag
         self.regs = inputs.regs
         self.callee_sigs = callee_sigs or {}
+        self.site_sigs = site_sigs or {}
         self.max_paths = max_paths
         self.max_steps = max_steps
         self._undefined = 0             # undefined values made so far (sleigh_fixes.UNDEFINED)
@@ -918,7 +960,7 @@ class Executor:
                 raise Unsupported("CALL to a non-ram target")
             self._call(st, z3.BitVecVal(ins[0].offset, 64))
         elif o == OP.CALLIND:
-            self._call(st, self._addr64(r(0)))
+            self._call(st, self._addr64(r(0)), self.site_sigs.get(insn.addr))
         elif o == OP.CALLOTHER:
             name = ins[0].getUserDefinedOpName() if hasattr(ins[0], "getUserDefinedOpName") else "?"
             if name == sleigh_fixes.UNDEFINED and out is not None:
@@ -1127,32 +1169,12 @@ class Executor:
 
     # ---- calls and exits
 
-    def _call_args(self, st: State, target: z3.BitVecRef) -> list[z3.BitVecRef]:
-        sig = None
-        if z3.is_bv_value(simplify(target)):
-            sig = self.callee_sigs.get(simplify(target).as_long())
-        args = []
-        regs = self.arch.arg_regs
-        sizes = sig.arg_bytes if sig else [8] * len(regs)
-        if sig is not None and sig.variadic:
-            sizes = list(sizes) + [8] * (len(regs) - len(sizes))
-        for name, nbytes in zip(regs, sizes):
-            v = self.reg(st, name)
-            # Only the declared width counts, but every argument stays 64 bits wide: the two versions may
-            # call different targets at the same call index (one with a signature, one without), and
-            # their arguments must still be comparable.
-            args.append(z3.ZeroExt(64 - nbytes * 8, z3.Extract(nbytes * 8 - 1, 0, v)) if nbytes < 8 else v)
-        if sig is not None and sig.variadic and self.arch.name == "x86_64":
-            args.append(z3.ZeroExt(56, self.reg(st, "AL")))
-        # Arguments past the registers sit in 8-byte stack slots from the stack pointer at the call (above
-        # the return address on x86-64, which `call` has already pushed; a tail call's stack has the
-        # caller's return address in the same place).
-        if sig is not None and len(sig.arg_bytes) > len(regs):
-            base = self.reg(st, self.arch.sp) + (8 if self.arch.call_pushes_return else 0)
-            for i, nbytes in enumerate(sig.arg_bytes[len(regs):]):
-                v = st.mem.load(base + 8 * i, nbytes)
-                args.append(z3.ZeroExt(64 - nbytes * 8, v) if nbytes < 8 else v)
-        return args
+    def _call_args(self, st: State, target: z3.BitVecRef, site: Signature | None = None) -> list[z3.BitVecRef]:
+        sig = self._callee_sig(simplify(target)) or site
+        base = self.reg(st, self.arch.sp) + (8 if self.arch.call_pushes_return else 0)
+        return args_by_signature(self.arch, sig, [self.reg(st, n) for n in self.arch.arg_regs],
+                                 lambda: z3.ZeroExt(56, self.reg(st, "AL")),
+                                 lambda i, n: st.mem.load(base + 8 * i, n))
 
     def _callee_sig(self, t: z3.BitVecRef) -> Signature | None:
         return self.callee_sigs.get(t.as_long()) if z3.is_bv_value(t) else None
@@ -1175,13 +1197,18 @@ class Executor:
                 out.append(SET)
         return tuple(out), by
 
-    def _call(self, st: State, target: z3.BitVecRef) -> None:
+    def _call(self, st: State, target: z3.BitVecRef, site: Signature | None = None) -> None:
         k = len(st.events)
         t = simplify(target)
-        args = self._call_args(st, target)
-        self._check_call(st, t, k, args)
-        origin, clobbered_by = self._reg_origins(st, self._callee_sig(t))
+        csig = self._callee_sig(t)
+        site = site if csig is None else None
+        args = self._call_args(st, target, site)
+        self._check_call(st, t, k, args, site=site)
+        origin, clobbered_by = self._reg_origins(st, csig or site)
         sp_call = self.reg(st, self.arch.sp)
+        at = sp_call + (self.arch.pointer_bytes if self.arch.call_pushes_return else 0)
+        raw = tuple(self.reg(st, n) for n in self.arch.arg_regs)
+        al = z3.ZeroExt(56, self.reg(st, "AL")) if self.arch.name == "x86_64" else None
         ptrs = self._frame_pointers(st, k, args)
         frame = None
         stored = not ptrs and not st.frame_visible and self._frame_address_stored(st, k, sp_call)
@@ -1194,15 +1221,15 @@ class Executor:
                                     if z3.is_app_of(b, z3.Z3_OP_EXTRACT) and b.arg(0).get_id() in ids}
             st.frame_visible = True
         st.events.append(CallEvent(simplify(target), args, st.mem, frame_ptrs=ptrs, frame=frame,
-                                   frame_stored_only=stored, reg_origin=origin, clobbered_by=clobbered_by))
+                                   frame_stored_only=stored, reg_origin=origin, clobbered_by=clobbered_by,
+                                   site=site, raw=raw, al=al, stack_at=simplify(at)))
         if frame is None:
             # The ABI gives the callee its stack-argument slots, and it may overwrite them (review F2-3): the
             # declared ones get what the callee left. Undeclared slots keep their values (an assumption: compiled
             # code never reads its outgoing argument area back after a call).
             nregs = len(self.arch.arg_regs)
-            csig = self.callee_sigs.get(t.as_long()) if z3.is_bv_value(t) else None
-            nstack = max(0, len(csig.arg_bytes) - nregs) if csig is not None else 0
-            at = sp_call + (self.arch.pointer_bytes if self.arch.call_pushes_return else 0)
+            dsig = csig or site
+            nstack = max(0, len(dsig.arg_bytes) - nregs) if dsig is not None else 0
             st.mem = st.mem.after_call(k, sp_call, self.tag, args_at=at, args_bytes=8 * nstack)
         else:
             st.mem = st.mem.after_call(k, sp_call, self.tag, frame[0])
@@ -1214,7 +1241,7 @@ class Executor:
         sp = self.arch.sp
         if self.arch.call_pushes_return:          # the callee's `ret` pops what `call` pushed
             self.set_reg(st, sp, self.reg(st, sp) + 8)
-        sig = self._callee_sig(t)
+        sig, rsig = csig, csig or site      # a call-site type doesn't narrow the result (not trusted)
         for name in self.arch.caller_saved:
             vn = self.regs[name]
             v = z3.BitVec(f"{self.tag}_clobber{k}_{name}", vn.size * 8)
@@ -1223,7 +1250,7 @@ class Executor:
                 kind = CLOBBER
                 if name == self.arch.ret_reg2:
                     # May hold the second half of the callee's result unless its signature says it has none.
-                    kind = SET if sig is None or sig.ret_bytes > 8 else CLOBBER2
+                    kind = SET if rsig is None or rsig.ret_bytes > 8 else CLOBBER2
                 st.clobbers[name] = (v, kind, k, t)
         for name in self.arch.flags:
             self.set_reg(st, name, z3.BitVec(f"{self.tag}_clobber{k}_{name}", 8))
@@ -1241,7 +1268,7 @@ class Executor:
             self.set_reg(st, self.arch.ret_reg2, hi)
 
     def _check_call(self, st: State, t: z3.BitVecRef, k: int, args: list[z3.BitVecRef],
-                    tail: bool = False) -> None:
+                    tail: bool = False, site: Signature | None = None) -> None:
         """Refuse calls the prover can't compare soundly (shared by calls, indirect calls and tail calls).
 
         - A callee with floating-point or vector values (SOUNDNESS-AUDIT F5).
@@ -1254,6 +1281,9 @@ class Executor:
         if callee is not None and callee.has_float:
             raise Unsupported(f"call to {t.as_long():#x} passes or returns floating-point values, "
                               "which the prover does not compare yet")
+        if callee is None and site is not None and site.has_float:
+            raise Unsupported(f"call {k} through a function pointer passes or returns floating-point values (its "
+                              "type in the recovered C), which the prover does not compare yet")
         if tail and st.frame_visible:
             # An earlier callee could reach the frame and may have kept a pointer into it (or handed one back,
             # which may be among the arguments): the tail call frees the frame (review F2-4).

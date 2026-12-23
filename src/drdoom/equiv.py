@@ -48,6 +48,9 @@ Relaxations (only with a label: Result.relaxed names them, the certificate heade
       parameter count).
   "ret2": at such a call, the second result register still holding what an earlier callee left there is
       not compared when that callee's signature gives a result of at most 8 bytes (trusts that declaration).
+  "site": at a call through a function pointer whose type the recovered C gives (check's site_sigs), the
+      argument registers past the type's count, and the bits above a narrow argument, are not compared
+      (trusts the type). Its stack arguments are compared; its result width is not used.
 """
 
 from __future__ import annotations
@@ -62,7 +65,8 @@ import z3
 from drdoom import contract
 from drdoom.arch import Arch
 from drdoom.symex import (BACKSTOP_MS, CLOBBER, CLOBBER2, ENTRY, STACK_FLOOR, Executor, Inputs, LoopFound, PathResult,
-                          Program, Signature, Unsupported, _work, budget, clear_caches, hit_backstop)
+                          Program, Signature, Unsupported, _work, args_by_signature, budget, clear_caches,
+                          hit_backstop, site_register_count)
 
 STACK_LO = STACK_FLOOR
 STACK_HI = 0x7FFF_FFFF_0000
@@ -281,16 +285,40 @@ class Differ:
             return [(f"call {k} tail-call mismatch", z3.BoolVal(True))]
         out = [(f"call {k} target", ea.target != eb.target)]
         pa, pb = ea.frame_ptrs, eb.frame_ptrs
-        n = min(len(ea.args), len(eb.args))
-        for i, (x, y) in enumerate(zip(ea.args, eb.args)):
+        xs, ys = ea.args, eb.args
+        # The rewrite's call goes through a pointer whose type the recovered C gives, and the original's has no
+        # signature: read the original's registers and stack the same way (item 2). Not trusted: what the type
+        # leaves out is a labelled relaxation ("site").
+        site = eb.site if ea.reg_origin is not None else None
+        if site is not None:
+            xs = args_by_signature(self.arch, site, ea.raw, lambda: ea.al,
+                                   lambda i, nb: ea.mem.load(ea.stack_at + 8 * i, nb))
+        n = min(len(xs), len(ys))
+        for i, (x, y) in enumerate(zip(xs, ys)):
             if i in pa or i in pb:
                 out.extend(self._frame_pointer_parts(k, i, pa.get(i), pb.get(i), declared=True))
+                continue
+            if site is not None:
+                out.append((f"call {k} argument {i}", x != y))
+                w = site.arg_bytes[i] if i < len(site.arg_bytes) else 8
+                if i < len(self.arch.arg_regs) and w < 8 and not ea.raw[i].eq(eb.raw[i]):
+                    self.twins.append(Twin("site", f"call {k}: only the low {w} byte(s) of {self.arch.arg_regs[i]} "
+                                           f"are compared (its function-pointer type declares a {w}-byte argument)",
+                                           ea.raw[i] != eb.raw[i]))
                 continue
             skip, key, detail = self._skip(k, ea, i)
             if not skip:
                 out.append((f"call {k} argument {i}", x != y))
             elif key and not x.eq(y):
                 self.twins.append(Twin(key, detail, x != y))
+        if site is not None:
+            m = site_register_count(self.arch, site)
+            for j in range(m, len(self.arch.arg_regs)):
+                if j in pa or j in pb or ea.reg_origin[j] == CLOBBER or ea.raw[j].eq(eb.raw[j]):
+                    continue            # frame pointers: below; CLOBBER: A9 alone
+                self.twins.append(Twin("site", f"call {k}: {self.arch.arg_regs[j]} is not compared (past the {m} "
+                                       "argument register(s) its function-pointer type declares)",
+                                       ea.raw[j] != eb.raw[j]))
         for i in sorted((set(pa) | set(pb)) - set(range(n))):
             out.extend(self._frame_pointer_parts(k, i, pa.get(i), pb.get(i), declared=False))
         out.extend(self._frame_parts(k, ea, eb))
@@ -378,9 +406,15 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
           callee_sigs: dict[int, Signature] | None = None,
           rodata: list[tuple[int, bytes]] | None = None,
           timeout_ms: int | None = None, loop_bound: int = DEFAULT_LOOP_BOUND,
-          readonly: list[tuple[int, int]] | None = None, rlimit: int = MAIN_RLIMIT) -> Result:
+          readonly: list[tuple[int, int]] | None = None, rlimit: int = MAIN_RLIMIT,
+          site_sigs: dict[int, Signature] | None = None) -> Result:
     """PROVEN, BOUNDED (loops: proven for inputs within the loop bound), COUNTEREXAMPLE, UNKNOWN,
     UNSUPPORTED, or LOOP (only with loop_bound=0).
+
+    site_sigs: {address of a call-through-pointer instruction in b: the Signature of the pointer's type in the
+    recovered C} (Part B item 2). The original's call at the same index is read the same way. The type is
+    not trusted: what it leaves out (registers past its count, the bits above a narrow argument) is labelled
+    (Result.relaxed) when the proof needs it, and it never narrows the callee's result.
 
     readonly: [lo, hi) ranges where a store crashes (read-only data and code); default: the rodata ranges.
     rlimit: the final query's work budget in z3 resource units (UNKNOWN when used up). timeout_ms: the
@@ -394,13 +428,13 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     the verdict names the K used."""
     clear_caches()              # each proof builds its terms in the same order, whatever came before
     try:
-        return _check(arch, a, b, sig, callee_sigs, rodata, timeout_ms, loop_bound, readonly, rlimit)
+        return _check(arch, a, b, sig, callee_sigs, rodata, timeout_ms, loop_bound, readonly, rlimit, site_sigs)
     finally:
         clear_caches()
 
 
 def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, rodata, timeout_ms: int | None,
-           loop_bound: int, readonly, rlimit: int) -> Result:
+           loop_bound: int, readonly, rlimit: int, site_sigs=None) -> Result:
     t0 = time.monotonic()
     if sig.has_float:
         return Result(UNSUPPORTED, "the prototype has floating-point or vector values, which the prover "
@@ -422,7 +456,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         ex_a = Executor(Program(arch, a.code, a.base), inputs, "A", callee_sigs, assume=assume, loop_bound=k,
                         ret_two_regs=two)
         ex_b = Executor(Program(arch, b.code, b.base), inputs, "B", callee_sigs, assume=assume, loop_bound=k,
-                        ret_two_regs=two)
+                        ret_two_regs=two, site_sigs=site_sigs)
         try:
             try:
                 paths_a = ex_a.run()
@@ -548,6 +582,8 @@ def _relaxation_labels(arch: Arch, sig: Signature) -> dict[str, str]:
                   f"this function's {len(sig.arg_bytes)} declared parameter(s)"),
         "ret2": (f"callees whose signature gives a result of at most 8 bytes leave no part of it in "
                  f"{arch.ret_reg2}"),
+        "site": ("callees reached through a function pointer read only the arguments its function-pointer type "
+                 "in the recovered C declares, at the declared widths"),
     }
 
 
