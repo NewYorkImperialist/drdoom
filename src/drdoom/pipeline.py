@@ -15,7 +15,9 @@ For each function, callees first (so callers see their callees' recovered names 
        becomes PROVEN_ASSUMING / BOUNDED_ASSUMING with a label ("PROVEN (assumes return type int)").
        PROVEN: fuzz both versions; any difference is a prover bug, reported as PROVER_BUG (never PROVEN).
        BOUNDED (loops, proven up to the loop bound): fuzz too; a difference is past the bound -> repair.
-       UNKNOWN / UNSUPPORTED / LOOP: differential fuzzing -> TESTED (a difference -> repair).
+       BOUNDED: a difference inside the loop bound is a prover bug, reported as PROVER_BUG.
+       UNKNOWN / UNSUPPORTED / LOOP: differential fuzzing -> TESTED with at least verify.MIN_CONCLUSIVE
+       conclusive runs, else UNKNOWN (a difference -> repair).
   At most `Options.max_repairs` repair rounds per function.
 
 Verdicts: PROVEN, PROVEN_ASSUMING, BOUNDED, BOUNDED_ASSUMING, TESTED, UNKNOWN (no proof and fuzzing
@@ -57,7 +59,7 @@ PROVEN_ASSUMING, BOUNDED_ASSUMING = contract.PROVEN_ASSUMING, contract.BOUNDED_A
 VERDICTS = (PROVEN, PROVEN_ASSUMING, BOUNDED, BOUNDED_ASSUMING, TESTED, UNKNOWN, COUNTEREXAMPLE, FAILED,
             REFUSED, PROVER_BUG)
 MAX_C_SOURCE = 256 << 10        # characters of C for one function's translation unit
-# <name>.c; anything else goes to attempts/. UNKNOWN (no proof, no conclusive test) is not accepted: nothing about
+# <name>.c; anything else goes to attempts/. UNKNOWN (no proof, too few conclusive test runs) is not accepted: nothing about
 # it was checked, so it must not sit next to the proven files.
 ACCEPTED = (PROVEN, PROVEN_ASSUMING, BOUNDED, BOUNDED_ASSUMING, TESTED)
 CERTIFIED = (PROVEN, PROVEN_ASSUMING, BOUNDED, BOUNDED_ASSUMING)                  # come with a certificate
@@ -207,7 +209,7 @@ def write_certificate(rep: FunctionReport, out: OutDir, stem: str, record: dict[
 def verdict_text(rep: FunctionReport) -> str:
     """The verdict as people are shown it, with what it depends on: "PROVEN", "BOUNDED (K=8)",
     "PROVEN (assumes return type int)", "BOUNDED (K=8, assumes ...)", "TESTED (no proof; 130/500 random runs
-    completed and agree)", "UNKNOWN (not checked)"."""
+    completed and agree)", "UNKNOWN (not checked)", "UNKNOWN (too few test runs: 10/500 completed, 50 needed)"."""
     v, k = rep.verdict, (rep.prover or {}).get("bound")
     assumes = "; ".join(rep.assumes)
     if v in (BOUNDED, BOUNDED_ASSUMING):
@@ -222,6 +224,11 @@ def verdict_text(rep: FunctionReport) -> str:
             return f"TESTED (no proof; {fz['conclusive']}/{fz['runs']} random runs completed and agree)"
         return "TESTED (no proof)"
     if v == UNKNOWN:
+        fz = rep.fuzz or {}
+        c, r = fz.get("conclusive"), fz.get("runs")
+        if isinstance(c, int) and isinstance(r, int) and c > 0:
+            need = fz.get("min_conclusive") if isinstance(fz.get("min_conclusive"), int) else verify.MIN_CONCLUSIVE
+            return f"UNKNOWN (too few test runs: {c}/{r} completed, {need} needed)"
         return "UNKNOWN (not checked)"
     return v
 
@@ -231,7 +238,7 @@ _HEADER_MEANING = {
     PROVEN: "equal to the machine code on every input, under drdoom's stated assumptions",
     PROVEN_ASSUMING: "equal to the machine code on every input, " + _ASSUMED,
     TESTED: "no proof; random testing found no difference",
-    UNKNOWN: "not checked: no proof, and no random test run completed",
+    UNKNOWN: "not checked: no proof, and too few random test runs completed to call it tested",
     PROVER_BUG: "a drdoom bug: the prover said PROVEN but testing found a difference; nothing is proven",
     COUNTEREXAMPLE: "an attempt, not a result: it differs from the machine code",
 }
@@ -409,7 +416,7 @@ def describe_inputs(arch, sig: Signature, regs: dict[str, int], mem: Callable[[i
     return lines
 
 
-def counterexample_feedback(pair: verify.Pair, res: equiv.Result, diffs: list[str]) -> str:
+def counterexample_feedback(pair: verify.Pair, res: equiv.Result, rr: verify.ReplayReport) -> str:
     cx = res.counterexample
     # Read-only data bytes are facts the solver had to keep; list only the bytes it chose.
     facts = [(a, a + len(d)) for im in (pair.original, pair.rec.image) for a, d in im.rodata]
@@ -423,19 +430,27 @@ def counterexample_feedback(pair: verify.Pair, res: equiv.Result, diffs: list[st
              "compiled C behave differently.",
              f"differs in: {res.reason or 'unspecified'}"]
     lines += describe_inputs(pair.arch, pair.sig, cx.regs, mem, calls, explicit)
-    if diffs:
+    if rr.diffs:
         lines.append("concrete replay of these inputs (original = the binary, recovered = your C):")
-        lines += [f"  {d}" for d in diffs]
+        lines += [f"  {d}" for d in rr.diffs]
+    elif not rr.conclusive:
+        lines.append(f"(the emulator couldn't run these inputs ({rr.reason or 'no reason given'}); trust the "
+                     "prover's list above)")
     else:
-        lines.append("(these inputs did not reproduce in the emulator; trust the prover's list above)")
+        lines.append("(these inputs ran and both versions agreed: the difference is in something the emulator "
+                     "doesn't model; trust the prover's list above)")
     return "\n".join(lines)
 
 
 def fuzz_feedback(pair: verify.Pair, fz: verify.FuzzReport, prover: equiv.Result) -> str:
     sc = fz.scenario
     if prover.verdict == equiv.BOUNDED:
-        why = (f"the proof covers only inputs on which each loop runs at most {prover.bound} iterations, "
-               "and these inputs go further")
+        why = f"the proof covers only inputs on which each loop runs at most {prover.bound} iterations"
+        if fz.max_visits is not None:
+            why += (f", and these inputs go past the bound (an instruction ran {fz.max_visits[0]} times in the "
+                    f"original, {fz.max_visits[1]} in your C)")
+        else:
+            why += ", and these inputs count as past the bound (drdoom could not count their iterations)"
     else:
         why = f"the prover gave no proof: {prover.verdict}" + (f", {prover.reason}" if prover.reason else "")
     lines = [f"COUNTEREXAMPLE from random testing ({why}): on these inputs the original machine "
@@ -893,18 +908,19 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
 
     if res.verdict == equiv.COUNTEREXAMPLE:
         event(Events.counterexample)
-        diffs = pair.replay(res.counterexample)
-        rep.counterexample = {"source": "prover", "differs": res.reason, "replayed": bool(diffs),
-                              "replay": diffs}
+        rr = pair.replay_report(res.counterexample)
+        rep.counterexample = {"source": "prover", "differs": res.reason, "replayed": bool(rr.diffs),
+                              "replay": rr.diffs, "replay_conclusive": rr.conclusive, "replay_reason": rr.reason}
         rep.rounds.append(Round(rnd, "prove", equiv.COUNTEREXAMPLE, res.reason))
-        return Check(False, "counterexample", counterexample_feedback(pair, res, diffs))
+        return Check(False, "counterexample", counterexample_feedback(pair, res, rr))
 
     if res.verdict in (equiv.PROVEN, equiv.BOUNDED):
         phase("fuzz")
         fz = pair.fuzz(ctx.options.fuzz_proven)
         rep.fuzz = fz.to_dict()
-        if not fz.ok and res.verdict == equiv.BOUNDED:
-            # Inputs past the loop bound are outside the proof, so a difference there is a real one.
+        if not fz.ok and res.verdict == equiv.BOUNDED and not fz.within_bound(res.bound):
+            # Inputs past the loop bound are outside the proof, so a difference there is a real one. (One whose
+            # iteration count wasn't measured is treated the same: it can't be placed inside the bound.)
             event(Events.counterexample)
             rep.counterexample = {"source": "fuzz", "differs": "; ".join(fz.failure), "replayed": True,
                                   "replay": fz.failure}
@@ -912,8 +928,13 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
             return Check(False, "counterexample", fuzz_feedback(pair, fz, res))
         if not fz.ok:
             rep.verdict = PROVER_BUG
-            rep.detail = ("the prover said PROVEN but random testing found a difference: "
-                          + "; ".join(fz.failure))
+            if res.verdict == equiv.BOUNDED:
+                rep.detail = (f"the prover said BOUNDED (K={res.bound}) but random testing found a difference "
+                              f"inside the loop bound (no instruction ran more than {max(fz.max_visits)} times; "
+                              f"the proof covers up to {res.bound + 1}): " + "; ".join(fz.failure))
+            else:
+                rep.detail = ("the prover said PROVEN but random testing found a difference: "
+                              + "; ".join(fz.failure))
             rep.rounds.append(Round(rnd, "fuzz", PROVER_BUG, rep.detail))
             return Check(True)
         verdict = res.verdict
@@ -951,12 +972,21 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
         return Check(False, "counterexample", fuzz_feedback(pair, fz, res))
     why = f"prover {res.verdict}" + (f" ({res.reason})" if res.reason else "")
     rep.counterexample = None
-    if fz.conclusive:
-        rep.verdict, rep.detail = TESTED, f"{why}; {fz.conclusive} of {fz.runs} random runs ran to completion and agree"
+    agree = f"{fz.conclusive} of {fz.runs} random runs ran to completion and agree"
+    if fz.enough:
+        rep.verdict, rep.detail = TESTED, f"{why}; {agree}"
     else:
-        rep.verdict, rep.detail = UNKNOWN, (f"{why}; no random run ran to completion (each one faulted or ran out "
-                                            "of steps), so nothing was checked")
+        rep.verdict, rep.detail = UNKNOWN, (f"{why}; {agree}; at least {verify.MIN_CONCLUSIVE} are needed"
+                                            + inconclusive_text(fz.inconclusive))
     return Check(True)
+
+
+def inconclusive_text(inconclusive: dict[str, int]) -> str:
+    """"; the other runs said nothing: <reason> (<runs>), ..." from FuzzReport.inconclusive, most runs first."""
+    if not inconclusive:
+        return ""
+    parts = sorted(inconclusive.items(), key=lambda kv: -kv[1])
+    return "; the other runs said nothing: " + ", ".join(f"{why} ({n})" for why, n in parts)
 
 
 # ------------------------------------------------------------------------------------- the run
