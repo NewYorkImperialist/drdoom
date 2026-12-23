@@ -113,3 +113,22 @@ def test_directives_after_comments_and_literals_are_seen(src):
 ])
 def test_no_directive_inside_literals(src):
     assert problems(HEAD + src + BODY) == []
+
+
+# --- a line splice with white space before the newline (security review 7, S4) -------------------------
+
+
+@pytest.mark.parametrize("src", [
+    '_Pra\\ \ngma("GCC dependency \\"/etc/hosts\\"")\n',
+    '#if __has_inc\\ \nlude("/etc/hosts")\n#endif\n',
+    "#inc\\\t\nlude <emmintrin.h>\n",
+    "#define X 1 \\\f\n+ 2\n",
+])
+def test_splice_with_white_space_is_refused(src):
+    p = problems(HEAD + src + BODY)
+    assert any("backslash followed by spaces or tabs" in m for m in p), p
+
+
+def test_plain_line_splices_pass():
+    assert problems(HEAD + "#define ADD(a, b) \\\n    ((a) + \\\n     (b))\n"
+                    "uint32_t f(uint32_t x) { return ADD(x, 1); }\n") == []

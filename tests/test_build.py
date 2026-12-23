@@ -5,7 +5,7 @@ import subprocess
 import pytest
 from pathlib import Path
 
-from drdoom import build, sandbox
+from drdoom import build, pipeline, sandbox
 from drdoom.arch import AARCH64
 
 OK = "#include <stdint.h>\nint32_t f(int32_t a) { return a + 1; }\n"
@@ -296,3 +296,46 @@ def test_the_allowed_headers_and_what_they_include_open():
            "#include <stdbool.h>\nstruct s { int a; int b; };\n"
            "int32_t f(int32_t a) { bool t = a > 0; return a + (int32_t)offsetof(struct s, b) + t; }\n")
     assert build.recompile(src, "f", AARCH64, {}).code
+
+
+# -- a backslash, then spaces or tabs, then a newline is a line splice to clang (it only warns), but the text
+# checks joined only a backslash right before the newline (security review 7, S4). Refused outright. -------
+
+SPLICE_WS = [
+    '_Pra\\ \ngma("GCC dependency \\"/etc/hosts\\"")\n' + OK,
+    '#if __has_inc\\ \nlude("/etc/hosts")\nint f(int a) { return 1; }\n#else\nint f(int a) { return 0; }\n#endif\n',
+    "#define CAT(a,b) a#\\ \n#b\n" + OK,
+    "#define X 1 \\\t\n+ 2\n" + OK,
+    "#define X 1 \\\v\n+ 2\n" + OK,
+    "#define X 1 \\ \r\n+ 2\n" + OK,
+]
+
+
+@pytest.mark.parametrize("src", SPLICE_WS, ids=["_Pragma", "__has_include", "paste", "tab", "vtab", "crlf"])
+def test_splice_with_white_space_is_refused(src, text_checks_only):
+    with pytest.raises(build.BuildError, match="backslash followed by spaces or tabs"):
+        build.recompile(src, "f", AARCH64, {})
+
+
+def test_splice_with_white_space_is_no_existence_oracle(outside, tmp_path, text_checks_only):
+    errors = []
+    for i, p in enumerate((outside, outside.with_name("missing.h"))):
+        with pytest.raises(build.BuildError) as e:
+            build.recompile(f'_Pra\\ \ngma("GCC dependency \\"{p}\\"")\n' + OK, "f", AARCH64, {},
+                            workdir=tmp_path / f"w{i}")
+        errors.append(str(e.value))
+    assert errors[0] == errors[1]
+
+
+def test_plain_line_splices_still_build():
+    src = "#include <stdint.h>\n#define ADD(a, b) \\\n    ((a) + \\\n     (b))\nint32_t f(int32_t a) { return ADD(a, 1); }\n"
+    assert build.recompile(src, "f", AARCH64, {}).code
+
+
+def test_setup_problem_check_joins_splices_like_clang():
+    from drdoom import mcp_server
+    check = pipeline.Check(False, "build error", "BUILD ERROR: the C opened a file other than itself and the "
+                           "compiler's own <stdint.h>, <stddef.h> and <stdbool.h>, which is not allowed")
+    clean = "#include <stdint.h>\nint f(int x) { return x; }\n"
+    assert mcp_server.build_setup_problem(check, '#inc\\ \nlude "/etc/hosts"\n' + clean) is None
+    assert "not your C" in mcp_server.build_setup_problem(check, clean)

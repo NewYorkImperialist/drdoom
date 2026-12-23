@@ -897,9 +897,17 @@ def _layout_problems(code: str) -> list[str]:
     return problems
 
 
+# clang splices a line at a backslash followed by spaces or tabs and then a newline (it warns). Refused, as the
+# build refuses it, so no check has to guess which text it joins (build.SPLICE_WITH_SPACE).
+_SPLICE_WITH_SPACE = re.compile(r"\\[ \t\v\f]+(?:\r\n|\n|\r)")
+
+
 def check(request: ScribeRequest, result: ScribeOutput) -> list[str]:
     """Rule violations visible without compiling. Pass a non-empty list to `repair` as feedback."""
     problems = _directive_problems(result.c_source)
+    if _SPLICE_WITH_SPACE.search(result.c_source):
+        problems.append("c_source has a backslash followed by spaces or tabs at the end of a line, which is not "
+                        "allowed; to continue a line, end it with the backslash, else remove the backslash")
     if not re.search(rf"\b{re.escape(result.name)}\s*\(", result.c_source):
         problems.append(f"c_source does not define the function {result.name!r}")
     callee_names = {c.name for c in request.callees}

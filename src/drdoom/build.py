@@ -527,6 +527,9 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
     return rec
 
 
+SPLICE_WITH_SPACE = re.compile(r"\\[ \t\v\f]+(?:\r\n|\n|\r)")
+SPLICE_WITH_SPACE_MSG = ("the C has a backslash followed by spaces or tabs at the end of a line, which is not "
+                         "allowed; to continue a line, end it with the backslash, else remove the backslash")
 _PASTE_IN_DEFINE = re.compile(r"^[ \t]*#[ \t]*define\b[^\n]*##", re.M)
 _PRAGMA = re.compile(r"\b(?:pragma|_Pragma|__pragma)\b")
 
@@ -539,6 +542,10 @@ def _clean_source(c_source: str) -> str:
                      ("\f", "a form feed")):
         if ch in c_source:
             raise BuildError(f"the C contains {name}, which is not allowed", "")
+    # clang splices a line at a backslash followed by spaces or tabs and then a newline (with a warning); the
+    # checks here and in scribe join only a backslash right before the newline.
+    if SPLICE_WITH_SPACE.search(c_source):
+        raise BuildError(SPLICE_WITH_SPACE_MSG, "")
     # Token pasting in a macro can build `__has_include` out of pieces, a file-existence probe that leaves no
     # trace in the dependency list or the preprocessed text. Recovered C has no use for it.
     joined = c_source.replace("\\\n", "")
