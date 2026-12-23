@@ -72,26 +72,55 @@ class _Lifter:
             return 0
         return min(hi, self.ret_hi) - self.ret_lo
 
+    def _ret_bytes(self, vn) -> set[int]:
+        """Offsets (from the register's low end) of the return register's bytes this varnode covers."""
+        if vn.space.name != "register":
+            return set()
+        return {b - self.ret_lo for b in range(max(vn.offset, self.ret_lo), min(vn.offset + vn.size, self.ret_hi))}
+
     def after_call(self, rng: CodeRange, call_end: int) -> str | int:
-        """Scan from call_end: bytes read (int > 0), 'written', 'returned', or 'unknown'."""
+        """Scan from call_end: bytes read (int > 0), 'written', 'returned', or 'unknown'.
+
+        A read counts only the bytes the caller has not overwritten since the call: on x86-64
+        `mov ...,%eax` lifts to `EAX = ...; RAX = zext(EAX)`, and the zext reads the EAX just written,
+        not the callee's value. The count is from the register's low end to the highest such byte read.
+        `xor %eax,%eax` (a caller's own `return 0`) gives 0 whatever eax held: not a read."""
         sub = CodeRange(call_end, rng.code[call_end - rng.start:])
+        size = self.ret_hi - self.ret_lo
+        written: set[int] = set()            # bytes of the return register overwritten since the call
         for n, (_, _, ops) in enumerate(self.insns(sub)):
             if n >= MAX_SCAN:
                 return "unknown"
             for op in ops:
-                width = max((self._ret_extent(v) for v in op.inputs), default=0)
-                if width:
-                    return width
+                if not _zero_idiom(op):
+                    fresh = set().union(*(self._ret_bytes(v) for v in op.inputs)) - written
+                    if fresh:
+                        return max(fresh) + 1
                 if op.opcode == pypcode.OpCode.RETURN:
                     return "returned"
-                if op.output is not None and self._ret_extent(op.output) and \
-                        op.output.offset <= self.ret_lo and op.output.offset + op.output.size >= self.ret_hi:
-                    return "written"
                 if op.output is not None and self._ret_extent(op.output):
+                    written |= self._ret_bytes(op.output)
+                    if len(written) == size:
+                        return "written"
                     continue                       # partial write: keep looking for a read of the rest
                 if op.opcode in _STOP:
                     return "unknown"
         return "unknown"
+
+
+# Ops whose result is the same constant whenever both inputs are the same varnode (x ^ x, x - x, x < x,
+# ...): `xor %eax,%eax` and `sub %eax,%eax` (and the flags the latter computes) do not read eax's value.
+_SAME_INPUT_CONST = {pypcode.OpCode.INT_XOR, pypcode.OpCode.INT_SUB, pypcode.OpCode.INT_EQUAL,
+                     pypcode.OpCode.INT_NOTEQUAL, pypcode.OpCode.INT_LESS, pypcode.OpCode.INT_SLESS,
+                     pypcode.OpCode.INT_LESSEQUAL, pypcode.OpCode.INT_SLESSEQUAL, pypcode.OpCode.INT_SBORROW}
+
+
+def _zero_idiom(op) -> bool:
+    """`x ^ x`, `x - x` and the like: a constant, so the op does not read x's value."""
+    if op.opcode not in _SAME_INPUT_CONST or len(op.inputs) != 2:
+        return False
+    a, b = op.inputs
+    return a.space.name == b.space.name and a.offset == b.offset and a.size == b.size and a.space.name != "const"
 
 
 def _call_sites(lifter: _Lifter, rng: CodeRange, target: int):
