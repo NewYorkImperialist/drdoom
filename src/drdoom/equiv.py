@@ -1182,7 +1182,7 @@ def backstop_text(timeout_ms: int | None) -> str:
 
 # Clauses of the assumptions above that apply only to x86-64 (an assumption that starts "(x86-64)" is left out
 # whole). Removed on other architectures, so the rest of each assumption stays intact.
-_X86_ONLY_CLAUSES = (", nor, on x86-64, at the return address the call pushed", "that return address (x86-64) or at ",
+_X86_ONLY_CLAUSES = (", nor, on x86-64, at the return address the call pushed", "that return address (x86-64) or ",
                      " or that return address", ", nor (x86-64) the return address its call pushed",
                      "MXCSR = 0x1F80 on x86-64; ", "the first NaN operand quieted, else the default NaN, on x86-64 "
                      "SSE; ", " and under Rosetta 2 (x86-64)", ", or XMM i of an x86-64 variadic call when AL > i "

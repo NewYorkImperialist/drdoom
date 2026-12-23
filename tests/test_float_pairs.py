@@ -208,6 +208,7 @@ def edge_inputs(proto: str, seed: str, n: int = 400) -> list[tuple[int, ...]]:
 def test_float_pair(name, target):
     expect, res, pair, reasons = run_pair(name, target)
     proto, decls = PAIRS[name][3], PAIRS[name][5]
+    print(f"VERDICT {name} {target}: {res.verdict} {res.reason[:120]!r} {res.relaxed} {res.seconds:.1f}s")
     if expect == "U":
         assert res.verdict == equiv.UNSUPPORTED or reasons, (res.verdict, res.reason, reasons)
         assert res.verdict != equiv.PROVEN or reasons

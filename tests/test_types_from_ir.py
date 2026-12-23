@@ -72,16 +72,17 @@ def test_prototype_says_void_but_body_returns_double_is_rejected():
 
 
 @pytest.mark.parametrize("target", BOTH)
-def test_typedef_hiding_a_double_is_unsupported(target):
-    """W9: `typedef double real` gave has_float=False from the prototype words."""
+def test_typedef_hiding_a_double_is_compared(target):
+    """W9: `typedef double real` gave has_float=False from the prototype words. The IR's types are used, and
+    doubles are modelled now (spike/floats/PLAN.md step 4): compared in XMM0 / v0."""
     orig = "double f(double a, double b, int c) { return c ? a : b; }\n"
     wrong, _ = check(target, orig, "typedef double real;\nreal f(real a, real b, int c) { return c ? b : a; }\n",
                      "real f(real a, real b, int c)")
-    assert_not_proven(wrong)
-    assert unsupported(wrong)
+    assert wrong.verdict == pipeline.COUNTEREXAMPLE, (wrong.verdict, wrong.prover)
+    assert "floating-point return value" in wrong.prover["reason"], wrong.prover
     twin, _ = check(target, orig, "typedef double real;\nreal f(real a, real b, int c) { return c ? a : b; }\n",
                     "real f(real a, real b, int c)")
-    assert_tested_not_proven(twin, "floating-point")
+    assert twin.verdict == pipeline.PROVEN, (twin.verdict, twin.prover, twin.detail)
 
 
 @pytest.mark.parametrize("target", BOTH)
@@ -153,7 +154,7 @@ SD, SDD = "struct D { double d; long l; };\n", "struct DD { double a, b; };\n"
 
 @pytest.mark.parametrize("target", BOTH)
 @pytest.mark.parametrize("case", ["W8b_return", "W8c_arg"])
-def test_struct_of_doubles_is_unsupported(target, case):
+def test_struct_of_doubles_is_compared(target, case):
     if case == "W8b_return":
         body = "struct DD f(long x) {{ union U u; u.l = x{}; struct DD r = {{ u.d, u.d }}; return r; }}\n"
         orig, rec, proto, g = SDD + U + body.format(""), SDD + U + body.format(" + 1"), "struct DD f(long x)", None
@@ -165,17 +166,24 @@ def test_struct_of_doubles_is_unsupported(target, case):
         rec, twin_rec = (SDD + U + "long g(struct DD s);\n" + body.format(k) for k in (" + 1", ""))
         proto, g = "long f(long x)", {"g": "long g(struct DD s)"}
     wrong, _ = check(target, orig, rec, proto, g)
-    assert_not_proven(wrong)
+    assert wrong.verdict == pipeline.COUNTEREXAMPLE, (wrong.verdict, wrong.prover)
     twin, _ = check(target, orig, twin_rec, proto, g)
-    assert_tested_not_proven(twin, "floating-point")
+    if case == "W8c_arg" and target == "x86_64-elf":
+        # The original's clang sees that g reads only s.a and leaves XMM1 unset; the separately compiled
+        # rewrite sets it, and g's type says it is read: a (sound) false counterexample, as for an unused
+        # long in a struct P passed in RDI:RSI ("call 0 argument 1").
+        assert twin.verdict == pipeline.COUNTEREXAMPLE and "XMM1" in twin.prover["reason"], twin.prover
+    else:
+        assert twin.verdict == pipeline.PROVEN, (twin.verdict, twin.prover, twin.detail)
 
 
-def test_struct_with_a_double_return_x86_is_unsupported():
-    """W8: x86-64 returns struct { double; long } in XMM0 + RAX."""
+def test_struct_with_a_double_return_x86_is_compared():
+    """W8: x86-64 returns struct { double; long } in XMM0 + RAX: both parts compared now."""
     body = "struct D f(long x) {{ union U u; u.l = x{}; struct D r = {{ u.d, x }}; return r; }}\n"
     wrong, _ = check("x86_64-elf", SD + U + body.format(""), SD + U + body.format(" + 1"), "struct D f(long x)")
-    assert_not_proven(wrong)
-    assert unsupported(wrong)
+    assert wrong.verdict == pipeline.COUNTEREXAMPLE and "XMM0" in wrong.prover["reason"], wrong.prover
+    twin, _ = check("x86_64-elf", SD + U + body.format(""), SD + U + body.format(""), "struct D f(long x)")
+    assert twin.verdict == pipeline.PROVEN, (twin.verdict, twin.prover, twin.detail)
 
 
 def test_struct_with_a_double_return_arm64_is_compared_in_x0_x1():

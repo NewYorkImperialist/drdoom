@@ -59,7 +59,9 @@ def test_typedef_double_is_seen(t, reg):
     assert (d.ret.cls, d.ret.size, locs(d.ret.parts)) == ("float", 8, [reg])
     assert sh(d.args[0].parts) == [("float", 8, reg)]
     s, why = sig(d, t)
-    assert s.has_float and any("floating-point" in w for w in why)
+    # A double is modelled now (spike/floats/PLAN.md step 4): compared in the low 8 bytes of XMM0 / v0.
+    assert s.has_float and s.float_exact and not why, why
+    assert s.float_args == ((0, 8),) and s.float_ret == ((0, 8),) and s.ret_bytes == 0
 
 
 @pytest.mark.parametrize("t,reg", [(X, "XMM0"), (A, "v0")])
@@ -206,7 +208,9 @@ def test_struct_double_long_x86_uses_xmm0_and_rax():
     d = facts("DL f(DL a, long z) { return a; }", "f", X).definition
     assert sh(all_parts(d)) == [("float", 8, "XMM0"), ("int", 8, "RDI"), ("int", 8, "RSI")]
     assert d.ret.cls == "mixed" and sh(d.ret.parts) == [("float", 8, "XMM0"), ("int", 8, "RAX")]
-    assert d.has_float and sig(d, X)[1]
+    # Modelled now: the double in the low 8 bytes of XMM0 (argument and result), the long in RDI / RAX.
+    assert d.has_float and sig(d, X) == (Signature(8, [8, 8], has_float=True, float_args=((0, 8),),
+                                                   float_ret=((0, 8),), float_exact=True), [])
 
 
 def test_struct_double_long_arm64_travels_in_integer_registers():
@@ -355,7 +359,8 @@ def test_function_pointer_call_sites(t, regs):
     assert mk.ret.cls == "int" and mk.ret.size == 16 and mk.args == []
     assert [a.parts[0].loc for a in fp.args] == regs and fp.args[0].cls == "float"
     assert vp.variadic and vp.variadic_start == 1
-    assert any("float" in w or "floating" in w for w in sig(fp, t)[1])
+    s, why = sig(fp, t)                     # the double is modelled now: compared in XMM0 / v0
+    assert not why and s.float_exact and s.float_args == ((0, 8),), (s, why)
     assert any("indirect" in n for n in fp.notes)
     assert [c["indirect"] for c in af.summary(ff)["calls"]] == [True] * 3
 
