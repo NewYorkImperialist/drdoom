@@ -814,12 +814,14 @@ def _reject(rep: FunctionReport, rnd: int, problems: list[str], when: str = "com
 
 def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: ScribeRequest,
                     result: ScribeResult, code: bytes, callee_sigs: dict[int, Signature],
-                    event: Callable[[str], Any] = lambda _e: None, original_prototype: str = "") -> Check:
+                    event: Callable[[str], Any] = lambda _e: None, original_prototype: str = "",
+                    phase: Callable[[str], Any] = lambda _p: None) -> Check:
     """Lint, recompile, read the C's ABI facts from clang's IR, prove (policy U3), then replay the
     counterexample or fuzz, for one candidate `result`. Fills in `rep` (signature, abi, prover,
     counterexample, fuzz, rounds, and on success verdict, label, assumes, detail and the certificate text).
     `callee_sigs`: what is known about each callee (its own recovered C's signature, else Ghidra's prototype);
-    `original_prototype`: Ghidra's prototype of the original function. `event` receives persona events."""
+    `original_prototype`: Ghidra's prototype of the original function. `event` receives persona events;
+    `phase` is told "compile", "prove" and "fuzz" as each starts (MCP progress)."""
     problems = lint(request, result)
     if problems:
         return _reject(rep, rnd, problems)
@@ -827,6 +829,7 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
     pinned.update(result.pinned(request))
     unsupported = ""
     work = ctx.work / f"{rep.entry:x}-{rnd}"
+    phase("compile")
     try:
         rec = build.recompile(result.c_source, result.name, ctx.image.arch, pinned,
                               workdir=work, base=ctx.base, abi=ctx.abi)
@@ -869,6 +872,7 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
                 f"The function returns a value: declare a return type of that width "
                 f"(4 bytes: int/uint32_t; 8 bytes: long/uint64_t/a pointer) and return it."], "proving")
 
+    phase("prove")
     if unsupported or plan.reasons:
         # No proof: differential testing only, with callees compared as before (their known signatures). A
         # layout the prover can't model is one the emulator's comparison can't read either.
@@ -893,6 +897,7 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
         return Check(False, "counterexample", counterexample_feedback(pair, res, diffs))
 
     if res.verdict in (equiv.PROVEN, equiv.BOUNDED):
+        phase("fuzz")
         fz = pair.fuzz(ctx.options.fuzz_proven)
         rep.fuzz = fz.to_dict()
         if not fz.ok and res.verdict == equiv.BOUNDED:
@@ -932,6 +937,7 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
     if res.verdict == equiv.UNKNOWN:
         event(Events.solver_timeout)
     rep.rounds.append(Round(rnd, "prove", res.verdict, res.reason))
+    phase("fuzz")
     fz = pair.fuzz(ctx.options.fuzz_tested)
     rep.fuzz = fz.to_dict()
     if not fz.ok:

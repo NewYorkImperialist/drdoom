@@ -516,24 +516,6 @@ No benchmarks have been run and no results are claimed yet.
 
 ## Install and run
 
-### Try it in one minute, without Ghidra
-
-[`examples/`](examples/) holds four real results: two PROVEN functions, a BOUNDED loop and a
-COUNTEREXAMPLE, each with its recovered C and certificate files. Checking them needs only z3:
-
-You need [uv](https://docs.astral.sh/uv/getting-started/installation/) and git. On Linux and macOS,
-uv installs with `curl -LsSf https://astral.sh/uv/install.sh | sh` (restart your shell afterwards).
-
-```sh
-git clone https://github.com/NewYorkImperialist/drdoom.git
-cd drdoom
-uvx --from z3-solver z3 examples/clamp/clamp.smt2                     # unsat: proven equal
-uvx --from z3-solver z3 examples/clamp-counterexample/clamp.query.smt2  # sat: they differ
-```
-
-`unsat` means no input makes the recovered C and the original machine code behave differently.
-[`examples/README.md`](examples/README.md) explains each example and the other files.
-
 ### Install as a Claude Code plugin / MCP server
 
 No API key needed. Your own agent writes the C on your existing plan, and DrDoom supplies the
@@ -557,7 +539,9 @@ starts are fast.
 Then ask Claude to decompile a binary, or run `/drdoom:prove <binary>`. The plugin starts the
 server with `uv run drdoom mcp` from its own copy of this repo. Results go to
 `./drdoom-out/<binary name>/`: `<name>.c` per accepted function, the `.smt2` certificates,
-`report.json`, `SUMMARY.md`, and `attempts/` for C that was not accepted.
+`report.json`, `SUMMARY.md`, and `attempts/` for C that was not accepted. Scratch build folders
+are kept for the session up to 1 GB (set `DRDOOM_MCP_SCRATCH_MB` to change it); past that, the
+oldest attempts that were not accepted are deleted.
 
 `drdoom mcp` is a plain stdio MCP server, so it works with any MCP client (Codex, Cursor, ...).
 From a checkout:
@@ -568,6 +552,24 @@ codex mcp add drdoom -- uv run --project /path/to/drdoom --extra ghidra drdoom m
 ```
 
 It still needs the prerequisites below, except the Claude credentials.
+
+### Try it in one minute, without Ghidra
+
+[`examples/`](examples/) holds four real results: two PROVEN functions, a BOUNDED loop and a
+COUNTEREXAMPLE, each with its recovered C and certificate files. Checking them needs only z3:
+
+You need [uv](https://docs.astral.sh/uv/getting-started/installation/) and git. On Linux and macOS,
+uv installs with `curl -LsSf https://astral.sh/uv/install.sh | sh` (restart your shell afterwards).
+
+```sh
+git clone https://github.com/NewYorkImperialist/drdoom.git
+cd drdoom
+uvx --from z3-solver z3 examples/clamp/clamp.smt2                     # unsat: proven equal
+uvx --from z3-solver z3 examples/clamp-counterexample/clamp.query.smt2  # sat: they differ
+```
+
+`unsat` means no input makes the recovered C and the original machine code behave differently.
+[`examples/README.md`](examples/README.md) explains each example and the other files.
 
 ### Prerequisites
 
