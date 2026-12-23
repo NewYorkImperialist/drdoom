@@ -322,7 +322,8 @@ match:
   to the callee at the time of the call (including the function's own stack frame,
   once a callee may reach it). Arguments are compared whole: every argument
   register (only the declared ones when the callee's own recovered C was proven,
-  which bounds what it reads) and every stack argument, at 8 bytes. If the two
+  not just BOUNDED, and calls nothing itself: then its proof bounds what it reads) and every stack argument, at 8 bytes, including the
+  undeclared ones the original stores (see the trusted base). If the two
   differ only where the callee's prototype says it doesn't look, the proof is
   repeated with the declared arguments and labelled, e.g. PROVEN (assumes argument
   types of g). A callee with no known prototype (a call through a function pointer,
@@ -333,7 +334,8 @@ match:
   every callee is also given x8 (where a function returning a struct takes the
   address to fill): compared for a callee declared to return a struct, otherwise
   left out with a label (a frame address in it counts as one in any argument
-  register). A function returning a struct through memory
+  register; x8 still holding what an earlier call left there is treated like
+  the junk above). A function returning a struct through memory
   (x86-64 RDI, arm64 x8) is compared by that memory and, on x86-64, by RAX, which
   must hand the address back; on arm64 x0 is undefined and is left out with a
   label;
@@ -380,21 +382,31 @@ A proof is only as good as what it rests on. DrDoom assumes:
 - Callees are unknown functions of what they can observe: their results depend only
   on their arguments and the memory visible to them. A plain PROVEN takes nothing
   from a callee's prototype beyond where its arguments and result sit and how wide
-  its result is at most: not how many argument registers it reads (unless the
-  callee's own recovered C was proven), not their widths, and not that the unused
-  bits of its result are zero. Prototypes of callees whose recovered C
-  was not proven are not used for comparison at all (Ghidra's prototype is).
+  its result is at most: not how many argument registers or stack arguments it reads
+  (unless the callee's own recovered C was proven, not just BOUNDED, and makes no
+  call: a recovered callee that calls something passes every argument register it
+  leaves untouched on to that callee, as the original does), not their widths, and
+  not that the unused bits of its result are zero. Prototypes of callees whose
+  recovered C was not proven are not used for comparison at all (Ghidra's prototype
+  is; a floating-point value in either makes the call unsupported).
 - Out-parameters and local buffers (`int v; get(&v);`): a callee may reach the
-  caller's stack frame when a pointer into it is in an argument register, in a
-  declared stack argument, or stored anywhere in the live frame (an undeclared or
-  variadic stack argument, a field of a struct it gets), or when an earlier callee
-  could reach it. DrDoom then lets the callee read and write the caller's whole live
+  caller's stack frame when a pointer into it is in an argument register (on arm64
+  also x8, where a function returning a struct takes the address to fill; and GCC's
+  static-chain register, R10 or x18, through which a nested function reaches its
+  parent's frame), in a declared stack argument, or stored anywhere in the live frame
+  (an undeclared or variadic stack argument, a field of a struct it gets), or when an
+  earlier callee could reach it. It reaches the frame no other way. DrDoom then lets the callee read and write the caller's whole live
   frame, from the callee's stack pointer up, saved-register slots included. It
   compares every byte the callee can see there, and the callee changes the frame the
   same way in both versions. It assumes the callee doesn't write the caller's return
-  address or anything above the caller's entry stack pointer. Addresses such a callee
-  hands back (its result, or pointers it left in memory) may point into the frame,
-  but not at a slot where the caller saved a register it restores on return.
+  address or anything above the caller's entry stack pointer. The address such a callee
+  returns may point into the frame, but not below the callee's own stack pointer (into
+  its own frame, gone once it returns), nor at a slot where the caller saved a register
+  it restores on return (nor may the object the caller reads or writes at exactly that
+  address overlap one), unless the callee was given that slot's address. Nothing is
+  assumed about pointers it leaves in memory, or about where the caller's own accesses
+  through what it returns land: a buffer overflow past a returned pointer is compared
+  like any other store.
   If the two versions put the passed pointers, the frame's size or the saved
   registers at different places, the prover gives up and the function falls back to
   differential testing (TESTED at best). Other differences in frame bytes the callee
@@ -403,18 +415,25 @@ A proof is only as good as what it rests on. DrDoom assumes:
 - A callee may overwrite the stack slots of the arguments its prototype declares.
   The caller doesn't read its other outgoing stack-argument slots back after a call
   (compiled code never does).
-- The original follows the calling convention at its calls: it passes no callee an
-  argument in a caller-saved register that still holds what an earlier call left
-  there, unless it is part of that call's result (compiled code sets up every
-  argument after the previous call returns). At a call whose callee has no known
-  prototype, such registers are not compared; the second result register only when
-  both versions pass on what the same earlier call left there (if it is part of
-  that call's result, it is the same in both). On arm64 the same goes for x8 (where
-  a function returning a struct takes the address to fill) when it holds what an
-  earlier call left there, or its value at entry in a function not declared to
-  return a struct.
+- The original follows the calling convention at its calls: when it passes a callee a
+  caller-saved register that an earlier call left untouched, either the callee doesn't
+  read it, or the calls in between are direct calls that left the register unchanged,
+  so it still holds its value from before them. (Compilers that allocate registers
+  across functions, such as GCC with `-fipa-ra`, its default at `-O2`, keep live values
+  in caller-saved registers across direct calls they know don't touch them. No
+  compiler does that across a call through a function pointer.) At a call whose callee
+  has no known prototype, such registers are not compared; if their values from before
+  those calls can differ between the two versions, the proof is labelled. The same
+  goes for the second result register when both versions pass on what the same earlier
+  call left there, and on arm64 for x8 (where a function returning a struct takes the
+  address to fill). Likewise a callee's result register is taken to hold its result
+  after the call; a callee that returns nothing may have left the value from before the
+  call there instead, so if the proof uses that result and the two versions held
+  different values in the register before the call, the proof is labelled.
 - Where no prototype says how many stack arguments a call has (no prototype, a
-  function-pointer type, a variadic callee's extra arguments), the callee reads
+  function-pointer type, a variadic callee's extra arguments, or a prototype from
+  Ghidra or from recovered C that was not proven, which may miss a parameter), the
+  callee reads
   only stack-argument bytes the original stored at fixed places right above the
   stack pointer, in one run of 8-byte slots (one empty slot allowed, for alignment
   padding; at most 32). Those bytes are compared. If the original leaves its last

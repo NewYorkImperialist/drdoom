@@ -28,27 +28,38 @@ Assumptions (part of the trusted base, recorded in every certificate):
   A6. Addresses not computed from the entry stack pointer (pointers loaded from memory or returned by callees,
       plus offsets) don't point into the function's stack window, unless a callee that was given a pointer
       into the frame produced them.
-  A7. A callee that may reach the caller's frame (a frame address is in an argument register, a declared
-      stack argument, or anywhere in the live frame, at this call or an earlier one) may read and write
-      every byte of the live frame, from its stack pointer at the call up to the caller's entry stack
-      pointer, saved-register slots included, and leaves the same bytes there in both versions. It doesn't
-      write the caller's return address or anything above the entry stack pointer. Frame addresses it
-      hands back don't point at that return address (x86-64) or at a slot the caller saved a register in
-      (one holding the register's entry value at the call, from which the register is restored at exit).
+  A7. A callee that may reach the caller's frame (a frame address is in an argument register, in the
+      struct-return or static-chain register (x8; R10 or x18), in a declared stack argument, or anywhere in
+      the live frame, at this call or an earlier one) may read and write every byte of the live frame, from
+      its stack pointer at the call up to the caller's entry stack pointer, saved-register slots included,
+      and leaves the same bytes there in both versions. It reaches the frame no other way. It doesn't write
+      the caller's return address or anything above the entry stack pointer. The address it returns (in its
+      result registers) doesn't point below its stack pointer at the call (into its own frame), at that
+      return address (x86-64) or at a slot the caller saved a register in (one holding the register's entry
+      value at the call, from which the register is restored at exit), unless it or an earlier callee was
+      given that slot's address; nor does the object the caller accesses at exactly that address overlap
+      such a slot or that return address. Nothing is assumed about pointers it leaves in memory, nor about
+      the caller's other accesses through what it returns (at an offset from it they may land anywhere,
+      saved-register slots included).
   A8. A callee may overwrite the stack-argument slots its signature declares (the ABI gives them to it);
       the caller doesn't read back undeclared outgoing stack-argument slots after a call (compiled code
       never reads its outgoing argument area back).
   A9. Memory is total: no load or store faults, except a store into read-only data or code (symex.py).
-  A10. The original follows the ABI at its calls: it passes no callee an argument in a caller-saved register
-      that still holds what an earlier call left there, unless it is part of that call's result (compiled code
-      sets up every argument after the previous call returns). So such a register is not compared at a call
-      whose callee has no signature; the second result register only when both versions pass on what the
-      same earlier call left there (if it is part of that call's result, the two are equal: that call's
-      target and inputs are compared). On arm64 the same goes for x8 when it holds what an earlier call left
-      there, or its value at entry in a function not declared to return a struct through x8 (then it is the
-      caller's junk: the original passes no struct-return address on).
+  A10. The original follows the ABI at its calls: when it passes a callee a caller-saved register that an
+      earlier call left untouched, either the callee doesn't read it, or the calls since the register was last
+      set are direct calls that left it unchanged, so it still holds its value from before them (compilers
+      that allocate registers across functions, such as GCC's -fipa-ra, keep live values in caller-saved
+      registers across direct calls they know don't touch them; no compiler does so across a call through a
+      pointer). So at a call whose callee has no signature such a register is not compared (if its values from
+      before those calls can differ between the versions, the proof is labelled "clobber"); the second result
+      register likewise when both versions pass on what the same earlier call left there (if it is part of
+      that call's result, the two are equal: that call's target and inputs are compared). On arm64 the same
+      goes for x8 when it holds what an earlier call left there. Likewise a direct callee's result register
+      after the call holds its result (A4) or, if it returns nothing, possibly its value from before the call:
+      labelled "result" when a pair of paths uses that result and the versions held different values there.
   A11. At a call whose stack arguments no signature fully describes (no signature, a function-pointer type
-      from the recovered C, a variadic callee's extra arguments), the callee reads only stack-argument bytes
+      from the recovered C, a variadic callee's extra arguments, a signature its callee's own proof doesn't
+      bound: Signature.trusted), the callee reads only stack-argument bytes
       the original stored at a constant offset from the stack pointer, in the run of 8-byte slots from the
       first undeclared one (one empty slot allowed, for alignment padding; at most 32 slots). Those bytes are
       compared (compiled code stores every stack argument it passes, right above the stack pointer).
@@ -63,13 +74,17 @@ Relaxations (only with a label: Result.relaxed names them, the certificate heade
       (trusts the type). Its stack arguments are compared; its result width is not used.
   "sret": (arm64) a function declared to return a struct through x8 has x0 left out at its return.
   "x8": (arm64) at a call whose callee is not declared sret (or has no signature), and whose own proof doesn't
-      bound what it reads (Signature.trusted), x8 (where a struct-
-      returning callee takes its result pointer) is not compared, unless it holds a frame address (then the
-      frame model applies, as for any argument register), what an earlier call left there, or its value at
-      entry (A10).
-  "stack": at such a call where the original leaves its last argument register unset (and doesn't pass its
+      bound what it reads (Signature.trusted), x8 (where a struct-returning callee takes its result pointer) is
+      not compared, unless it holds a frame address (then the frame model applies, as for any argument
+      register) or what an earlier call left there (A10). Its value at entry, in a function not declared to
+      return a struct through x8, is the caller's junk only if that declaration is right: labelled too.
+  "stack": at an A11 call where the original leaves its last argument register unset (and doesn't pass its
       own last parameter there), the A11 bytes are not compared: by the registers the callee takes no stack
       arguments, unless a struct is passed in memory (or, on Apple arm64, the call is variadic).
+  "clobber": at a call whose callee has no signature, a register the original left untouched across earlier
+      calls is not compared, and its values from before those calls differ between the versions (A10).
+  "result": a direct callee's result register is taken to hold its result after the call, and the versions held
+      different values there before it (A10).
 Struct returns (Signature.sret): x86-64 compares RAX (the struct's address) and not RDX; at a call to an
 sret callee, arm64 compares x8, and x86-64 compares RDI as the first argument.
 """
@@ -85,9 +100,9 @@ import z3
 
 from drdoom import contract
 from drdoom.arch import Arch
-from drdoom.symex import (BACKSTOP_MS, CLOBBER, CLOBBER2, ENTRY, RESULT2, SET, STACK_FLOOR, Executor, Inputs, LoopFound, PathResult,
-                          Program, Signature, SRET_PTR, Unsupported, _work, args_by_signature, budget,
-                          clear_caches, hit_backstop, site_register_count)
+from drdoom.symex import (BACKSTOP_MS, CLOBBER, CLOBBER2, ENTRY, RESULT2, SET, SRET_PTR, STACK_FLOOR, STATIC_CHAIN,
+                          STATIC_CHAIN_REG, Executor, Inputs, LoopFound, PathResult, Program, Signature, Unsupported,
+                          _work, args_by_signature, budget, clear_caches, hit_backstop, site_register_count)
 
 STACK_LO = STACK_FLOOR
 STACK_HI = 0x7FFF_FFFF_0000
@@ -177,7 +192,8 @@ def assumptions(arch: Arch, inputs: Inputs) -> list[z3.BoolRef]:
 
     A7, out-parameters and local buffers (symex.Executor._frame_pointers, _frame_address_stored,
     spike/rd2/CALLEE-MODELS.md, the "frame" policy). The frame model is used for a callee when a frame address
-    is in any argument register (at full width), in a stack argument its signature declares, or in any byte
+    is in any argument register (at full width), the arm64 struct-return register x8, the static-chain register
+    (R10 / x18, GCC nested functions), a stack argument its signature declares, or in any byte
     of the live frame (an undeclared stack argument, a field of an object it reaches), or when an earlier
     callee could reach the frame (it may have kept the pointer). Such a callee
       * may read and write every byte of the caller's live frame, from the stack pointer at the call to the
@@ -188,11 +204,15 @@ def assumptions(arch: Arch, inputs: Inputs) -> list[z3.BoolRef]:
         addresses in both;
       * doesn't write the caller's return address (x86-64: the slot at the entry stack pointer) or anything
         above the entry stack pointer;
-      * doesn't hand back (as its result or in memory) the address of that return address (x86-64), nor of
-        a slot where the caller saved a register: one that held the entry value of a callee-saved or link
-        register R at the first such call and that R is restored from at the exit (symex
-        _save_slot_facts). Found by how the slot is used, not by its content alone, so a C local holding
-        such a value (`__builtin_frame_address(1)`) is not one.
+      * doesn't return (in its result registers) an address below its stack pointer at the call, the address
+        of that return address (x86-64), or that of a slot where the caller saved a register: one that held
+        the entry value of a callee-saved or link register R at the first such call and that R is restored
+        from at the exit (symex _handed_back_facts), unless it or an earlier callee was given that slot's
+        address (review L1); nor is the object the caller accesses at exactly the returned address one that
+        overlaps such a slot. Found by how the slot is used, not by its content alone, so a C local holding
+        such a value (`__builtin_frame_address(1)`) is not one. These facts constrain the callee's result
+        (and, with the width of an access at exactly it, the object it points to), never the caller's
+        accesses at an offset from it (review H0), and say nothing of pointers left in memory.
     Nothing here trusts the recovered C."""
     sp0 = inputs.sp0
     a = [
@@ -229,6 +249,9 @@ class Twin:
     cond: z3.BoolRef
 
 
+_RESULT_VAR = re.compile(r"call\d+_ret(_hi)?")     # symex.Inputs.call_result / call_result_hi
+
+
 class Differ:
     """Builds 'these two paths behave differently' formulas, with named parts for explanations.
 
@@ -242,6 +265,7 @@ class Differ:
         self.probe = z3.BitVec("probe_mem", 64)
         self._event_probes: dict[int, z3.BitVecRef] = {}
         self.twins: list[Twin] = []
+        self._results_in: dict[int, tuple] = {}
 
     def event_probe(self, k: int) -> z3.BitVecRef:
         if k not in self._event_probes:
@@ -253,6 +277,68 @@ class Differ:
 
     def parts(self, pa: PathResult, pb: PathResult) -> list[tuple[str, z3.BoolRef]]:
         self.twins = []
+        out = self._crash_parts(pa, pb)
+        self._result_twins(pa, pb, out)
+        return out
+
+    def _result_twins(self, pa: PathResult, pb: PathResult, out: list[tuple[str, z3.BoolRef]]) -> None:
+        """The model takes a direct callee's result register, after the call, to hold its result, the same in
+        both versions (A4). A callee that returns nothing may leave the register as it was, and compilers that
+        allocate registers across functions (GCC's -fipa-ra) keep live values there across such a call. If the
+        two versions held different values there before the call, and this pair of paths uses the result
+        (it occurs in a path condition or a compared part), the proof needs the label "result". Not when the
+        original's value there is RAX at entry (x86-64: the caller's junk, which no compiler keeps for later)."""
+        cand = []
+        if pa.kind != pb.kind or len(pa.events) != len(pb.events):
+            return
+        entry_rax = self.inputs.named.get("RAX") if self.arch.name == "x86_64" else None
+        for k, (ea, eb) in enumerate(zip(pa.events, pb.events)):
+            for (reg, chain_a, var), (_, chain_b, _) in zip(ea.ret_pre, eb.ret_pre):
+                if entry_rax is not None and reg == "RAX" and chain_a[0][1].eq(entry_rax):
+                    continue        # the original's RAX at entry: the caller's junk, which no compiler keeps
+                cond = self._kept_differs(chain_a, chain_b, None)
+                if cond is not None:
+                    cand.append((k, reg, var, cond, chain_a[0][0]))
+        if not cand:
+            return
+        own = [*pa.cond[:len(pa.cond) - pa.facts], *pb.cond[:len(pb.cond) - pb.facts]]     # not the A7 facts
+        used = self._mentions([*own, *(c for _, c in out)], {v.get_id() for _, _, v, _, _ in cand})
+        for k, reg, var, cond, first in cand:
+            if var.get_id() in used:
+                since = f"before call {first}" if first < k else "before the call"
+                self.twins.append(Twin("result", f"call {k}: {reg} after the call is taken to be the callee's result; "
+                                       f"the two versions held different values there {since}", cond))
+
+    def _mentions(self, terms, ids: set[int]) -> set[int]:
+        """Which of the callee-result variables with these ids occur in the terms. Memoised over the shared term
+        graph for the whole check (Differ._results_in: term id -> the result variables under it)."""
+        memo = self._results_in
+        found: set[int] = set()
+        for root in terms:
+            stack = [(root, False)]
+            while stack:
+                t, done = stack.pop()
+                i = t.get_id()
+                if i in memo:
+                    continue
+                if done:
+                    kids = t.children()
+                    if not kids:
+                        hit = (z3.is_const(t) and t.decl().kind() == z3.Z3_OP_UNINTERPRETED
+                               and _RESULT_VAR.fullmatch(t.decl().name()) is not None)
+                        memo[i] = (t, frozenset({i}) if hit else frozenset())
+                    else:
+                        acc = frozenset()
+                        for c in kids:
+                            acc = acc | memo[c.get_id()][1]
+                        memo[i] = (t, acc)      # the term is kept alive, so its id is never reused
+                    continue
+                stack.append((t, True))
+                stack.extend((c, False) for c in t.children() if c.get_id() not in memo)
+            found |= memo[root.get_id()][1] & ids
+        return found
+
+    def _crash_parts(self, pa: PathResult, pb: PathResult) -> list[tuple[str, z3.BoolRef]]:
         plain = self._parts(pa, pb)
         if not pa.ro_faults and not pb.ro_faults:
             return plain
@@ -277,44 +363,84 @@ class Differ:
             self.twins[n:] = [Twin(t.key, t.detail, z3.And(before, t.cond)) for t in self.twins[n:]]
         return out
 
-    def _skip(self, k: int, ea, i: int, eb=None) -> tuple[bool, str, str]:
+    def _skip(self, k: int, ea, i: int, eb=None, y=None) -> tuple[bool, list[tuple[str, str, z3.BoolRef | None]]]:
         """Whether argument register i of the original's call event ea (a callee with no signature) is left out
-        of the comparison: (leave it out, label key or "" when no label is needed, detail).
+        of the comparison (y: the rewrite's value there): (leave it out, [(label key, detail, condition or None
+        for "it differs")]: the
+        labelled relaxations leaving it out rests on, checked by _relaxations).
 
         The callee is the same in both versions (the targets are compared), so what it can rely on is what the
         original sets up for it. Left out:
           * CLOBBER: what an earlier call left in a register that never carries a result, passed on untouched.
-            By the ABI it holds nothing the callee may use (assumption A10). No label.
+            By the ABI it holds nothing the callee may use (A10), unless the calls since it was set left it
+            unchanged (interprocedural register allocation, e.g. GCC's -fipa-ra): then it holds what it held
+            before them. Labelled "clobber" when that can differ between the versions (_kept).
           * CLOBBER2 / RESULT2, the second result register untouched since call kk returned, when the rewrite's
             (eb) also passes on what its call kk left there: if it is part of kk's result, it is the same in
-            both (kk's target and inputs are compared); if not, A10. No label.
+            both (kk's target and inputs are compared); if not, as CLOBBER.
           * CLOBBER2 otherwise: after a callee whose signature gives a result of at most 8 bytes (or a struct
-            returned through memory). Right only if that (unchecked) declaration is: labelled "ret2".
+            returned through memory). Right only if that (unchecked) declaration is: labelled "ret2"; and as
+            CLOBBER.
           * ENTRY past this function's own declared parameters (and not variadic): the caller's junk, by the
             ABI, if the declared parameter count is right (unchecked): labelled "entry".
         Everything else is compared: registers the original writes, and its parameters passed straight
         through."""
         o = ea.reg_origin
         if o is None or i >= len(o):
-            return False, "", ""
+            return False, []
         reg = self.arch.arg_regs[i]
-        if o[i] in (CLOBBER2, RESULT2) and eb is not None and eb.reg_origin is not None and i < len(eb.reg_origin) \
-                and eb.reg_origin[i] in (CLOBBER2, RESULT2) and ea.clobbered_by.get(i, (None,))[0] is not None \
-                and ea.clobbered_by[i][0] == eb.clobbered_by.get(i, (None,))[0]:
-            return True, "", ""
+        ob = eb.reg_origin[i] if eb is not None and eb.reg_origin is not None and i < len(eb.reg_origin) else None
+        by_b = eb.clobbered_by.get(i) if eb is not None else None
+        if o[i] in (CLOBBER, CLOBBER2, RESULT2):
+            kept = self._kept(k, reg, ea.clobbered_by.get(i), by_b, y)
+        if o[i] in (CLOBBER2, RESULT2) and ob in (CLOBBER2, RESULT2) and by_b is not None \
+                and ea.clobbered_by.get(i, (None,))[0] is not None and ea.clobbered_by[i][0] == by_b[0]:
+            return True, kept
         if o[i] in (CLOBBER, CLOBBER2):
-            kk, t = ea.clobbered_by.get(i, (None, None))
+            kk, t = ea.clobbered_by.get(i, (None, None, ()))[:2]
             who = f"call {kk}" + (f" (to {t.as_long():#x})" if t is not None and z3.is_bv_value(t) else "")
             if o[i] == CLOBBER:
-                return True, "", ""
-            return True, "ret2", (f"call {k}: {reg} is what {who} left there; that callee's signature gives a "
-                                  "result of at most 8 bytes, so it is assumed to hold no part of it")
+                return True, kept
+            return True, [("ret2", f"call {k}: {reg} is what {who} left there; that callee's signature gives a "
+                           "result of at most 8 bytes, so it is assumed to hold no part of it", None)] + kept
         if o[i] == ENTRY and not self.sig.variadic and i >= len(self.sig.arg_bytes):
             n = len(self.sig.arg_bytes)
-            return True, "entry", (f"call {k}: {reg} still holds its value at entry and is past this function's "
-                                   f"{n} declared parameter(s), so the callee (no known signature) is assumed not "
-                                   "to read it")
-        return False, "", ""
+            return True, [("entry", f"call {k}: {reg} still holds its value at entry and is past this function's "
+                           f"{n} declared parameter(s), so the callee (no known signature) is assumed not to read it",
+                           None)]
+        return False, []
+
+    def _kept(self, k: int, reg: str, by_a, by_b, y) -> list[tuple[str, str, z3.BoolRef]]:
+        """A register the original passes to call k untouched since earlier calls left it (by_a: CallEvent.
+        clobbered_by entry), left out of the comparison: what that rests on. By the ABI it is junk, which the
+        callee doesn't read (A10). But direct callees may leave it unchanged, and compilers that allocate
+        registers across functions (GCC's -fipa-ra) keep live values there across such calls. Then the
+        original passes the value it held before those calls, and the rewrite (by_b, or its value y if it set
+        the register since) its own value after the same calls: if those can differ, the label "clobber"."""
+        cond = self._kept_differs(by_a[2] if by_a else (), by_b[2] if by_b else None, y)
+        if cond is None:
+            return []
+        first = by_a[2][0][0]
+        return [("clobber", f"call {k}: {reg} is not compared; the original last set it before call {first}, and "
+                 f"the calls since are assumed to have changed it (it would differ if they had left it as it was)",
+                 cond)]
+
+    @staticmethod
+    def _kept_differs(chain_a: tuple, chain_b: tuple | None, y) -> z3.BoolRef | None:
+        """Whether the two versions' values would differ if the calls of chain_a (CallEvent.clobbered_by) left
+        the register unchanged: None when they can't differ, or when an indirect call among them breaks the
+        chain (no compiler keeps a value in a caller-saved register across a call through a pointer, so the
+        register then holds that call's junk)."""
+        if not chain_a or not all(direct for _, _, direct in chain_a):
+            return None
+        first, xa = chain_a[0][0], chain_a[0][1]
+        xb = y
+        if chain_b:
+            at = {j: v for j, v, _ in chain_b}
+            xb = at.get(first, chain_b[0][1] if chain_b[0][0] > first else None)
+        if xb is None or xa.eq(xb):
+            return None
+        return xa != xb
 
     def _event_parts(self, k: int, ea, eb) -> list[tuple[str, z3.BoolRef]]:
         if ea.tail != eb.tail:
@@ -342,21 +468,32 @@ class Differ:
                                            f"are compared (its function-pointer type declares a {w}-byte argument)",
                                            ea.raw[i] != eb.raw[i]))
                 continue
-            skip, key, detail = self._skip(k, ea, i, eb)
+            skip, why = self._skip(k, ea, i, eb, y)
             if not skip:
                 out.append((f"call {k} argument {i}", x != y))
-            elif key and not x.eq(y):
-                self.twins.append(Twin(key, detail, x != y))
+            for key, detail, cond in why:
+                if cond is not None:
+                    self.twins.append(Twin(key, detail, cond))
+                elif not x.eq(y):
+                    self.twins.append(Twin(key, detail, x != y))
         if site is not None:
             m = site_register_count(self.arch, site)
             for j in range(m, len(self.arch.arg_regs)):
-                if j in pa or j in pb or ea.reg_origin[j] == CLOBBER or ea.raw[j].eq(eb.raw[j]):
-                    continue            # frame pointers: below; CLOBBER: A10 alone
+                if j in pa or j in pb:
+                    continue            # frame pointers: below
+                if ea.reg_origin[j] == CLOBBER:
+                    for key, detail, cond in self._kept(k, self.arch.arg_regs[j], ea.clobbered_by.get(j),
+                                                        eb.clobbered_by.get(j), eb.raw[j]):
+                        self.twins.append(Twin(key, detail, cond))
+                    continue
+                if ea.raw[j].eq(eb.raw[j]):
+                    continue
                 self.twins.append(Twin("site", f"call {k}: {self.arch.arg_regs[j]} is not compared (past the {m} "
                                        "argument register(s) its function-pointer type declares)",
                                        ea.raw[j] != eb.raw[j]))
         for i in sorted((set(pa) | set(pb)) - set(range(n)) - {SRET_PTR}):
-            out.extend(self._frame_pointer_parts(k, i, pa.get(i), pb.get(i), declared=False))
+            what = f"static-chain register ({STATIC_CHAIN_REG[self.arch.name]})" if i == STATIC_CHAIN else ""
+            out.extend(self._frame_pointer_parts(k, i, pa.get(i), pb.get(i), declared=False, what=what))
         out.extend(self._sret_parts(k, ea, eb))
         out.extend(self._stack_parts(k, ea, eb))
         out.extend(self._frame_parts(k, ea, eb))
@@ -368,7 +505,8 @@ class Differ:
         stored in the run of slots above the stack pointer at the call, compared 8-byte slot by slot (only the
         bytes the original stored). Compared outright when the call can have stack arguments by its registers
         alone: the original sets its last argument register (or passes its own last parameter there), or the
-        callee's signature declares them all. Otherwise only a struct passed in memory (or an Apple arm64
+        callee's signature says so (a plain one declares stack arguments; a call-site or variadic one declares
+        every argument register). Otherwise only a struct passed in memory (or an Apple arm64
         variadic call) puts arguments on the stack, and what is there is likely the original's locals: left
         out with the label "stack". Not when both versions' callee saw the frame (the frame is compared)."""
         if ea.stack_bytes is None or not ea.stack_bytes or eb.stack_at is None:
@@ -411,11 +549,19 @@ class Differ:
             return []
         if ea.sret_declared:
             return [(f"call {k} {what}", ea.sret_ptr != eb.sret_ptr)]
-        if ea.sret_origin == CLOBBER or (ea.sret_origin == ENTRY and not self.sig.sret):
-            return []                   # A10: what an earlier call left there, or the caller's junk
+        if ea.sret_origin == CLOBBER:
+            # A10: what an earlier call left there, unless those calls left it unchanged.
+            for key, detail, cond in self._kept(k, "x8", ea.sret_by, eb.sret_by if eb.sret_origin == CLOBBER else None,
+                                                eb.sret_ptr):
+                self.twins.append(Twin(key, detail, cond))
+            return []
         if not ea.sret_ptr.eq(eb.sret_ptr):
             why = ("is not declared to return a struct" if ea.reg_origin is None and ea.site is None
                    else "has no known signature")
+            if ea.sret_origin == ENTRY and not self.sig.sret:
+                # The caller's junk if this function's declaration (no struct returned through x8) is right.
+                why += (", and x8 still holds its value at entry in a function not declared to return a struct "
+                        "through x8")
             self.twins.append(Twin("x8", f"call {k}: x8 is not compared (the callee {why}, so it is assumed not "
                                    "to return one through x8)", ea.sret_ptr != eb.sret_ptr))
         return []
@@ -693,6 +839,13 @@ def _relaxation_labels(arch: Arch, sig: Signature) -> dict[str, str]:
         "x8": "callees not declared to return a struct through x8 don't read x8",
         "stack": ("callees whose arguments fit in the argument registers the original sets up take no stack "
                   "arguments (no struct passed in memory)"),
+        "clobber": ("callees with no known signature don't read an argument register the original left untouched "
+                    "across earlier calls (wrong if the compiler kept a value there across those calls, as GCC's "
+                    "-fipa-ra does)"),
+        "result": (f"callees write their result to {arch.ret_reg}"
+                   + (f" (and {arch.ret_reg2}, for a 16-byte result)" if arch.ret_reg2 else "")
+                   + " rather than leave the value it held before the call (wrong for a callee that returns "
+                   "nothing, if the compiler kept a value there across the call, as GCC's -fipa-ra does)"),
     }
 
 

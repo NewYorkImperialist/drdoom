@@ -151,18 +151,24 @@ def test_x8_at_a_callee_whose_own_proof_bounds_its_reads_is_not_compared():
     assert r.verdict == PROVEN and r.relaxed == [], (r.verdict, r.reason, r.relaxed)
 
 
-def test_x8_still_holding_its_entry_value_is_junk():
-    """The original leaves x8 as it came (the caller's junk: this function returns no struct); the rewrite uses
-    it for a temporary. Not compared, no label (A10)."""
+def test_x8_still_holding_its_entry_value_is_left_out_with_a_label():
+    """The original leaves x8 as it came; the rewrite uses it for a temporary. It is the caller's junk only if
+    this function returns no struct through x8, as declared (unchecked, like the parameter count of "entry"):
+    if the declaration is wrong, the original hands its own struct-return address on. Left out with the label
+    "x8" (it used to be left out with no label). Passed on alike, it needs none."""
     a = f"{ENTER}; {CALL_G}; mov x0, #0; {LEAVE}"
     b = f"{ENTER}; mov x8, #5; {CALL_G}; mov x0, #0; {LEAVE}"
     for callee in ({G: S(8, [])}, {}):
         r = check_asm(AARCH64, a, b, S(8, []), callee)
+        assert r.verdict == PROVEN and any("x8" in x for x in r.relaxed), (r.verdict, r.reason, r.relaxed)
+        assert any("at entry" in d for d in r.relaxed_detail), r.relaxed_detail
+        r = check_asm(AARCH64, a, a, S(8, []), callee)
         assert r.verdict == PROVEN and r.relaxed == [], (r.verdict, r.reason, r.relaxed)
 
 
 def test_x8_after_an_earlier_call_is_junk():
-    """x8 still holding what the first call left there (A10): not compared, no label."""
+    """x8 still holding what the first call left there (A10), and the same value before that call in both
+    versions: not compared, no label (if the call left it unchanged, it is still equal)."""
     body = f"{ENTER}; {CALL_G}; {CALL_G}; mov x0, #0; {LEAVE}"
     r = check_asm(AARCH64, body, body, S(8, []), {})
     assert r.verdict == PROVEN and r.relaxed == [], (r.verdict, r.reason, r.relaxed)

@@ -6,7 +6,9 @@ Such a call used to be compared on every argument register. Registers the callee
 different junk in the two versions, which made correct rewrites fail (zlib deflateEnd: "call 3 argument 3").
 Two kinds of junk are now left out:
   * what an earlier call left in a caller-saved register that never carries a result, when the original
-    passes it on untouched (assumption A10: the original follows the ABI at its calls); no label;
+    passes it on untouched (assumption A10: the original follows the ABI at its calls). No label when the two
+    versions held the same value there before those calls; otherwise the label "clobber" (the calls may have
+    left it unchanged, as GCC's -fipa-ra relies on: tests/test_ipra.py);
   * a register the original never writes, past the function's own declared parameters, and the second result
     register after a callee whose signature says it returns at most 8 bytes: both rest on a declaration, so a
     proof that needs them says so (equiv.Result.relaxed, the pipeline's label).
@@ -36,7 +38,7 @@ def run(target, orig_c, rec_c, sig, callees=None, func="f"):
     return prove(orig, func, rec_c, sig, sigs, list(callees))
 
 
-# ------------------------------------------------------------------ junk an earlier call left (A10, no label)
+# ------------------------------------------------------------------ junk an earlier call left (A10)
 
 CB = ("typedef long (*cb1)(long);\ntypedef long (*cb3)(long, long, long);\n"
       "struct S { cb1 fn; cb3 fn3; };\n")
@@ -52,7 +54,7 @@ AFTER_3 = "long f(struct S *s, long a) { cb3 g = s->fn3; long t = h(a); return g
 @targets
 def test_junk_left_by_an_earlier_call_is_not_compared(target):
     """Three arguments cover RDX / x1 (the second result register): the rest is junk from h, left out under
-    A10 alone, so the proof needs no label."""
+    A10. Both versions held the same values there before h, so the proof needs no label."""
     r = run(target, CB + H_DEF + AFTER_3, CB + H_DECL + AFTER_3, S(8, [8, 8]), {"h": S(8, [8])})
     assert r.verdict == PROVEN, (r.verdict, r.reason)
     assert r.relaxed == [], r.relaxed
@@ -81,7 +83,8 @@ def test_second_result_register_after_a_callee_is_left_out_with_a_label(target, 
 @pytest.mark.parametrize("declared", [True, False], ids=["declared", "no-signature"])
 def test_second_result_register_left_by_the_same_call_in_both_is_not_compared(target, declared):
     """Both versions pass on RDX / x1 as h left it: part of h's result (then equal: h's target and inputs are
-    compared) or junk (A10). No label, whatever h's signature says, and with none."""
+    compared) or junk (A10) or, if h left it unchanged, the same value in both. No label, whatever h's
+    signature says, and with none."""
     callees = {"h": S(8, [8]) if declared else None}
     r = run(target, CB + H_DEF + AFTER_1, CB + H_DECL + AFTER_1, S(8, [8, 8]), callees)
     assert r.verdict == PROVEN and r.relaxed == [], (r.verdict, r.reason, r.relaxed)
