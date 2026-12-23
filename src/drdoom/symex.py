@@ -110,6 +110,32 @@ def register_table(arch: Arch) -> dict[str, RegRef]:
     return {name: RegRef(vn.offset, vn.size) for name, vn in ctx.registers.items()}
 
 
+# Registers that are not inputs (Arch.seeded) but may be read before they are written, as one value shared
+# by both versions for the whole run: constants of the thread or the machine. Any other register read before
+# it is written (a counter like cntvct_el0, an id like midr_el1, nzcv as a whole) is refused: one shared
+# value, unchanged across calls, would make the two versions agree where the hardware does not.
+CONSTANT_REGS = {
+    "aarch64": ("tpidr_el0", "tpidrro_el0", "dczid_el0", "cntfrq_el0", "fpcr"),
+    "x86_64": ("FS_OFFSET", "GS_OFFSET", "CS", "DS", "ES", "FS", "GS", "SS"),
+}
+# Families of ordinary registers read at entry (the caller's values): vector and floating-point registers.
+_VECTOR_FAMILIES = {"aarch64": re.compile(r"q\d+"), "x86_64": re.compile(r"ZMM\d+")}
+
+
+def readable_at_entry(arch: Arch, regs: dict[str, RegRef]) -> frozenset[int]:
+    """Register-space byte offsets the executor may read before writing them (Inputs.reg_byte)."""
+    names = [*arch.seeded, *arch.flags, *CONSTANT_REGS.get(arch.name, ())]
+    fam = _VECTOR_FAMILIES.get(arch.name)
+    if fam is not None:
+        names += [n for n in regs if fam.fullmatch(n)]
+    out = set()
+    for n in names:
+        if n in regs:
+            vn = regs[n]
+            out.update(range(vn.offset, vn.offset + vn.size))
+    return frozenset(out)
+
+
 class Inputs:
     """Symbolic inputs shared by both versions: entry registers, initial memory, callee results."""
 
@@ -815,6 +841,7 @@ class Executor:
         self.inputs = inputs
         self.tag = tag
         self.regs = inputs.regs
+        self._entry_readable = readable_at_entry(self.arch, self.regs)
         self.callee_sigs = callee_sigs or {}
         self.site_sigs = site_sigs or {}
         # A direct call target -> why the prover can't model a call to it (None: it can): a function that
@@ -833,7 +860,7 @@ class Executor:
         if space == "const":
             return z3.BitVecVal(vn.offset, vn.size * 8)
         if space == "register":
-            parts = [st.regs[o] if o in st.regs else self.inputs.reg_byte(o)
+            parts = [st.regs[o] if o in st.regs else self._entry_byte(o)
                      for o in range(vn.offset, vn.offset + vn.size)]
             return join_bytes(parts)
         if space == "unique":
@@ -846,6 +873,14 @@ class Executor:
         if space == "ram":
             return st.mem.load(z3.BitVecVal(vn.offset, 64), vn.size)
         raise Unsupported(f"varnode in space {space}")
+
+    def _entry_byte(self, o: int) -> z3.BitVecRef:
+        if o not in self._entry_readable:
+            names = sorted((r.size, n) for n, r in self.regs.items() if r.offset <= o < r.offset + r.size)
+            what = names[0][1] if names else f"register byte {o:#x}"
+            raise Unsupported(f"reads {what}, a system register the prover does not model (a counter, an id or "
+                              "a status register: one value shared by both versions would hide a difference)")
+        return self.inputs.reg_byte(o)
 
     def write(self, st: State, vn, value: z3.BitVecRef) -> None:
         value = simplify(value)

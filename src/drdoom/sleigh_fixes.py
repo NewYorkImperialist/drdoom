@@ -460,6 +460,10 @@ def _float_arm64(m: str, b: str, ops: list, registers: dict) -> list:
                        "FPCR = 0 throughout (A8)")
     if _touches(ops, registers.get("fpsr"), reads=True, writes=False):
         return _refuse("reads fpsr (the float exception flags, which the prover does not model)")
+    if m == "msr":
+        # A write to a system register (tpidr_el0, nzcv as a whole, ...): state the caller or later code can
+        # see that the prover does not model (main review 5, F1).
+        return _refuse(f"msr {b}: writes a system register, which the prover does not model")
     floaty = any(o.opcode in _FLOAT_OPS for o in ops)
     if not floaty and not (m.startswith("f") and any(o.opcode == OP.CALLOTHER for o in ops)):
         return ops

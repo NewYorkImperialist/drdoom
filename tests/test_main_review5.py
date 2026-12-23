@@ -56,18 +56,30 @@ def _prove_mrs(target, reg, call):
     return prove(img, "f", "unsigned long f(void) { return 0; }\n", S(8, []), {}, [])
 
 
-@pytest.mark.xfail(strict=True, reason="review5 F1: two cntvct_el0 reads around a call are given the same value")
 @pytest.mark.parametrize("target", ARM)
 def test_f1_counter_read_around_a_call_is_not_proven(target):
     r = _prove_mrs(target, "cntvct_el0", call=True)
     assert not certified(r), (r.verdict, r.relaxed, r.reason)
 
 
-@pytest.mark.xfail(strict=True, reason="review5 F1: two back-to-back cntvct_el0 reads are given the same value")
 @pytest.mark.parametrize("target", ARM)
 def test_f1_counter_read_without_a_call_is_not_proven(target):
     r = _prove_mrs(target, "cntvct_el0", call=False)
     assert not certified(r), (r.verdict, r.relaxed, r.reason)
+
+
+@pytest.mark.parametrize("orig, rec", [
+    ('void f(unsigned long v) { __asm__ volatile("msr tpidr_el0, %0" :: "r"(v)); }\n', "void f(unsigned long v) { }\n"),
+    ('unsigned long f(unsigned long a, unsigned long b) { unsigned long r; __asm__ volatile("cmp %1, %2\\n '
+     'mrs %0, nzcv" : "=r"(r) : "r"(a), "r"(b) : "cc"); return (r >> 30) & 1; }\n',
+     "unsigned long f(unsigned long a, unsigned long b) { return a == b; }\n"),
+], ids=["msr-tpidr_el0", "mrs-nzcv"])
+def test_f1_system_register_write_and_nzcv_read_are_refused(orig, rec):
+    """A write to tpidr_el0 (the thread pointer) is state the caller sees; `mrs nzcv` reads a register Ghidra
+    does not tie to the flags it models: both are refused (UNSUPPORTED), not proven or refuted."""
+    img = original(orig, "aarch64-elf")
+    r = prove(img, "f", rec, S(0 if "void" in rec else 8, [8] if "void" in rec else [8, 8]), {}, [])
+    assert r.verdict == "UNSUPPORTED", (r.verdict, r.reason)
 
 
 @pytest.mark.parametrize("call", [True, False], ids=["call", "nocall"])
