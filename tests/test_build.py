@@ -17,14 +17,65 @@ def test_plain_c_builds():
     '#if __has_include("/etc/hosts")\nint f(int a) { return 1; }\n#else\nint f(int a) { return 0; }\n#endif\n',
 ])
 def test_hidden_asm_and_probes_are_rejected(src):
-    with pytest.raises(build.BuildError, match="after preprocessing"):
+    with pytest.raises(build.BuildError, match="after preprocessing|token pasting|opened a file"):
         build.recompile(src, "f", AARCH64, {})
 
 
 def test_stdin_is_not_the_parents():
-    # In the MCP server stdin is the protocol pipe; the compiler must see /dev/null (empty), not hang.
+    # In the MCP server stdin is the protocol pipe; the compiler must see /dev/null (empty), not hang. The
+    # include itself is then refused: /dev/stdin is not one of the compiler's own headers.
     src = '#include "/dev/stdin"\n' + OK
-    assert build.recompile(src, "f", AARCH64, {}).code
+    with pytest.raises(build.BuildError, match="opened a file"):
+        build.recompile(src, "f", AARCH64, {})
+
+
+# -- file reads the text check missed (spike/rd16/SANDBOX.md): ask clang what it opened ------------------
+
+SECRET = "int secret_value = 42;\n"
+
+
+@pytest.fixture
+def outside(tmp_path):
+    f = tmp_path / "outside" / "secret.h"
+    f.parent.mkdir()
+    f.write_text(SECRET)
+    return f
+
+
+@pytest.mark.parametrize("make", [
+    lambda p: f'#include "{p}"\n' + OK,                                          # plain absolute include
+    lambda p: f'const char *s = "/*";\n#include "{p}"\n' + OK,                   # /* inside a string literal
+    lambda p: f'#define P "{p}"\n#include P\n' + OK,                             # include through a macro
+    lambda p: f'static const unsigned char b[] = {{\n#embed "{p}"\n}};\n' + OK,   # #embed (C23)
+], ids=["absolute", "comment_in_string", "macro", "embed"])
+def test_including_a_file_outside_is_refused(outside, tmp_path, make):
+    with pytest.raises(build.BuildError, match="opened a file") as e:
+        build.recompile(make(outside), "f", AARCH64, {}, workdir=tmp_path / "work")
+    assert "secret" not in str(e.value) and "42" not in e.value.log
+
+
+def test_lone_carriage_return_is_refused(outside, tmp_path):
+    # A lone \r ends a line for clang but not for a line-based text check: it hid an #include.
+    src = f'int g(void) {{ return 1; }}\r#include "{outside}"\r' + OK
+    with pytest.raises(build.BuildError, match="carriage return"):
+        build.recompile(src, "f", AARCH64, {}, workdir=tmp_path / "work")
+
+
+def test_windows_line_endings_are_fine():
+    assert build.recompile(OK.replace("\n", "\r\n"), "f", AARCH64, {}).code
+
+
+def test_token_pasted_include_probe_is_refused():
+    src = ('#define CAT(a, b) a##b\n#if CAT(__has_incl, ude)("/etc/hosts")\nint f(int a) { return 1; }\n'
+           '#else\nint f(int a) { return 0; }\n#endif\n')
+    with pytest.raises(build.BuildError, match="token pasting"):
+        build.recompile(src, "f", AARCH64, {})
+
+
+def test_dependency_list_parsing(tmp_path):
+    d = tmp_path / "x.d"
+    d.write_text("drdoom: a.c /x/with\\ space.h \\\n  /y/z.h\n")
+    assert build._dependencies(d) == ["a.c", "/x/with space.h", "/y/z.h"]
 
 
 def test_comments_mentioning_asm_are_fine():
@@ -52,7 +103,8 @@ def test_diagnostics_from_other_files_are_dropped(tmp_path):
     log = ei.value.log
     assert "DUMMY_SECRET" not in log and "AKIAFAKE" not in log
     assert str(tmp_path) not in log and str(work) not in log     # no host paths
-    assert "omitted" in log                                      # says something was dropped
+    # Refused before compiling (the file is not one of clang's headers), or its diagnostics dropped.
+    assert "opened a file" in str(ei.value) or "omitted" in log
 
 
 def test_own_diagnostics_are_kept_without_the_work_directory(tmp_path):

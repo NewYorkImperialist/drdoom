@@ -54,6 +54,7 @@ def macos_sdk() -> str:
 
 
 TOOL_TIMEOUT_S = 120                  # wall clock per clang / lld call
+PREPROCESS_TIMEOUT_S = 20             # preprocessing takes milliseconds; a FIFO hang must not hold a lock
 TOOL_MAX_FILE = 64 << 20              # largest file a tool may write (a huge static array, #embed, ...)
 TOOL_MAX_MEM = 4 << 30                # address space per tool (Linux; macOS does not enforce RLIMIT_AS)
 
@@ -140,15 +141,16 @@ def summarize_log(log: str, max_lines: int = 5, width: int = 200) -> str:
     return "\n".join(out)
 
 
-def _run(cmd: list[str], what: str, own: str | None = None, stdin: str | None = None) -> str:
+def _run(cmd: list[str], what: str, own: str | None = None, stdin: str | None = None,
+         timeout: float = TOOL_TIMEOUT_S) -> str:
     # stdin from /dev/null: `#include "/dev/stdin"` must not read the MCP server's protocol pipe.
     # (`stdin` text is only for drdoom's own probes.)
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=TOOL_TIMEOUT_S,
+        p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout,
                            preexec_fn=_limits,
                            **({"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}))
     except subprocess.TimeoutExpired:
-        raise BuildError(f"{what} failed: took longer than {TOOL_TIMEOUT_S} s", "") from None
+        raise BuildError(f"{what} failed: took longer than {timeout:g} s", "") from None
     if p.returncode != 0:
         raise BuildError(f"{what} failed", filter_log(p.stderr, own))
     return p.stdout
@@ -211,6 +213,7 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
     straight for `arch.clang_target_elf`. Raises `Unsupported` (with the built code) when the C needs an
     Apple ABI rule the retargeted build can't follow.
     """
+    c_source = _clean_source(c_source)
     work = Path(workdir or tempfile.mkdtemp(prefix="drdoom-"))
     work.mkdir(parents=True, exist_ok=True)
     src = work / f"{func}.c"
@@ -242,8 +245,76 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
     return rec
 
 
+_PASTE_IN_DEFINE = re.compile(r"^[ \t]*#[ \t]*define\b[^\n]*##", re.M)
+
+
+def _clean_source(c_source: str) -> str:
+    """Windows line endings normalised; characters that make the text check and clang disagree about where
+    a line or directive starts rejected (a lone carriage return hid an #include from earlier checks)."""
+    c_source = c_source.replace("\r\n", "\n")
+    for ch, name in (("\r", "a carriage return not followed by a newline"), ("\0", "a NUL byte"),
+                     ("\f", "a form feed")):
+        if ch in c_source:
+            raise BuildError(f"the C contains {name}, which is not allowed", "")
+    # Token pasting in a macro can build `__has_include` out of pieces, a file-existence probe that leaves no
+    # trace in the dependency list or the preprocessed text. Recovered C has no use for it.
+    if _PASTE_IN_DEFINE.search(c_source.replace("\\\n", "")):
+        raise BuildError("the C uses ## (token pasting) in a #define, which is not allowed", "")
+    return c_source
+
+
+@functools.lru_cache(maxsize=None)
+def _resource_include(cc: str) -> Path:
+    """clang's own header folder (stdint.h, stddef.h, stdbool.h): the only files a candidate may open."""
+    out = _run([cc, "-print-resource-dir"], "query clang's resource folder").strip()
+    return Path(out).resolve() / "include"
+
+
+def _dependencies(deps: Path) -> list[str]:
+    """The files a Makefile-style dependency list (clang -MD -MT drdoom) names, in order."""
+    text = deps.read_text(errors="replace").replace("\\\n", " ")
+    _, _, rest = text.partition(": ")
+    files, cur, i = [], "", 0
+    while i < len(rest):
+        ch = rest[i]
+        if ch == "\\" and i + 1 < len(rest) and rest[i + 1] in " #":
+            cur += rest[i + 1]
+            i += 2
+            continue
+        if ch.isspace():
+            if cur:
+                files.append(cur)
+            cur = ""
+        else:
+            cur += ch
+        i += 1
+    if cur:
+        files.append(cur)
+    return files
+
+
+def _check_opened_files(cc: str, src: Path, deps: Path) -> None:
+    """Every file the preprocessor opened (#include, #embed, however spelled) must be the candidate itself
+    or one of clang's own headers. This asks clang what it read instead of guessing from the text."""
+    allowed = _resource_include(cc)
+    own = src.resolve()
+    for f in _dependencies(deps):
+        p = Path(f) if Path(f).is_absolute() else (src.parent / f)
+        p = p.resolve()
+        if p == own or p.is_relative_to(allowed):
+            continue
+        raise BuildError("the C opened a file other than itself and the compiler's own headers, which is not "
+                         "allowed (only <stdint.h>, <stddef.h> and <stdbool.h> may be included)", "")
+
+
 def _check_preprocessed(cflags: list[str], src: Path, c_source: str) -> None:
-    pre = _run([*cflags, "-E", "-P", str(src)], "preprocess recovered C", own=str(src))
+    deps = src.with_suffix(".pp.d")
+    deps.unlink(missing_ok=True)
+    pre = _run([*cflags, "-E", "-P", "-MD", "-MF", str(deps), "-MT", "drdoom", str(src)],
+               "preprocess recovered C", own=str(src), timeout=PREPROCESS_TIMEOUT_S)
+    if not deps.exists():
+        raise BuildError("preprocess recovered C failed: no dependency list", "")
+    _check_opened_files(cflags[0], src, deps)
     # Include probes are evaluated by the preprocessor and vanish from its output: check the raw text too.
     m = _PP_FORBIDDEN.search(pre) or _PROBE.search(c_source.replace("\\\n", ""))
     if m:

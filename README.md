@@ -355,10 +355,14 @@ DrDoom reads untrusted binaries and compiles C written by a language model, so:
   default permission prompts on for tools other than DrDoom's while it runs.
 - **What the compiler may do.** Only `<stdint.h>`, `<stddef.h>` and `<stdbool.h>` may be
   included, every preprocessor line is checked, and inline assembly, `.incbin`
-  and include probes are rejected after preprocessing. clang and lld run with no stdin,
+  and include probes are rejected after preprocessing. DrDoom also asks clang which
+  files it actually opened and refuses the C if that is anything but the C itself and
+  clang's own headers, however the `#include` or `#embed` was spelled. Token pasting in
+  macros and stray carriage returns are refused. clang and lld run with no stdin,
   a time limit and file-size limits. Compiler messages about any file other than the
   C itself are dropped before they reach the agent, and `report.json` keeps only the
-  error lines.
+  error lines. These are checks, not a sandbox: clang still runs as you, so run
+  DrDoom on a machine and account you would use to open the binary in a disassembler.
 - **Where output goes.** `./drdoom-out/<binary>/` (C, certificates, `report.json`);
   attempts that weren't accepted go to its `attempts/` folder. The agent can only
   pick a folder inside `./drdoom-out` (start the server with `drdoom mcp --out-root DIR`
