@@ -43,6 +43,7 @@ from drdoom.symex import Signature
 PROVEN, BOUNDED, TESTED, UNKNOWN, COUNTEREXAMPLE, FAILED, REFUSED, PROVER_BUG = (
     "PROVEN", "BOUNDED", "TESTED", "UNKNOWN", "COUNTEREXAMPLE", "FAILED", "REFUSED", "PROVER_BUG")
 VERDICTS = (PROVEN, BOUNDED, TESTED, UNKNOWN, COUNTEREXAMPLE, FAILED, REFUSED, PROVER_BUG)
+MAX_C_SOURCE = 256 << 10        # characters of C for one function's translation unit
 ACCEPTED = (PROVEN, BOUNDED, TESTED, UNKNOWN)    # written as <name>.c; anything else goes to attempts/
 ATTEMPTS = "attempts"
 
@@ -67,6 +68,7 @@ class Options:
     fuzz_proven: int = 200            # random runs cross-checking a PROVEN verdict
     fuzz_tested: int = 500            # random runs of differential testing when there is no proof
     loop_bound: int = equiv.DEFAULT_LOOP_BOUND   # K for BOUNDED proofs of loops (0: loop-free only)
+    max_functions: int = 200          # a CLI run refuses more (each can take 4 API calls); 0 = no limit
 
 
 @dataclass
@@ -248,6 +250,9 @@ def build_request(arch: str, f: DecompiledFunction, callees: Sequence[Callee]) -
 
 
 def lint(request: ScribeRequest, result: ScribeResult) -> list[str]:
+    if len(result.c_source) > MAX_C_SOURCE:
+        return [f"c_source is {len(result.c_source):,} characters; the limit is {MAX_C_SOURCE:,} for one "
+                "function's translation unit. Send only the function, its types and extern declarations."]
     problems = list(_scribe.check(request, result))
     try:
         if cproto.prototype_name(result.prototype) != result.name:
@@ -502,9 +507,18 @@ class Pipeline:
         except OutputError as e:
             raise PipelineError(str(e)) from None
         self.out.persona(Events.run_start, target=self.binary.name)
-        self.funcs = self.analyze(self.binary)
+        try:
+            self.funcs = self.analyze(self.binary)
+        except _decompile.AnalysisTimeout as e:
+            raise PipelineError(str(e)) from None
         wanted = set(select(self.funcs, image, functions))
         order = [e for e in _decompile.call_graph_order(self.funcs) if e in wanted]
+        if self.opt.max_functions and len(order) > self.opt.max_functions:
+            raise PipelineError(
+                f"{self.binary.name}: {len(order)} functions to prove, more than the limit of "
+                f"{self.opt.max_functions} (each can take up to {self.opt.max_repairs + 1} API calls). Pick "
+                f"functions with --function NAME, or raise the limit with --max-functions {len(order)} "
+                "(0 = no limit).")
         report = RunReport(str(self.binary), image.arch.name, getattr(self.scribe, "model", ""),
                            getattr(self.scribe, "effort", None), str(self.out_dir))
         with tempfile.TemporaryDirectory(prefix="drdoom-work-") as work:

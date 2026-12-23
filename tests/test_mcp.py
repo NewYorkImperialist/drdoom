@@ -361,6 +361,28 @@ def test_restored_proofs_are_marked_as_not_rechecked(x86, tmp_path):
     assert row["prototype"] == prototype("clamp")
 
 
+# -- input size limits (security review F5) -----------------------------------------------------------
+
+
+def test_oversized_tool_arguments_are_refused_with_the_limit(x86, tmp_path):
+    binary = str(x86.path)
+    base = {"binary": binary, "function": "clamp", "name": "clamp", "prototype": prototype("clamp"),
+            "c_source": c_of("clamp", 1)}
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": binary, "out_dir": "o"})
+        return [await c.call_tool("drdoom_prove", {**base, **over}) for over in (
+            {"c_source": "x" * (mcp_server.MAX_C_SOURCE + 1)},
+            {"name": "n" * 300},
+            {"notes": "n" * (mcp_server.MAX_NOTES + 1)},
+            {"callees_used": ["a"] * (mcp_server.MAX_LIST + 1)},
+        )]
+    results = call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
+    for r, what in zip(results, ("c_source", "name", "notes", "callees_used")):
+        assert r.is_error and what in text(r) and "limit" in text(r), text(r)
+    assert not (tmp_path / "o" / "clamp.c").exists() and not (tmp_path / "o" / "attempts").exists()
+
+
 # -- real Ghidra on a stripped binary ----------------------------------------------------------------
 
 

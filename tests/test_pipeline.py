@@ -251,6 +251,25 @@ def test_bounded_fuzz_difference_goes_back_for_repair(x86, tmp_path, monkeypatch
     assert (tmp_path / "out" / "rotl32.smt2").read_text() == "(fake)"
 
 
+def test_too_many_functions_stops_before_any_api_call(x86, tmp_path):
+    import dataclasses
+    opts = dataclasses.replace(FAST, max_functions=2)
+    with pytest.raises(pipeline.PipelineError, match="--max-functions") as ei:
+        run(x86, [], {}, tmp_path, options=opts)
+    assert "--function" in str(ei.value) and "5 functions" in str(ei.value)
+    report, scribe, _ = run(x86, ["clamp", "abs_diff"], {"clamp": [good("clamp")], "abs_diff": [good("abs_diff")]},
+                            tmp_path, options=opts)
+    assert len(report.functions) == 2
+
+
+def test_cli_max_functions_flag(x86, tmp_path, monkeypatch):
+    _patch_cli(monkeypatch, x86, {})
+    import dataclasses
+    monkeypatch.setattr(pipeline, "Options", lambda: dataclasses.replace(FAST))   # the flag must not change FAST
+    r = CliRunner().invoke(cli.main, ["prove", str(x86.path), "--out", str(tmp_path / "o"), "--max-functions", "3"])
+    assert r.exit_code == 1 and "--max-functions 5" in r.output
+
+
 def test_select_rejects_unknown_names(x86, tmp_path):
     with pytest.raises(pipeline.PipelineError, match="no function named 'nope'"):
         run(x86, ["nope"], {}, tmp_path)

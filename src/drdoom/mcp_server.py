@@ -67,6 +67,35 @@ log = logging.getLogger("drdoom.mcp")
 
 Analyzer = Callable[[Path], dict[int, DecompiledFunction]]
 
+# Limits on tool arguments (security review F5): an oversized call is refused before any work.
+MAX_C_SOURCE = pipeline.MAX_C_SOURCE
+MAX_NAME = 256            # name, function, a global's name or address, a callee name
+MAX_PROTOTYPE = 2000
+MAX_NOTES = 8000
+MAX_LIST = 512            # entries in globals / callees_used
+MAX_PATH = 4096           # binary, out_dir
+
+
+def _check_sizes(**fields: Any) -> None:
+    """ToolError naming the first argument over its limit."""
+    limits = {"binary": MAX_PATH, "out_dir": MAX_PATH, "function": MAX_NAME, "name": MAX_NAME,
+              "prototype": MAX_PROTOTYPE, "c_source": MAX_C_SOURCE, "notes": MAX_NOTES}
+    for key, value in fields.items():
+        if value is None:
+            continue
+        if isinstance(value, list):
+            if len(value) > MAX_LIST:
+                raise ToolError(f"{key} has {len(value):,} entries; the limit is {MAX_LIST:,}.")
+            for item in value:
+                for part in (item if isinstance(item, tuple) else (item,)):
+                    if len(part) > MAX_NAME:
+                        raise ToolError(f"an entry of {key} is {len(part):,} characters; the limit is "
+                                        f"{MAX_NAME:,}.")
+        elif len(value) > limits[key]:
+            hint = " Send only the function, its types and extern declarations." if key == "c_source" else ""
+            raise ToolError(f"{key} is {len(value):,} characters; the limit is {limits[key]:,}.{hint}")
+
+
 FINAL = (PROVEN, BOUNDED, TESTED, UNKNOWN)         # verdicts a function can rest at
 _RANK = {PROVEN: 4, BOUNDED: 3, TESTED: 2, UNKNOWN: 1}   # a weaker result never replaces a stronger one
 _STATUS_OF_KIND = {"counterexample": "counterexample", "build error": "build_error", "lint": "rejected"}
@@ -593,6 +622,7 @@ def create_server(store: Store | None = None) -> MCPServer:
         their callers): recover them in this order so each caller sees its callees' recovered names and
         prototypes. Status per function: todo, proven, tested, unknown, counterexample, build_error,
         rejected, prover_bug."""
+        _check_sizes(binary=binary, out_dir=out_dir)
         with store.lock:
             s = store.open(binary, out_dir)
             counts = _counts(s)
@@ -619,6 +649,7 @@ def create_server(store: Store | None = None) -> MCPServer:
         the exact names and prototypes your C must declare and call, the global data and strings it
         references (with the addresses to give in `globals`), Ghidra's decompilation and the disassembly.
         Write the C following drdoom_rules, then submit it with drdoom_prove."""
+        _check_sizes(binary=binary, function=function)
         with store.lock:
             s = store.get(binary)
             e = s.entry(function)
@@ -666,7 +697,8 @@ def create_server(store: Store | None = None) -> MCPServer:
                                         "\"uint32_t crc32_update(uint32_t crc, const uint8_t *buf, size_t len)\". "
                                         "The proof compares arguments and return value at its widths.")],
         c_source: Annotated[str, Field(description="The complete C translation unit: includes (only stdint.h, "
-                                       "stddef.h, stdbool.h), extern declarations, types, and the one function.")],
+                                       "stddef.h, stdbool.h), extern declarations, types, and the one function. "
+                                       f"At most {MAX_C_SOURCE:,} characters.")],
         globals: Annotated[list[GlobalArg] | None, Field(
             description="Every extern data object c_source declares, with its address from <data_refs> or "
                         "<strings>.")] = None,
@@ -684,6 +716,9 @@ def create_server(store: Store | None = None) -> MCPServer:
         COUNTEREXAMPLE / BUILD ERROR / REJECTED: the feedback says what differs (with the concrete inputs:
         argument values at your prototype's widths, bytes behind pointers, callee results) or what failed to
         build; fix the C and call again with the whole translation unit."""
+        _check_sizes(binary=binary, function=function, name=name, prototype=prototype, c_source=c_source,
+                     notes=notes, globals=[(g.name, g.address) for g in globals or []],
+                     callees_used=list(callees_used or []))
         with store.lock:
             s = store.get(binary)
             e = s.entry(function)
@@ -705,6 +740,7 @@ def create_server(store: Store | None = None) -> MCPServer:
     def drdoom_status(binary: BinaryArg) -> CallToolResult:
         """Progress for a binary: every function in call-graph order with its status and recovered name,
         totals, and the output directory. Writes report.json there."""
+        _check_sizes(binary=binary)
         with store.lock:
             s = store.get(binary)
             try:
