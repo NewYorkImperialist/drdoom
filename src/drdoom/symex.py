@@ -300,6 +300,9 @@ class State:
 class Signature:
     ret_bytes: int = 8                         # 0 = void
     arg_bytes: list[int] = field(default_factory=list)
+    # A callee declared with `...`: every argument register past the named ones may carry a value, so all
+    # are compared at 8 bytes (plus AL, the vector-register count, on x86-64).
+    variadic: bool = False
 
 
 # --------------------------------------------------------------------------- executor
@@ -675,12 +678,16 @@ class Executor:
         args = []
         regs = self.arch.arg_regs
         sizes = sig.arg_bytes if sig else [8] * len(regs)
+        if sig is not None and sig.variadic:
+            sizes = list(sizes) + [8] * (len(regs) - len(sizes))
         for name, nbytes in zip(regs, sizes):
             v = self.reg(st, name)
             # Only the declared width counts, but every argument stays 64 bits wide: the two versions may
             # call different targets at the same call index (one with a signature, one without), and
             # their arguments must still be comparable.
             args.append(z3.ZeroExt(64 - nbytes * 8, z3.Extract(nbytes * 8 - 1, 0, v)) if nbytes < 8 else v)
+        if sig is not None and sig.variadic and self.arch.name == "x86_64":
+            args.append(z3.ZeroExt(56, self.reg(st, "AL")))
         return args
 
     def _call(self, st: State, target: z3.BitVecRef) -> None:

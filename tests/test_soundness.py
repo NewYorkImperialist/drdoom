@@ -7,7 +7,7 @@ not say PROVEN.
 import pytest
 import z3
 
-from drdoom import symex
+from drdoom import cproto, symex
 from drdoom.equiv import COUNTEREXAMPLE, PROVEN
 from drdoom.symex import Signature as S
 from tests.helpers import original, prove, prove_and_replay
@@ -55,3 +55,26 @@ def test_f10_jump_table_unknown_is_not_proven(monkeypatch):
     monkeypatch.setattr(symex, "_enum_check", flaky_check)
     r = prove(orig, "f", bad, S(4, [4, 4]))
     assert r.verdict != PROVEN, r.verdict
+
+
+VARIADIC = """#include <stdarg.h>
+__attribute__((noinline)) long g(const char *fmt, ...) { va_list ap; va_start(ap, fmt); long v = va_arg(ap, long);
+ va_end(ap); return v + (fmt != 0); }
+long f(const char *s, long x) { return g(s, x) + 1; }
+"""
+
+
+@pytest.mark.parametrize("target", ["x86_64-elf"])
+def test_f4_variadic_arguments_are_compared(target):
+    """F4: arguments after `...` were dropped from the callee's signature, so a changed one was PROVEN."""
+    orig = original(VARIADIC, target)
+    g = orig.symbols["g"]
+    callee = {g: cproto.parse_prototype("long g(const char *fmt, ...)")}
+    decl = "long g(const char *fmt, ...);\n"
+    bad = decl + "long f(const char *s, long x) { return g(s, x + 1) + 1; }\n"
+    r, diffs, _ = prove_and_replay(orig, "f", bad, S(8, [8, 8]), callee, ["g"], fuzz=0)
+    assert r.verdict == COUNTEREXAMPLE, (r.verdict, r.reason)
+    good = decl + "long f(const char *s, long x) { return g(s, x) + 1; }\n"
+    r, _, fuzz_fail = prove_and_replay(orig, "f", good, S(8, [8, 8]), callee, ["g"], fuzz=100)
+    assert r.verdict == PROVEN and not fuzz_fail, (r.verdict, r.reason, fuzz_fail)
+

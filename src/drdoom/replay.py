@@ -159,7 +159,11 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     def on_callee(mu_, address, size, user):
         sig = callee_sigs.get(address)
         sizes = sig.arg_bytes if sig else [8] * len(arch.arg_regs)
+        if sig is not None and sig.variadic:            # as symex._call_args: all registers, and AL
+            sizes = list(sizes) + [8] * (len(arch.arg_regs) - len(sizes))
         args = tuple(mu_.reg_read(ids[r]) & ((1 << (8 * n)) - 1) for r, n in zip(arch.arg_regs, sizes))
+        if sig is not None and sig.variadic and arch.name == "x86_64":
+            args += (mu_.reg_read(X86.UC_X86_REG_AL),)
         run.events.append((address, args))
         ret = sc.call_results[k[0]] if k[0] < len(sc.call_results) else 0
         k[0] += 1

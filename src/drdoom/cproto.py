@@ -135,7 +135,13 @@ def parse_prototype(proto: str) -> Signature:
     # Floating-point parameters travel in vector registers, so they take no integer argument slot.
     ints = [p for p in params if not _is_float(p)]
     return Signature(type_bytes(ret, is_return=True) if ret else 4,   # implicit int
-                     [type_bytes(p) for p in ints])
+                     [type_bytes(p) for p in ints], variadic=is_variadic(proto))
+
+
+def is_variadic(proto: str) -> bool:
+    """Whether the prototype's parameter list ends in `...`."""
+    s, _, _, open_at = _locate(proto)
+    return s[open_at + 1:-1].replace(" ", "").endswith("...")
 
 
 def _is_float(param: str) -> bool:

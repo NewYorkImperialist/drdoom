@@ -68,7 +68,7 @@ def by_name(report):
     ("int is_pow2(uint64_t x)", Signature(4, [8])),
     ("unsigned long long f(short s, bool b, unsigned char c, long x, signed y, char z)",
      Signature(8, [2, 1, 1, 8, 4, 1])),
-    ("size_t g(const char *s, size_t n, int (*cb)(int, long), ...)", Signature(8, [8, 8, 8])),
+    ("size_t g(const char *s, size_t n, int (*cb)(int, long), ...)", Signature(8, [8, 8, 8], variadic=True)),
     ("void h(void)", Signature(0, [])),
     ("_Bool k(uint8_t a, int8_t b, uint16_t c, long long d, enum mode m)", Signature(1, [1, 1, 2, 8, 4])),
     ("struct pair make(struct pair p, my_handle_t h, int a[4])", Signature(8, [8, 8, 8])),
