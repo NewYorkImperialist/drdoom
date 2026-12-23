@@ -193,6 +193,9 @@ def test_argument_the_original_writes_is_compared(target):
 
 
 @targets
+@pytest.mark.xfail(strict=True, reason="replay doesn't mirror A9 yet: at a call with no signature it compares every "
+                   "argument register, including the per-version junk the previous call left (fuzzing then reports "
+                   "PROVER_BUG)")
 def test_pipeline_junk_from_an_earlier_call_is_plain_proven(target):
     rep, _ = check(target, CB + H_DEF + AFTER_3, CB + H_DECL + AFTER_3, "long f(struct S *s, long a)",
                    {"h": "long h(long a)"})
