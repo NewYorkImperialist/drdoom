@@ -1,0 +1,99 @@
+# Certificates
+
+A certificate is a text file that holds the question the solver answered. You can give it to a different solver and get the answer yourself, without running drdoom.
+
+Certificates are written for `PROVEN` and `BOUNDED` functions only. They are in the function's output folder next to `<name>.c`.
+
+## The files
+
+| File | What it is | Expected answer |
+|---|---|---|
+| `<name>.smt2` | The query: "is there an entry state where the original and the recompiled code differ?" Bit-vector arithmetic is rewritten into a canonical form first (the "normalised" query). | `unsat` |
+| `<name>.original.smt2` | The same query before the rewrite. | `unsat`. May be slow. That is why the rewrite exists. |
+| `<name>.lemmas.smt2` | One small lemma per rewrite step. Each is in its own `(push)`/`(pop)` block. | `unsat` for every block |
+
+`.original.smt2` and `.lemmas.smt2` exist only when the rewrite was used. If the rewrite could not handle the formula (terms too deep), or if it produced a model that the original query rejects, drdoom writes only `<name>.smt2`, un-normalised, and its header does not mention lemmas. In that case, `unsat` for that one file is the whole claim.
+
+`unsat` means there is no such state. That is the proof. `sat` means there is one. A `sat` answer for a certificate means the file is not a proof.
+
+## What is inside `<name>.smt2`
+
+Look at a real one: `examples/clamp/clamp.smt2`, or run `drdoom` and open one. The structure (from `equiv._certificate`):
+
+1. **Comment header.**
+   - `A = original <name> @ <address> (<n> bytes), B = recovered <name> @ <address> (<n> bytes)`: the two versions and the sizes of their code.
+   - What `unsat` means.
+   - For `BOUNDED`: `BOUNDED: loops unrolled K times: equal on every input where neither version runs any instruction more than K+1 times.` and `Paths past that bound are left out, so unsat covers exactly the inputs within it.`
+   - A note that the arithmetic is normalised, and where the lemmas are.
+2. `(set-logic QF_ABV)`: quantifier-free bit-vectors and arrays.
+3. **Declarations.** One 64-bit constant per register at function entry (`in_RSP`, `in_RDI`, ...; on arm64 `in_x0`, ...) and for the flags. An array `mem0` from 64-bit addresses to bytes: the initial memory. `probe_mem` (and `probe_call<k>_mem`): a free address, used to say "memory differs at *some* address". Per call, a fresh result value.
+4. **Assumptions** as `(assert ...)` lines. See below.
+5. **Read-only data as facts.** The bytes of both binaries' read-only sections appear as `(assert (= (select mem0 <address>) <byte>))`. You can compare them with the file yourself.
+6. **One big assertion**: for each pair of paths (one from the original, one from the recompiled code) "the path conditions of both hold, and at least one observable differs", or-ed over all pairs. The observables are listed in [verdicts.md](verdicts.md).
+7. `(check-sat)`.
+
+There is no `(get-model)`. To see the model of a `sat` file, add `(get-model)` after `(check-sat)`.
+
+## Re-check with z3
+
+```sh
+z3 clamp.smt2                           # unsat
+z3 clamp.original.smt2                  # unsat (may take long on big functions)
+z3 clamp.lemmas.smt2 | sort | uniq -c   # e.g. "46 unsat", and nothing else
+```
+
+If you have no z3, `uv sync` installs the z3 command in the project's environment (`uv run z3 FILE`), and `uvx --from z3-solver z3 FILE` works without a checkout. I ran these on the shipped examples:
+
+| File | Result |
+|---|---|
+| `examples/clamp/clamp.smt2` | `unsat` |
+| `examples/clamp/clamp.lemmas.smt2` | 46 x `unsat` |
+| `examples/str_len/str_len.smt2` (BOUNDED, K = 8) | `unsat` |
+| `examples/str_len/str_len.lemmas.smt2` | 125 x `unsat` |
+| `examples/clamp-counterexample/clamp.query.smt2` | `sat` (this one is meant to) |
+
+## Re-check with cvc5
+
+```sh
+cvc5 clamp.smt2
+cvc5 clamp.lemmas.smt2 | sort | uniq -c
+```
+
+**I did not run the `cvc5` command-line program: it is not installed here.** The project's dev dependency `cvc5` is the Python package, and no test in the repository uses it. I fed the same files to that package's SMT-LIB parser instead, with a small script:
+
+| File | cvc5 (Python API) |
+|---|---|
+| `examples/clamp/clamp.smt2`, `examples/str_len/str_len.smt2` | `unsat` |
+| `examples/clamp-counterexample/clamp.query.smt2` | `sat` |
+| A fresh `abs_diff` run (see [how-it-works.md](how-it-works.md)): `.smt2`, `.original.smt2` | `unsat`, `unsat` |
+| Its `.lemmas.smt2` | 50 x `unsat` |
+
+So the files are readable by a second solver and it agrees. The command-line form should behave the same, but that is not tested.
+
+## What a re-check proves, and what it does not
+
+**It proves** that the formula in the file is unsatisfiable. If you trust a solver, you no longer have to trust drdoom's solver run.
+
+**It does not prove** that the formula says what drdoom claims. The formula is built by drdoom's symbolic executor (`src/drdoom/symex.py`) from Ghidra's description of each instruction. A mistake in either one gives a certificate that checks and is still wrong. That is assumption A1 and the executor itself in [trusted-base.md](trusted-base.md). The certificate also does not contain the C file, the compiler flags, or the bytes of the code. It names the two code sizes and addresses in the header. To tie it to real bytes you have to disassemble them yourself and read the formula. drdoom has no tool for that.
+
+**The lemma file** closes one specific gap: the rewrite. Each lemma states that a rewrite step is an identity, with opaque values (memory loads, inputs, products of two unknowns) replaced by fresh variables. A lemma that is `unsat` holds whatever drdoom got wrong. If all lemmas hold, then every term equals its normal form by induction over the formula, so the normalised query is `unsat` only if the original is. The induction is the one step done by hand, not by a solver. It is written out in the docstring of `lemmas()` in `src/drdoom/equiv.py`. Rewrites that change the width (`concat`, `zero_extend`, `extract`, shifts by a constant) are split into a rule lemma plus link lemmas, because solvers are slow on long sums at two widths.
+
+## The assumptions in the file
+
+Some assumptions are written as `(assert ...)` lines near the top. You can recognise them on x86-64:
+
+| In the file | Meaning (see [trusted-base.md](trusted-base.md)) |
+|---|---|
+| `(bvand in_RSP 15) = 8` | Stack pointer alignment at entry: 16-byte aligned before the `call` pushed 8 bytes |
+| `in_RSP >= 0x7000_0000_0000` and `< 0x7FFF_FFFF_0000` | The stack lies in this range, away from the binary |
+| `in_RDI < in_RSP - 0x10000` or `>= in_RSP` ... (one block per argument register) | No argument register points into the callee's own frame or at the return address |
+| `in_DF = 0` | x86 direction flag is clear |
+| `(select mem0 <address>) = <byte>` | Read-only data holds what the files say |
+
+Other assumptions are **not** visible as separate lines. The callee model (each call's result and memory effect are fresh values shared by both versions, keyed by the call's index) is in the structure of the formula. The assumption that pointers loaded from memory do not point into the function's own frame is added to the path conditions inside the big assertion.
+
+### `ASSUMES` lines
+
+**The current code writes no `ASSUMES` lines.** The header only says `unsat = no such state exists = equivalent (under the assumptions in drdoom/equiv.py)`, and the code's own list of assumptions (`A1`-`A5`) is copied into `verdict.json` in `examples/` and into `Result.assumptions`. It is not copied into the `.smt2` file.
+
+A plan, `spike/RETURN-WIDTH-PLAN.md` (section 2, step 7), describes `; ASSUMES (not checked): ...` header lines, for example `callers use only bits 0..31 of x0 (return type int)`. They would go with new verdicts `PROVEN_ASSUMING` and `BOUNDED_ASSUMING`. The text would mean: the proof ignored differences in these bits, because the declared type says callers do not read them, and the certificate does not check that claim. None of this is implemented. If a future certificate has such a line, read it as: "this proof is conditional on a fact about callers that the solver was not asked to prove."

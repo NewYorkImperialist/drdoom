@@ -1,0 +1,3 @@
+# Outputs
+
+Waiting on the owner's decision. What a finished run should leave behind (a report, a tree of C files, a script that writes names and prototypes back into a Ghidra project) has not been chosen, so this page is a stub. Today a run writes a flat folder, `./drdoom-out/<binary name>/`, with one `<name>.c` per accepted function, `attempts/<name>.c` for the rest, a `.smt2` certificate (plus `.original.smt2` and `.lemmas.smt2`) for each proven or bounded function, and `report.json`. The options under discussion are written up in `spike/OUTPUT-AND-UI-OPTIONS.md`. Nothing from it is implemented, and this page will be written once the decision is made.

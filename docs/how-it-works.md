@@ -1,0 +1,149 @@
+# How it works
+
+drdoom handles one function at a time. Each function goes through six steps:
+
+```
+decompile -> write C -> compile -> prove -> fuzz -> repair (at most 3 rounds)
+```
+
+The code is in `src/drdoom/pipeline.py` (the CLI loop) and `src/drdoom/mcp_server.py` (the plugin loop). Both call the same checking function, `pipeline.check_candidate`.
+
+## The steps
+
+**1. Decompile.** Ghidra runs once per binary, through PyGhidra (`src/drdoom/decompile.py`). For every function it records Ghidra's C, the disassembly, the callees and callers, the data and strings it uses, and whether it is a thunk or import stub. Thunks and import stubs are not proven. drdoom orders the functions so callees come before their callers. That way, when the model writes a caller, it is told the names and prototypes already recovered for the callees.
+
+**2. Write C.** The model gets the Ghidra output and the rules in `src/drdoom/prompts/`. In the CLI, drdoom calls the Claude API. In the plugin, your own agent calls `drdoom_function` and then `drdoom_prove`. Either way the model returns: a name, a one-line prototype, one C translation unit, a list of the global data it declared with their original addresses, the callees it used, and notes. The prototype matters: the proof compares the return value and the arguments at the widths the prototype declares.
+
+**3. Lint, then compile.** drdoom first checks the C without compiling it (`scribe.check` and `pipeline.lint`): only `<stdint.h>`, `<stddef.h>` and `<stdbool.h>` may be included; no `volatile`, inline assembly or `__builtin_` calls; every callee and global must be one that was listed for this function; the prototype must parse and match the name; a `void` prototype is rejected if callers of the original read the return register. Then `build.recompile` runs clang and lld:
+
+- clang flags: `-O2 -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -fno-pic -fno-builtin -fno-inline-functions -fno-vectorize -fno-slp-vectorize`, plus `--target=x86_64-linux-gnu` or `--target=aarch64-linux-gnu` (and `-fsigned-char -ffixed-x18` on arm64);
+- lld links a static ELF just above the original binary's address range, and `--defsym` pins every callee and global to its address in the original. So a call to `parse_header` in the new code goes where the original call went;
+- for an arm64 Mach-O original, the C is compiled with Apple's calling rules and then retargeted to ELF (`build._compile_apple_arm64`).
+
+A compile error goes back to the model with the filtered compiler log.
+
+**4. Prove.** `equiv.check` lifts the original function's bytes and the recompiled function's bytes into Ghidra P-code with pypcode, executes both symbolically from the entry (every path to a return), and builds one formula that says "some entry state makes the two versions differ" (see [verdicts.md](verdicts.md) for what "differ" means). Z3 gets that formula with a timeout of 60 s. `unsat` means no such state exists. The formula is normalised first (details in [certificates.md](certificates.md)) and saved as the certificate. Outcomes: `PROVEN`, `BOUNDED` (loops, up to K iterations, default 8), `COUNTEREXAMPLE`, `UNKNOWN` (solver gave up), `UNSUPPORTED` (the prover cannot model something in the code).
+
+**5. Fuzz.** `verify.Pair` runs both versions in the Unicorn emulator (`src/drdoom/replay.py`):
+
+- on a **counterexample**: replays the solver's input on both versions and records the concrete difference, which goes back to the model;
+- after **PROVEN** or **BOUNDED**: 200 random runs. A difference after PROVEN means the prover has a bug. The verdict becomes `PROVER_BUG`, never `PROVEN`. A difference after BOUNDED is on inputs past the loop bound, so it is a real counterexample and goes back for repair;
+- when there is **no proof** (UNKNOWN, UNSUPPORTED, loops with `--loop-bound 0`): 500 random runs. If they all agree, the verdict is `TESTED`. A difference is a counterexample.
+
+The fuzzer's callee model is the prover's: callees are not executed, they return random values. So fuzzing cross-checks the prover on the prover's own terms. It cannot catch a wrong callee model. See [trusted-base.md](trusted-base.md).
+
+**6. Repair.** On a counterexample, a build error or a lint failure, the model gets the failing C and the feedback (the inputs at the widths of its prototype, bytes behind pointers, callee results, the concrete difference), and returns a full new translation unit. The CLI allows 3 repairs per function (`Options.max_repairs`), so at most 4 model answers. If the last problem is a counterexample, the verdict is `COUNTEREXAMPLE`. If it is a build error or lint failure, the verdict is `FAILED`.
+
+In the plugin, the server counts attempts but does not stop the agent. The skill and the server's instructions tell the agent to allow at most 3 fixes. After the fourth attempt the server's reply tells the agent to move on unless it sees the fix.
+
+## Worked example: `abs_diff`
+
+The original is from `spike/target.c`, compiled with clang `-O2` for x86-64 Linux (ELF) by `build.build_original`:
+
+```c
+unsigned abs_diff(unsigned a, unsigned b) {
+    return a > b ? a - b : b - a;
+}
+```
+
+Its machine code (12 bytes, `objdump -M intel`):
+
+```
+mov    eax,esi
+sub    eax,edi
+neg    eax
+sub    esi,edi
+cmovae eax,esi
+ret
+```
+
+Here is a recovered C that looks different but should behave the same (from `tests/test_prover.py`, written by hand to look like decompiler output):
+
+```c
+unsigned abs_diff(unsigned a, unsigned b) {
+    unsigned d = a - b;
+    return (int)(a > b) ? d : 0u - d;
+}
+```
+
+Prototype: `unsigned abs_diff(unsigned a, unsigned b)`, so the proof compares a 4-byte return value and two 4-byte arguments. clang compiles this to different instructions from the original:
+
+```
+mov    eax,edi
+sub    eax,esi
+neg    eax
+sub    edi,esi
+cmova  eax,edi
+ret
+```
+
+I ran it through `verify.Pair.prove()` and `.fuzz(200)`, the same calls the pipeline makes in step 4 and 5:
+
+```
+verdict: PROVEN   paths: (1, 1)   solver time: 0.37 s
+fuzz: 200 runs, 200 conclusive, no difference
+```
+
+`PROVEN` with one path on each side: neither version has a branch (both use a conditional move).
+
+Re-checking the certificate without drdoom, on this same run:
+
+```
+z3 abs_diff.smt2            -> unsat            (0.09 s)
+z3 abs_diff.original.smt2   -> unsat            (0.09 s)
+z3 abs_diff.lemmas.smt2     -> 50 x unsat
+cvc5 (Python API) on all three: unsat, unsat, 50 x unsat
+```
+
+Now a recovered C with one planted bug: it compares as signed integers.
+
+```c
+unsigned abs_diff(unsigned a, unsigned b) {
+    return (int)a > (int)b ? a - b : b - a;
+}
+```
+
+Verdict:
+
+```
+verdict: COUNTEREXAMPLE   differs in: return value   solver time: 0.37 s
+input:   RDI = 0x4005a618b1a (a = low 32 bits = 0x5a618b1a)
+         RSI = 0xfa27b98d     (b = 0xfa27b98d)
+replay in the emulator:
+  return value: original 0x9fc62e73, recovered 0x6039d18d
+```
+
+As unsigned numbers, `a < b`, so the original returns `b - a = 0x9fc62e73`. As signed numbers, `a` is positive and `b` is negative, so the buggy version returns `a - b = 0x6039d18d`. The emulator reproduced the difference, so it is real. In a real run this text goes back to the model, together with the argument widths, and the model fixes the comparison. (The upper 32 bits of `RDI` are part of the solver's input, but neither version reads them: the prototype says the argument is 4 bytes.)
+
+What I did and did not run for this example:
+
+- Ran: the build, prove, fuzz and replay steps, with a script that uses `tests/helpers.py`. Real output above. On the same machine, `clamp` from the same file gives `PROVEN` (the recompiled bytes are identical to the original) and a planted `<=` bug gives a counterexample.
+- Did not run: Ghidra, the model, the lint step, `report.json` writing. The C above was written by hand. In a real run it comes from the model, and Ghidra's output is part of what the model sees.
+- Platform note: on this Linux machine, `#include <stdint.h>` in the recovered C is refused by the build step ([install.md](install.md#known-problem-on-ubuntu-clang-18)). This example does not include it.
+- The numbers (solver time, the counterexample's input) will differ on another machine or Z3 version. The verdicts should not.
+
+To reproduce:
+
+```python
+# run from the repository root, after `uv sync`
+from tests.helpers import original, _pair
+from tests.test_prover import TARGET, CASES
+orig = original(TARGET, "x86_64-elf")
+sig, good, bad, pins, _ = CASES["abs_diff"]
+for src in (good, bad):
+    pair = _pair(orig, "abs_diff", src, sig, {}, [])
+    res = pair.prove()
+    print(res.verdict, res.reason, pair.fuzz(200).to_dict() if res.verdict == "PROVEN" else pair.replay(res.counterexample))
+```
+
+(`_pair` is a private test helper, so this may change.)
+
+## One more example, with a loop
+
+`examples/str_len/` holds a strlen-like loop. The verdict is `BOUNDED` with K = 8: both versions are unrolled until some instruction would run more than 9 times, and the solver proves them equal on every input that stays within that. For this function it means every string of up to 8 characters. Paths that go further are left out and the certificate header says so. Check it yourself:
+
+```sh
+uv run z3 examples/str_len/str_len.smt2     # unsat
+```
+
+I ran this: `unsat`, and 125 `unsat` for its lemma file.

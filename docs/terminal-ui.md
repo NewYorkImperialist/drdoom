@@ -1,0 +1,3 @@
+# Terminal UI
+
+Waiting on the owner's decision. What `drdoom prove` shows while it runs and when it ends (a live progress view, plain lines, a summary table) has not been chosen, so this page is a stub. Today the CLI prints a banner, one line per function with its verdict, extra commentary lines whose text is still placeholder text pending approval (`src/drdoom/persona.py`), and a summary. `--quiet` leaves out the banner and the commentary, and `--json` prints one JSON document at the end and nothing else. The options under discussion are written up in `spike/OUTPUT-AND-UI-OPTIONS.md`. Nothing from it is implemented, and this page will be written once the decision is made.
