@@ -16,10 +16,44 @@ P-code of these instructions:
 Instructions are matched by mnemonic and operands from the disassembler, and the rewrite then checks
 that the P-code has the shape these notes describe. If the shape differs (a future SLEIGH that fixed
 the bug, say), the instruction is left alone.
+
+Floating point (spike/floats/PLAN.md section 6; tests/test_float_sleigh_fixes.py checks every fix against the
+M1, Unicorn and, for x86-64, Rosetta 2 on edge inputs):
+
+  AArch64 FMADD/FMSUB/FNMADD/FNMSUB (S, D)   one CALLOTHER drdoom_fma(x, y, z) = x*y + z rounded once, operands
+                                             in FPMulAdd's NaN-priority order (Rn', Rm, Ra'), the negations
+                                             as FLOAT_NEG before it (6.1); Ghidra rounds twice
+  AArch64 FRINTZ/M/P/A/N/X/I (S, D)          round to integral in floating point (6.2); Ghidra converts to
+                                             an integer
+  AArch64 FCVT{Z,A,M,N,P}{S,U} (to W/X, S/D, fixed point)
+                                             the rounding direction, unsigned range, saturation, NaN -> 0
+                                             (6.3); Ghidra truncates as signed
+  AArch64 FMIN/FMAX/FMINNM/FMAXNM (S, D)     -0 < +0 and the NaN rules (6.5)
+  x86-64  CVT(T)SD2SI/CVT(T)SS2SI (+VEX)     round half to even (MXCSR under A8) instead of FLOAT_ROUND (6.6);
+                                             NaN and out of range give 0x80..0 explicitly
+
+Everything else that is a float instruction is checked against a list of instructions verified on the
+chips (spike/floats/PLAN.md 6.7); the rest are refused (`drdoom_refused: <reason>` CALLOTHER, which the
+executor turns into UNSUPPORTED): vector and by-element float ops, half precision and x87 (FLOAT ops on
+sizes other than 4 and 8 bytes), x86 FMA3/FMA4 (NaN order unverified on Intel/AMD: refused in strict
+NaN mode), VEX scalar float ops (Ghidra zeroes bits 127:64), packed conversions that round by MXCSR,
+FJCVTZS, FRINT32/64, FCVTXN, writes to FPCR and reads of FPSR, any access to MXCSR, and float
+instructions not yet checked. A float fix whose P-code shape is not the one checked is refused too
+(leaving Ghidra's float P-code in place would be wrong, not just slow).
+
+The float fixes use only ordinary P-code ops plus drdoom_fma, with this meaning (which the executor must
+give them; spike/floats/PLAN.md sections 4-5): IEEE 754 binary32/binary64 with round-to-nearest-even (A8);
+FLOAT_FLOOR / FLOAT_CEIL round to integral toward -inf / +inf, keep the sign of zero, and return the
+quieted input for a NaN; FLOAT_ABS / FLOAT_NEG only touch the sign bit; comparisons are IEEE (false
+with a NaN, -0 == +0). FLOAT_TRUNC is only reached with NaN-free, in-range operands on any path whose
+result is used: the out-of-range result is selected away, so its value never matters. FLOAT_ROUND is
+never emitted (Ghidra's own emulator rounds it as floor(x + 0.5)).
 """
 
 from __future__ import annotations
 
+import re
+import struct
 from dataclasses import dataclass
 
 from pypcode import OpCode as OP
@@ -58,6 +92,15 @@ class UserOp:
 # each version, so no proof can depend on it.
 UNDEFINED = "drdoom_undefined"
 
+# out = drdoom_fma(x, y, z): x*y + z with one rounding (round to nearest even), and the architecture's NaN
+# rules with the operands in this priority order (arm64 FPMulAdd: a signalling NaN in z, x, y in that
+# order, else a quiet one; a quiet-NaN z with inf*0 gives the default NaN). Only arm64 emits it.
+FMA = "drdoom_fma"
+
+# An instruction the prover must not model: the user op's name is "drdoom_refused: <reason>", and the
+# executor, which knows no such op, stops with UNSUPPORTED naming it.
+REFUSED = "drdoom_refused"
+
 
 @dataclass(frozen=True)
 class Op:
@@ -89,11 +132,13 @@ def patch(arch_name: str, mnem: str, body: str, ops: list, registers: dict) -> l
             return _ldapr_w(ops)
         if m in ("sbcs", "ngcs") and b.startswith("wzr,"):
             return _sbcs_wzr(ops)
+        return _float_arm64(m, b, ops, registers)
     elif arch_name == "x86_64":
         if m == "lzcnt":
             return _lzcnt(ops, registers)
         if m in ("bsf", "bsr", "tzcnt"):
             return _bit_scan(ops, m)
+        return _float_x86(m, b, ops, registers)
     return ops
 
 
@@ -222,3 +267,425 @@ def _bit_scan(ops: list, mnem: str) -> list:
         return prefix + [skip] + calc + tail + [done] + zero
     skip = Op(OP.CBRANCH, (_const(end - k, size),) + tuple(ops[k].inputs[1:]), None)
     return prefix + [skip] + calc + tail
+
+
+# --------------------------------------------------------------------------- floating point
+
+_FLOAT_OPS = frozenset(o for o in OP if o.name.startswith("FLOAT_"))
+_FLOAT_COMPARE = frozenset({OP.FLOAT_EQUAL, OP.FLOAT_NOTEQUAL, OP.FLOAT_LESS, OP.FLOAT_LESSEQUAL, OP.FLOAT_NAN})
+
+
+def _refuse(reason: str) -> list:
+    return [Op(OP.CALLOTHER, (UserOp(f"{REFUSED}: {reason}"),), None)]
+
+
+def _float_sizes(o) -> list[int]:
+    """The sizes of the operands a FLOAT op reads or writes as floating-point values."""
+    if o.opcode == OP.FLOAT_INT2FLOAT:
+        return [o.output.size]
+    if o.opcode == OP.FLOAT_TRUNC or o.opcode in _FLOAT_COMPARE:
+        return [v.size for v in o.inputs]
+    return [v.size for v in o.inputs] + [o.output.size]
+
+
+def _bad_float_size(ops: list) -> int | None:
+    for o in ops:
+        if o.opcode in _FLOAT_OPS:
+            for s in _float_sizes(o):
+                if s not in (4, 8):
+                    return s
+    return None
+
+
+def _touches(ops: list, reg, *, reads: bool, writes: bool) -> bool:
+    """Does any op read (an input) or write (the output) a varnode overlapping register `reg`?"""
+    if reg is None:
+        return False
+
+    def hit(v) -> bool:
+        return v is not None and v.space.name == "register" and v.offset < reg.offset + reg.size \
+            and reg.offset < v.offset + v.size
+    return any((writes and hit(o.output)) or (reads and any(hit(v) for v in o.inputs)) for o in ops)
+
+
+def _fbits(x: float, n: int) -> int:
+    return struct.unpack("<Q" if n == 8 else "<I", struct.pack("<d" if n == 8 else "<f", x))[0]
+
+
+def _fconst(x: float, n: int) -> Varnode:
+    """An exactly representable float constant (its bit pattern)."""
+    return Varnode(_CONST, _fbits(x, n), n)
+
+
+def _quiet_bit(n: int) -> int:
+    return 1 << (51 if n == 8 else 22)
+
+
+def _inf_bits(n: int) -> int:
+    return 0x7FF0000000000000 if n == 8 else 0x7F800000
+
+
+class _Code:
+    """Straight-line P-code with fresh unique temporaries (above those the integer fixes use)."""
+
+    def __init__(self) -> None:
+        self.ops: list = []
+        self._next = _TMP + 0x10000
+
+    def op(self, opcode, *inputs, size: int, out=None):
+        if out is None:
+            out = Varnode(_UNIQUE, self._next, size)
+            self._next += 0x10
+        self.ops.append(Op(opcode, tuple(inputs), out))
+        return out
+
+    def select(self, cond, a, b):
+        """a if the 1-byte boolean cond else b, as bit masks (no branch, so no fork in the executor)."""
+        n = a.size
+        mask = self.op(OP.INT_2COMP, self.op(OP.INT_ZEXT, cond, size=n), size=n)
+        diff = self.op(OP.INT_AND, self.op(OP.INT_XOR, a, b, size=n), mask, size=n)
+        return self.op(OP.INT_XOR, b, diff, size=n)
+
+    def round_integral(self, x, mode: str):
+        """x rounded to an integral float: m toward -inf, p toward +inf, z toward zero, a to nearest with
+        ties away from zero, n to nearest with ties to even. Exact for every input:
+
+          f = floor(|x|) is exact, d = |x| - f is exact (Sterbenz for |x| >= 1, f = 0 below), f + 1 is
+          exact whenever it is chosen (then |x| < 2^52, or 2^23 for float), f * 0.5 is exact (f is 0 or
+          >= 1). The sign is copied back from x, so -0.3 rounds to -0 and a NaN comes out as quiet(x)
+          (floor of |NaN| is quiet(|NaN|)), as the chip's FPRoundInt does. inf: f = inf, d = NaN, so no
+          rounding up: inf.
+        """
+        n = x.size
+        if mode == "m":
+            return self.op(OP.FLOAT_FLOOR, x, size=n)
+        if mode == "p":
+            return self.op(OP.FLOAT_CEIL, x, size=n)
+        ax = self.op(OP.FLOAT_ABS, x, size=n)
+        f = self.op(OP.FLOAT_FLOOR, ax, size=n)
+        if mode in ("a", "n"):
+            half = _fconst(0.5, n)
+            d = self.op(OP.FLOAT_SUB, ax, f, size=n)
+            if mode == "a":
+                up = self.op(OP.FLOAT_LESSEQUAL, half, d, size=1)
+            else:
+                gt = self.op(OP.FLOAT_LESS, half, d, size=1)
+                tie = self.op(OP.FLOAT_EQUAL, d, half, size=1)
+                h = self.op(OP.FLOAT_MULT, f, half, size=n)
+                odd = self.op(OP.FLOAT_NOTEQUAL, h, self.op(OP.FLOAT_FLOOR, h, size=n), size=1)
+                up = self.op(OP.BOOL_OR, gt, self.op(OP.BOOL_AND, tie, odd, size=1), size=1)
+            f = self.select(up, self.op(OP.FLOAT_ADD, f, _fconst(1.0, n), size=n), f)
+        sign = 1 << (8 * n - 1)
+        mag = self.op(OP.INT_AND, f, _const(~sign, n), size=n)
+        return self.op(OP.INT_OR, mag, self.op(OP.INT_AND, x, _const(sign, n), size=n), size=n)
+
+    def to_int(self, x, r, k: int, signed: bool, saturate: bool):
+        """The k-byte integer for x, already rounded to the integral float r. arm64 (saturate): NaN -> 0,
+        out of range -> the nearest end of the range. x86 (not saturate, signed only): NaN or out of range
+        -> the integer indefinite 0x80..0. FLOAT_TRUNC is applied only to values it can convert exactly."""
+        n = r.size
+        nan = self.op(OP.FLOAT_NAN, x, size=1)
+        if signed:
+            low = self.op(OP.FLOAT_LESS, r, _fconst(-2.0 ** (8 * k - 1), n), size=1)
+            high = self.op(OP.FLOAT_LESSEQUAL, _fconst(2.0 ** (8 * k - 1), n), r, size=1)
+            t = self.op(OP.FLOAT_TRUNC, r, size=k)
+            smin = _const(1 << (8 * k - 1), k)
+            if not saturate:
+                bad = self.op(OP.BOOL_OR, nan, self.op(OP.BOOL_OR, low, high, size=1), size=1)
+                return self.select(bad, smin, t)
+            v = self.select(high, _const((1 << (8 * k - 1)) - 1, k), self.select(low, smin, t))
+            return self.select(nan, _const(0, k), v)
+        assert saturate
+        neg = self.op(OP.FLOAT_LESS, r, _fconst(0.0, n), size=1)          # r is integral: r <= -1
+        high = self.op(OP.FLOAT_LESSEQUAL, _fconst(2.0 ** (8 * k), n), r, size=1)
+        if k == 4:
+            t = self.op(OP.SUBPIECE, self.op(OP.FLOAT_TRUNC, r, size=8), _const(0, 4), size=4)
+        else:
+            # [2^63, 2^64) is past FLOAT_TRUNC's signed range: convert r - 2^63 (exact there) and add 2^63.
+            big = self.op(OP.FLOAT_LESSEQUAL, _fconst(2.0 ** 63, n), r, size=1)
+            lo = self.op(OP.FLOAT_TRUNC, r, size=8)
+            shifted = self.op(OP.FLOAT_TRUNC, self.op(OP.FLOAT_SUB, r, _fconst(2.0 ** 63, n), size=n), size=8)
+            t = self.select(big, self.op(OP.INT_XOR, shifted, _const(1 << 63, 8), size=8), lo)
+        v = self.select(high, _const(-1, k), self.select(neg, _const(0, k), t))
+        return self.select(nan, _const(0, k), v)
+
+
+def _is_zeroing(o) -> bool:
+    """`reg = 0`: the COPYs SLEIGH adds to clear the rest of a vector register (or bits 63:32 of Xd)."""
+    return o.opcode == OP.COPY and o.output is not None and o.output.space.name == "register" \
+        and o.inputs[0].space.name == "const" and o.inputs[0].offset == 0
+
+
+# ---- arm64
+
+_A64_FMA = {"fmadd": (False, False), "fmsub": (True, False), "fnmadd": (True, True), "fnmsub": (False, True)}
+_A64_FRINT = {"frintz": "z", "frintm": "m", "frintp": "p", "frinta": "a", "frintn": "n",
+              "frintx": "n", "frinti": "n"}      # x and i: FPCR's rounding mode, nearest-even under A8
+_A64_FCVT = re.compile(r"fcvt([zamnp])([su])$")
+_A64_MINMAX = ("fmin", "fmax", "fminnm", "fmaxnm")
+# Checked on the M1 against Ghidra's P-code (spike/floats/PLAN.md 6.7), scalar forms only.
+_A64_CHECKED = frozenset({"fadd", "fsub", "fmul", "fdiv", "fsqrt", "fneg", "fabs", "fnmul", "fcmp", "fcmpe",
+                          "fccmp", "fccmpe", "fcsel", "fcvt", "scvtf", "ucvtf", "fmov", "movi"})
+_A64_WRONG = {
+    "fjcvtzs": "fjcvtzs (JavaScript conversion: modulo 2^32, sets Z) is lifted as a plain truncation",
+    "frint32x": "frint32x is lifted as a conversion to a 32-bit integer stored as raw bits",
+    "frint32z": "frint32z is lifted as a conversion to a 32-bit integer stored as raw bits",
+    "frint64x": "frint64x is lifted as a conversion to a 64-bit integer stored as raw bits",
+    "frint64z": "frint64z is lifted as a conversion to a 64-bit integer stored as raw bits",
+    "fcvtxn": "fcvtxn (round-to-odd narrowing) is lifted as an ordinary round-to-nearest conversion",
+}
+_VECTOR_OPERAND = re.compile(r"(^|,)v\d+\.")
+_FBITS = re.compile(r",#(0x[0-9a-f]+|\d+)$")
+
+
+def _fixed_point_refusal(m: str, b: str, ops: list, fbits: int) -> str | None:
+    """Fixed-point conversions are lifted with a scale factor `int2float(2^fbits)`. Ghidra computes it in
+    64 bits: 2^63 comes out negative and 2^64 as 1. The vector-register forms are an unimplemented
+    CALLOTHER (fcvtzs) or take |x| first (fcvtzu)."""
+    if m.startswith("fcvt") and b[:1] in ("b", "h", "s", "d", "q"):
+        return f"{m} {b}: fixed-point conversion to a vector register, which Ghidra lifts wrongly"
+    scale = [o for o in ops if o.opcode == OP.FLOAT_INT2FLOAT and o.inputs[0].space.name == "const"]
+    if len(scale) != 1:
+        return f"{m} {b}: the fixed-point P-code is not the shape that was checked"
+    c = scale[0].inputs[0]
+    v = c.offset - (1 << 8 * c.size) if c.offset >> (8 * c.size - 1) else c.offset
+    if v != 1 << fbits:
+        return f"{m} with {fbits} fraction bits: Ghidra's scale factor is {v}, not 2^{fbits}"
+    return None
+
+
+def _float_arm64(m: str, b: str, ops: list, registers: dict) -> list:
+    if _touches(ops, registers.get("fpcr"), reads=False, writes=True):
+        return _refuse("writes fpcr (rounding mode, flush-to-zero, default NaN): the prover assumes "
+                       "FPCR = 0 throughout (A8)")
+    if _touches(ops, registers.get("fpsr"), reads=True, writes=False):
+        return _refuse("reads fpsr (the float exception flags, which the prover does not model)")
+    floaty = any(o.opcode in _FLOAT_OPS for o in ops)
+    if not floaty and not (m.startswith("f") and any(o.opcode == OP.CALLOTHER for o in ops)):
+        return ops
+    if _VECTOR_OPERAND.search(b):
+        return _refuse(f"{m} with vector or by-element operands: Ghidra lifts these float instructions "
+                       "wrongly (one float op on a whole 16-byte register, wrong lanes, fmls multiplies by "
+                       "the destination); not modelled")
+    size = _bad_float_size(ops)
+    if size is not None:
+        return _refuse(f"{m}: floating point on a {size}-byte value (half precision is not modelled)")
+    if m in _A64_WRONG:
+        return _refuse(_A64_WRONG[m])
+    fixed = _FBITS.search(b)
+    if fixed and m in ("fcvtzs", "fcvtzu", "scvtf", "ucvtf"):
+        why = _fixed_point_refusal(m, b, ops, int(fixed.group(1), 0))
+        if why:
+            return _refuse(why)
+    if m in _A64_FMA and b[:1] in ("d", "s"):
+        return _fused_arm64(ops, m)
+    if m in _A64_FRINT and b[:1] in ("d", "s"):
+        return _frint(ops, _A64_FRINT[m], m)
+    cvt = _A64_FCVT.match(m)
+    if cvt:
+        return _fcvt_int(ops, cvt.group(1), cvt.group(2) == "s", m)
+    if m in _A64_MINMAX and b[:1] in ("d", "s"):
+        return _fminmax(m, b, registers)
+    if m in _A64_CHECKED:
+        return ops
+    return _refuse(f"{m}: this floating-point instruction's P-code has not been checked against the chip")
+
+
+def _fma_neg(v, k: int):
+    t = Varnode(_UNIQUE, _TMP + 0x800 + 0x100 * k, v.size)
+    return Op(OP.FLOAT_NEG, (v,), t), t
+
+
+def _fused_arm64(ops: list, mnem: str) -> list:
+    """FMADD/FMSUB/FNMADD/FNMSUB: SLEIGH's multiply-then-add (two roundings) -> one drdoom_fma.
+
+    SLEIGH (pypcode 4.1):                        rewritten to (Arm: negate operands, then one FPMulAdd):
+      fmadd  Rd = Ra + Rn*Rm  t = Rm*Rn; Rd = Ra + t          Rd = fma(Rn, Rm, Ra)
+      fmsub  Rd = Ra - Rn*Rm  t = Rm*Rn; Rd = Ra - t          n = -Rn; Rd = fma(n, Rm, Ra)
+      fnmadd Rd = -Ra - Rn*Rm t = Rn*Rm; u = -t; Rd = u - Ra  n = -Rn; a = -Ra; Rd = fma(n, Rm, a)
+      fnmsub Rd = -Ra + Rn*Rm t = Rn*Rm; Rd = t - Ra          a = -Ra; Rd = fma(Rn, Rm, a)
+    then the COPYs that zero the rest of the vector register, kept. FPNeg flips the sign of a NaN too
+    (FPCR.AH = 0), so a NaN chosen from a negated operand comes out sign-flipped, as on the M1.
+    """
+    neg_n, neg_a = _A64_FMA[mnem]
+    bad = _refuse(f"{mnem}: the P-code is not the multiply-then-add shape the fused multiply-add fix was "
+                  "checked against")
+    if len(ops) < 2 or ops[0].opcode != OP.FLOAT_MULT:
+        return bad
+    mul = ops[0]
+    if mnem == "fnmadd":
+        if len(ops) < 3 or ops[1].opcode != OP.FLOAT_NEG or not _same(ops[1].inputs[0], mul.output):
+            return bad
+        last, rest, want, prod = ops[2], ops[3:], (OP.FLOAT_SUB, 0), ops[1].output
+    else:
+        last, rest, prod = ops[1], ops[2:], mul.output
+        want = {"fmadd": (OP.FLOAT_ADD, 1), "fmsub": (OP.FLOAT_SUB, 1), "fnmsub": (OP.FLOAT_SUB, 0)}[mnem]
+    if last.opcode != want[0] or len(last.inputs) != 2 or not _same(last.inputs[want[1]], prod) \
+            or not all(_is_zeroing(o) for o in rest):
+        return bad
+    ra = last.inputs[1 - want[1]]
+    rn, rm = (mul.inputs[1], mul.inputs[0]) if mnem in ("fmadd", "fmsub") else (mul.inputs[0], mul.inputs[1])
+    if len({rn.size, rm.size, ra.size, last.output.size}) != 1 or rn.size not in (4, 8):
+        return bad
+    pre = []
+    if neg_n:
+        o, rn = _fma_neg(rn, 0)
+        pre.append(o)
+    if neg_a:
+        o, ra = _fma_neg(ra, 1)
+        pre.append(o)
+    return pre + [Op(OP.CALLOTHER, (UserOp(FMA), rn, rm, ra), last.output)] + list(rest)
+
+
+def _frint(ops: list, mode: str, mnem: str) -> list:
+    """FRINT*: SLEIGH's `Rd = trunc(Rn)` (a float-to-integer conversion) -> round to integral in float."""
+    first = ops[0] if ops else None
+    if first is None or first.opcode != OP.FLOAT_TRUNC or first.inputs[0].size != first.output.size \
+            or first.output.space.name != "register" or not all(_is_zeroing(o) for o in ops[1:]):
+        return _refuse(f"{mnem}: the P-code is not the shape the round-to-integral fix was checked against")
+    c = _Code()
+    r = c.round_integral(first.inputs[0], mode)
+    c.op(OP.COPY, r, size=r.size, out=first.output)
+    return c.ops + list(ops[1:])
+
+
+def _fcvt_int(ops: list, mode: str, signed: bool, mnem: str) -> list:
+    """FCVT{Z,A,M,N,P}{S,U}: SLEIGH's `Rd = trunc(src)` (signed, toward zero, out of range undefined) ->
+    round with the instruction's direction, then saturate to the signed or unsigned range, NaN -> 0
+    (Arm FPToFixed). The fixed-point forms' scaling (`src = Rn * 2^fbits`, exact or overflowing to an
+    infinity that saturates the same way) is kept in front."""
+    k = next((i for i, o in enumerate(ops) if o.opcode == OP.FLOAT_TRUNC), None)
+    bad = _refuse(f"{mnem}: the P-code is not the shape the float-to-integer fix was checked against")
+    if k is None:
+        return bad
+    trunc = ops[k]
+    prefix, suffix = ops[:k], ops[k + 1:]
+    if trunc.inputs[0].size not in (4, 8) or trunc.output.size not in (4, 8) \
+            or trunc.output.space.name != "register" or not all(_is_zeroing(o) for o in suffix) \
+            or any(o.opcode not in (OP.FLOAT_INT2FLOAT, OP.FLOAT_MULT) for o in prefix):
+        return bad
+    src = trunc.inputs[0]
+    c = _Code()
+    r = c.round_integral(src, mode)
+    v = c.to_int(src, r, trunc.output.size, signed, saturate=True)
+    c.op(OP.COPY, v, size=v.size, out=trunc.output)
+    return list(prefix) + c.ops + list(suffix)
+
+
+def _fminmax(m: str, b: str, registers: dict) -> list:
+    """FMIN/FMAX/FMINNM/FMAXNM, rebuilt from the operands (SLEIGH: compare-and-select, which gets -0/+0
+    and NaNs wrong; fminnm is an unimplemented CALLOTHER). Arm FPMin/FPMax with FPCR = 0:
+
+      any NaN operand -> the first signalling NaN, quieted, else the first quiet NaN (FPProcessNaNs);
+      else the smaller (larger) value, and for equal values (only -0/+0 differ in bits) the OR (AND) of
+      the two patterns: min(-0, +0) = -0, max(-0, +0) = +0.
+      FMINNM/FMAXNM first replace a lone quiet NaN by +inf (-inf for max), so the number wins (FPMinNum).
+    """
+    names = b.split(",")
+    if len(names) != 3 or any(nm not in registers for nm in names):
+        return _refuse(f"{m}: unexpected operands {b}")
+    rd, a, bb = (Varnode(_REG, registers[nm].offset, registers[nm].size) for nm in names)
+    n = rd.size
+    if n not in (4, 8) or a.size != n or bb.size != n or rd.offset % 0x20:
+        return _refuse(f"{m}: unexpected operands {b}")
+    is_min = m in ("fmin", "fminnm")
+    q = _const(_quiet_bit(n), n)
+    zero = _const(0, n)
+    c = _Code()
+
+    def kinds(x):
+        nan = c.op(OP.FLOAT_NAN, x, size=1)
+        quiet_set = c.op(OP.INT_NOTEQUAL, c.op(OP.INT_AND, x, q, size=n), zero, size=1)
+        signalling = c.op(OP.BOOL_AND, nan, c.op(OP.BOOL_NEGATE, quiet_set, size=1), size=1)
+        return nan, c.op(OP.BOOL_AND, nan, quiet_set, size=1), signalling
+
+    if m.endswith("nm"):
+        _, qa, _ = kinds(a)
+        _, qb, _ = kinds(bb)
+        inf = _const(_inf_bits(n) | (0 if is_min else 1 << (8 * n - 1)), n)
+        only_a = c.op(OP.BOOL_AND, qa, c.op(OP.BOOL_NEGATE, qb, size=1), size=1)
+        only_b = c.op(OP.BOOL_AND, qb, c.op(OP.BOOL_NEGATE, qa, size=1), size=1)
+        a, bb = c.select(only_a, inf, a), c.select(only_b, inf, bb)
+    na, _, sa = kinds(a)
+    nb, _, sb = kinds(bb)
+    first = c.op(OP.BOOL_OR, sa, c.op(OP.BOOL_AND, c.op(OP.BOOL_NEGATE, sb, size=1), na, size=1), size=1)
+    nan_result = c.select(first, c.op(OP.INT_OR, a, q, size=n), c.op(OP.INT_OR, bb, q, size=n))
+    better = c.op(OP.FLOAT_LESS, a, bb, size=1) if is_min else c.op(OP.FLOAT_LESS, bb, a, size=1)
+    equal = c.op(OP.FLOAT_EQUAL, a, bb, size=1)
+    tie = c.op(OP.INT_OR if is_min else OP.INT_AND, a, bb, size=n)
+    number = c.select(better, a, c.select(equal, tie, bb))
+    res = c.select(c.op(OP.BOOL_OR, na, nb, size=1), nan_result, number)
+    c.op(OP.COPY, res, size=n, out=Varnode(_REG, rd.offset, n))
+    # Zero the rest of the vector register, as SLEIGH does for the other scalar float instructions.
+    if n == 4:
+        c.ops.append(Op(OP.COPY, (_const(0, 4),), Varnode(_REG, rd.offset + 4, 4)))
+    for off in (8, 0x10, 0x18):
+        c.ops.append(Op(OP.COPY, (_const(0, 8),), Varnode(_REG, rd.offset + off, 8)))
+    return c.ops
+
+
+# ---- x86-64
+
+_X86_CVT = re.compile(r"v?cvt(t?)s[sd]2si$")
+_X86_SCALAR = re.compile(r"(add|sub|mul|div|sqrt|min|max)s[sd]|cmp(eq|lt|le|unord|neq|nlt|nle|ord)s[sd]"
+                         r"|cvtsi2s[sd]|cvtsd2ss|cvtss2sd|u?comis[sd]")
+_X86_MXCSR = frozenset({"ldmxcsr", "vldmxcsr", "stmxcsr", "vstmxcsr", "fxrstor", "fxrstor64", "xrstor",
+                        "xrstor64", "xrstors", "xrstors64", "fxsave", "fxsave64", "xsave", "xsave64",
+                        "xsaveopt", "xsaveopt64", "xsavec", "xsavec64", "xsaves", "xsaves64"})
+_X86_MXCSR_ROUNDED = frozenset({"cvtpd2dq", "cvtps2dq", "cvtpd2pi", "cvtps2pi"})
+
+
+def _float_x86(m: str, b: str, ops: list, registers: dict) -> list:
+    if m in _X86_MXCSR or _touches(ops, registers.get("MXCSR"), reads=True, writes=True):
+        return _refuse(f"{m} reads or writes MXCSR (rounding mode and exception flags): the prover assumes "
+                       "MXCSR = 0x1F80 throughout (A8) and does not model the flags")
+    if m.startswith(("vfm", "vfnm")):
+        return _refuse(f"{m}: x86 FMA3/FMA4 fused multiply-add; the chip's NaN-propagation order is not "
+                       "verified on Intel/AMD hardware (Rosetta 2 disagrees with the documented order), so it "
+                       "is refused in strict NaN mode")
+    if not any(o.opcode in _FLOAT_OPS for o in ops):
+        return ops
+    size = _bad_float_size(ops)
+    if size is not None:
+        return _refuse(f"{m}: floating point on a {size}-byte value (x87 extended precision is not modelled)")
+    if _X86_CVT.match(m):
+        return _x86_cvt_int(ops, m, truncate=bool(_X86_CVT.match(m).group(1)))
+    if m.lstrip("v") in _X86_MXCSR_ROUNDED:
+        return _refuse(f"{m} rounds by MXCSR (to nearest even) but Ghidra lifts it as a truncation")
+    if _X86_SCALAR.fullmatch(m):
+        return ops
+    if m.startswith("v") and _X86_SCALAR.fullmatch(m[1:]):
+        if "comis" in m:
+            return ops                       # flags only, nothing written to a vector register
+        return _refuse(f"{m}: Ghidra zeroes bits 127:64 of the destination; the chip copies them from the "
+                       "first source operand (checked under Rosetta 2 with vaddsd)")
+    return _refuse(f"{m}: this floating-point instruction's P-code has not been checked against the chip")
+
+
+def _x86_cvt_int(ops: list, mnem: str, truncate: bool) -> list:
+    """CVTSD2SI/CVTSS2SI (+VEX): SLEIGH's `t = round(x); dst = trunc(t)` rounds halves away from zero;
+    the chip rounds by MXCSR, to nearest even under A8 (Rosetta 2: cvtsd2si(2.5) = 2). vcvtsd2si r64 is
+    even lifted as `RAX = round(x)`, a float result in an integer register. CVTTSD2SI/CVTTSS2SI truncate.
+    Both give the integer indefinite 0x80..0 for NaN and out-of-range inputs, written out here so that
+    FLOAT_TRUNC never sees an out-of-range value."""
+    bad = _refuse(f"{mnem}: the P-code is not the shape the conversion fix was checked against")
+    first = OP.FLOAT_TRUNC if truncate else OP.FLOAT_ROUND
+    i = next((j for j, o in enumerate(ops) if o.opcode in _FLOAT_OPS), None)
+    if i is None or ops[i].opcode != first:
+        return bad
+    src, dst, j = ops[i].inputs[0], ops[i].output, i + 1
+    if not truncate and j < len(ops) and ops[j].opcode == OP.FLOAT_TRUNC and _same(ops[j].inputs[0], dst):
+        dst, j = ops[j].output, j + 1
+    rest = ops[j:]
+    if src.size not in (4, 8) or dst.size not in (4, 8) or dst.space.name != "register" \
+            or any(o.opcode in _FLOAT_OPS for o in ops[:i] + rest):
+        return bad
+    c = _Code()
+    r = c.round_integral(src, "z" if truncate else "n")
+    v = c.to_int(src, r, dst.size, signed=True, saturate=False)
+    c.op(OP.COPY, v, size=v.size, out=dst)
+    if dst.size == 4 and not any(o.opcode == OP.INT_ZEXT and _same(o.inputs[0], dst) for o in rest):
+        # vcvtss2si/vcvttss2si/vcvttsd2si r32 are lifted without the zero-extension into the 64-bit
+        # register that every 32-bit destination gets (Rosetta 2 and Unicorn clear bits 63:32).
+        c.op(OP.INT_ZEXT, dst, size=8, out=Varnode(_REG, dst.offset, 8))
+    return list(ops[:i]) + c.ops + list(rest)

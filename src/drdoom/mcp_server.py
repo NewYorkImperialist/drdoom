@@ -678,8 +678,9 @@ _FILE_DIRECTIVE = re.compile(r"#\s*(?:include|include_next|import|embed|pragma)|
 
 def build_setup_problem(check: pipeline.Check, c_source: str) -> str | None:
     """A BUILD ERROR that is this machine's setup and not the C: the compiler sandbox failing mid-run, or the
-    header check refusing a file when the C includes nothing but <stdint.h>, <stddef.h> and <stdbool.h> (on
-    Linux, a distribution's clang can pull the system's /usr/include/stdint.h in; spike/fresh-linux/REPORT.md)."""
+    header check refusing a file when the C includes nothing but <stdint.h>, <stddef.h> and <stdbool.h>. The
+    recompile searches only clang's own header folder (build._header_flags), so that should not happen; if it
+    does, something about this clang install is unusual."""
     if check.done or check.kind != "build error":
         return None
     if "no sandbox for the compiler is available" in check.feedback:
@@ -689,9 +690,9 @@ def build_setup_problem(check: pipeline.Check, c_source: str) -> str | None:
     if _FILE_DIRECTIVE.search(_ALLOWED_INCLUDE.sub("", c_source.replace("\\\n", ""))):
         return None                     # the C itself asks for another file
     return ("drdoom's build setup is wrong on this machine, not your C: the C includes only <stdint.h>, "
-            "<stddef.h> or <stdbool.h>, yet compiling it opened a header outside clang's own (on Linux, clang's "
-            "<stdint.h> can pull in /usr/include/stdint.h: a known drdoom issue, spike/fresh-linux/REPORT.md). "
-            "This is a setup problem: don't change the C for it. Stop and tell the user.")
+            "<stddef.h> or <stdbool.h>, yet compiling it opened a header outside clang's own folder, which "
+            "should not happen with drdoom's header flags. This is a setup problem: don't change the C for it. "
+            "Stop and tell the user.")
 
 
 def _other_binary(out: OutDir, sha: str) -> str | None:

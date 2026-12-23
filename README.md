@@ -159,6 +159,9 @@ that stayed within the bound contradicts the proof, so it is a PROVER_BUG.
 |---|---|---|
 | x86-64 | ELF | In development |
 | AArch64 | Mach-O (ELF too) | In development |
+| x86-64 | Mach-O | Loaded, not tested |
+
+For a universal (fat) Mach-O, DrDoom reads only the first slice.
 
 There are no confidence ratings here because nothing has been benchmarked yet.
 
@@ -206,8 +209,10 @@ loop:
   │            ▼      ▼       ▼       ▼
   │      ┌───────────────┐  ┌────────────────┐
   │      │    Verdict    │  │ Counterexample │
-  │      │ PROVEN + .smt2│  │ one input that │
-  │      │   or TESTED   │  │replays on both │
+  │      │ PROVEN + .smt2│  │   one input,   │
+  │      │   or TESTED   │  │  replayed on   │
+  │      │               │  │ both when the  │
+  │      │               │  │  emulator can  │
   │      └───────────────┘  └────────┬───────┘
   │                                  │
   │                                  ▼
@@ -256,8 +261,9 @@ prover's description stands.
 
 **Repair.** The counterexample, the failing C, and the observed difference go back
 to Claude, which revises the C. The new version goes through Recompile and Prove
-again. After three rounds without success, the function keeps its COUNTEREXAMPLE
-verdict.
+again. After three repair rounds without success, the function ends as
+COUNTEREXAMPLE if the last problem was a difference, or FAILED if it was anything
+else (the C didn't build, or was rejected).
 
 ## Certificates
 
@@ -352,7 +358,8 @@ A proof is only as good as what it rests on. DrDoom assumes:
   number can be PROVEN even though it would be wrong once the binary is loaded
   somewhere else.
 - The stack pointer is ABI-aligned on entry, and the stack frame does not overlap
-  the binary's own memory.
+  the binary's own memory. DrDoom takes the frame to be the 64 KiB below the entry
+  stack pointer.
 - Pointer arguments do not point into the callee's own stack frame, or (on x86-64)
   at the return address its call pushed. The same holds for every address the
   function did not compute from its own stack pointer: pointers loaded from memory
@@ -385,6 +392,19 @@ A proof is only as good as what it rests on. DrDoom assumes:
 - A callee may overwrite the stack slots of the arguments its prototype declares.
   The caller doesn't read its other outgoing stack-argument slots back after a call
   (compiled code never does).
+- Memory is always there: a load through any pointer returns a value, and a store through
+  any pointer succeeds. Nothing faults except the two crashes described under
+  [What "equivalent" means](#what-equivalent-means): an x86 divide error and a store into
+  read-only data or code. So if one version reads through a bad pointer (NULL, say)
+  where the other doesn't, the two can still be PROVEN equal, although on real hardware
+  the first one crashes there. Differential testing doesn't catch it either, because the
+  emulator maps memory wherever the function looks. Labelling such proofs "assumes valid
+  pointers", or turning them into counterexamples, is planned (`spike/rd-memfault/DESIGN.md`).
+- On x86-64, the direction flag is clear at entry (the ABI requires it).
+- No other thread, signal handler or device changes memory while the function runs.
+
+Certificates refer to "the assumptions in drdoom/equiv.py": that file's docstring lists
+them, numbered A1-A9, in the prover's own terms.
 
 The proof is about the recovered C **as compiled by clang with the recorded
 flags**. A different compiler, different flags, or undefined behavior that another
@@ -393,13 +413,14 @@ compiler exploits differently is outside what the proof covers.
 Names, comments, notes and types shown next to a verdict are not part of the proof:
 a function proven equal can still be badly named.
 
-> **Known gaps, being fixed (December 2026).** An internal audit found cases where the
-> prover says PROVEN but the two versions differ: floating-point and vector values,
-> stack-passed and variadic arguments, results written back through pointers to the
-> caller's locals (now modelled, see above), struct returns, crashes, some x86
-> bit-scan instructions, and a few SLEIGH instruction descriptions that disagree with
-> real CPUs. Details and fixes:
-> `spike/SOUNDNESS-AUDIT.md` and `spike/SEMANTICS-VALIDATION.md`.
+> **Known gaps (December 2026).** An internal audit and five independent reviews found
+> more than 30 ways the prover could say PROVEN when the two versions differ. Each one
+> has a regression test and is now fixed or ends as "not supported" (tested only),
+> except two: crashes on bad pointers are not modelled (see the memory assumption
+> above), and a store that writes back the value already there (`*p = *p`), into
+> memory that is read-only only on some systems, can be PROVEN equal to no store.
+> Details: `spike/SOUNDNESS-AUDIT.md`, `spike/SEMANTICS-VALIDATION.md`, `spike/review/`
+> and the status table in `spike/launch/READINESS.md`.
 
 ## Security
 

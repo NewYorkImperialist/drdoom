@@ -170,7 +170,10 @@ def test_header_check_setup_problem_is_not_counted_as_an_attempt(x86, tmp_path, 
         return await c.call_tool("drdoom_prove", prove_args(x86))
     r = call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
     assert r.structured_content["verdict"] == "SETUP_ERROR" and r.structured_content["attempt"] == 0
-    assert "known drdoom issue" in r.structured_content["message"]
+    msg = r.structured_content["message"]
+    assert "setup problem" in msg and "Stop and tell the user" in msg
+    # the /usr/include/stdint.h failure was fixed (build._header_flags: -nostdinc -isystem <resource dir>)
+    assert "known drdoom issue" not in msg and "/usr/include" not in msg
 
 
 # -- P0-3: the setup command is one plugin users can run ----------------------------------------------

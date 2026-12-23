@@ -348,6 +348,14 @@ def test_bwrap_command_line(tmp_path):
     assert env["TMPDIR"] == w and "HOME" not in env
 
 
+def test_landlock_off_linux_fails_closed(tmp_path):
+    if sandbox.landlock_abi():
+        pytest.skip("Landlock is available here")
+    with pytest.raises(OSError, match="landlock unavailable"):
+        sandbox.prepare(sandbox.LANDLOCK, ["/usr/bin/clang"], tmp_path)
+
+
+@pytest.mark.skipif(not sandbox.landlock_abi(), reason="needs Linux with Landlock (the ruleset is built here)")
 def test_landlock_preexec_is_deferred(tmp_path):
     argv, pre, env, cwd = sandbox.prepare(sandbox.LANDLOCK, ["/usr/bin/clang"], tmp_path)
     assert callable(pre) and argv[0].endswith("clang")       # restriction happens in the child, not here
