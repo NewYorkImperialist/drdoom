@@ -568,13 +568,23 @@ def callee_signature(rep: FunctionReport) -> Signature | None:
 
 
 def caller_signature(rep: FunctionReport) -> Signature | None:
-    """The signature callers compare their calls to this function at: only when its own proof (PROVEN or
-    BOUNDED, labelled or not) bounds what the original reads (review M2), and then marked trusted. Otherwise
-    None, and callers keep Ghidra's prototype."""
+    """The signature callers compare their calls to this function at, once its own proof (PROVEN or BOUNDED,
+    labelled or not) shows its C behaves like the original (review M2); None otherwise, and callers keep
+    Ghidra's prototype.
+
+    Marked trusted (callers then compare only the declared argument registers and stack slots) only when the
+    proof also bounds what the original reads: PROVEN, not variadic, and the C makes no call (review H1). A C
+    that calls something passes every argument register it leaves untouched on to that callee, exactly as the
+    original does, so both versions can read a register the C never names, and the proof doesn't show the
+    original ignores it. A BOUNDED proof says nothing past the loop bound."""
     if rep.verdict not in CERTIFIED:
         return None
     sig = callee_signature(rep)
-    return None if sig is None else dataclasses.replace(sig, trusted=True)
+    if sig is None:
+        return None
+    calls = rep.abi.get("calls") if isinstance(rep.abi, dict) else None
+    leaf = isinstance(calls, list) and not calls
+    return dataclasses.replace(sig, trusted=rep.verdict in (PROVEN, PROVEN_ASSUMING) and leaf and not sig.variadic)
 
 
 @dataclass
