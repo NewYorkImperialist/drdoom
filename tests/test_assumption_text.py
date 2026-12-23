@@ -21,9 +21,11 @@ def test_arm64_a7_and_a8_are_complete():
     a = by_number(AARCH64)
     a7 = a["A7"]
     assert a7.startswith("A7. A callee that may reach the caller's frame"), a7
-    assert "(into its own frame), or strictly inside a slot the caller saved a register in (one holding the " \
-           "register's entry value at the call, from which the register is restored at exit), unless it or an " \
-           "earlier callee was given that slot's address." in a7, a7
+    assert "(into its own frame), or at a slot the caller saved a register in (one holding the register's entry " \
+           "value at the call, from which the register is restored at exit), past the first byte (which is the " \
+           "one-past-the-end pointer of the object below, allowed in C), unless it or an earlier callee was given " \
+           "that slot's address; nor does the object the original accesses at exactly that address overlap such a " \
+           "slot (the original doesn't overflow" in a7, a7
     assert "saved-register slots included, and leaves the same bytes there in both versions." in a7, a7
     assert a["A8"].endswith("(compiled code never reads its outgoing argument area back)."), a["A8"]
 
@@ -34,7 +36,7 @@ def test_x86_only_text_is_left_out_on_arm64_and_kept_on_x86():
     assert "A5" not in a and x["A5"].startswith("A5. (x86-64)")
     assert a["A3"].endswith("(callers don't pass pointers into a callee's future frame)."), a["A3"]
     assert "nor, on x86-64, at the return address the call pushed" in x["A3"]
-    assert "strictly inside that return address (x86-64) or a slot the caller saved" in x["A7"]
+    assert "that return address (x86-64) or at a slot the caller saved" in x["A7"]
     assert set(x) - set(a) == {"A5"}
 
 

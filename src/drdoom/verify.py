@@ -16,6 +16,7 @@ executable segments) keep the files' bytes, and every other byte the code reads 
 
 from __future__ import annotations
 
+import dataclasses
 import random
 from dataclasses import dataclass, field
 
@@ -41,6 +42,9 @@ class FuzzReport:
     # The failing run: the most times any one instruction ran, (original, recovered). The prover's loop bound
     # K covers runs where no instruction runs more than K + 1 times (within_bound).
     max_visits: tuple[int, int] | None = None
+    # A floating-point value the runs didn't compare (no float layout, an x87 value...): then no TESTED, however
+    # many runs agree (review X1).
+    float_blind: str = ""
 
     @property
     def ok(self) -> bool:
@@ -48,8 +52,8 @@ class FuzzReport:
 
     @property
     def enough(self) -> bool:
-        """No difference and enough conclusive runs to call the function TESTED (MIN_CONCLUSIVE)."""
-        return self.ok and self.conclusive >= MIN_CONCLUSIVE
+        """No difference, enough conclusive runs (MIN_CONCLUSIVE) and every float value compared: TESTED."""
+        return self.ok and self.conclusive >= MIN_CONCLUSIVE and not self.float_blind
 
     def within_bound(self, bound: int) -> bool:
         """Whether the failing run stayed inside a loop bound of `bound` iterations in both versions: then a
@@ -61,6 +65,8 @@ class FuzzReport:
              "inconclusive": dict(self.inconclusive), "min_conclusive": MIN_CONCLUSIVE, "enough": self.enough}
         if self.max_visits is not None:
             d["max_visits"] = list(self.max_visits)
+        if self.float_blind:
+            d["float_blind"] = self.float_blind
         return d
 
 
@@ -72,13 +78,66 @@ class ReplayReport:
     reason: str = ""                            # why not conclusive
 
 
+def float_layout(facts, arch: Arch, pinned: dict[str, int], reasons=()) -> replay.FloatLayout:
+    """The FloatLayout of a function from the facts of its C (abi_facts.FunctionFacts): its float result
+    registers and the float arguments of each call to a pinned callee. Anything else with a float in it (an
+    x87 value, a float passed on the stack or through a function pointer, a float only Ghidra's prototype of
+    the original has) is named in `blind`. reasons: the plan's reasons (pipeline.make_plan)."""
+    blind: list[str] = []
+
+    def reg(p) -> int | None:
+        loc = p.loc.upper()
+        for pre in ("XMM", "V", "Q", "D", "S"):
+            if loc.startswith(pre) and loc[len(pre):].isdigit():
+                return int(loc[len(pre):])
+        return None
+
+    d = facts.definition
+    args = [(reg(p), min(p.width, 16)) for a in d.args for p in a.parts
+            if p.is_float and p.kind != "x87" and reg(p) is not None]
+    ret = []
+    for p in d.ret.parts:
+        if p.is_float:
+            r = reg(p)
+            if r is None or p.kind == "x87":
+                blind.append(f"the function returns a floating-point value in {p.loc}, which is not compared")
+            else:
+                ret.append((r, min(p.width, 16)))
+    if any(p.kind == "x87" for a in d.args for p in a.parts):
+        blind.append("the function takes an x87 long double")
+    callee_args: dict[int, dict[int, int]] = {}
+    for c in facts.calls:
+        parts = [p for a in c.args for p in a.parts if p.is_float]
+        if not parts:
+            continue
+        who = "a call through a function pointer" if c.indirect else f"the call to {c.callee}"
+        if c.indirect or c.callee not in pinned:
+            blind.append(f"{who} passes floating-point arguments, which are not compared")
+            continue
+        regs = callee_args.setdefault(pinned[c.callee], {})
+        for p in parts:
+            r = reg(p)
+            if r is None or p.kind == "x87":
+                blind.append(f"{who} passes a floating-point argument in {p.loc}, which is not compared")
+            else:
+                regs[r] = max(regs.get(r, 0), min(p.width, 16))
+    if not d.has_float and any(r.startswith("Ghidra's analysis") for r in reasons):
+        blind.append("Ghidra's prototype of the original has floating-point values the C doesn't")
+    return replay.FloatLayout(tuple(ret), tuple(args),
+                              {a: tuple(sorted(r.items())) for a, r in callee_args.items()},
+                              "; ".join(dict.fromkeys(blind)))
+
+
 RETRY_STEPS = 64 * 200_000      # steps for the slower version when only one returned in the normal budget
 
 
 class Pair:
     def __init__(self, original: binfmt.Image, entry: int, code: bytes, rec: build.Recompiled,
-                 sig: Signature, callee_sigs: dict[int, Signature], name: str = ""):
+                 sig: Signature, callee_sigs: dict[int, Signature], name: str = "",
+                 floats: replay.FloatLayout | None = None):
+        """floats: where the float values are (float_layout); needed for TESTED when `sig` or a callee has one."""
         self.original = original
+        self.floats = floats
         self.arch: Arch = original.arch
         self.entry = entry
         self.code = code
@@ -118,9 +177,35 @@ class Pair:
 
     def _run(self, sc: replay.Scenario, count_visits: bool = False
              ) -> tuple[list[str], replay.Run, replay.Run]:
-        kw = dict(protect=self.code_ranges, fixed=self.fixed, readonly=self.readonly, count_visits=count_visits)
+        ra, rb = self._execute(sc, count_visits)
+        if sc.frame_seed is not None:
+            # Fuzzing: when the callees reach frame objects that differ between the versions (another layout,
+            # an object only one version passes), run both again with the callee writing only what both can
+            # take (replay.frame_plan), so a correct pair gets the same bytes in both (review X2, X3).
+            applied: dict = {}
+            for _ in range(3):
+                plan = replay.frame_plan(ra, rb)
+                if replay.plan_covers(applied, plan):
+                    break
+                for k, caps in plan.items():
+                    applied.setdefault(k, {}).update(caps)
+                ra, rb = self._execute(dataclasses.replace(sc, frame_plan=applied), count_visits)
+            else:
+                if not replay.plan_covers(applied, replay.frame_plan(ra, rb)):
+                    why = "the callees' views of the two frames kept changing between reruns"
+                    for r in (ra, rb):
+                        r.emulator_limit, r.limit_kind = why, replay.LIMIT_FRAME
+        diffs = replay.compare(self.arch, self.sig, sc.regs[self.arch.sp], ra, rb,
+                               replay._final_byte(ra, sc, self.segments, self.fixed),
+                               replay._final_byte(rb, sc, self.segments, self.fixed), self.floats)
+        return diffs, ra, rb
+
+    def _execute(self, sc: replay.Scenario, count_visits: bool = False) -> tuple[replay.Run, replay.Run]:
+        kw = dict(protect=self.code_ranges, fixed=self.fixed, readonly=self.readonly, count_visits=count_visits,
+                  floats=self.floats)
         ra = replay.execute(self.arch, self.segments, self.entry, sc, self.callee_sigs, self.callees, **kw)
-        rb = replay.execute(self.arch, self.segments, self.rec.base, sc, self.callee_sigs, self.callees, **kw)
+        rb = replay.execute(self.arch, self.segments, self.rec.base, sc, self.callee_sigs, self.callees, **kw,
+                            side="recompiled")
         # One version returned and the other ran out of steps: often only a speed difference (a
         # vectorized original against a plain loop). Give the slow one far more steps before calling it a
         # difference; one that still doesn't return is reported (it may never terminate).
@@ -131,11 +216,8 @@ class Pair:
                                     **budget)
             else:
                 rb = replay.execute(self.arch, self.segments, self.rec.base, sc, self.callee_sigs,
-                                    self.callees, **budget)
-        diffs = replay.compare(self.arch, self.sig, sc.regs[self.arch.sp], ra, rb,
-                               replay._final_byte(ra, sc, self.segments, self.fixed),
-                               replay._final_byte(rb, sc, self.segments, self.fixed))
-        return diffs, ra, rb
+                                    self.callees, **budget, side="recompiled")
+        return ra, rb
 
     def replay(self, cx: equiv.Counterexample) -> list[str]:
         """The concrete difference on the solver's counterexample (empty: it did not reproduce)."""
@@ -149,9 +231,18 @@ class Pair:
         why = replay.inconclusive_reason(ra, rb)
         return ReplayReport(diffs, why is None, "" if why is None else why[1])
 
+    @property
+    def float_blind(self) -> str:
+        """What float value fuzzing leaves uncompared ("" when none)."""
+        if self.floats is not None:
+            return self.floats.blind
+        if self.sig.has_float or any(s.has_float for s in self.callee_sigs.values()):
+            return "floating-point values are not compared (no float layout)"
+        return ""
+
     def fuzz(self, runs: int = 200, seed: str | None = None) -> FuzzReport:
         rng = random.Random(seed or f"{self.arch.name}:{self.entry:#x}")
-        rep = FuzzReport()
+        rep = FuzzReport(float_blind=self.float_blind)
         for i in range(runs):
             sc = replay.random_scenario(self.arch, rng)
             diffs, ra, rb = self._run(sc)
@@ -162,6 +253,10 @@ class Pair:
             else:
                 rep.inconclusive[why[0]] = rep.inconclusive.get(why[0], 0) + 1
             if diffs:
+                regs = self.floats.args if self.floats is not None else \
+                    tuple((r, 8) for r in range(8)) if self.sig.has_float else ()
+                if regs:            # what the agent needs to see the difference: the float inputs too
+                    diffs = diffs + [replay.describe_floats(self.arch, sc, regs)]
                 rep.failure, rep.failing_run, rep.scenario = diffs, i, sc
                 # Run it again counting instruction visits, to place it against a loop bound (within_bound).
                 _, ca, cb = self._run(sc, count_visits=True)

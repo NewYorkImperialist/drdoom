@@ -61,11 +61,22 @@ N2 = {
 }
 
 
-@both
-@pytest.mark.parametrize("case", sorted(N2))
-def test_n2_access_width_at_a_returned_pointer_is_not_assumed(target, case):
+def _n2(target, case):
     orig, rec = N2[case]
     img = original(FIND + N2_HEAD + orig, target)
-    r = prove(img, "f", "char *find(char *s, long n);\n" + N2_HEAD + rec, S(8, [8]),
-              {img.symbols["find"]: S(8, [8, 8])}, ["find"])
+    return prove(img, "f", "char *find(char *s, long n);\n" + N2_HEAD + rec, S(8, [8]),
+                 {img.symbols["find"]: S(8, [8, 8])}, ["find"])
+
+
+@both
+def test_n2_the_recovered_cs_access_width_adds_no_assumption(target):
+    r = _n2(target, "a")
     assert r.verdict != PROVEN, (r.verdict, r.reason)
+
+
+@pytest.mark.parametrize("target", ["aarch64-elf"])
+def test_n2_an_original_overflowing_right_at_a_returned_pointer_is_the_stated_a7_assumption(target):
+    # A7 states that the original's access at exactly a returned pointer doesn't overlap a save slot (so the common
+    # out-parameter pattern, tests/test_outparams.py T1_same, isn't a false alarm). This original breaks it.
+    r = _n2(target, "b")
+    assert r.verdict == PROVEN, (r.verdict, r.reason)
