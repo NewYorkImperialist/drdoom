@@ -18,7 +18,6 @@ Soundness notes (the trusted base, see equiv.py for the assumptions):
 
 from __future__ import annotations
 
-import re
 import time
 from dataclasses import dataclass, field
 
@@ -552,8 +551,6 @@ class State:
     # ({offset: (register id, byte index)}). At the exit, what such callees returned is kept off the slots the
     # function restores a register from (A7; _handed_back_facts).
     entry_regs_at: dict = field(default_factory=dict)
-    # (id of a callee's result variable, bytes) of each access at exactly that address (_handed_back_facts).
-    exact_access: frozenset = frozenset()
     # What the last call left in each argument register: {register: (value, CLOBBER / CLOBBER2 / RESULT2 / SET, call
     # index, target)} (CallEvent.reg_origin).
     clobbers: dict = field(default_factory=dict)
@@ -562,7 +559,7 @@ class State:
         return State(dict(self.regs), dict(self.uniq), self.mem, self.addr, self.idx,
                      list(self.cond), list(self.events), list(self.trace), dict(self.visited),
                      ro_faults=list(self.ro_faults), frame_visible=self.frame_visible, tainted=self.tainted,
-                     entry_regs_at=self.entry_regs_at, exact_access=self.exact_access,
+                     entry_regs_at=self.entry_regs_at,
                      clobbers=dict(self.clobbers))
 
 
@@ -751,7 +748,6 @@ def _leaf_ids(e: z3.ExprRef, limit: int = 20000) -> frozenset | None:
     return frozenset(out)
 
 
-_RESULT_NAME = re.compile(r"call(\d+)_ret(_hi)?")    # Inputs.call_result / call_result_hi
 
 
 def _frame_reads(e: z3.ExprRef, arrays: set[int], limit: int = 20000) -> set[int] | None:
@@ -1641,12 +1637,6 @@ class Executor:
         if self._may_hold_frame_address(st, addr):
             # A7 constrains what such a callee hands back (_handed_back_facts), never this function's own
             # accesses: an access past a handed-back pointer (a buffer overflow) may land anywhere (review H0).
-            # An access at exactly the address it returned is to the object it handed back: noted, so that
-            # object can be kept off the saved-register slots as a whole.
-            if z3.is_const(addr) and addr.decl().kind() == z3.Z3_OP_UNINTERPRETED:
-                m = _RESULT_NAME.fullmatch(addr.decl().name())
-                if m is not None:
-                    st.exact_access = st.exact_access | {(addr.get_id(), n)}
             return
         if n > 1:
             # No byte of the access, not just its first: one starting just below the window would otherwise read
@@ -1745,10 +1735,12 @@ class Executor:
                 mine.append((0, self.arch.pointer_bytes))
             for v in (inp.call_result(k), inp.call_result_hi(k)):
                 out.append(z3.Not(z3.And(z3.ULE(sp0 - inp.stack_max, v), z3.ULT(v, sp0 + ev.frame[0]))))
-                # The address itself, and the object accessed at exactly that address (n bytes from it).
-                widths = {1} | {n for i, n in st.exact_access if i == v.get_id()}
-                out += [z3.Not(z3.And(z3.ULT(v, sp0 + hi), z3.ULT(sp0 + lo, v + n)))
-                        for lo, hi in mine for n in sorted(widths)]
+                # Strictly inside a slot only: its first byte is the one-past-the-end pointer of the object
+                # below it, which C allows and mempcpy-like callees return (review round 2, N1). Nothing is
+                # assumed about the width of an access at the returned address: such a fact came from either
+                # version's accesses, so the recovered C could pick the assumption that hides its own
+                # difference, and an original overflowing by that width lost those inputs (round 2, N2).
+                out += [z3.Not(z3.And(z3.ULT(sp0 + lo, v), z3.ULT(v, sp0 + hi))) for lo, hi in mine if hi - lo > 1]
         return out
 
     def _tailcall(self, st: State, target: z3.BitVecRef) -> PathResult:

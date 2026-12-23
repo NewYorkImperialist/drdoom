@@ -404,12 +404,13 @@ A proof is only as good as what it rests on. DrDoom assumes:
   same way in both versions. It assumes the callee doesn't write the caller's return
   address or anything above the caller's entry stack pointer. The address such a callee
   returns may point into the frame, but not below the callee's own stack pointer (into
-  its own frame, gone once it returns), nor at a slot where the caller saved a register
-  it restores on return (nor may the object the caller reads or writes at exactly that
-  address overlap one), unless the callee was given that slot's address. Nothing is
-  assumed about pointers it leaves in memory, or about where the caller's own accesses
-  through what it returns land: a buffer overflow past a returned pointer is compared
-  like any other store.
+  its own frame, gone once it returns), nor strictly inside a slot where the caller
+  saved a register it restores on return, unless the callee was given that slot's
+  address. A slot's first byte is allowed: it is the one-past-the-end pointer of the
+  object below it, which C allows and `mempcpy`-like callees return. Nothing is
+  assumed about pointers it leaves in memory, or about the caller's own accesses
+  through what it returns, at that address or past it: a buffer overflow past a
+  returned pointer is compared like any other store.
   If the two versions put the passed pointers, the frame's size or the saved
   registers at different places, the prover gives up and the function falls back to
   differential testing (TESTED at best). Other differences in frame bytes the callee
