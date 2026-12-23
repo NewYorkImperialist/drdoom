@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 import pypcode
 import z3
 
+from drdoom import sleigh_fixes
 from drdoom.arch import Arch
 
 OP = pypcode.OpCode
@@ -65,7 +66,13 @@ class Program:
             ops = list(tx.ops)
             assert ops and ops[0].opcode == OP.IMARK
             length = ops[0].inputs[0].size
-            self._cache[addr] = Insn(addr, length, ops[1:])
+            body = ops[1:]
+            if self.arch.name in sleigh_fixes.ARCHES:
+                d = self.ctx.disassemble(self.code, addr, offset=addr - self.base, max_instructions=1)
+                if d.instructions:
+                    ins = d.instructions[0]
+                    body = sleigh_fixes.patch(self.arch.name, ins.mnem, ins.body, body, self.ctx.registers)
+            self._cache[addr] = Insn(addr, length, body)
         return self._cache[addr]
 
     def disasm(self, addr: int) -> str:

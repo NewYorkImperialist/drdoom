@@ -85,6 +85,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     """
     if arch.name == "aarch64":
         mu = uc.Uc(uc.UC_ARCH_ARM64, uc.UC_MODE_ARM)
+        # The default CPU lacks LRCPC, LSE atomics and more that Apple cores have (ldapr, casal, ldadd...).
+        mu.ctl_set_cpu_model(A64.UC_CPU_ARM64_MAX)
     else:
         mu = uc.Uc(uc.UC_ARCH_X86, uc.UC_MODE_64)
     ids = _reg_ids(arch)
