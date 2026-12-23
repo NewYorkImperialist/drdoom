@@ -720,8 +720,8 @@ def _assumptions(plan: Plan, relaxed: set[str], arch) -> tuple[list[str], list[s
                              f"{arch.ret_reg2} are zero after the call")
                 continue
             abi = max(c.ret_abi, c.ret_bytes)
-            ext = (f", bits {8 * c.ret_bytes}..{8 * abi - 1} its {'sign' if c.ret_ext == 'sext' else 'zero'} "
-                   "extension" if abi > c.ret_bytes else "")
+            how = {"sext": "its sign extension", "zext": "its zero extension"}.get(c.ret_ext, "as the callee sets them")
+            ext = f", bits {8 * c.ret_bytes}..{8 * abi - 1} {how}" if abi > c.ret_bytes else ""
             lines.append(f"{name(a)} returns {c.ret_bytes} byte(s){ext}: bits {8 * abi}..63 of {arch.ret_reg} "
                          "are zero after the call")
     return labels, [f"; ASSUMES (not checked): {ln}" for ln in lines]
