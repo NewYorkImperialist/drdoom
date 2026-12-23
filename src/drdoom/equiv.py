@@ -118,6 +118,14 @@ class Counterexample:
     call_results_hi: dict[int, int] = field(default_factory=dict)   # second return register, 16-byte results
     # What callee k left in the caller's frame: {k: {offset from the entry stack pointer: byte}} (F2).
     frame_out: dict[int, dict[int, int]] = field(default_factory=dict)
+    # What callee k left in memory, {k: {address: byte}}: every byte of it the query reads (replay applies these).
+    call_mem: dict[int, dict[int, int]] = field(default_factory=dict)
+    # What callee k left in its declared stack-argument slots, {k: {offset from the first slot: byte}} (A8).
+    args_out: dict[int, dict[int, int]] = field(default_factory=dict)
+    # The bits above a narrow callee result under the strict model (Signature.ret_junk), each version's own:
+    # {"original" / "recompiled": {k: the 64-bit junk value}}, for the result register and the second one.
+    ret_junk: dict[str, dict[int, int]] = field(default_factory=dict)
+    ret_hi_junk: dict[str, dict[int, int]] = field(default_factory=dict)
 
 
 @dataclass
@@ -927,7 +935,28 @@ def _extract(m: z3.ModelRef, inputs: Inputs, differs: list[str], query: list[z3.
             v = m.eval(z3.Select(inputs.frame_out(k), z3.BitVecVal(x, 64)), model_completion=True).as_long()
             if m.eval(old, model_completion=True).as_long() != v:
                 frame_out.setdefault(k, {})[x] = v
-    return Counterexample(regs, default, mem, calls, differs, calls_hi, frame_out)
+    # Callees' memory and stack-argument slots: the bytes the query reads, as for the initial memory.
+    def reads(arrays: dict[int, z3.ArrayRef]) -> dict[int, dict[int, int]]:
+        out: dict[int, dict[int, int]] = {}
+        for k, arr in sorted(arrays.items()):
+            for addr in _mem_reads(query, arr):
+                a = m.eval(addr, model_completion=True).as_long()
+                out.setdefault(k, {}).setdefault(a, m.eval(z3.Select(arr, a), model_completion=True).as_long())
+        return out
+    junk: dict[str, dict[str, dict[int, int]]] = {"": {"original": {}, "recompiled": {}},
+                                                   "_hi": {"original": {}, "recompiled": {}}}
+    for d in m.decls():
+        hit = _JUNK.fullmatch(d.name())
+        if hit and d.arity() == 0:
+            who = "original" if hit.group(1) == "A" else "recompiled"
+            junk[hit.group(3) or ""][who][int(hit.group(2))] = m[d].as_long()
+    return Counterexample(regs, default, mem, calls, differs, calls_hi, frame_out,
+                          call_mem=reads(inputs._call_mems), args_out=reads(inputs._args_outs),
+                          ret_junk=junk[""], ret_hi_junk=junk["_hi"])
+
+
+# Executor's names for the junk above a narrow callee result ({tag}_call{k}_ret_junk, ..._ret_hi_junk).
+_JUNK = re.compile(r"(A|B)_call(\d+)_ret(_hi)?_junk")
 
 
 # --------------------------------------------------------------------------- linear normalisation
