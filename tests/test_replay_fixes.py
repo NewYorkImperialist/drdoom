@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import random
 
-from drdoom import replay
+from drdoom import replay, verify
 from drdoom.arch import X86_64
 from drdoom.symex import Signature
-from tests.test_replay_model import A_BASE, pair
+from tests.test_replay_model import A_BASE, CALL_H, H, pair
 
 SP = 0x7100_0000_0008
 RET = (0x5000_0000_0000).to_bytes(8, "little")
@@ -114,3 +114,136 @@ def test_unwritten_memory_holds_pointer_like_words():
     assert sum(1 for w in words if w >> 52) >= len(words) // 5
     other = replay.random_scenario(X86_64, random.Random(8))
     assert any(sc.mem(a) != other.mem(a) for a in range(replay.HEAP, replay.HEAP + 64))
+
+
+# ------------------------------------------------------------------------------------------------------ X1
+
+ONE_HALF, THREE = 0x3FF8000000000000, 0x4008000000000000
+
+
+def _with_floats(p, **layout):
+    p.floats = replay.FloatLayout(**layout)
+    return p
+
+
+def test_float_arguments_are_seeded():
+    """X1: int gt(double x) { return x > 1.5; } recovered as return 0 passed every run: x was always 0.0."""
+    a = f"  movabs rax, {ONE_HALF:#x}\n  movq xmm1, rax\n  xor eax, eax\n  ucomisd xmm0, xmm1\n  seta al\n  ret\n"
+    b = "  xor eax, eax\n  ret\n"
+    fz = pair(a, b, Signature(4, [], has_float=True)).fuzz(200)
+    assert not fz.ok and "return value" in fz.failure[0], fz
+
+
+TWICE = "  cvtsi2sd xmm0, rdi\n  addsd xmm0, xmm0\n  ret\n"
+THRICE = f"  cvtsi2sd xmm0, rdi\n  movabs rax, {THREE:#x}\n  movq xmm1, rax\n  mulsd xmm0, xmm1\n  ret\n"
+
+
+def test_float_result_is_compared():
+    """X1: double twice(long a) { return a * 2.0; } recovered as a * 3.0."""
+    p = _with_floats(pair(TWICE, THRICE, Signature(0, [8], has_float=True)), ret=((0, 8),))
+    fz = p.fuzz(100)
+    assert not fz.ok and "float return value" in fz.failure[0], fz
+
+
+def test_float_function_without_a_float_layout_is_not_enough():
+    """Until float results are compared, a function with floats is never TESTED."""
+    fz = pair(TWICE, THRICE, Signature(0, [8], has_float=True)).fuzz(100)
+    assert fz.ok and fz.conclusive >= 50 and fz.float_blind and not fz.enough, fz
+    assert fz.to_dict()["float_blind"]
+    blind = _with_floats(pair(TWICE, TWICE, Signature(0, [8], has_float=True)), ret=((0, 8),),
+                         blind="a call through a function pointer passes floating-point arguments").fuzz(60)
+    assert blind.ok and not blind.enough, blind
+    assert not verify.FuzzReport(runs=500, conclusive=500, float_blind="x").enough
+
+
+def test_correct_float_code_agrees():
+    """double half(double x): x / 2 and x * 0.5 give the same bits on every input, NaN included."""
+    a = "  movabs rax, 0x4000000000000000\n  movq xmm1, rax\n  divsd xmm0, xmm1\n  ret\n"
+    b = "  movabs rax, 0x3FE0000000000000\n  movq xmm1, rax\n  mulsd xmm0, xmm1\n  ret\n"
+    p = _with_floats(pair(a, b, Signature(0, [], has_float=True)), ret=((0, 8),))
+    fz = p.fuzz(200)
+    assert fz.ok and fz.enough, fz
+    wrong = "  movabs rax, 0x401C000000000000\n  movq xmm1, rax\n  mulsd xmm0, xmm1\n  ret\n"   # x * 7
+    fz = _with_floats(pair(a, wrong, Signature(0, [], has_float=True)), ret=((0, 8),), args=((0, 8),)).fuzz(200)
+    assert not fz.ok and "float return value" in fz.failure[0], fz
+    assert fz.failure[-1].startswith("float argument registers at entry: xmm0 = "), fz.failure
+
+
+def test_float_argument_to_a_callee_is_compared():
+    """h(x * 2.0) against h(x * 3.0)."""
+    a = f"  push rbx\n  addsd xmm0, xmm0\n{CALL_H}  pop rbx\n  ret\n"
+    b = (f"  push rbx\n  movabs rax, {THREE:#x}\n  movq xmm1, rax\n  mulsd xmm0, xmm1\n{CALL_H}"
+         "  pop rbx\n  ret\n")
+    hs = {H: Signature(0, [], has_float=True)}
+    p = _with_floats(pair(a, b, Signature(0, [], has_float=True), hs), callee_args={H: ((0, 8),)})
+    fz = p.fuzz(100)
+    assert not fz.ok and "calls" in fz.failure[0], fz
+    same = _with_floats(pair(a, a, Signature(0, [], has_float=True), hs), callee_args={H: ((0, 8),)}).fuzz(60)
+    assert same.enough, same
+
+
+def test_x86_mxcsr_starts_at_its_default():
+    run = _run_x86("  stmxcsr dword ptr [rsp-8]\n  mov eax, dword ptr [rsp-8]\n  ret\n", {})
+    assert run.error is None and run.regs["RAX"] & 0xFFFFFFFF == 0x1F80, run
+
+
+def test_float_registers_get_varied_values():
+    import math
+    import struct
+    rng = random.Random(3)
+    seen = set()
+    for _ in range(400):
+        sc = replay.random_scenario(X86_64, rng)
+        bits = sc.vregs[0] & (2**64 - 1)
+        d = struct.unpack("<d", bits.to_bytes(8, "little"))[0]
+        seen.add("nan" if math.isnan(d) else "inf" if math.isinf(d) else "-0" if bits == 1 << 63 else
+                 "0" if bits == 0 else "sub" if 0 < abs(d) < 2.2250738585072014e-308 else
+                 "neg" if d < 0 else "pos")
+        assert set(range(8)) <= set(sc.vregs)
+    assert seen >= {"nan", "inf", "-0", "0", "sub", "neg", "pos"}, seen
+
+
+def _facts(src: str, func: str = "f"):
+    from drdoom import abi_facts
+    return abi_facts.facts_of(src, func, X86_64)
+
+
+def test_float_layout_from_the_c():
+    src = ("double g(double, float);\nlong k(long);\n"
+           "double f(double a, float b, long n) { return g(a * 2, b) + k(n); }\n")
+    lay = verify.float_layout(_facts(src), X86_64, {"g": 0x401000, "k": 0x402000})
+    assert lay.ret == ((0, 8),) and lay.callee_args == {0x401000: ((0, 8), (1, 4))} and not lay.blind, lay
+    assert lay.args == ((0, 8), (1, 4)), lay
+    ptr = "long f(double (*fp)(double), double x) { return (long)fp(x); }\n"
+    lay = verify.float_layout(_facts(ptr), X86_64, {})
+    assert lay.ret == () and "function pointer" in lay.blind, lay
+    x87 = "long double f(long double x) { return x * 2; }\n"
+    assert verify.float_layout(_facts(x87), X86_64, {}).blind
+    plain = "long f(long x) { return x + 1; }\n"
+    ghidra = ["Ghidra's analysis of the original machine code gives this function floating-point or vector values"]
+    assert not verify.float_layout(_facts(plain), X86_64, {}).blind
+    assert "Ghidra" in verify.float_layout(_facts(plain), X86_64, {}, ghidra).blind
+
+
+def test_wrong_double_result_is_a_counterexample_not_tested():
+    """X1 through pipeline.check_candidate: double half(double x) { return x / 2; } recovered as x * 7 + 1 was
+    TESTED."""
+    from drdoom import pipeline
+    from tests.test_types_from_ir import check
+    orig = "double f(double x) { return x / 2; }\n"
+    rep, _ = check("x86_64-elf", orig, "double f(double x) { return x * 7 + 1; }\n", "double f(double x)")
+    assert rep.verdict == pipeline.COUNTEREXAMPLE, (rep.verdict, rep.detail)
+    assert "float return value" in rep.counterexample["differs"], rep.counterexample
+    twin, _ = check("x86_64-elf", orig, "double f(double x) { return x * 0.5; }\n", "double f(double x)")
+    assert twin.verdict == pipeline.TESTED, (twin.verdict, twin.detail)
+
+
+def test_float_value_left_uncompared_is_unknown_not_tested():
+    from drdoom import pipeline
+    from tests.test_types_from_ir import check
+    src = "long f(double (*fp)(double), double x) { return (long)fp(x * 2); }\n"
+    rep, _ = check("x86_64-elf", src, src, "long f(double (*fp)(double), double x)")
+    assert rep.verdict == pipeline.UNKNOWN, (rep.verdict, rep.detail)
+    assert "function pointer passes floating-point arguments" in rep.detail, rep.detail
+    assert pipeline.verdict_text(rep) == "UNKNOWN (floating-point values not compared)"
+

@@ -225,6 +225,8 @@ def verdict_text(rep: FunctionReport) -> str:
         return "TESTED (no proof)"
     if v == UNKNOWN:
         fz = rep.fuzz or {}
+        if fz.get("float_blind"):
+            return "UNKNOWN (floating-point values not compared)"
         c, r = fz.get("conclusive"), fz.get("runs")
         if isinstance(c, int) and isinstance(r, int) and c > 0:
             need = fz.get("min_conclusive") if isinstance(fz.get("min_conclusive"), int) else verify.MIN_CONCLUSIVE
@@ -892,7 +894,8 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
         # No proof: differential testing only, with callees compared as before (their known signatures). A
         # layout the prover can't model is one the emulator's comparison can't read either.
         res = equiv.Result(equiv.UNSUPPORTED, unsupported or "; ".join(plan.reasons))
-        proof = Proof(res, verify.Pair(ctx.image, rep.entry, code, rec, plan.sig, callee_sigs, result.name))
+        proof = Proof(res, verify.Pair(ctx.image, rep.entry, code, rec, plan.sig, callee_sigs, result.name,
+                                       verify.float_layout(facts, ctx.image.arch, pinned, plan.reasons)))
     else:
         proof = prove_u3(ctx, rep, code, rec, plan, result.name)
         refuted = _refuted_return_label(ctx, rep.entry, plan, proof)
@@ -972,6 +975,8 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
     agree = f"{fz.conclusive} of {fz.runs} random runs ran to completion and agree"
     if fz.enough:
         rep.verdict, rep.detail = TESTED, f"{why}; {agree}"
+    elif fz.float_blind:
+        rep.verdict, rep.detail = UNKNOWN, f"{why}; {agree}, but {fz.float_blind}"
     else:
         rep.verdict, rep.detail = UNKNOWN, (f"{why}; {agree}; at least {verify.MIN_CONCLUSIVE} are needed"
                                             + inconclusive_text(fz.inconclusive))

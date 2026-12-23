@@ -30,6 +30,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import random
+import struct
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -100,6 +101,7 @@ class Run:
     base_at: Callable[[int, int], int] | None = field(default=None, repr=False)
     ncalls: int = 0
     max_visits: int | None = None             # most times any one instruction ran (count_visits=True)
+    vregs: dict[int, int] = field(default_factory=dict)   # vector registers at exit (number: 128-bit value)
     # A tail call after a callee could see the frame: the prover gives no verdict then (it frees a frame a
     # callee may hold a pointer into, review F2-4), so such a run only tests.
     tail_after_frame: bool = False
@@ -128,6 +130,9 @@ class Scenario:
     call_mem: dict[int, dict[int, int]] = field(default_factory=dict)
     # Fuzzing: every callee rewrites every byte it can with values generated from this seed.
     call_mem_seed: int | None = None
+    # Entry values of the vector registers (xmm / v, by number, 128 bits), the same in both versions; the
+    # others start at 0.
+    vregs: dict[int, int] = field(default_factory=dict)
 
     def result(self, k: int) -> int:
         return self._lazy(self.call_results, k, "call")
@@ -162,6 +167,22 @@ class Scenario:
 FRAME_WRITE = 4
 
 
+@dataclass
+class FloatLayout:
+    """Where a function's floating-point values are, which its Signature (integer parts only) doesn't say:
+    what fuzzing compares beyond the integer registers (review X1)."""
+    ret: tuple[tuple[int, int], ...] = ()       # (vector register number, bytes) of each float part of the result
+    args: tuple[tuple[int, int], ...] = ()      # the same for the function's own float arguments (shown in feedback)
+    # {callee address: ((vector register number, bytes), ...)}: the float arguments of each call to it.
+    callee_args: dict[int, tuple[tuple[int, int], ...]] = field(default_factory=dict)
+    blind: str = ""                             # a float value that is left uncompared (then no TESTED), or ""
+
+
+# x86 MXCSR at every run's start: all exceptions masked, round to nearest (the float plan's assumption A8;
+# Unicorn starts it at 0). arm64 FPCR's default, 0, is already right.
+MXCSR_DEFAULT = 0x1F80
+
+
 def _reg_ids(arch: Arch) -> dict[str, int]:
     if arch.name == "aarch64":
         ids = {f"x{i}": getattr(A64, f"UC_ARM64_REG_X{i}") for i in range(29)}
@@ -178,6 +199,15 @@ def _vector_ids(arch: Arch) -> list[int]:
     if arch.name == "aarch64":
         return [getattr(A64, f"UC_ARM64_REG_Q{n[1:]}") for n in arch.vector_caller_saved]
     return [getattr(X86, f"UC_X86_REG_XMM{n[3:]}") for n in arch.vector_caller_saved]
+
+
+def _vector_id(arch: Arch, n: int) -> int:
+    """The 128-bit vector register number n (xmm<n> / q<n>)."""
+    return getattr(A64, f"UC_ARM64_REG_Q{n}") if arch.name == "aarch64" else getattr(X86, f"UC_X86_REG_XMM{n}")
+
+
+# arm64 v8-v15 keep their low 64 bits (d8-d15) across calls: compared at exit like callee-saved registers.
+_A64_SAVED_VECTORS = range(8, 16)
 
 
 _A64_FLAGS = {"NG": 31, "ZR": 30, "CY": 29, "OV": 28}
@@ -197,7 +227,8 @@ def _merge(ranges) -> list[tuple[int, int]]:
 def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scenario,
             callee_sigs: dict[int, Signature], callees: set[int], max_insns: int = 200_000,
             protect: list[tuple[int, int]] = (), fixed: list[tuple[int, int]] | None = None,
-            readonly: list[tuple[int, int]] = (), count_visits: bool = False) -> Run:
+            readonly: list[tuple[int, int]] = (), count_visits: bool = False,
+            floats: FloatLayout | None = None) -> Run:
     """Run one function on a scenario.
 
     protect: the [lo, hi) code ranges of both versions. Control leaving them is a call (see the module
@@ -213,6 +244,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
 
     count_visits: count how many times each instruction runs (Run.max_visits), as the prover counts loop
     iterations against its bound.
+
+    floats: where the float arguments of calls are (FloatLayout.callee_args): recorded with the call.
     """
     if arch.name == "aarch64":
         mu = uc.Uc(uc.UC_ARCH_ARM64, uc.UC_MODE_ARM)
@@ -512,7 +545,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             mu_.reg_write(A64.UC_ARM64_REG_NZCV, junk_rng.getrandbits(4) << 28)
         vec = random.Random(f"vec:{sc.call_seed}:{kk}")
         for rid in _vector_ids(arch):
-            mu_.reg_write(rid, vec.getrandbits(128))
+            mu_.reg_write(rid, float_value(vec))
         sp = mu_.reg_read(ids[arch.sp])
         lo = max(sp - BELOW_SP_JUNK, win_lo)
         if lo < sp:
@@ -547,6 +580,9 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 word = int.from_bytes(mu_.mem_read(base + 8 * i, 8), "little")
                 args += (word & ((1 << (8 * n)) - 1),)
                 full.append(word if n == 8 else 0)
+        if floats is not None and address in floats.callee_args:
+            args += tuple(mu_.reg_read(_vector_id(arch, r)) & ((1 << (8 * n)) - 1)
+                          for r, n in floats.callee_args[address])
         kk = k[0]
         run.events.append((address, args))
         run.seen.append(dict(own))
@@ -605,6 +641,10 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     for name, val in sc.regs.items():
         if name in ids:
             mu.reg_write(ids[name], val & (2**64 - 1))
+    for n, val in sc.vregs.items():
+        mu.reg_write(_vector_id(arch, n), val & (2**128 - 1))
+    if x86:
+        mu.reg_write(X86.UC_X86_REG_MXCSR, MXCSR_DEFAULT)
     flags = _A64_FLAGS if arch.name == "aarch64" else _X86_FLAGS
     fl = sum(((sc.regs.get(n, 0) & 1) << bit) for n, bit in flags.items())
     mu.reg_write(A64.UC_ARM64_REG_NZCV if arch.name == "aarch64" else X86.UC_X86_REG_EFLAGS, fl | (0 if arch.name == "aarch64" else 2))
@@ -672,6 +712,10 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         run.error = f"did not return within {max_insns} instructions (stopped at {pc:#x})"
         run.out_of_steps = True
     run.regs = {n: mu.reg_read(ids[n]) for n in set(arch.callee_saved) | {arch.ret_reg, arch.ret_reg2} if n in ids}
+    vnums = set(range(4)) | (set(_A64_SAVED_VECTORS) if not x86 else set())
+    if floats is not None:
+        vnums |= {r for r, _ in floats.ret}
+    run.vregs = {n: mu.reg_read(_vector_id(arch, n)) for n in sorted(vnums)}
     run.ncalls = k[0]
     run.final = {b: own[b] if b in own else base_at(run.ncalls, b) for b in writes if not win_lo <= b < sp0}
     if count_visits:
@@ -925,8 +969,10 @@ def conclusive(a: Run, b: Run) -> bool:
 
 
 def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
-            final_byte_a: Callable[[int], int], final_byte_b: Callable[[int], int]) -> list[str]:
-    """Differences between two runs, in the prover's terms (empty list = same behaviour)."""
+            final_byte_a: Callable[[int], int], final_byte_b: Callable[[int], int],
+            floats: FloatLayout | None = None) -> list[str]:
+    """Differences between two runs, in the prover's terms (empty list = same behaviour). floats: the float
+    parts of the result to compare too (FloatLayout.ret)."""
     diffs = []
     if not conclusive(a, b):
         return []          # the emulator, not the code, decided at least one run: not a difference
@@ -947,9 +993,19 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
             ra, rb = a.regs[arch.ret_reg2] & mask, b.regs[arch.ret_reg2] & mask
             if ra != rb:
                 diffs.append(f"return value (second register): original {ra:#x}, recovered {rb:#x}")
+        for r, n in (floats.ret if floats is not None else ()):
+            va, vb = a.vregs.get(r, 0), b.vregs.get(r, 0)
+            if not _same_float(va, vb, n):
+                diffs.append(f"float return value ({_vector_name(arch, r)}): original {show_float(va, n)}, "
+                             f"recovered {show_float(vb, n)}")
         for n in arch.callee_saved:
             if n in a.regs and a.regs[n] != b.regs.get(n):
                 diffs.append(f"callee-saved {n}: {a.regs[n]:#x} vs {b.regs.get(n, 0):#x}")
+        if arch.name == "aarch64":
+            for r in _A64_SAVED_VECTORS:
+                va, vb = a.vregs.get(r, 0) & MASK64, b.vregs.get(r, 0) & MASK64
+                if va != vb:
+                    diffs.append(f"callee-saved d{r}: {va:#x} vs {vb:#x}")
     if a.events != b.events:
         diffs.append(f"calls: original {[(hex(t), args) for t, args in a.events]}, "
                      f"recovered {[(hex(t), args) for t, args in b.events]}")
@@ -1000,6 +1056,41 @@ def _call_view_diffs(a: Run, b: Run) -> list[str]:
                     return [f"call {k} stack frame byte at entry sp{x:+d} (argument {i} points to "
                             f"sp{c:+d}): original {by_a[x - lo_a]:#04x}, recovered {by_b[x - lo_b]:#04x}"]
     return []
+
+
+def _vector_name(arch: Arch, r: int) -> str:
+    return f"v{r}" if arch.name == "aarch64" else f"xmm{r}"
+
+
+def show_float(bits: int, n: int) -> str:
+    """A float register's low n bytes as a number and its bits: "1.5 (0x3ff8000000000000)"."""
+    bits &= (1 << (8 * n)) - 1
+    if n in (4, 8):
+        v = struct.unpack("<f" if n == 4 else "<d", bits.to_bytes(n, "little"))[0]
+        return f"{v!r} ({bits:#x})"
+    return f"{bits:#x}"
+
+
+def describe_floats(arch: Arch, sc: Scenario, regs) -> str:
+    """"float argument registers at entry: xmm0 = 1.5 (0x...), ...": the scenario's float inputs."""
+    return "float argument registers at entry: " + ", ".join(
+        f"{_vector_name(arch, r)} = {show_float(sc.vregs.get(r, 0), n)}" for r, n in regs)
+
+
+def _is_nan(bits: int, n: int) -> bool:
+    if n == 4:
+        return (bits >> 23) & 0xFF == 0xFF and bits & 0x7FFFFF != 0
+    if n == 8:
+        return (bits >> 52) & 0x7FF == 0x7FF and bits & ((1 << 52) - 1) != 0
+    return False
+
+
+def _same_float(a: int, b: int, n: int) -> bool:
+    """Bit-equal at n bytes; two NaNs are equal whatever their payloads and signs (C doesn't fix them, and
+    Unicorn picks a different NaN than the CPU when an x86 operation has two; spike/floats/PLAN.md 8)."""
+    m = (1 << (8 * n)) - 1
+    a, b = a & m, b & m
+    return a == b or (_is_nan(a, n) and _is_nan(b, n))
 
 
 def _final_byte(run: Run, sc: Scenario, segments: list[tuple[int, bytes]],
@@ -1081,6 +1172,35 @@ def _call_value(seed: int, tag: str, k: int) -> int:
     return r.getrandbits(64)
 
 
+# Double and single values for float registers: zeros, signs, halves (rounding), integer-conversion limits,
+# the largest and smallest normals, subnormals, infinities and NaNs (spike/floats/PLAN.md 8).
+_DOUBLE_BITS = [struct.unpack("<Q", struct.pack("<d", v))[0] for v in (
+    0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 1.5, 2.0, 3.0, 2.5, -2.5, 1 / 3, 10.0, 100.0, 255.0, 1e10, -1e10,
+    2.0**31, 2.0**31 - 0.5, -2.0**31, 2.0**32, 2.0**63, -2.0**63, 2.0**64, 1 + 2.0**-27, 1e300, -1e300, 1e-300,
+    1.7976931348623157e308, 2.2250738585072014e-308, float("inf"), float("-inf"))] + [
+    1, 0x000F_FFFF_FFFF_FFFF, 0x8000_0000_0000_0001,                     # subnormals
+    0x7FF8_0000_0000_0000, 0xFFF8_0000_0000_0000, 0x7FF8_0000_0000_0001, 0x7FF0_0000_0000_0001]   # NaNs
+_FLOAT_BITS = [struct.unpack("<I", struct.pack("<f", v))[0] for v in (
+    0.0, -0.0, 1.0, -1.0, 0.5, 1.5, 2.0, 3.0, 2.5, -2.5, 10.0, 1e10, 2.0**31, 2.0**63, 1e30, -1e30,
+    3.4028234663852886e38, 1.1754943508222875e-38, float("inf"), float("-inf"))] + [
+    1, 0x007F_FFFF, 0x8000_0001, 0x7FC0_0000, 0xFFC0_0000, 0x7F80_0001]
+
+
+def float_value(rng: random.Random) -> int:
+    """A 128-bit vector register value whose low 64 bits read well as a double, or its low 32 as a float."""
+    c = rng.random()
+    if c < 0.45:
+        low = rng.choice(_DOUBLE_BITS)
+    elif c < 0.7:
+        low = rng.choice(_FLOAT_BITS) | rng.choice(_FLOAT_BITS) << 32
+    elif c < 0.85:
+        v = rng.uniform(-1000, 1000) if rng.random() < 0.5 else float(rng.randrange(-1000, 1000))
+        low = struct.unpack("<Q", struct.pack("<d", v))[0]
+    else:
+        low = rng.getrandbits(64)
+    return low | rng.getrandbits(64) << 64
+
+
 HEAP = 0x1000_0000_0000
 RET_SENTINEL = 0x5FFF_FFFF_0000
 
@@ -1116,8 +1236,9 @@ def random_scenario(arch: Arch, rng: random.Random, ncalls: int = 4) -> Scenario
 
         def mem(addr: int, _b=base, _ret=ret, _sp=sp0) -> int:  # type: ignore[no-redef]
             return _ret[addr - _sp] if _sp <= addr < _sp + 8 else _b(addr)
+    vregs = {n: float_value(rng) for n in range(16)}     # arguments in 0-7; arm64 d8-d15 are callee-saved
     sc = Scenario(regs, mem, [], frame_seed=seed ^ 0xF4A3, call_seed=seed ^ 0xCA11,
-                  call_mem_seed=seed ^ 0xC0DE)
+                  call_mem_seed=seed ^ 0xC0DE, vregs=vregs)
     for i in range(ncalls):           # every call gets a result (Scenario.result); list the first ones now
         sc.result(i)
         sc.result_hi(i)
