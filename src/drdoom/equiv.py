@@ -17,6 +17,13 @@ Assumptions (part of the trusted base, recorded in every certificate):
       callee's future frame), nor, on x86-64, at the return address the call pushed.
   A4. Callees behave as functions of what they can observe (same inputs -> same results).
   A5. (x86-64) The direction flag is clear at entry.
+  A6. Addresses not computed from the entry stack pointer (pointers loaded from memory or returned by callees,
+      plus offsets) don't point into the function's stack window, unless a callee that was given a pointer
+      into the frame produced them.
+  A7. A callee given a pointer into the caller's frame reaches the frame only through such pointers and
+      doesn't depend on their numeric values; it may read and write the caller's live frame except the
+      slots holding saved registers and the return address. Frame addresses it hands back point into
+      that frame, not at those slots.
 """
 
 from __future__ import annotations
@@ -65,6 +72,8 @@ class Counterexample:
     call_results: dict[int, int]
     differs: list[str]
     call_results_hi: dict[int, int] = field(default_factory=dict)   # second return register, 16-byte results
+    # What callee k left in the caller's frame: {k: {offset from the entry stack pointer: byte}} (F2).
+    frame_out: dict[int, dict[int, int]] = field(default_factory=dict)
 
 
 @dataclass
@@ -88,7 +97,22 @@ def assumptions(arch: Arch, inputs: Inputs) -> list[z3.BoolRef]:
 
     A6, addresses not computed from the entry stack pointer stay out of the frame, is added per memory
     access by the executor (symex.Executor._assume_outside_frame), since it constrains values the function
-    loads or receives from callees, not only its inputs."""
+    loads or receives from callees, not only its inputs. It is not applied to what a callee that was given a
+    pointer into the frame returned or left in memory: such a callee may hand back addresses in the frame.
+
+    A7, out-parameters and local buffers (symex.Executor._frame_pointers, spike/rd2/CALLEE-MODELS.md, the
+    "frame" policy): a callee given a pointer into the caller's frame
+      * reaches the frame only through pointers it was given (by this call or an earlier one), and behaves
+        the same wherever the frame is: it doesn't depend on the numeric value of a frame address (C's own
+        rule; the standard assumption of compiler verification);
+      * may read and write any byte of the caller's live frame, from the stack pointer at the call to the
+        entry stack pointer, except the slots where the caller saved callee-saved registers and its return
+        address (no C object lives there). Those bytes are compared at the call (relative to the entry
+        stack pointer, so both versions must lay out their frames alike there; if they don't, the verdict
+        is UNSUPPORTED), and what the callee leaves there is the same in both versions;
+      * only hands back (as its result or in memory) frame addresses inside that frame, not at the saved
+        slots.
+    Nothing here trusts the recovered C."""
     sp0 = inputs.sp0
     a = [
         (sp0 & (arch.stack_align - 1)) == arch.sp_mod_at_entry,
@@ -104,6 +128,11 @@ def assumptions(arch: Arch, inputs: Inputs) -> list[z3.BoolRef]:
         a.append(inputs.named["DF"] == 0)
     a.extend(inputs.facts)              # initial memory holds both binaries' read-only data
     return a
+
+
+# Parts of a difference that mean "the two frames are laid out differently where a callee can see them": the
+# frame model can't compare those, so the verdict is UNSUPPORTED rather than a counterexample.
+LAYOUT = "[frame layout] "
 
 
 def _width(v: z3.BitVecRef, nbytes: int) -> z3.BitVecRef:
@@ -153,9 +182,50 @@ class Differ:
         if ea.tail != eb.tail:
             return [(f"call {k} tail-call mismatch", z3.BoolVal(True))]
         out = [(f"call {k} target", ea.target != eb.target)]
+        pa, pb = ea.frame_ptrs, eb.frame_ptrs
+        n = min(len(ea.args), len(eb.args))
         for i, (x, y) in enumerate(zip(ea.args, eb.args)):
-            out.append((f"call {k} argument {i}", x != y))
+            if i in pa or i in pb:
+                out.extend(self._frame_pointer_parts(k, i, pa.get(i), pb.get(i), declared=True))
+            else:
+                out.append((f"call {k} argument {i}", x != y))
+        for i in sorted((set(pa) | set(pb)) - set(range(n))):
+            out.extend(self._frame_pointer_parts(k, i, pa.get(i), pb.get(i), declared=False))
+        out.extend(self._frame_parts(k, ea.frame, eb.frame))
         out.append((f"call {k} memory seen by callee", self.mem_differs(ea.mem, eb.mem, self.event_probe(k))))
+        return out
+
+    @staticmethod
+    def _frame_pointer_parts(k: int, i: int, ca: int | None, cb: int | None,
+                             declared: bool) -> list[tuple[str, z3.BoolRef]]:
+        """Argument i of call k points into the frame (at offset ca / cb from the entry stack pointer) in at
+        least one version. Raw frame addresses are not compared, their places in the frame are."""
+        if ca is not None and cb is not None:
+            if ca == cb:
+                return []
+            return [(LAYOUT + f"call {k} argument {i} points to entry sp{ca:+d} vs sp{cb:+d}", z3.BoolVal(True))]
+        # A frame pointer in one version only: a difference for a declared argument; in a register the
+        # prototype doesn't declare, the callee may never look at it.
+        tag = "" if declared else LAYOUT
+        return [(tag + f"call {k} argument {i}: a pointer into the stack frame in one version only", z3.BoolVal(True))]
+
+    @staticmethod
+    def _frame_parts(k: int, fa, fb) -> list[tuple[str, z3.BoolRef]]:
+        """The live frame callee k can see (F2): its bytes, relative to the entry stack pointer."""
+        if fa is None and fb is None:
+            return []
+        if fa is None or fb is None:
+            return [(f"call {k}: the callee can see the stack frame in one version only", z3.BoolVal(True))]
+        if fa[0] != fb[0]:
+            return [(LAYOUT + f"call {k}: the callee sees stack frames of different sizes ({-fa[0]} vs "
+                     f"{-fb[0]} bytes)", z3.BoolVal(True))]
+        if fa[2] != fb[2]:
+            return [(LAYOUT + f"call {k}: the two versions keep saved registers in different frame slots",
+                     z3.BoolVal(True))]
+        out = []
+        for x, va, vb in zip(range(fa[0], 0), fa[1], fb[1]):
+            if not va.eq(vb):
+                out.append((f"call {k} stack frame byte at entry sp{x:+d}", va != vb))
         return out
 
     def _parts(self, pa: PathResult, pb: PathResult) -> list[tuple[str, z3.BoolRef]]:
@@ -283,13 +353,19 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     if res == z3.unknown:
         return Result(UNKNOWN, s.reason_unknown(), paths=paths, seconds=secs, smt2=smt2)
     m = _friendly_model(s, arch, inputs, sig)
-    differs = []
+    differs, events = [], []
     for pa, pb, parts in explain:
         if z3.is_true(m.eval(z3.And(*pa.cond, *pb.cond), model_completion=True)):
             differs = [name for name, c in parts if z3.is_true(m.eval(c, model_completion=True))]
+            events = pa.events
             break
+    layout = [name[len(LAYOUT):] for name in differs if name.startswith(LAYOUT)]
+    if layout:
+        return Result(UNSUPPORTED, "a callee can see this function's stack frame, and the two versions lay it "
+                      "out differently there (the prover needs the same layout): " + ", ".join(layout),
+                      paths=paths, seconds=secs)
     return Result(COUNTEREXAMPLE, ", ".join(differs), paths=paths, seconds=secs, smt2=smt2,
-                  counterexample=_extract(m, inputs, differs, query))
+                  counterexample=_extract(m, inputs, differs, query, events))
 
 
 def _assumption_text(arch: Arch) -> list[str]:
@@ -364,7 +440,7 @@ def _decode_array(expr) -> tuple[int, dict[int, int]]:
 
 
 def _mem_reads(fs: list[z3.ExprRef], mem0: z3.ArrayRef) -> list[z3.ExprRef]:
-    """Every address the formulas read from initial memory."""
+    """Every address the formulas read from the array mem0 (initial memory, or another array)."""
     seen: set[int] = set()
     out: list[z3.ExprRef] = []
     todo = list(fs)
@@ -379,7 +455,8 @@ def _mem_reads(fs: list[z3.ExprRef], mem0: z3.ArrayRef) -> list[z3.ExprRef]:
     return out
 
 
-def _extract(m: z3.ModelRef, inputs: Inputs, differs: list[str], query: list[z3.BoolRef]) -> Counterexample:
+def _extract(m: z3.ModelRef, inputs: Inputs, differs: list[str], query: list[z3.BoolRef],
+             events=()) -> Counterexample:
     regs = {name: m.eval(bv, model_completion=True).as_long() for name, bv in inputs.named.items()}
     default, mem = 0, {}
     interp = m.eval(inputs.mem0_raw, model_completion=True)
@@ -394,7 +471,21 @@ def _extract(m: z3.ModelRef, inputs: Inputs, differs: list[str], query: list[z3.
         mem.setdefault(a, m.eval(z3.Select(inputs.mem0_raw, a), model_completion=True).as_long())
     calls = {k: m.eval(v, model_completion=True).as_long() for k, v in inputs._call_results.items()}
     calls_hi = {k: m.eval(v, model_completion=True).as_long() for k, v in inputs._call_results_hi.items()}
-    return Counterexample(regs, default, mem, calls, differs, calls_hi)
+    # What callees left in the frame (on the model's pair of paths, as the first version saw it): only the
+    # bytes they changed. Writing the others back is pointless, and wrong where replay stands in for a value
+    # the model chose, such as a saved return address the CPU can't jump to.
+    frame_out: dict[int, dict[int, int]] = {}
+    for k, ev in enumerate(events):
+        if not ev.frame:
+            continue
+        lo, before, saved = ev.frame
+        for x, old in zip(range(lo, 0), before):
+            if x in saved:
+                continue
+            v = m.eval(z3.Select(inputs.frame_out(k), z3.BitVecVal(x, 64)), model_completion=True).as_long()
+            if m.eval(old, model_completion=True).as_long() != v:
+                frame_out.setdefault(k, {})[x] = v
+    return Counterexample(regs, default, mem, calls, differs, calls_hi, frame_out)
 
 
 # --------------------------------------------------------------------------- linear normalisation
