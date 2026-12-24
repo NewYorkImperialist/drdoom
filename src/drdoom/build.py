@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import functools
+import hashlib
 import os
 import re
 import shutil
@@ -544,7 +545,7 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
         ir = _frontend_ir(cflags, src, work, ("-fno-discard-value-names",))
         _check_ir(ir)
         ll = work / f"{src.stem}.ll"
-        _put(ll, ir.encode())
+        _put(ll, significant_addresses(ir).encode())
         data, _ = _produce(work, obj.name, lambda out: [*cflags, "-Wno-unused-command-line-argument", "-c",
                                                         "-o", str(out), str(ll)],
                            "compile recovered C", (ll,), own=str(src))
@@ -585,7 +586,8 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
         raise BuildError(f"function {func!r} not found after linking", "")
     addr, code = image.function_bytes(func)
     own, own_error = _own_layout(work, exe, image, func, link, obj, src)
-    for f in (obj, work / f"{func}.ll"):  # intermediates (MCP sessions keep every round's folder)
+    # intermediates (MCP sessions keep every round's folder); the object stays when the A16 header names it
+    for f in ((work / f"{func}.ll",) if own is not None else (obj, work / f"{func}.ll")):
         f.unlink(missing_ok=True)
     moved = moved_rodata = None
     if moved_exe is not None:
@@ -661,7 +663,7 @@ def _own_layout(work: Path, exe: Path, image: binfmt.Image, func: str, link, obj
     starts = {s.name: s.addr + placement.section_delta(k) for k, s in enumerate(secs)}
     if len(starts) != len(secs):
         return None, "the recompiled C has two sections of the same name"
-    out = work / f"{func}.own.elf"
+    out = work / f"{func}.own.elf"     # kept, with the object: what the A16 header lines come from
     try:
         data, _ = _produce(work, out.name, lambda o: link(o, starts=starts, relocs=True),
                            "link recovered C with its sections moved", (obj,), own=str(src))
@@ -669,16 +671,25 @@ def _own_layout(work: Path, exe: Path, image: binfmt.Image, func: str, link, obj
         moved = {s.name: s for s in _sections(out)}
         img = binfmt.load(out)
         relocs = _relocations(out, [s.name for s in secs], moved)
+        hashes = (hashlib.sha256(_take(obj)).hexdigest(), hashlib.sha256(data).hexdigest())
     except (BuildError, ValueError) as e:
-        return None, f"linking the recompiled C with its own sections moved failed: {getattr(e, 'msg', e)}"
-    finally:
         out.unlink(missing_ok=True)
+        return None, f"linking the recompiled C with its own sections moved failed: {getattr(e, 'msg', e)}"
+    try:
+        least = _least_input_alignment(obj)
+    except BuildError as e:
+        return None, e.msg
     own = []
     for k, s in enumerate(secs):
         m = moved.get(s.name)
         if m is None or m.addr != starts[s.name] or m.size != s.size:
             return None, f"the recompiled C's own {_printable(s.name)[:40]} did not move as asked"
-        own.append(placement.OwnSection(s.name, s.addr, s.size, s.align, placement.section_delta(k), s.writable,
+        # The distance is aligned only as much as the least aligned input section that can be in this output
+        # section (one of the same kind): a linker aligns each input section by itself, and with one
+        # distance per output section the output's alignment (the most aligned input's) would hold for all
+        # (red team of A16, round 2, G4). Capped at a page: drdoom claims no more.
+        align = min(s.align, least.get((s.writable, s.executable), 1), placement.MAX_ALIGN)
+        own.append(placement.OwnSection(s.name, s.addr, s.size, align, placement.section_delta(k), s.writable,
                                         s.executable, s.data, m.data))
     first = image.functions[func]
     text = next((o for o in own if o.executable and o.addr <= first.addr < o.addr + o.size), None)
@@ -687,10 +698,26 @@ def _own_layout(work: Path, exe: Path, image: binfmt.Image, func: str, link, obj
     maddr, mcode = img.function_bytes(func)
     if maddr != first.addr + text.delta or len(mcode) != first.size:
         return None, "the function did not move with its code section"
-    return placement.OwnLayout(own, mcode, relocs), ""
+    return placement.OwnLayout(own, mcode, relocs, obj.name, hashes[0], out.name, hashes[1]), ""
 
 
 _SHN_ABS = 0xFFF1
+
+
+def _least_input_alignment(obj: Path) -> dict[tuple[bool, bool], int]:
+    """{(writable, executable): the smallest alignment of the object's allocated, non-empty sections of that
+    kind}: the input sections lld may put in an output section of that kind."""
+    b = lief.ELF.parse(str(obj))
+    if b is None:
+        raise BuildError(f"could not read {obj.name}", "")
+    F = lief.ELF.Section.FLAGS
+    out: dict[tuple[bool, bool], int] = {}
+    for s in b.sections:
+        if not s.flags & F.ALLOC.value or not s.size:
+            continue
+        key = (bool(s.flags & F.WRITE.value), bool(s.flags & F.EXECINSTR.value))
+        out[key] = min(out.get(key, 1 << 62), max(s.alignment, 1))
+    return out
 
 
 def _relocations(path: Path, names: list[str], moved: dict[str, _Section]) -> list:
@@ -1010,6 +1037,23 @@ def _frontend_ir(front: list[str], src: Path, work: Path, extra: tuple[str, ...]
     return data.decode(errors="replace")
 
 
+# `unnamed_addr` on a global's definition: the frontend's mark that its address is not significant. Only the
+# leading keywords, before the type and initializer (so a string's bytes can't match).
+_GLOBAL_UNNAMED = re.compile(r"^(@(?:\"[^\"\n]*\"|[-\w.$]+)\s*=\s*(?:\w+\s+)*?)unnamed_addr\s+", re.M)
+
+
+def significant_addresses(ir: str) -> str:
+    """The frontend's IR with no global marked `unnamed_addr`. clang marks every string literal so (C lets
+    equal literals share storage), and LLVM puts such globals in mergeable sections (SHF_MERGE), which a
+    linker merges with equal bytes of other objects: the C's "hello" may then be the original's, though A16
+    says the C's sections overlap nothing (red team of A16, round 2, G2). Without the mark, -O2 (GlobalOpt)
+    marks again only the globals whose address nothing in the code observes (never compared, never
+    escaping), so a merge can't change what the code does; the others go to sections no linker merges. The
+    compiler's own constant pools (.rodata.cst*, whose addresses the C never sees) stay mergeable. The
+    claim is about this build of the C, where equal literals are apart."""
+    return _GLOBAL_UNNAMED.sub(r"\1", ir)
+
+
 def _check_ir(ir: str) -> None:
     """No inline assembly, and nothing only an attribute makes, in the frontend's IR. Run on every route:
     the object can't show inline assembly (it is just instructions there)."""
@@ -1079,7 +1123,7 @@ def _compile_apple_arm64(src: Path, obj: Path, work: Path, arch: Arch) -> tuple[
     _check_ir(ir)
     problem = apple_abi_problem(ir)
     ll = work / f"{src.stem}.ll"
-    _put(ll, retarget_ir(ir, elf_target(arch)).encode())
+    _put(ll, significant_addresses(retarget_ir(ir, elf_target(arch))).encode())
     data, _ = _produce(work, obj.name, lambda out: [
         clang(), f"--target={arch.clang_target_elf}", *COMMON_CFLAGS, *RECOMPILE_CFLAGS, "-ffixed-x18",
         "-mno-outline-atomics", "-Wno-unused-command-line-argument", "-fno-color-diagnostics",

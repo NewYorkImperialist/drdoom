@@ -609,3 +609,48 @@ def test_call_to_an_own_helper_outside_the_function_is_not_certified(target):
     rep, c = check(_calls_where_drdoom_links_the_helper(target), HELPER, "long f(long x)")
     not_certified(rep, c)
     assert "outside the function" in rep.detail, (rep.verdict, rep.detail)
+
+
+# ------------------------------------------------------------------ red team of A16, round 2 (a16-redteam2.md)
+
+@pytest.mark.parametrize("target", ARM)
+def test_arm64_call_out_of_branch_range_gets_a_thunk_not_an_error(target):
+    """G3: lld (and ld64) put a range-extension thunk on a bl that doesn't reach, so the call keeps the C's
+    code nowhere near the callee: &f >> 28 is not fixed."""
+    src = "__attribute__((noinline)) long g(long x) { return x * 7; }\nlong f(long x) { return g(x) + 1; }\n"
+    rep, c = check(original(src, target), "long g(long);\nlong f(long x) { return g(x) + 1 + ((unsigned long)&f >> 28); }\n",
+                   "long f(long x)", ["g"])
+    not_certified(rep, c)
+
+
+def test_own_string_sharing_an_output_section_with_an_aligned_table_is_not_16_aligned():
+    """G4: one distance for the C's whole .rodata made the string as aligned as the 16-aligned table beside
+    it; a real link puts the string section (alignment 1) anywhere."""
+    img = original("static const long k[2] = {3, 5};\nunsigned long f(long x) { return k[x & 1] + 0; }\n",
+                   "x86_64-elf")
+    rep, c = check(img, "static const long k[2] = {3, 5};\n"
+                        "unsigned long f(long x) { return k[x & 1] + ((unsigned long)\"hello\" & 15); }\n",
+                   "unsigned long f(long x)")
+    not_certified(rep, c)
+
+
+NAMES = "const char *const names[2] = {\"hello\", \"world\"};\nlong f(void) { return 0; }\n"
+NAMES_REC = "extern const char *const names[2];\nlong f(void) { return names[0] == \"hello\"; }\n"
+
+
+@pytest.mark.parametrize("target", ["x86_64-elf", "aarch64-elf", "aarch64-macho"])
+def test_string_literal_whose_address_is_compared_is_in_no_mergeable_section(monkeypatch, target):
+    """G2: a linker merges equal string literals across objects (SHF_MERGE), so the C's "hello" could be the
+    original's, and A16 says the C's sections overlap nothing. drdoom's object keeps such a literal (whose
+    address the C compares) out of mergeable sections, so in any link of it the two are apart."""
+    import lief
+    seen = []
+    real = build._check_object
+    monkeypatch.setattr(build, "_check_object", lambda data: (seen.append(data), real(data))[1])
+    img = original(NAMES, target)
+    build.recompile(NAMES_REC, "f", img.arch, {"names": img.symbols["names"]}, base=build.recompile_base(img),
+                    abi=contract.abi_of(img))
+    obj = lief.ELF.parse(seen[-1])
+    F = lief.ELF.Section.FLAGS
+    merged = [s.name for s in obj.sections if s.size and s.flags & F.ALLOC.value and s.flags & F.MERGE.value]
+    assert not merged, merged

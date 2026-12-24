@@ -43,6 +43,9 @@ from drdoom.symex import Unsupported
 # of each (with sign) decodes uniquely, and every one is page-aligned (arm64 adrp) and keeps x86-64's small
 # code model (< 2 GiB) for any image below 1 GiB.
 MAX_SECTIONS = 5
+# The most alignment A16 takes for an own section (build._own_layout): a page. Less is always sound (more
+# placements), and recheck refuses a certificate that claims more.
+MAX_ALIGN = 0x1000
 
 
 def section_delta(k: int) -> int:
@@ -83,6 +86,12 @@ class OwnLayout:
     sections: list[OwnSection]
     moved_code: bytes
     relocs: list[OwnReloc] = field(default_factory=list)
+    # the files these come from, kept in the build's folder, and their sha256 (the certificate header names
+    # them: spike/recheck/recheck.py --object recomputes the A16 lines from them)
+    object_name: str = ""
+    object_sha256: str = ""
+    link_name: str = ""
+    link_sha256: str = ""
 
 
 # What a relocation's field holds and the values lld accepts there (lld's checkInt / checkUInt /
@@ -102,8 +111,10 @@ _FIELDS: dict[str, tuple[str, int, int]] = {
     "AARCH64_LD_PREL_LO19": ("rel", -2**20, 2**20 - 1),         # ldr literal
     "AARCH64_CONDBR19": ("rel", -2**20, 2**20 - 1),
     "AARCH64_TSTBR14": ("rel", -2**15, 2**15 - 1),
-    "AARCH64_CALL26": ("rel", -2**27, 2**27 - 1),               # b, bl: +-128 MiB
-    "AARCH64_JUMP26": ("rel", -2**27, 2**27 - 1),
+    # No CALL26 or JUMP26 (b, bl): out of their +-128 MiB a linker adds a range-extension thunk (lld's
+    # __AArch64AbsLongThunk_*, ld64's branch islands) instead of refusing, so they keep nothing anywhere (red
+    # team of A16, round 2, G3). A thunk clobbers only x16 and x17, which every call clobbers anyway. No other
+    # row has a fallback: lld makes thunks for CALL26 and JUMP26 only, and x86-64 none at all.
 }
 _PAGE = 0xFFF
 # Where user code is: x86-64's lower canonical half, arm64's 48-bit virtual addresses; from the first page.
@@ -486,7 +497,8 @@ class Placement:
         space (from 0x1000; below 2**47 on x86-64, 2**48 on arm64); where every field of the relocations lld
         applied still fits (`fits_of`: on x86-64 an R_X86_64_32 below 4 GiB, an R_X86_64_32S below 2 GiB, a
         rip-relative one within 2 GiB of its instruction; on arm64 an adrp within 4 GiB of its instruction's
-        page, a b or bl within 128 MiB, an adr or literal load within 1 MiB); not overlapping each other, the
+        page, an adr, literal load or conditional branch within 1 MiB; a b or bl keeps nothing, since a linker
+        gives one that doesn't reach a thunk); not overlapping each other, the
         original's segments, or the stack window and the bytes above it (A2)."""
         self._asked = (list(images), sp0, stack_max, above)     # for header()
         out = []
@@ -553,9 +565,16 @@ class Placement:
         out = [f"; The recompiled C's own sections are placed symbolically (assumption A16): {secs}. The "
                "assertions assume_A16_* say where a linker may put them, as the \"; A16\" lines below say "
                "(spike/recheck/recheck.py rebuilds them from these lines)."]
+        lay = self.layout
+        if lay.object_sha256:
+            out.append(f"; A16 object sha256: {lay.object_sha256} ({_printable(lay.object_name)}, the compiled C)")
+        if lay.link_sha256:
+            out.append(f"; A16 placement link sha256: {lay.link_sha256} ({_printable(lay.link_name)}, the C linked "
+                       "with its sections moved, its relocations kept)")
         for k, s in enumerate(self.layout.sections):
+            kind = "code" if s.executable else "writable" if s.writable else "read-only"
             out.append(f"; A16 section {self.vars[k]}: at {s.addr:#x}, {s.size:#x} bytes, aligned to "
-                       f"{max(s.align, 1):#x}")
+                       f"{max(s.align, 1):#x}, {kind}")
         for f in self.fits:
             terms = ([f"+start({self.vars[f.plus]})"] if f.plus is not None else []) + \
                     ([f"-start({self.vars[f.minus]})"] if f.minus is not None else [])

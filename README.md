@@ -496,21 +496,26 @@ A proof is only as good as what it rests on. DrDoom assumes:
 - The recompiled C's own objects (its code, constants, string literals, jump tables,
   static variables) may sit anywhere a linker can put them, and the proof covers every
   such place, not just the one DrDoom links them at (assumption A16): each output
-  section of the C's link gets an unknown distance from DrDoom's address for it,
-  aligned as the section requires, in user address space, wherever every relocation
-  the linker applied to the C's object still fits (on x86-64 an R_X86_64_32 field
-  below 4 GiB, an R_X86_64_32S field below 2 GiB, a rip-relative one within 2 GiB of
-  its instruction, a 64-bit one anywhere; on arm64 an adrp within 4 GiB of its
-  instruction, a b or bl within 128 MiB, an adr or literal load within 1 MiB), and
-  clear of the original's segments, of
-  the stack and of the C's other sections. DrDoom learns which values are addresses of
-  the C's own objects by linking the C a third time with each section moved by its own
-  distance (and keeping that link's relocations). C that matches the
+  section of the C's link gets an unknown distance from DrDoom's address for it, aligned
+  as the least aligned input section of its kind requires (a page at most), in user
+  address space (from 0x1000, below 2**47 on x86-64 and 2**48 on arm64), wherever every
+  relocation the linker applied to the C's object still fits (on x86-64 an R_X86_64_32
+  field below 4 GiB, an R_X86_64_32S field below 2 GiB, a rip-relative one within 2 GiB
+  of its instruction, a 64-bit one anywhere; on arm64 an adrp within 4 GiB of its
+  instruction, an adr, literal load or conditional branch within 1 MiB; a b or bl limits
+  nothing, since a linker gives one that doesn't reach a thunk), and clear of the
+  original's segments, of the stack and of the C's other sections. That is a claim about
+  DrDoom's build of the C, which keeps every object whose address the code can observe
+  (a string literal it compares, say) out of the sections a linker merges with equal
+  bytes of other objects: C whose result depends on whether two equal string literals
+  share storage (unspecified in C) is proven for that build. DrDoom learns which values
+  are addresses of the C's own objects by linking the C a third time with each section
+  moved by its own distance (and keeping that link's relocations). C that matches the
   original only at DrDoom's layout (say, its own buffer's address plus a number chosen
   at run time, which lands on a global of the original there) is sent back. The
-  original's symbols that the C names stay where the original has them. A direct call
-  or jump from the function to other code of the C's own (a static helper clang kept
-  out of line) is refused: the prover follows only the function itself.
+  original's symbols that the C names stay where the original has them. A direct call or
+  jump from the function to other code of the C's own (a static helper clang kept out of
+  line) is refused: the prover follows only the function itself.
 - The stack pointer is ABI-aligned on entry, and that is all that is assumed of where
   it is: the 64 KiB below it (the function's frame, as DrDoom takes it) and the 64 KiB
   above it (the caller's frame and stack arguments) don't wrap around either end of
@@ -759,9 +764,18 @@ a function proven equal can still be badly named.
 > expected failure). Each output section of the C's link gets one unknown distance, not
 > each input section: the linker merges the C's constants and string literals into one
 > section, so the proof takes the distance between a string literal and a constant
-> table as fixed, though a real link may place them apart (C that computes with that
-> distance can be PROVEN). And the C's tables are checked for numbers only in aligned
-> 4- and 8-byte words.
+> table as fixed, though a real link may place them apart. C whose result depends on
+> where one of its objects lies relative to another of its objects in the same output
+> section (a difference, or a comparison, of their addresses) can be PROVEN. Each
+> distance is aligned only as much as the least aligned input section of its kind (a
+> page at most), so the low bits of one object's own address are not taken from its
+> neighbours. And the C's tables are checked for numbers only in aligned 4- and 8-byte
+> words.
+> A16 covers user address space only up to 2**47 (x86-64) and 2**48 (arm64): a system
+> with 5-level paging or 52-bit virtual addresses can place the C above that. And it
+> takes the C's function to stay apart from all other code: a link with `--icf=all` (not
+> lld's default, and not DrDoom's) may fold it into identical code elsewhere, so that its
+> address equals another function's.
 > Details: `spike/SOUNDNESS-AUDIT.md`, `spike/SEMANTICS-VALIDATION.md`, `spike/review/`
 > and the status table in `spike/launch/READINESS.md`.
 
