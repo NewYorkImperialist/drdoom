@@ -385,3 +385,44 @@ def test_docs_do_not_hard_code_the_loop_bound():
     for doc in (root / "skills" / "prove" / "SKILL.md", root / "src" / "drdoom" / "prompts" / "agent_rules.md"):
         t = doc.read_text()
         assert "K=8" not in t and "BOUNDED (K=…)" in t, doc
+
+
+# -- MCP 10: an extern missing from globals, and lld's image-base warning -------------------------------
+
+
+def test_an_extern_missing_from_globals_is_rejected_before_building(x86, tmp_path):
+    from tests.test_prover import CASES
+    args = {"binary": str(x86.path), "function": "bump", "name": "bump", "prototype": prototype("bump"),
+            "c_source": CASES["bump"][1]}
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        return await c.call_tool("drdoom_prove", args)
+    d = call(mcp_server.create_server(store(x86, tmp_path)), steps).structured_content
+    assert d["verdict"] == "REJECTED" and not d.get("build_log")
+    assert "g_counter" in d["feedback"] and "`globals`" in d["feedback"] and "<data_refs>" in d["feedback"]
+
+
+def test_externs_declared_lists_objects_not_functions():
+    src = ("#include <stdint.h>\nextern int g_a, g_b[4];\nextern const uint8_t table[2][3];\n"
+           "extern int (*hook)(int);\nextern int helper(int x);\n/* extern int in_comment; */\n"
+           "int f(int x) { extern int local_one; return helper(x) + g_a; }\n")
+    assert mcp_server.extern_objects(src) == ["g_a", "g_b", "table", "hook", "local_one"]
+
+
+def test_the_image_base_warning_is_left_out_of_build_feedback(x86, tmp_path, monkeypatch):
+    from drdoom import pipeline
+    warn = "ld.lld: warning: --image-base: address isn't multiple of page size: 0x10f000"
+    log = f"link recovered C failed\n{warn}\nld.lld: error: undefined symbol: helper"
+
+    def fake(ctx, rep, rnd, *a, **k):
+        rep.rounds.append(pipeline.Round(rnd, "build", "build error", log))
+        return pipeline.Check(False, "build error", f"BUILD ERROR: {log}", build_log=log)
+    monkeypatch.setattr(pipeline, "check_candidate", fake)
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        return await c.call_tool("drdoom_prove", clamp_args(x86, 1))
+    r = call(mcp_server.create_server(store(x86, tmp_path)), steps)
+    for t in every_text(r):
+        assert "image-base" not in t and "undefined symbol: helper" in t

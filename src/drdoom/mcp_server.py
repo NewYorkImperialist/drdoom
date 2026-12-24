@@ -48,6 +48,7 @@ from pydantic import BaseModel, Field
 
 from drdoom import __version__, binfmt, build, contract, cproto, gaps, outdir, pipeline, sandbox
 from drdoom import config as _config
+from drdoom import scribe as _scribe
 from drdoom import decompile as _decompile
 from drdoom import setup as _setup
 from drdoom.decompile import DecompiledFunction
@@ -378,17 +379,14 @@ class Session:
             if progress is not None:
                 progress(f"{PHASE_TEXT.get(p, p)}: {cand.name} for {self.shown(e)} @ {e:#x} (attempt {rnd + 1})")
         try:
-            # The text rules build.py enforces before clang runs (no pragma, no ##, no stray control
-            # characters) are drdoom's checks on the C, so they are REJECTED, not a BUILD ERROR.
-            build._clean_source(cand.c_source)
-        except build.BuildError as err:
-            text_rule: str | None = err.msg
-        else:
-            text_rule = None
-        try:
-            check = (pipeline._reject(rep, rnd, [text_rule]) if text_rule else
+            check = (pipeline._reject(rep, rnd, early) if (early := precheck(cand, callees)) else
                      pipeline.check_candidate(ctx, rep, rnd, request, cand, code, callee_sigs,
                                               original_prototype=f.signature or "", phase=phase))
+            if check.kind == "build error":
+                check = dataclasses.replace(check, feedback=drop_link_noise(check.feedback),
+                                            build_log=drop_link_noise(check.build_log))
+                if rep.rounds:
+                    rep.rounds[-1].detail = drop_link_noise(rep.rounds[-1].detail)
         except Exception as err:  # noqa: BLE001 - report it to the agent; the server keeps going
             log.exception("check_candidate crashed on %#x", e)
             rep.verdict, rep.detail = FAILED, f"internal error: {type(err).__name__}: {err}"
@@ -593,6 +591,59 @@ class Session:
                     pass
             n += 1
         return n
+
+
+def precheck(cand: ScribeResult, callees: list) -> list[str]:
+    """Problems with the C found before anything is compiled, beyond pipeline.lint: the text rules
+    build.py enforces before clang runs (no pragma, no ##, no stray control characters), which are drdoom's
+    checks on the C and so REJECTED, not a BUILD ERROR; and externs the C declares but `globals` leaves out,
+    which would only fail at the link."""
+    try:
+        build._clean_source(cand.c_source)
+    except build.BuildError as err:
+        return [err.msg]
+    given = {g.name for g in cand.globals} | {c.name for c in callees}
+    return [f"`{n}` is declared extern in c_source but is not in `globals`: add {{\"name\": \"{n}\", \"address\": "
+            "...}} with its address from <data_refs> or <strings> (or call it by its name under <callees> if it "
+            "is a function)" for n in extern_objects(cand.c_source) if n not in given]
+
+
+_EXTERN = re.compile(r"\bextern\b([^;{}]*);")
+_FN_POINTER = re.compile(r"\(\s*\*+\s*(?:const\s+)?([A-Za-z_]\w*)\s*\)")
+_DECLARED = re.compile(r"([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*$")
+
+
+def extern_objects(c_source: str) -> list[str]:
+    """Names of the data objects c_source declares `extern` (not functions; comments and strings ignored)."""
+    out: list[str] = []
+    for m in _EXTERN.finditer(_scribe._code_text(c_source)):
+        pieces, depth, cur = [], 0, ""
+        for ch in m.group(1):
+            depth += (ch in "([") - (ch in ")]")
+            if ch == "," and depth == 0:
+                pieces.append(cur)
+                cur = ""
+            else:
+                cur += ch
+        pieces.append(cur)
+        for piece in pieces:
+            if "=" in piece:
+                continue                          # an initializer makes it a definition
+            fp = _FN_POINTER.search(piece)
+            name = fp.group(1) if fp else None if "(" in piece else (
+                d.group(1) if (d := _DECLARED.search(piece.strip())) else None)
+            if name and name not in out:
+                out.append(name)
+    return out
+
+
+_LINK_NOISE = re.compile(r"^ld\.lld: warning: --image-base: address isn't multiple of page size.*\n?", re.M)
+
+
+def drop_link_noise(log: str) -> str:
+    """Build output without lld's warning about the recompile's image base (the base is chosen on purpose;
+    the warning says nothing about the C)."""
+    return _LINK_NOISE.sub("", log) if log else log
 
 
 _MISSING_CALLEE = " is not one of the given callees"
