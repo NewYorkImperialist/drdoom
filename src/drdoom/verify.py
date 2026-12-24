@@ -175,11 +175,16 @@ def float_layout(facts, arch: Arch, pinned: dict[str, int], reasons=()) -> repla
 
 
 # A recursive version gets far fewer steps: random arguments recurse for as long as they are let, and each call
-# the emulator hooks costs more the deeper the stack. A run that uses them up says nothing.
+# the emulator hooks costs more the deeper the stack. A run in which neither version returns and a recursive
+# one uses them up says nothing; one in which the other version returned is retried (Pair._execute).
 RECURSIVE_STEPS = 3_000
 RECURSIVE_CALLS = 64
 LIMIT_RECURSION = "recursion deeper than the emulator runs it"
 RETRY_STEPS = 64 * 200_000      # steps for the slower version when only one returned in the normal budget
+# The retry of a recursive version when the other returned. Its hooked calls stay capped (each copies the
+# stack the function owns, which grows with the depth), less tightly than in the first run.
+RECURSIVE_RETRY_STEPS = 64 * RECURSIVE_STEPS
+RECURSIVE_RETRY_CALLS = 8 * RECURSIVE_CALLS
 
 
 class Pair:
@@ -454,7 +459,11 @@ class Pair:
         return ra, rb
 
     def _too_deep(self, ra: replay.Run, rb: replay.Run) -> bool:
-        """A recursive version ran out of steps: that run says nothing (it need not diverge)."""
+        """Neither version returned and a recursive one ran out of steps: that run says nothing (it need not
+        diverge). Not when the other version returned: then the one still running after _execute's retry
+        is a difference (it may recurse without end, a stack overflow on hardware)."""
+        if ra.error is None or rb.error is None:
+            return False
         return any(r.out_of_steps and mine for r, mine in zip((ra, rb), self.recursive))
 
     def _execute(self, sc: replay.Scenario, count_visits: bool = False,
@@ -463,19 +472,21 @@ class Pair:
         targets = self.callees | set(callees)
         kw = dict(protect=self.code_ranges, fixed=self.fixed, readonly=self.readonly, count_visits=count_visits,
                   floats=self.floats, never_returns=self.ends.stops_at if self.ends else None)
-        retry = RETRY_STEPS
         if any(self.recursive):
             kw.update(max_insns=RECURSIVE_STEPS, max_calls=RECURSIVE_CALLS)
-            retry = 64 * RECURSIVE_STEPS
         ra = replay.execute(self.arch, self.segments, self.entry, sc, callees, targets, **kw)
         rb = replay.execute(self.arch, self.segments, self.rec.base, sc, callees, targets, **kw,
                             side="recompiled")
         # One version returned and the other ran out of steps: often only a speed difference (a
-        # vectorized original against a plain loop). Give the slow one far more steps before calling it a
-        # difference; one that still doesn't return is reported (it may never terminate).
-        if ra.out_of_steps != rb.out_of_steps and (ra.error is None or rb.error is None) \
-                and not self._too_deep(ra, rb):
-            budget = dict(kw, max_insns=retry)
+        # vectorized original against a plain loop, a recursion deeper than RECURSIVE_STEPS). Give the slow
+        # one far more steps before calling it a difference; one that still doesn't return is reported (it
+        # may never terminate, or recurse until the stack overflows). A version that doesn't call itself
+        # gets main's budget and call limit, as in a pair with no recursion: the recursive caps would
+        # report a correct loop that makes more than RECURSIVE_CALLS calls.
+        if ra.out_of_steps != rb.out_of_steps and (ra.error is None or rb.error is None):
+            mine = self.recursive[0 if ra.out_of_steps else 1]
+            budget = dict(kw, max_insns=RECURSIVE_RETRY_STEPS, max_calls=RECURSIVE_RETRY_CALLS) if mine \
+                else dict(kw, max_insns=RETRY_STEPS, max_calls=None)
             if ra.out_of_steps:
                 ra = replay.execute(self.arch, self.segments, self.entry, sc, callees, targets, **budget)
             else:
