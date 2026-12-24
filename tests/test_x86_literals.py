@@ -609,3 +609,15 @@ def test_call_to_an_own_helper_outside_the_function_is_not_certified(target):
     rep, c = check(_calls_where_drdoom_links_the_helper(target), HELPER, "long f(long x)")
     not_certified(rep, c)
     assert "outside the function" in rep.detail, (rep.verdict, rep.detail)
+
+
+# ------------------------------------------------------------------ red team of A16, round 2 (a16-redteam2.md)
+
+@pytest.mark.parametrize("target", ARM)
+def test_arm64_call_out_of_branch_range_gets_a_thunk_not_an_error(target):
+    """G3: lld (and ld64) put a range-extension thunk on a bl that doesn't reach, so the call keeps the C's
+    code nowhere near the callee: &f >> 28 is not fixed."""
+    src = "__attribute__((noinline)) long g(long x) { return x * 7; }\nlong f(long x) { return g(x) + 1; }\n"
+    rep, c = check(original(src, target), "long g(long);\nlong f(long x) { return g(x) + 1 + ((unsigned long)&f >> 28); }\n",
+                   "long f(long x)", ["g"])
+    not_certified(rep, c)

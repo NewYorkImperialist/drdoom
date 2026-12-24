@@ -102,8 +102,10 @@ _FIELDS: dict[str, tuple[str, int, int]] = {
     "AARCH64_LD_PREL_LO19": ("rel", -2**20, 2**20 - 1),         # ldr literal
     "AARCH64_CONDBR19": ("rel", -2**20, 2**20 - 1),
     "AARCH64_TSTBR14": ("rel", -2**15, 2**15 - 1),
-    "AARCH64_CALL26": ("rel", -2**27, 2**27 - 1),               # b, bl: +-128 MiB
-    "AARCH64_JUMP26": ("rel", -2**27, 2**27 - 1),
+    # No CALL26 or JUMP26 (b, bl): out of their +-128 MiB a linker adds a range-extension thunk (lld's
+    # __AArch64AbsLongThunk_*, ld64's branch islands) instead of refusing, so they keep nothing anywhere (red
+    # team of A16, round 2, G3). A thunk clobbers only x16 and x17, which every call clobbers anyway. No other
+    # row has a fallback: lld makes thunks for CALL26 and JUMP26 only, and x86-64 none at all.
 }
 _PAGE = 0xFFF
 # Where user code is: x86-64's lower canonical half, arm64's 48-bit virtual addresses; from the first page.
@@ -486,7 +488,8 @@ class Placement:
         space (from 0x1000; below 2**47 on x86-64, 2**48 on arm64); where every field of the relocations lld
         applied still fits (`fits_of`: on x86-64 an R_X86_64_32 below 4 GiB, an R_X86_64_32S below 2 GiB, a
         rip-relative one within 2 GiB of its instruction; on arm64 an adrp within 4 GiB of its instruction's
-        page, a b or bl within 128 MiB, an adr or literal load within 1 MiB); not overlapping each other, the
+        page, an adr, literal load or conditional branch within 1 MiB; a b or bl keeps nothing, since a linker
+        gives one that doesn't reach a thunk); not overlapping each other, the
         original's segments, or the stack window and the bytes above it (A2)."""
         self._asked = (list(images), sp0, stack_max, above)     # for header()
         out = []
