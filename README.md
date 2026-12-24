@@ -401,7 +401,14 @@ A proof is only as good as what it rests on. DrDoom assumes:
   on aarch64 Linux). Recovered C that uses an address from the original as a plain
   number would be right only at that address, so DrDoom sends such C back before
   proving it and asks for the symbol instead (unless the original function uses the
-  same absolute address itself).
+  same absolute address itself). That covers an address the C computes (`0x2000 +
+  0x800 * 4`, or an address of its own object plus a constant): every constant the
+  recompiled code computes that falls in the image counts, except what is computed
+  from the original's symbols (DrDoom links the recompiled code a second time with
+  those moved, and sees what moves). A constant added to such an address only at run
+  time is not seen. The other way round, C that names a symbol where the original uses the
+  same value as a plain number (also one it compares with in pieces) is sent back too,
+  unless the image can't move (an x86-64 non-PIE executable).
 - The stack pointer is ABI-aligned on entry, and that is all that is assumed of where
   it is: the 64 KiB below it (the function's frame, as DrDoom takes it) and the 64 KiB
   above it (the caller's frame and stack arguments) don't wrap around either end of
@@ -494,6 +501,14 @@ A proof is only as good as what it rests on. DrDoom assumes:
   callee and the two versions could hold different values there, the proof is labelled
   "assumes a register the original left untouched across earlier calls holds nothing the next
   callee reads ..." (`clobber` in `drdoom/equiv.py`).
+  A jump the original makes out of the function is taken for a tail call, so its
+  target must be a function: one named as a part of a function (GCC's `f.cold`), or
+  code there that uses what the jump left in registers no call passes (x86-64 RAX,
+  R11; arm64 x9-x17; argument registers past a prototype for code with no symbol), in
+  the flags or below the stack pointer, or that returns the jumper's RAX untouched,
+  is not proven. In a stripped binary, where a cold part has no name, a target with
+  no symbol is also not proven when that check can't follow all its paths (an
+  indirect jump through a jump table, say).
 - Where no prototype says how many stack arguments a call has (no prototype, a
   function-pointer type, a variadic callee's extra arguments, or a prototype from
   Ghidra or from recovered C that was not proven, which may miss a parameter), the

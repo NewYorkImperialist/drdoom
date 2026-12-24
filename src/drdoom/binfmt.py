@@ -62,6 +62,12 @@ class Image:
     functions: dict[str, Function] = field(default_factory=dict)
     symbols: dict[str, int] = field(default_factory=dict)   # every named symbol (functions and data)
     fmt: str = "elf"                         # container format: "elf" or "macho"
+    # The loader maps the image only at its link address (an ELF ET_EXEC, a Mach-O executable without
+    # MH_PIE): there a symbol's address and the same number are equal on every run.
+    fixed: bool = False
+    # [(address, size)] of code bytes the loader rewrites with an address that moves with the image (text
+    # relocations, written here at the link address): an absolute operand there is not a plain number.
+    moving: tuple[tuple[int, int], ...] = ()
 
     def read(self, addr: int, n: int) -> bytes:
         for s in self.segments:
@@ -549,6 +555,7 @@ def _load_elf(path: Path, b: lief.ELF.Binary, arch: Arch) -> Image:
     for a in resolved:
         if not any(s.addr <= a and a + 8 <= s.addr + len(s.data) for s in segs):
             unknown.append((a, a + 8, "RELATIVE"))
+    moving = _in_code(segs, resolved)
     holes = [(lo, hi) for lo, hi, _ in unknown]
     # .dynamic: the loader writes into it (DT_DEBUG; glibc also relocates d_ptr in place).
     holes += [(s.virtual_address, s.virtual_address + s.virtual_size) for s in b.segments
@@ -580,7 +587,14 @@ def _load_elf(path: Path, b: lief.ELF.Binary, arch: Arch) -> Image:
             syms[sym.name] = sym.value
         if sym.type == lief.ELF.Symbol.TYPE.FUNC and sym.value and sym.size:
             funcs[sym.name] = Function(sym.name, sym.value, sym.size)
-    return Image(path, arch, segs, rodata, funcs, syms, "elf")
+    return Image(path, arch, segs, rodata, funcs, syms, "elf",
+                 fixed=b.header.file_type == lief.ELF.Header.FILE_TYPE.EXEC, moving=moving)
+
+
+def _in_code(segs: list[Segment], slots) -> tuple[tuple[int, int], ...]:
+    """The 8-byte fixup slots among `slots` that lie in executable segments."""
+    return tuple(sorted((a, 8) for a in slots
+                        if any(s.executable and s.addr <= a and a + 8 <= s.addr + len(s.data) for s in segs)))
 
 
 SG_READ_ONLY = 0x10    # Mach-O segment flag: dyld write-protects the segment after its fixups
@@ -674,7 +688,10 @@ def _load_macho(path: Path, b: lief.MachO.Binary, arch: Arch) -> Image:
         funcs[name] = Function(name, a, end - a)
     syms = {(s.name[1:] if s.name.startswith("_") else s.name): s.value
             for s in b.symbols if s.name and s.value}
-    return Image(path, arch, segs, rodata, funcs, syms, "macho")
+    pie = bool(b.header.flags & 0x200000)                 # MH_PIE
+    return Image(path, arch, segs, rodata, funcs, syms, "macho",
+                 fixed=b.header.file_type == lief.MachO.Header.FILE_TYPE.EXECUTE and not pie,
+                 moving=_in_code(segs, resolved))
 
 
 # Comments, string and character literals (skipped), and integer literals (checked).

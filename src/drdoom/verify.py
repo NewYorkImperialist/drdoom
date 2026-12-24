@@ -202,58 +202,107 @@ class Pair:
         self.readonly = ([(a, a + len(d)) for im in images for a, d in im.rodata if d]
                          + [(s.addr, s.addr + len(s.data)) for im in images for s in im.segments
                             if not s.writable])
-        self._refusals: dict[int, str | None] = {}
+        self._refusals: dict[tuple[int, bool], str | None] = {}
         self._names: dict[int, list[str]] | None = None
+        self._programs: list | None = None
 
-    def call_refusal(self, addr: int) -> str | None:
+    def call_refusal(self, addr: int, tail: bool = False) -> str | None:
         """Why the prover can't model a direct call to `addr` in the original binary, or None (equiv.check's
-        call_refusal; also asked about every jump out of the function, which it takes for a tail call): a
-        function that returns twice, named by a symbol at that address (setjmp: main review 5, F2); a part of
-        a function rather than a function (GCC's `f.cold`, or an address inside a known function past its
-        entry: red team R1), which may read registers, flags and stack its parent left, none of them
-        compared."""
-        if addr not in self._refusals:
-            if self._names is None:
-                self._names = {}
-                for n, a in getattr(self.original, "symbols", {}).items():
-                    self._names.setdefault(a, []).append(n)
-            why = None
-            names = self._names.get(addr, [])
-            twice = sorted({t for n in names if (t := abi_facts.returns_twice_name(n))})
-            if twice:
-                why = abi_facts.RETURNS_TWICE_TEXT.format(who=f"{twice[0]}")
-            cold = sorted(n for n in names
-                          if n.endswith(".cold") or ".cold." in n and n.rpartition(".cold.")[2].isdigit())
-            inside = [f for f in getattr(self.original, "functions", {}).values()
-                      if f.addr < addr < f.addr + f.size]
-            if why is None and cold:
-                # Names from the binary reach the agent in the prover's reason: plain names only.
-                why = (f"{shown_name(cold[0], addr)} is the cold part of a function split by the compiler, not a function: it may "
-                       "read registers, flags and stack its parent left, which the prover does not compare")
-            elif why is None and inside:
-                why = (f"the target is inside {shown_name(inside[0].name, inside[0].addr)} (past its entry at {inside[0].addr:#x}), not a "
-                       "function entry: that code may read registers, flags and stack the jump left, which the "
-                       "prover does not compare")
-            fn = self.original.function_at(addr) if hasattr(self.original, "function_at") else None
-            if why is None and fn is not None and fn.size:
-                # Code that breaks the calling convention (main review 5 F6: LLVM's outlined fragments).
-                try:
-                    body = self.original.read(addr, fn.size)
-                except Exception:  # noqa: BLE001 - bytes the image can't give: nothing to scan
-                    body = b""
-                csig = self.callee_sigs.get(addr)
-                # Whether it takes stack arguments: known only from a signature its own proof bounds (a prototype
-                # may miss a stack parameter, review H3); unknown, only writes to the caller's frame count.
-                many = csig is not None and (csig.variadic or len(csig.arg_bytes) > len(self.arch.arg_regs))
-                stack = True if many else False if csig is not None and csig.trusted else None
-                from drdoom.symex import convention_breaks
-                breaks = convention_breaks(self.arch, body, addr, stack_args=stack) if body else []
-                if breaks:
-                    kind = " (a fragment LLVM's machine outliner made)" if "OUTLINED_FUNCTION" in fn.name else ""
-                    why = (f"the callee {shown_name(fn.name, addr)}{kind} breaks the C calling convention the prover assumes of every "
-                           f"callee: it {breaks[0]}")
-            self._refusals[addr] = why
-        return self._refusals[addr]
+        call_refusal; also asked about every jump out of the function, which it takes for a tail call: then
+        `tail`): a function that returns twice, named by a symbol at that address (setjmp: main review 5,
+        F2); a part of a function rather than a function (GCC's `f.cold`, or an address inside a known
+        function past its entry: red team R1), which may read registers, flags and stack its parent left,
+        none of them compared; code that breaks the calling convention (F6).
+
+        A tail jump's target is also walked (symex.borrowed_state): code that uses what its jumper left in
+        registers no call passes, in the flags or below the stack pointer, or hands the jumper's RAX back
+        as the result, is no C function, whatever its name. In a stripped binary GCC's cold part has no
+        name to give it away, so there a target with no symbol is refused also when the walk can't follow
+        all its paths."""
+        key = (addr, tail)
+        if key not in self._refusals:
+            why = self._entry_refusal(addr)
+            if why is None and tail:
+                why = self._borrow_refusal(addr)
+            self._refusals[key] = why
+        return self._refusals[key]
+
+    def _stack_args(self, addr: int) -> bool | None:
+        """Whether a callee takes stack arguments: known only from a signature its own proof bounds (a
+        prototype may miss a stack parameter, review H3); None: unknown."""
+        csig = self.callee_sigs.get(addr)
+        many = csig is not None and (csig.variadic or len(csig.arg_bytes) > len(self.arch.arg_regs))
+        return True if many else False if csig is not None and csig.trusted else None
+
+    def _code_from(self, addr: int, limit: int = 0x1000) -> bytes:
+        """The original's code bytes from `addr` to the end of its executable segment (at most `limit`)."""
+        for seg in getattr(self.original, "segments", ()):
+            if seg.executable and seg.addr <= addr < seg.addr + len(seg.data):
+                return seg.data[addr - seg.addr:addr - seg.addr + limit]
+        return b""
+
+    def _entry_refusal(self, addr: int) -> str | None:
+        if self._names is None:
+            self._names = {}
+            for n, a in getattr(self.original, "symbols", {}).items():
+                self._names.setdefault(a, []).append(n)
+        why = None
+        names = self._names.get(addr, [])
+        twice = sorted({t for n in names if (t := abi_facts.returns_twice_name(n))})
+        if twice:
+            why = abi_facts.RETURNS_TWICE_TEXT.format(who=f"{twice[0]}")
+        cold = sorted(n for n in names
+                      if n.endswith(".cold") or ".cold." in n and n.rpartition(".cold.")[2].isdigit())
+        inside = [f for f in getattr(self.original, "functions", {}).values()
+                  if f.addr < addr < f.addr + f.size]
+        if why is None and cold:
+            # Names from the binary reach the agent in the prover's reason: plain names only.
+            why = (f"{shown_name(cold[0], addr)} is the cold part of a function split by the compiler, not a function: it may "
+                   "read registers, flags and stack its parent left, which the prover does not compare")
+        elif why is None and inside:
+            why = (f"the target is inside {shown_name(inside[0].name, inside[0].addr)} (past its entry at {inside[0].addr:#x}), not a "
+                   "function entry: that code may read registers, flags and stack the jump left, which the "
+                   "prover does not compare")
+        fn = self.original.function_at(addr) if hasattr(self.original, "function_at") else None
+        if why is None:
+            # Code that breaks the calling convention (main review 5 F6: LLVM's outlined fragments). With no
+            # symbol (a stripped binary) the scan runs from the address to the first branch all the same.
+            try:
+                body = self.original.read(addr, fn.size) if fn is not None and fn.size else \
+                    b"" if fn is not None or names else self._code_from(addr)
+            except Exception:  # noqa: BLE001 - bytes the image can't give: nothing to scan
+                body = b""
+            from drdoom.symex import convention_breaks
+            breaks = convention_breaks(self.arch, body, addr, stack_args=self._stack_args(addr)) if body else []
+            if breaks:
+                who = shown_name(fn.name, addr) if fn is not None else f"at {addr:#x}"
+                kind = " (a fragment LLVM's machine outliner made)" if fn is not None and "OUTLINED_FUNCTION" in fn.name else ""
+                why = (f"the callee {who}{kind} breaks the C calling convention the prover assumes of every "
+                       f"callee: it {breaks[0]}")
+        return why
+
+    def _borrow_refusal(self, addr: int) -> str | None:
+        from drdoom.symex import Program, borrowed_state
+        if self._programs is None:
+            self._programs = [Program(self.arch, seg.data, seg.addr)
+                              for seg in getattr(self.original, "segments", ()) if seg.executable]
+        csig = self.callee_sigs.get(addr)
+        ret = 0 if self.sig is None else 8 if self.sig.sret else min(self.sig.ret_bytes, 8)
+        # A target with no symbol may be no function at all: a signature for it (Ghidra's guess) is no reason
+        # to leave the argument registers past it uncompared.
+        nargs = None if csig is None or csig.variadic or self._names.get(addr) else len(csig.arg_bytes)
+        uses, unfollowed = borrowed_state(self.arch, self._programs, addr, variadic=bool(csig and csig.variadic),
+                                          stack_args=self._stack_args(addr), ret_bytes=ret, nargs=nargs)
+        if uses:
+            return (f"the jump to {addr:#x} is taken for a tail call, but the code there is not a C function of "
+                    f"what a call passes (a part of a function split by the compiler, say): it {uses[0]}; the "
+                    "prover does not compare that")
+        if unfollowed and not self._names.get(addr):
+            return (f"the jump to {addr:#x} is taken for a tail call to code with no symbol, which may be a part "
+                    "of a function split by the compiler (GCC's cold parts in a stripped binary) that uses values "
+                    "its jumper left in registers, flags or stack no call passes; the check for that could not "
+                    f"follow every path ({unfollowed})")
+        return None
 
     def prove(self, timeout_ms: int | None = None, loop_bound: int = equiv.DEFAULT_LOOP_BOUND,
               rlimit: int = equiv.MAIN_RLIMIT) -> equiv.Result:

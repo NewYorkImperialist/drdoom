@@ -1047,18 +1047,31 @@ def address_literal_problems(image: binfmt.Image, entry: int, code: bytes, c_sou
     relative to its own address: then the original is no more movable than the C (a non-PIC binary)."""
     hits = binfmt.address_literals(c_source, image)
     arch = image.arch
-    # arm64 code reaches every symbol relative to its own address (adrp), so an absolute constant in the
-    # recompiled code that is an address in the image is a number the C computed, however it wrote it (main
-    # review 5 F5: `0x2000 + 0x800 * 4`, a quotient, a shift); and a symbol reference there where the
-    # original has the same value as a plain number is the mirror case (red team R4). x86-64 recompiled code
-    # is not PIC, so its absolute constants include symbol references: only the C's own literals count there.
-    pic = arch.name == "aarch64"
+    # Every absolute in-image constant the recompiled code computes from the C's own numbers is checked like
+    # a literal, however the C wrote it (main review 5 F5: `0x2000 + 0x800 * 4`, a quotient, a shift); and a
+    # symbol reference where the original has the same value as a plain number is the mirror case (red team
+    # R4). That needs to tell an address of the original from the C's own numbers in the recompiled code.
+    # build.recompile links the code a second time with the original's symbols moved (Recompiled.moved):
+    # what moves with them is computed from the original's addresses; what stays is computed without them,
+    # from the C's numbers and the addresses of its own objects (a static buffer, the function itself, a
+    # jump table), which sit where drdoom links them: `(long)buf + K` landing in the original is as much a
+    # literal as the number. (x86-64 recompiled code is not PIC, so its absolute operands include symbols'
+    # addresses; the linker's relocations would say which, but not whose object the value then points into.)
+    # Without the second link: arm64 code reaches symbols relative to its own address (adrp), so its absolute
+    # constants are numbers (not so its own objects' addresses); on x86-64 only the C's literals count.
+    moved = getattr(rec, "moved", None)
+    pic = arch.name == "aarch64" or moved is not None
     if not hits and not pic:
         return []
     in_image = [(lo, hi) for lo, hi in image.ranges()]
-    rec_abs, rec_rel = retuse.placed_constants(arch, rec.base, rec.code)
+    if moved is not None:
+        rec_abs, rec_rel = retuse.moved_constants(arch, rec.base, rec.code, moved, build.MOVED)
+    else:
+        rec_abs, rec_rel = retuse.placed_constants(arch, rec.base, rec.code)
     rec_addrs = sorted(c for c in rec_abs if c >= 0x1000 and any(lo <= c < hi for lo, hi in in_image))
-    orig_abs, orig_rel = retuse.placed_constants(arch, entry, code)
+    # The original's absolute operands that the loader relocates (text relocations) move with the image.
+    orig_moving = [(a, n) for a, n in getattr(image, "moving", ()) if entry <= a < entry + len(code)]
+    orig_abs, orig_rel, orig_split = retuse.placed_constants(arch, entry, code, orig_moving, split=True)
     names = {}
     for n, a in sorted(image.symbols.items(), key=lambda t: t[1]):
         if not _MAPPING_SYMBOL.match(n):
@@ -1067,7 +1080,15 @@ def address_literal_problems(image: binfmt.Image, entry: int, code: bytes, c_sou
     problems, seen = [], set()
     if pic:
         hits = list(hits) + [(None, c, None) for c in rec_addrs if all(abs(c - v) >= NEAR for _, v, _ in hits)]
-        for c in sorted(rec_rel & orig_abs - orig_rel):
+    # R4 matters only where the image can move: in an x86-64 ET_EXEC (non-PIE, the usual x86 build), the
+    # original's `mov edi, offset g` is an absolute operand too, and there g's address and the number are
+    # equal on every run. (arm64 code never holds a symbol's address as an absolute operand, so there a
+    # plain number is a number, and C that names a symbol for it is sent back in a fixed image too: not
+    # needed for soundness there, but a misreading.) The original's plain numbers include those it compares
+    # with in pieces (`sub x8, x0, #0x220, lsl #12; cmp x8, #0x168`, `add rdi, -V; cmp rdi, 1000`).
+    if pic and not (getattr(image, "fixed", False) and arch.name == "x86_64"):
+        plain = (orig_abs | orig_split) - orig_rel
+        for c in sorted(rec_rel & plain):
             if c < 0x1000 or not any(lo <= c < hi for lo, hi in in_image):
                 continue
             i = bisect.bisect_right(starts, c) - 1

@@ -471,12 +471,21 @@ def recompile_base(original: binfmt.Image) -> int:
     return (end + 0x10_0000 + 0xFFFF) & ~0xFFFF
 
 
+# How far the second link of recovered code moves the original's symbols (Recompiled.moved): page-aligned
+# (arm64 adrp), and small, so every branch and PC-relative reference still reaches.
+MOVED = 0x10_0000
+
+
 @dataclass
 class Recompiled:
     image: binfmt.Image
     code: bytes
     base: int
     path: Path
+    # The function's code linked again with every pinned symbol (the original's) MOVED higher, at the same
+    # place: what changes is computed from the original's addresses, what stays is the C's own numbers and
+    # addresses of its own objects (pipeline.address_literal_problems). None if that link differs otherwise.
+    moved: bytes | None = None
 
 
 def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
@@ -509,19 +518,37 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
                            "compile recovered C", (src,), own=str(src))
         _put(obj, data)
 
-    def link(out: Path) -> list[str]:
+    def link(out: Path, pins: dict[str, int] = pinned) -> list[str]:
         cmd = [tool("ld.lld"), *LLD_FLAGS, f"--entry={func}", f"-Ttext={base:#x}",
                f"--image-base={base - 0x1000:#x}", "-o", str(out), str(obj)]
-        return cmd + [f"--defsym={name}={addr:#x}" for name, addr in sorted(pinned.items())]
+        return cmd + [f"--defsym={name}={addr:#x}" for name, addr in sorted(pins.items())]
     data, _ = _produce(work, exe.name, link, "link recovered C", (obj,), own=str(src))
     _put(exe, data)
+    moved_exe = work / f"{func}.moved.elf"
+    try:
+        moved_pins = {n: a + MOVED for n, a in pinned.items()}
+        mdata, _ = _produce(work, moved_exe.name, lambda out: link(out, moved_pins), "link recovered C again",
+                            (obj,), own=str(src))
+        _put(moved_exe, mdata)
+    except BuildError:
+        moved_exe = None
     for f in (obj, work / f"{func}.ll"):  # intermediates (MCP sessions keep every round's folder)
         f.unlink(missing_ok=True)
     image = binfmt.load(exe)
     if func not in image.functions:
         raise BuildError(f"function {func!r} not found after linking", "")
     addr, code = image.function_bytes(func)
-    rec = Recompiled(image, code, addr, exe)
+    moved = None
+    if moved_exe is not None:
+        try:
+            other = binfmt.load(moved_exe)
+            if func in other.functions and other.functions[func].addr == addr \
+                    and other.functions[func].size == len(code):
+                moved = other.function_bytes(func)[1]
+        except Exception:  # noqa: BLE001 - no second view: the literal check falls back to the C's text
+            moved = None
+        moved_exe.unlink(missing_ok=True)
+    rec = Recompiled(image, code, addr, exe, moved)
     if unsupported:
         raise Unsupported(unsupported, rec)
     return rec

@@ -760,15 +760,23 @@ _SHIFT = 0x4000_0000          # a second, page-aligned placement of the code, fa
 _FOLD = {_OP.INT_ADD: lambda a, b: a + b, _OP.INT_SUB: lambda a, b: a - b, _OP.INT_OR: lambda a, b: a | b,
          _OP.INT_AND: lambda a, b: a & b, _OP.INT_XOR: lambda a, b: a ^ b,
          _OP.INT_LEFT: lambda a, b: a << b if b < 64 else 0}
+_COMPARE = {_OP.INT_EQUAL, _OP.INT_NOTEQUAL, _OP.INT_LESS, _OP.INT_SLESS, _OP.INT_LESSEQUAL, _OP.INT_SLESSEQUAL,
+            _OP.INT_CARRY, _OP.INT_SCARRY, _OP.INT_SBORROW}
 
 
-def _code_values(lifter: _Lifter, start: int, code: bytes) -> set[int]:
+def _code_values(lifter: _Lifter, start: int, code: bytes, split: set[int] | None = None) -> set[int]:
     """Values the code at `start` uses or computes from constants alone (linear sweep): constant operands,
     direct memory addresses, and what COPY/extension/ADD/SUB/OR/AND/XOR/shift-left make of them (arm64
     movz+movk, adrp+add). A register keeps its constant into the following instructions until it is written
-    with something else."""
+    with something else.
+
+    `split`, if given, also receives the numbers the code compares an unknown value with in pieces: for a
+    value x + d (x unknown, d built from constant adds and subtracts) compared with a constant c, the number
+    c - d that x itself is compared with (`sub x8, x0, #0x220, lsl #12; cmp x8, #0x168` compares x0 with
+    0x220168), and -d (`x - V` in a range check `x - V < n` holds the number V)."""
     vals: set[int] = set()
     known: dict[tuple[str, int, int], int] = {}
+    offs: dict[tuple[str, int, int], int] = {}          # varnode -> d: it holds (an unknown value) + d
 
     def value(vn) -> int | None:
         if vn.space.name == "const":
@@ -778,15 +786,42 @@ def _code_values(lifter: _Lifter, start: int, code: bytes) -> set[int]:
                 return (v >> (8 * (vn.offset - off))) & _low(8 * vn.size)
         return None
 
+    def offset(vn) -> int:
+        """d where vn holds an unknown + d (0 when nothing is known); the low part of a register keeps it."""
+        for (sp, off, size), d in offs.items():
+            if sp == vn.space.name and off == vn.offset and vn.size <= size:
+                return d & _low(8 * vn.size)
+        return 0
+
     for _, _, ops in lifter.insns(CodeRange(start, code)):
         for k in [k for k in known if k[0] == "unique"]:
             del known[k]
+        for k in [k for k in offs if k[0] == "unique"]:
+            del offs[k]
         for op in ops:
             ins = []
-            for vn in op.inputs:
+            for i, vn in enumerate(op.inputs):
+                if i == 0 and op.opcode in (_OP.LOAD, _OP.STORE):
+                    ins.append(None)                    # the address space's id, not a value of the code
+                    continue
                 if vn.space.name in ("const", "ram"):
                     vals.add(vn.offset & FULL)
                 ins.append(value(vn))
+            if op.output is not None and op.output.space.name == "ram":
+                vals.add(op.output.offset & FULL)       # a direct store (x86 `mov [abs], reg`)
+            d = None
+            if split is not None and len(ins) == 2:
+                if op.opcode in _COMPARE and (ins[0] is None) != (ins[1] is None):
+                    x, c = (0, ins[1]) if ins[0] is None else (1, ins[0])
+                    split.add((c - offset(op.inputs[x])) & _low(8 * op.inputs[x].size))
+                elif op.opcode in (_OP.INT_ADD, _OP.INT_SUB) and ins[0] is None and ins[1] is not None:
+                    d = offset(op.inputs[0]) + (ins[1] if op.opcode == _OP.INT_ADD else -ins[1])
+                elif op.opcode == _OP.INT_ADD and ins[1] is None and ins[0] is not None:
+                    d = offset(op.inputs[1]) + ins[0]
+                if d is not None and op.output is not None:
+                    split.add(-d & _low(8 * op.output.size))
+            elif split is not None and op.opcode in (_OP.COPY, _OP.INT_ZEXT) and ins and ins[0] is None:
+                d = offset(op.inputs[0]) or None
             out = op.output
             if out is None or out.space.name not in ("register", "unique"):
                 continue
@@ -799,17 +834,50 @@ def _code_values(lifter: _Lifter, start: int, code: bytes) -> set[int]:
             # a write to one register also changes the registers overlapping it
             for k in [k for k in known if k[0] == key[0] and k[1] < key[1] + key[2] and key[1] < k[1] + k[2]]:
                 del known[k]
+            for k in [k for k in offs if k[0] == key[0] and k[1] < key[1] + key[2] and key[1] < k[1] + k[2]]:
+                del offs[k]
             if v is not None:
                 v &= _low(8 * out.size)
                 known[key] = v
                 vals.add(v)
+            elif d:
+                offs[key] = d & _low(8 * out.size)
     return vals
 
 
-def placed_constants(arch: Arch, start: int, code: bytes) -> tuple[set[int], set[int]]:
+def _moved(code: bytes, start: int, fields) -> bytes:
+    """The code with `_SHIFT` added to each absolute address field [(address, size)] in it: the bytes the
+    linker would have written had every symbol been `_SHIFT` higher."""
+    buf = bytearray(code)
+    for addr, size in fields:
+        off = addr - start
+        if 0 <= off and off + size <= len(buf):
+            v = (int.from_bytes(buf[off:off + size], "little") + _SHIFT) & _low(8 * size)
+            buf[off:off + size] = v.to_bytes(size, "little")
+    return bytes(buf)
+
+
+def placed_constants(arch: Arch, start: int, code: bytes, moving=(), split: bool = False):
     """(absolute, relative): values the code computes from constants that are the same wherever the code is
     placed (immediates, movz/movk), and those that move with it (PC-relative: lea [rip+..], adr, adrp+add).
-    Found by lifting the code at `start` and again at `start` + a large page-aligned shift."""
+    Found by lifting the code at `start` and again at `start` + a large page-aligned shift.
+
+    `moving`: [(address, size)] of the absolute address fields in the code that a relocation fills in (a
+    symbol's address in `mov eax, offset g`, the loader's text relocations); in the second lift they move
+    with the code, so what is computed from them counts as relative too: only numbers stay absolute.
+    `split`: also return a third set, the absolute numbers the code compares with in pieces (_code_values)."""
     lifter = _Lifter(arch)
-    here, there = _code_values(lifter, start, code), _code_values(lifter, start + _SHIFT, code)
-    return here & there, {v for v in here if (v + _SHIFT) & FULL in there}
+    s_here, s_there = (set(), set()) if split else (None, None)
+    here = _code_values(lifter, start, code, s_here)
+    there = _code_values(lifter, start + _SHIFT, _moved(code, start, moving), s_there)
+    out = here & there, {v for v in here if (v + _SHIFT) & FULL in there}
+    return (*out, s_here & s_there) if split else out
+
+
+def moved_constants(arch: Arch, start: int, code: bytes, moved: bytes, by: int) -> tuple[set[int], set[int]]:
+    """(fixed, moving) for code linked twice at `start`, the second time (`moved`) with the symbols it
+    references from elsewhere `by` higher (build.Recompiled.moved): values computed without them, the same in
+    both (numbers, and addresses of the code's own objects), and values that move with them."""
+    lifter = _Lifter(arch)
+    here, there = _code_values(lifter, start, code), _code_values(lifter, start, moved)
+    return here & there, {v for v in here if (v + by) & FULL in there}
