@@ -29,6 +29,11 @@ from z3 import z3core as _z3c
 from drdoom import sleigh_fixes
 from drdoom.arch import Arch
 
+# With Ghidra's JVM in the process (`drdoom mcp`, `drdoom prove`), JPype runs Python's garbage collector on JVM
+# threads, so z3 terms are freed there while the prover uses z3 on its own thread. z3 makes that safe only when
+# asked (the frees are queued); without this the process segfaults. Set before any term exists.
+_z3c.Z3_enable_concurrent_dec_ref(z3.main_ctx().ref())
+
 OP = pypcode.OpCode
 BV64 = z3.BitVecSort(64)
 MEM_SORT = z3.ArraySort(BV64, z3.BitVecSort(8))
