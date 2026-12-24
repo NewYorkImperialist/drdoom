@@ -11,7 +11,16 @@ P-code of these instructions:
   x86-64  LZCNT with destination = source             CF from the source before it is overwritten (§1.4)
   x86-64  BSF/BSR                                     a zero source leaves the destination unchanged (P3);
                                                       for r32, bits 63:32 are undefined (review R10)
-  x86-64  BSF/BSR/TZCNT                               closed forms instead of a loop over the bits
+  x86-64  BSF/BSR/TZCNT                               closed forms instead of a loop over the bits (a memory
+                                                      source with an address computation too: liftfuzz)
+  x86-64  SHR/SHRD by a count in a register or 1      OF: the top bit of the source (SHR) or whether the sign
+                                                      changed (SHRD) for a count of 1, unchanged for 0,
+                                                      undefined above; SLEIGH swaps the two arms (liftfuzz)
+  AArch64 RMIF                                         refused: SLEIGH copies the old N into Z (liftfuzz)
+  AArch64 LSE atomics (LD<op>, ST<op>, SWP, CAS, CASP) refused: SLEIGH keeps bits 63:32 of a W register
+                                                      the old value goes to (LDADD w, CASB) and compares whole
+                                                      registers in byte/halfword min/max (liftfuzz)
+  AArch64 SBCS/NGCS wzr with wzr as a source too       the flags read the result, not the zero (liftfuzz)
 
 Instructions are matched by mnemonic and operands from the disassembler, and the rewrite then checks
 that the P-code has the shape these notes describe. If the shape differs (a future SLEIGH that fixed
@@ -132,14 +141,68 @@ def patch(arch_name: str, mnem: str, body: str, ops: list, registers: dict) -> l
             return _ldapr_w(ops)
         if m in ("sbcs", "ngcs") and b.startswith("wzr,"):
             return _sbcs_wzr(ops)
+        if m == "rmif":
+            return _refuse(f"rmif {b}: SLEIGH's flag selection is wrong (spike/liftfuzz)")
+        if _LSE.fullmatch(m):
+            return _refuse(f"{m} {b}: SLEIGH gets LSE atomics wrong (bits 63:32 of a W register kept, byte and "
+                           f"halfword min/max comparing the whole register; spike/liftfuzz)")
         return _float_arm64(m, b, ops, registers)
     elif arch_name == "x86_64":
         if m == "lzcnt":
             return _lzcnt(ops, registers)
         if m in ("bsf", "bsr", "tzcnt"):
             return _bit_scan(ops, m)
+        if m in ("shr", "shrd"):
+            return _shift_of(ops, registers)
         return _float_x86(m, b, ops, registers)
     return ops
+
+
+# The LSE atomics (ARMv8.1): load-op-store, swap, compare-and-swap, with acquire/release and byte/halfword forms.
+# All of them are refused (recovered C has no atomics to match them anyway), the ST* aliases (no result
+# register) too.
+_LSE = re.compile(r"((ld|st)(add|clr|eor|set|smax|smin|umax|umin)|swp|casp?)(a|al|l)?(b|h)?")
+
+
+def _shift_of(ops: list, registers: dict) -> list:
+    """OF after SHR/SHRD (liftfuzz): `OF = (n == 1) * 0 | (n != 1) * X`, where X is the count-1 value (the
+    source's top bit for SHR, the sign change for SHRD), has its arms swapped. Intel: X for a count of 1, OF
+    unchanged for 0, undefined for more. Rewritten as `OF = (n == 1) * X | (n != 1) * ((n == 0) * OF |
+    (n != 0) * u)` with u a fresh undefined bit. Left alone (the immediate-1 form, which SLEIGH gets right)
+    unless the P-code has exactly that shape."""
+    of = registers.get("OF")
+    if of is None:
+        return ops
+    i = next((j for j, o in enumerate(ops) if o.output is not None and _same(o.output, of)), None)
+    if i is None or i < 6:
+        return ops
+    cp, m0, neg, cp2, m1, orr = ops[i - 5:i + 1]
+    if not (cp.opcode == OP.COPY and m0.opcode == OP.INT_MULT and m0.inputs[1].space.name == "const"
+            and m0.inputs[1].offset == 0 and _same(m0.inputs[0], cp.output) and neg.opcode == OP.BOOL_NEGATE
+            and cp2.opcode == OP.COPY and _same(cp2.inputs[0], neg.output) and m1.opcode == OP.INT_MULT
+            and _same(m1.inputs[0], cp2.output) and orr.opcode == OP.INT_OR):
+        return ops
+    one = next((o for o in ops[:i] if o.output is not None and _same(o.output, cp.inputs[0])), None)
+    if one is None or one.opcode != OP.INT_EQUAL or one.inputs[1].space.name != "const" or one.inputs[1].offset != 1:
+        return ops
+    if not _same(neg.inputs[0], cp.inputs[0]):
+        return ops
+    n, x = one.inputs[0], m1.inputs[1]
+    t = [Varnode(_UNIQUE, _TMP + 0x100 * k, 1) for k in range(1, 9)]
+    new = [
+        Op(OP.INT_MULT, (cp.output, x), m0.output),                     # (n == 1) * X
+        Op(OP.INT_EQUAL, (n, _const(0, n.size)), t[0]),                 # n == 0
+        Op(OP.BOOL_NEGATE, (t[0],), t[1]),
+        Op(OP.INT_MULT, (t[0], of), t[2]),                              # (n == 0) * OF
+        Op(OP.CALLOTHER, (UserOp(UNDEFINED),), t[3]),
+        Op(OP.INT_AND, (t[3], _const(1, 1)), t[4]),                     # an undefined bit
+        Op(OP.INT_MULT, (t[1], t[4]), t[5]),
+        Op(OP.INT_OR, (t[2], t[5]), t[6]),
+        neg, cp2,
+        Op(OP.INT_MULT, (cp2.output, t[6]), m1.output),                 # (n != 1) * (kept or undefined)
+        orr,
+    ]
+    return ops[:i - 4] + new + ops[i + 1:]
 
 
 def _signed_load_w(ops: list) -> list:
@@ -164,10 +227,13 @@ def _ldapr_w(ops: list) -> list:
 
 
 def _sbcs_wzr(ops: list) -> list:
-    """The flags read the 4-byte zero temporary that stands for wzr; point them at the real result."""
-    zero = next((o.output for o in ops[:3] if o.opcode == OP.COPY and o.output is not None
-                 and o.output.size == 4 and o.inputs[0].space.name == "const" and o.inputs[0].offset == 0), None)
-    if zero is None:
+    """The flags read the 4-byte zero temporary that stands for wzr; point them at the real result.
+
+    With wzr as a source too (`sbcs wzr, w1, wzr`, `ngcs wzr, wzr`) SLEIGH makes a second zero temporary
+    first, so every 4-byte zero the instruction starts with counts (liftfuzz)."""
+    zeros = [o.output for o in ops[:4] if o.opcode == OP.COPY and o.output is not None
+             and o.output.size == 4 and o.inputs[0].space.name == "const" and o.inputs[0].offset == 0]
+    if not zeros:
         return ops
     # The result: the last `x:8 = zext(r:4)` (the write to the 64-bit zero register).
     k = next((i for i in range(len(ops) - 1, -1, -1) if ops[i].opcode == OP.INT_ZEXT
@@ -177,7 +243,7 @@ def _sbcs_wzr(ops: list) -> list:
     result = ops[k].inputs[0]
     out = ops[:k + 1]
     for o in ops[k + 1:]:
-        out.append(_op(o, inputs=[result if _same(v, zero) else v for v in o.inputs]))
+        out.append(_op(o, inputs=[result if any(_same(v, z) for z in zeros) else v for v in o.inputs]))
     return out
 
 
@@ -220,6 +286,17 @@ def _bit_scan(ops: list, mnem: str) -> list:
     and Unicorn clear bits 63:32 of Rdst, Rosetta 2 keeps them (review R10). There the zero test jumps to
     `Rdst = concat(undefined, dst)`: the low half is kept, the high half is undefined.
     """
+    # A memory source's address computation may come first (`t = RSP - 8; counter = 0; ...`): keep it in front.
+    # Relative branches count ops from where they are, so moving the rest as a block keeps them right.
+    lead = 0
+    while lead < len(ops) and ops[lead].opcode in (OP.INT_ADD, OP.INT_SUB, OP.INT_MULT, OP.COPY) \
+            and ops[lead].output is not None and ops[lead].output.space.name == "unique" \
+            and not (ops[lead].opcode == OP.COPY and ops[lead].inputs[0].space.name == "const"):
+        lead += 1
+    if lead:
+        sub = ops[lead:]
+        fixed = _bit_scan(sub, mnem)
+        return ops if fixed is sub else ops[:lead] + fixed
     if not ops or ops[0].opcode != OP.COPY or ops[0].inputs[0].space.name != "const" or ops[0].output is None:
         return ops
     counter = ops[0].output
