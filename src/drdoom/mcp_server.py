@@ -307,22 +307,48 @@ class Session:
         """`function`: a recovered name, Ghidra's name, a symbol, FUN_<addr> (padded or not), or a hex entry
         address."""
         f = function.strip()
-        hits = [e for e, (name, _) in self.pipe.recovered.items() if name == f]
-        if hits:
-            return hits[0]
-        # FUN_<addr>, as shown_name and Ghidra name functions (Ghidra zero-pads the address).
-        m = re.fullmatch(r"(?i)fun_([0-9a-f]{1,16})", f)
+        # An address names one function: 0x<hex>, or FUN_<addr> as shown_name and Ghidra name functions (Ghidra
+        # zero-pads the address). A recovered name can never take one over.
+        m = re.fullmatch(r"(?i)(?:0x|fun_)([0-9a-f]{1,16})", f)
         if m and int(m.group(1), 16) in self.states:
             return int(m.group(1), 16)
         try:
-            (e, *_) = pipeline.select(self.funcs, self.image, [f])
+            original = pipeline.select(self.funcs, self.image, [f])     # Ghidra's name, a symbol, bare hex
         except pipeline.PipelineError:
+            original = []
+        recovered = [e for e, (name, _) in self.pipe.recovered.items() if name == f]
+        hits = list(dict.fromkeys(original + recovered))
+        if len(hits) > 1:
+            # One function recovered under another's name (or two under one): refuse rather than guess.
+            where = ", ".join(f"{e:#x}" for e in sorted(hits)[:8])
+            raise ToolError(f"the name {f[:60]!r} matches more than one function ({where}): pass the entry address "
+                            "instead.")
+        if not hits:
             some = ", ".join(sorted(self.shown(e) for e in self.order)[:12])
             raise ToolError(f"no function named {f[:60]!r} (functions include: {some}). Call drdoom_open to list "
                             "the functions.") from None
+        e = hits[0]
         if e not in self.states:
             raise ToolError(f"{function!r} is a thunk or import stub, not a function drdoom proves")
         return e
+
+    def name_owner(self, name: str, e: int) -> int | None:
+        """Another function that `name` already names (its Ghidra name or symbol, FUN_/sub_<its address>, or its
+        recovered name), or None. A function recovered under such a name would take that name over in lookups."""
+        m = re.fullmatch(r"(?i)(?:fun|sub)_([0-9a-f]{1,16})", name)
+        if m and int(m.group(1), 16) != e and int(m.group(1), 16) in self.funcs:
+            return int(m.group(1), 16)
+        if getattr(self, "_names", None) is None:
+            self._names: dict[str, set[int]] = {}
+            for k, f in self.funcs.items():
+                self._names.setdefault(f.name, set()).add(k)
+            for sym in self.image.functions.values():
+                if sym.addr in self.funcs:
+                    self._names.setdefault(sym.name, set()).add(sym.addr)
+        others = sorted(self._names.get(name, set()) - {e})
+        if others:
+            return others[0]
+        return next((k for k, (n, _) in self.pipe.recovered.items() if k != e and n == name), None)
 
     def shown(self, e: int) -> str:
         """Function `e`'s Ghidra name as it may be shown outside the markers (`scribe.shown_name`)."""
@@ -1873,6 +1899,10 @@ def create_server(store: Store | None = None) -> MCPServer:
                                     callees_used=list(callees_used or []), notes=notes, entry=e, model="mcp")
             except ValueError as err:
                 raise ToolError(_argument_problem(err, globals or [])) from None
+            owner = s.name_owner(cand.name, e)
+            if owner is not None:
+                raise ToolError(f"name {cand.name[:60]!r} already names the function at {owner:#x}; give this "
+                                f"function ({e:#x}) a name of its own. Nothing was checked.")
             try:
                 rep, check, st = s.prove(e, cand, progress)
             except SetupProblem as err:

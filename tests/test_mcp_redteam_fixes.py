@@ -381,3 +381,38 @@ def test_stale_survives_a_restart(x86, tmp_path):
     opened = call(mcp_server.create_server(store_for(x86, root=tmp_path)), reopen)
     row = next(f for f in opened.structured_content["functions"] if f["ghidra_name"] == "scaled_clamp")
     assert row["status"] == "stale"
+
+
+# -- R6: a recovered name never takes over another function's name in lookups ----------------------------
+
+
+def test_lookups_prefer_addresses_and_refuse_an_ambiguous_name(x86, tmp_path):
+    b = str(x86.path)
+    store = store_for(x86, root=tmp_path)
+    s = store.open(b, "o")
+    absd, rot = x86.functions["abs_diff"].addr, x86.functions["rotl32"].addr
+    s.pipe.recovered[absd] = ("rotl32", "uint32_t rotl32(uint32_t x, int k)")    # as an older session could leave
+    s.pipe.recovered[x86.functions["bump"].addr] = (f"FUN_{rot:x}", f"int FUN_{rot:x}(int by)")
+    assert s.entry(f"FUN_{rot:x}") == rot and s.entry(f"{rot:#x}") == rot
+    with pytest.raises(mcp_server.ToolError, match="matches more than one function"):
+        s.entry("rotl32")
+    store.release()
+
+
+def test_a_name_that_already_names_another_function_is_refused(x86, tmp_path):
+    b = str(x86.path)
+    rot = x86.functions["rotl32"].addr
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+        sym = await prove(c, b, "abs_diff", *renamed("abs_diff", 1, "rotl32"), name="rotl32")
+        fun = await prove(c, b, "abs_diff", *renamed("abs_diff", 1, f"FUN_{rot:x}"), name=f"FUN_{rot:x}")
+        own = await prove(c, b, "abs_diff", c_of("abs_diff", 1), prototype("abs_diff"))
+        taken = await prove(c, b, "bump", *renamed("bump", 1, "abs_diff"), name="abs_diff")
+        fn = await c.call_tool("drdoom_function", {"binary": b, "function": "rotl32"})
+        return sym, fun, own, taken, fn
+    sym, fun, own, taken, fn = call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
+    for r in (sym, fun, taken):
+        assert r.is_error and "already names the function at" in text(r)
+    assert own.structured_content["verdict"] == "PROVEN"
+    assert text(fn).startswith(f"function {rot:#x} rotl32:")
