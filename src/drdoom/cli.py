@@ -239,7 +239,7 @@ def _check_credentials(out: Output) -> None:
 @click.argument("binary", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("--function", "-f", "functions", multiple=True, metavar="NAME",
               help="Only this function (repeatable; Ghidra name, symbol or hex address). "
-                   "Default: all functions.")
+                   "Default: every function except thunks and import stubs, which are never proved.")
 @click.option("--out", "out_dir", type=click.Path(file_okay=False, path_type=Path),
               help="Output directory (default: drdoom-out/<binary name>).")
 @click.option("--model", help="Claude model (default: from config).")

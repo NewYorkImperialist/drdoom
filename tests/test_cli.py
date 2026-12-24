@@ -43,7 +43,7 @@ def no_network(monkeypatch):
 def fast_checks(monkeypatch):
     """Replace the slow/host-dependent checks; Ghidra detection stays real."""
     ok = lambda name: (lambda *a, **k: dsetup.Check(name, True, "stub"))  # noqa: E731
-    monkeypatch.setattr(dsetup, "check_python", ok("Python >= 3.12"))
+    monkeypatch.setattr(dsetup, "check_python", ok("Python 3.12"))
     monkeypatch.setattr(dsetup, "check_clang", ok("clang"))
     monkeypatch.setattr(dsetup, "check_lld", ok("ld.lld"))
     monkeypatch.setattr(dsetup, "check_macos_sdk", ok("macOS SDK"))
@@ -596,6 +596,16 @@ def test_uv_sync_hints_keep_the_ghidra_extra(monkeypatch):
     monkeypatch.undo()
     assert not py.ok and py.hint.endswith("--extra ghidra") and "uv python install 3.12" in py.hint
 
+    # pyproject.toml requires <3.13, so a newer Python fails the check too.
+    class NewPython(tuple):
+        major, minor, micro = 3, 13, 1
+    monkeypatch.setattr(dsetup.sys, "version_info", NewPython((3, 13, 1)))
+    py = dsetup.check_python()
+    monkeypatch.undo()
+    assert not py.ok and py.detail == "3.13.1" and "uv python install 3.12" in py.hint
+    assert dsetup.check_python().ok
+    assert 'requires-python = ">=3.12,<3.13"' in (CHECKOUT / "pyproject.toml").read_text()
+
 
 @pytest.mark.parametrize("doc", ["README.md", "examples/README.md"])
 def test_docs_never_say_plain_uv_sync(doc):
@@ -613,7 +623,7 @@ def test_setup_shows_the_checks_before_offering_the_download(tmp_path, monkeypat
     assert r.exit_code == 1 and calls == []
     prompt = r.output.index("Download ghidra_12.9_PUBLIC_20261201.zip")
     # Every check is listed before the question, the Ghidra row and the last row included.
-    for row in ("Python >= 3.12", "JDK 21+", "✗ Ghidra", "Compiler sandbox", "z3 command"):
+    for row in ("Python 3.12", "JDK 21+", "✗ Ghidra", "Compiler sandbox", "z3 command"):
         assert r.output.index(row) < prompt, row
     assert r.output.index("Download ghidra_") < r.output.index("Missing 1 thing")
     # After a download, the Ghidra line is shown again with the result.

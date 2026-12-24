@@ -180,9 +180,10 @@ def _first_line(text: str) -> str:
 
 
 def check_python() -> Check:
+    # pyproject.toml's requires-python is ">=3.12,<3.13": a 3.13 interpreter can't install drdoom either.
     v = sys.version_info
-    ok = v >= (3, 12)
-    return Check("Python >= 3.12", ok, f"{v.major}.{v.minor}.{v.micro}",
+    ok = (v.major, v.minor) == (3, 12)
+    return Check("Python 3.12", ok, f"{v.major}.{v.minor}.{v.micro}",
                  "" if ok else f"uv python install 3.12 && {sync_command()}")
 
 
