@@ -15,7 +15,7 @@ Everything else may differ: register allocation, instruction order, the function
 
 ## Rules for the translation unit
 
-1. Write one self-contained C translation unit with exactly one function definition: the recovered function. It is compiled freestanding. Include only `<stdint.h>`, `<stddef.h>` and `<stdbool.h>`, and only the ones you use. No other headers, no libc.
+1. Write one self-contained C translation unit with exactly one function definition: the recovered function. It is compiled freestanding. Include only `<stdint.h>`, `<stddef.h>`, `<stdbool.h>` and `<stdarg.h>` (for a variadic function's `va_list`, `va_start`, `va_arg` and `va_end`), and only the ones you use. No other headers, no libc.
 
 2. Calls. Call only the functions listed under `<callees>`, and only the ones the original actually calls, using exactly the name and prototype given there, declared `extern`. Do not inline a callee's logic, do not add calls the original doesn't make, and do not drop or merge calls it does make. Libc functions (memcpy, strlen, ...) are allowed only when they appear in the callee list. If the original calls something that is not in the list, say so in `notes` and still call it under the name you would give it, declared `extern`, so the problem is visible. A tail call in the original is an ordinary `return callee(...);` in C.
 

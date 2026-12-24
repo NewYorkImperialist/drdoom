@@ -298,6 +298,24 @@ def test_the_allowed_headers_and_what_they_include_open():
     assert build.recompile(src, "f", AARCH64, {}).code
 
 
+VARIADIC = ("#include <stdarg.h>\n#include <stdint.h>\n"
+            "int64_t f(int32_t n, ...) { va_list ap, aq; va_start(ap, n); va_copy(aq, ap); int64_t s = 0;"
+            " for (int32_t i = 0; i < n; i++) s += va_arg(ap, int64_t); s += va_arg(aq, int64_t);"
+            " va_end(aq); va_end(ap); return s; }\n")
+
+
+@pytest.mark.parametrize("arch_name", ["aarch64", "x86_64"])
+def test_stdarg_and_what_it_includes_open(arch_name):
+    from drdoom.arch import ARCHES
+    assert build.recompile(VARIADIC, "f", ARCHES[arch_name], {}).code
+
+
+def test_stdarg_opens_no_other_compiler_header(text_checks_only):
+    from drdoom.arch import ARCHES
+    with pytest.raises(build.BuildError, match="opened a file other than itself"):
+        build.recompile("#include <xmmintrin.h>\n" + VARIADIC, "f", ARCHES["x86_64"], {})
+
+
 # -- a backslash, then spaces or tabs, then a newline is a line splice to clang (it only warns), but the text
 # checks joined only a backslash right before the newline (security review 7, S4). Refused outright. -------
 
@@ -335,7 +353,8 @@ def test_plain_line_splices_still_build():
 def test_setup_problem_check_joins_splices_like_clang():
     from drdoom import mcp_server
     check = pipeline.Check(False, "build error", "BUILD ERROR: the C opened a file other than itself and the "
-                           "compiler's own <stdint.h>, <stddef.h> and <stdbool.h>, which is not allowed")
+                           "compiler's own <stdint.h>, <stddef.h>, <stdbool.h> and <stdarg.h>, which is not "
+                           "allowed")
     clean = "#include <stdint.h>\nint f(int x) { return x; }\n"
     assert mcp_server.build_setup_problem(check, '#inc\\ \nlude "/etc/hosts"\n' + clean) is None
     assert "not your C" in mcp_server.build_setup_problem(check, clean)

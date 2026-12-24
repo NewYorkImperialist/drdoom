@@ -56,7 +56,10 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 MAX_TOKENS = 64_000          # streamed; thinking counts toward it, so leave room
 MAX_SCHEMA_RESENDS = 2       # after schema_enforcement_failed (or unusable JSON)
-ALLOWED_HEADERS = ("stdint.h", "stddef.h", "stdbool.h")
+# clang's own freestanding headers. <stdarg.h> holds only macros: va_start, va_arg, va_end and va_copy become
+# the __builtin_va_* builtins in the preprocessor, so the builtins rule below (which reads the C as written)
+# sees the macro names only.
+ALLOWED_HEADERS = ("stdint.h", "stddef.h", "stdbool.h", "stdarg.h")
 
 Arch = Literal["aarch64", "x86_64"]
 
