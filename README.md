@@ -357,7 +357,14 @@ match:
   argument or result, so it takes each callee to read no floating-point argument the recovered C
   doesn't pass; where the two versions can leave different values in those registers, the proof
   is labelled, e.g. PROVEN (assumes the callee g reads no vector argument register
-  (floating-point argument) that the recovered C doesn't pass a value in ...). On arm64 every callee is also given x8 (where a function
+  (floating-point argument) that the recovered C doesn't pass a value in ...). On x86-64 a call to a
+  variadic function (like `printf`) also passes, in AL, how many vector registers it uses. AL is compared
+  wherever the callee may be variadic: its prototype says so, or it has no known prototype (a call through
+  a function pointer, say) and the original sets AL to such a count (a constant from 0 to 8, which is what
+  compilers emit for a variadic call). With no prototype and any other value there, the original treats
+  the callee as not variadic, and AL is not compared. AL that the original leaves as it was at entry is
+  left out with a label, since it is junk only if the function itself isn't variadic, as its recovered C
+  says; so is a count the original sets before a callee whose prototype says it isn't variadic. On arm64 every callee is also given x8 (where a function
   returning a struct takes the address to fill), whatever its prototype or proof
   says: compared for a callee declared to return a struct, otherwise left out with
   a label (a frame address in it counts as one in any argument register; x8 still
@@ -374,8 +381,8 @@ match:
   be zero, as the prototype says, it is labelled, e.g. PROVEN (assumes result types
   of g);
 - callee-saved registers and the stack pointer on return;
-- on x86-64, the direction flag at a return or tail call (the ABI requires it clear there, so
-  a version that leaves it set differs);
+- on x86-64, the direction flag at every call, return and tail call (the ABI requires it clear
+  there, so a version that leaves it set differs, even at a call that never returns, such as `exit`);
 - the return target;
 - all memory outside the function's own stack frame.
 
@@ -497,6 +504,10 @@ A proof is only as good as what it rests on. DrDoom assumes:
   after the call; a callee that returns nothing may have left the value from before the
   call there instead, so if the proof uses that result and the two versions held
   different values in the register before the call, the proof is labelled.
+  On x86-64 the original also sets AL before every call to a variadic or unprototyped function, to the
+  number of vector registers the call uses (a constant from 0 to 8), unless it is itself variadic and
+  passes its own AL on; so a callee with no known prototype that it calls with anything else in AL
+  doesn't read AL.
   The calling convention lets every callee overwrite the "caller-saved" registers, so code
   normally treats what is left in them after a call as junk. GCC's `-fipa-ra` goes further:
   when it can see that a direct callee doesn't touch some of those
@@ -592,11 +603,6 @@ a function proven equal can still be badly named.
 > And calls and jumps to GCC's `.cold` parts are refused by their name, so in a stripped
 > binary, where that name is gone and Ghidra turns the cold part into a function of its
 > own (`FUN_...`), the refusal doesn't see it.
-> On x86-64, a call to a function that takes a variable number of arguments (like
-> `printf`) also passes, in the AL register, how many floating-point arguments it carries.
-> AL isn't compared at calls, so a recovered C that drops a floating-point argument that
-> happens to be in the right register already can be PROVEN equal to the original, while
-> the callee reads a different argument on real hardware. This is being fixed.
 > Details: `spike/SOUNDNESS-AUDIT.md`, `spike/SEMANTICS-VALIDATION.md`, `spike/review/`
 > and the status table in `spike/launch/READINESS.md`.
 

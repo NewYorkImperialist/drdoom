@@ -550,6 +550,9 @@ class CallEvent:
     # The vector argument registers at the call (Arch.vector_arg_regs, 16 bytes each): a callee whose signature
     # is wrong may read a float argument there (review replay-6 E8; equiv.Differ._vector_arg_twins).
     vraw: tuple = ()
+    # x86-64: the direction flag at an ordinary call (the ABI requires it clear there; equiv.Differ compares it).
+    # A tail call's is compared at the exit instead (equiv._Executor). None on arm64 and at tail calls.
+    df: "z3.BitVecRef | None" = None
 
 
 ENTRY, CLOBBER, CLOBBER2, RESULT2, SET = "entry", "clobber", "clobber2", "result2", "set"
@@ -1482,7 +1485,8 @@ class Executor:
                                    site=site, raw=raw, al=al, stack_at=simplify(at), sret_ptr=x8,
                                    sret_declared=x8_declared, sret_origin=x8_origin, stack_bytes=stack_bytes,
                                    stack_last=stack_last, stack_full=stack_full, sret_by=x8_by, sig=csig,
-                                   vraw=self._vector_args(st), noreturn=noreturn))
+                                   vraw=self._vector_args(st), noreturn=noreturn,
+                                   df=self.reg(st, "DF") if self.arch.name == "x86_64" else None))
         if noreturn:
             # The path ends here: nothing the callee would do to this function's state matters, and the bytes
             # after the call are never looked at.
@@ -1903,9 +1907,11 @@ class Executor:
         csig = self._callee_sig(t)
         origin, clobbered_by = self._reg_origins(st, csig)
         x8, x8_declared, x8_origin, x8_by = self._sret_ptr(st, csig)
+        raw = tuple(self.reg(st, n) for n in self.arch.arg_regs)
+        al = z3.ZeroExt(56, self.reg(st, "AL")) if self.arch.name == "x86_64" else None
         st.events.append(CallEvent(t, args, st.mem, tail=True, reg_origin=origin, clobbered_by=clobbered_by,
                                    sret_ptr=x8, sret_declared=x8_declared, sret_origin=x8_origin, sret_by=x8_by,
-                                   sig=csig, vraw=self._vector_args(st)))
+                                   sig=csig, vraw=self._vector_args(st), raw=raw, al=al))
         return self._exit(st, "tailcall", None)
 
     def _vector_args(self, st: State) -> tuple:

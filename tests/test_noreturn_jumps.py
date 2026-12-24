@@ -29,6 +29,7 @@ int setjmp(long *b) { return 0; }
 void longjmp(long *b, int v) { __builtin_trap(); }
 void log_msg(const char *m) {}
 void __stack_chk_fail(void) { __builtin_trap(); }
+void errx(int s, const char *f, ...) { __builtin_trap(); }
 unsigned long __stack_chk_guard = 0x1234567890ab00UL;
 void note(const char *m) {}
 int observe(int x) { return x; }
@@ -316,3 +317,35 @@ def test_gcc_cold_part(target):
     assert pair.fuzz(60).ok
     res = _pair(image, src.replace("+= 2", "+= 3"), INT1).prove()
     assert res.verdict not in (equiv.PROVEN, equiv.BOUNDED), (res.verdict, res.reason)
+
+
+
+# ---------------------------------------------------------------- AL and the direction flag at the last call
+# (spike AL/DF design): a call that never returns is compared as its call event alone, so DF and AL must be
+# part of that event. exit() runs atexit handlers and flushes stdio with DF as the caller left it; errx() is
+# variadic, and reads AL.
+
+X86 = "x86_64-elf"
+STD_EXIT = "void f(int x) { __asm__ volatile(\"std\"); exit(x); }"
+STD_JMP_EXIT = ".text\n.globl f\n.type f,@function\nf:\n  std\n  jmp exit@PLT\n.size f, .-f\n"
+ERRX_V = "extern _Noreturn void errx(int, const char *, ...);\n"
+ERRX_FIXED = "extern _Noreturn void errx(int, const char *, int);\n"
+ERRX_CALL = "void f(int x) { errx(1, s_a, x); }"
+
+
+@pytest.mark.parametrize("orig,suffix", [(STD_EXIT, ".c"), (STD_JMP_EXIT, ".s")], ids=["call", "jump"])
+def test_direction_flag_at_a_call_that_never_returns_differs(orig, suffix):
+    """`std; call exit` (or `std; jmp exit`) vs `call exit`: exit's atexit handlers see DF set in the original."""
+    res = _pair(_build(orig, X86, suffix=suffix), "void f(int x) { exit(x); }", VOID1).prove()
+    assert res.verdict == equiv.COUNTEREXAMPLE and "direction flag" in res.reason, (res.verdict, res.reason)
+
+
+def test_al_at_errx_with_no_signature_differs():
+    """The original calls errx with AL = 0 (variadic); the rewrite declares it with a fixed third parameter,
+    so its AL is whatever RAX held. errx has no signature here (not in CALLEES): the original's count decides."""
+    image = _build(ERRX_V + ERRX_CALL, X86)
+    res = _pair(image, ERRX_FIXED + ERRX_CALL, VOID1).prove()
+    assert res.verdict == equiv.COUNTEREXAMPLE and "AL (the vector-register count" in res.reason, \
+        (res.verdict, res.reason)
+    same = _pair(image, ERRX_V + ERRX_CALL, VOID1).prove()
+    assert same.verdict == equiv.PROVEN and same.relaxed == [], (same.verdict, same.reason, same.relaxed)

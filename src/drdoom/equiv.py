@@ -5,7 +5,8 @@ observable behaviour:
   * the same sequence of calls (target, arguments at the widths the callee's Signature gives, every byte of
     memory the callee can see outside the caller's stack window, and the part of the frame it can reach;
     a callee with no Signature gets every argument register compared at 8 bytes, except what A10 says it
-    can't use and what a labelled relaxation leaves out, Result.relaxed),
+    can't use and what a labelled relaxation leaves out, Result.relaxed; on x86-64 also AL, the vector-register
+    count, where the callee may be variadic: Differ._al_parts),
   * the same exit kind (return, tail call, or a call that never returns) and return target; on a path that
     ends in a call that never returns, the calls up to and including it, with what each callee sees, and
     nothing after it,
@@ -14,7 +15,8 @@ observable behaviour:
 return register; a narrow callee result is then shared only in the bytes the ABI makes the callee define,
 see symex.Signature.)
   * the same values in every callee-saved register (and the stack pointer),
-  * (x86-64) the same direction flag at a return or tail call (the ABI requires it clear there),
+  * (x86-64) the same direction flag at every call (one that never returns included), return and tail call
+    (the ABI requires it clear there),
   * the same contents of every memory byte outside the caller's stack window.
 
 Assumptions (part of the trusted base, recorded in every certificate):
@@ -86,6 +88,10 @@ Assumptions (part of the trusted base, recorded in every certificate):
       goes for x8 when it holds what an earlier call left there; and through a tail call. Likewise a direct callee's result register
       after the call holds its result (A4) or, if it returns nothing, possibly its value from before the call:
       labelled "result" when a pair of paths uses that result and the versions held different values there.
+      On x86-64, at a call to a variadic or unprototyped callee the original sets AL to the number of vector
+      registers the call uses (a constant from 0 to 8; at a call made in a variadic function it may instead pass
+      on its own AL untouched), so a callee with no known signature, called with anything else in AL, doesn't
+      read AL.
   A11. At a call whose stack arguments no signature fully describes (no signature, a function-pointer type
       from the recovered C, a variadic callee's extra arguments, a signature its callee's own proof doesn't
       bound: Signature.trusted), the callee reads only stack-argument bytes
@@ -102,6 +108,11 @@ Relaxations (only with a label: Result.relaxed names them, the certificate heade
   "entry": at a call whose callee has no signature, an argument register the original never writes, past
       the function's own declared parameters, is the caller's junk and is not compared (trusts the declared
       parameter count).
+  "al entry": (x86-64) at a call whose callee has no known signature, AL still holding its value at entry, in
+      a function declared not variadic, is the caller's junk only if that declaration is right: not compared.
+  "al": (x86-64) at a call whose callee is declared not variadic in both versions (and not by a signature its
+      own proof bounds), AL is not compared where the original sets it to a vector-register count anyway, as for
+      a variadic callee (trusts the declaration).
   "ret2": at such a call, the second result register still holding what an earlier callee left there is
       not compared when that callee's signature gives a result of at most 8 bytes or returns a struct
       through memory (trusts that declaration; and A10, labelled "clobber" when it matters).
@@ -404,7 +415,8 @@ def original_reads(arch: Arch, inputs: Inputs, paths: list[PathResult], cuts: li
 
 class _Executor(Executor):
     """symex.Executor that also reports the x86-64 direction flag at each exit (return or tail call): the ABI
-    requires it clear there, so a version that leaves it set behaves differently (Differ._parts)."""
+    requires it clear there, so a version that leaves it set behaves differently (Differ._parts). At an
+    ordinary call symex records it itself (CallEvent.df; Differ._event_parts)."""
 
     def _exit(self, st, kind, ret_target):
         res = super()._exit(st, kind, ret_target)
@@ -721,11 +733,66 @@ class Differ:
             what = f"static-chain register ({STATIC_CHAIN_REG[self.arch.name]})" if i == STATIC_CHAIN else ""
             out.extend(self._frame_pointer_parts(k, i, pa.get(i), pb.get(i), declared=False, what=what))
         out.extend(self._sret_parts(k, ea, eb))
+        out.extend(self._al_parts(k, ea, eb, site))
+        if not ea.tail and ea.df is not None and eb.df is not None and not ea.df.eq(eb.df):
+            # x86-64: the ABI requires the direction flag clear at a call; a callee's string instructions run
+            # backwards when it is set (a tail call's is compared at the exit, Differ._parts).
+            out.append((f"call {k} direction flag (DF)", ea.df != eb.df))
         self._vector_arg_twins(k, ea, eb)
         out.extend(self._stack_parts(k, ea, eb))
         out.extend(self._frame_parts(k, ea, eb))
         out.append((f"call {k} memory seen by callee", self.mem_differs(ea.mem, eb.mem, self.event_probe(k))))
         return out
+
+    def _al_parts(self, k: int, ea, eb, site) -> list[tuple[str, z3.BoolRef]]:
+        """x86-64 AL at call k: a variadic or unprototyped callee reads it as the number of vector registers the
+        call uses. `site`: the call-site type the original's arguments were read by (_event_parts), or None.
+
+          * Both versions' callee views (signature or call-site type) are variadic: AL is one of the arguments
+            (args_by_signature), compared there.
+          * One view is variadic: compared here.
+          * Neither is, and the callee has no known signature in at least one version: compared when the
+            original sets AL to a vector-register count (a constant from 0 to 8: what a compiler emits for a
+            variadic or unprototyped call), or passes on its own AL in a function declared variadic. Its AL still
+            holding its value at entry in a function declared not variadic is left out with the label "al entry".
+            Anything else (a value the original computed for another purpose, what an earlier call left) is not
+            a vector-register count, so by A10 the callee isn't variadic: not compared.
+          * Both views have a signature that isn't variadic: compared nowhere when both are trusted (the
+            callee's own proof bounds what it reads); otherwise, when the original sets AL to a count, left out
+            with the label "al" (the declaration says the callee isn't variadic; the original treats it as if
+            it were)."""
+        if ea.al is None or eb.al is None:
+            return []
+        va = site if site is not None else (ea.sig or ea.site)
+        vb = eb.sig or eb.site
+        a_var, b_var = va is not None and va.variadic, vb is not None and vb.variadic
+        if a_var and b_var:
+            return []
+        xa, xb = simplify(ea.al), simplify(eb.al)
+        if xa.eq(xb):
+            return []
+        what = f"call {k} AL (the vector-register count a variadic callee reads)"
+        if a_var or b_var:
+            return [(what, xa != xb)]
+        count = z3.is_bv_value(xa) and xa.as_long() <= 8
+        if va is None or vb is None:
+            if count:
+                return [(what, xa != xb)]
+            rax = self.inputs.named.get("RAX")
+            if rax is not None and xa.eq(simplify(z3.ZeroExt(56, z3.Extract(7, 0, rax)))):
+                if self.sig.variadic:
+                    return [(what, xa != xb)]
+                self.twins.append(Twin("al entry", f"call {k}: AL still holds its value at entry and this function is "
+                                       "declared not variadic, so the callee (no known signature) is assumed not "
+                                       "to read it", xa != xb))
+            return []
+        if count and not (va.trusted and vb.trusted):
+            t = ea.target
+            who = f"{t.as_long():#x}" if z3.is_bv_value(t) else f"the callee of call {k}"
+            self.twins.append(Twin("al", f"call {k} (to {who}): AL is not compared (the callee is declared not "
+                                   f"variadic, but the original sets AL to {xa.as_long()} before the call, as for a "
+                                   "variadic one)", xa != xb, who))
+        return []
 
     _HALVES = (("low 8 bytes", 63, 0), ("high 8 bytes", 127, 64))
 
@@ -1225,6 +1292,10 @@ def _relaxation_labels(arch: Arch, sig: Signature) -> dict[str, str]:
         "clobber": ("a register the original left untouched across earlier calls holds nothing the next callee "
                     "reads, as the C calling convention says (wrong if the compiler kept a value there across "
                     "those calls, as GCC's -fipa-ra does)"),
+        "al entry": ("this function is not variadic, as its declared prototype says (so AL, which a variadic "
+                     "function's caller sets to its vector-register count, holds nothing its callees read)"),
+        "al": ("{who} {verb} not variadic, as declared, so {pron} {reads} no AL (the vector-register count of a "
+               "variadic call), although the original sets AL to such a count before the call"),
         "result": (f"callees write their result to {arch.ret_reg}"
                    + (f" (and {arch.ret_reg2}, for a 16-byte result)" if arch.ret_reg2 else "")
                    + " rather than leave the value it held before the call (wrong for a callee that returns "
@@ -1263,6 +1334,12 @@ def _relaxations(assume: list[z3.BoolRef], twins: list[tuple[list[z3.BoolRef], l
         one = len(who) == 1
         text["fargs"] = text["fargs"].format(who=("the callee " if one else "the callees ") + ", ".join(who),
                                              verb="reads" if one else "read", regs=", ".join(arch.vector_arg_regs))
+    if "al" in used:
+        who = sorted({t.who for _, ts in twins for t in ts if t.key == "al" and t.who})
+        one = len(who) == 1
+        text["al"] = text["al"].format(who=("the callee " if one else "the callees ") + ", ".join(who),
+                                       verb="is" if one else "are", pron="it" if one else "they",
+                                       reads="reads" if one else "read")
     detail = list(dict.fromkeys(t.detail for _, ts in twins for t in ts if t.key in used))
     return [text[k] for k in used], detail, backstop
 
@@ -1376,7 +1453,11 @@ def backstop_text(timeout_ms: int | None) -> str:
 # Clauses of the assumptions above that apply only to x86-64 (an assumption that starts "(x86-64)" is left out
 # whole). Removed on other architectures, so the rest of each assumption stays intact.
 _X86_ONLY_CLAUSES = (", nor, on x86-64, at the return address the call pushed", "that return address (x86-64) or at ",
-                     " or that return address", ", nor (x86-64) the return address its call pushed")
+                     " or that return address", ", nor (x86-64) the return address its call pushed",
+                     " On x86-64, at a call to a variadic or unprototyped callee the original sets AL to the number of "
+                     "vector registers the call uses (a constant from 0 to 8; at a call made in a variadic function "
+                     "it may instead pass on its own AL untouched), so a callee with no known signature, called with "
+                     "anything else in AL, doesn't read AL.")
 
 
 def _assumption_text(arch: Arch) -> list[str]:
