@@ -416,3 +416,42 @@ def test_a_name_that_already_names_another_function_is_refused(x86, tmp_path):
         assert r.is_error and "already names the function at" in text(r)
     assert own.structured_content["verdict"] == "PROVEN"
     assert text(fn).startswith(f"function {rot:#x} rotl32:")
+
+
+# -- reset_attempts does not wipe the record of wrong attempts --------------------------------------------
+
+
+def test_a_tested_after_counterexamples_says_how_many_even_after_a_reset(x86, tmp_path, monkeypatch):
+    plan = ["cx"] * 5 + ["tested"]
+
+    def fake_check(ctx, rep, rnd, request, cand, code, callee_sigs, **kw):
+        if plan.pop(0) == "cx":
+            rep.counterexample = {"source": "prover", "differs": "return value"}
+            rep.rounds.append(pipeline.Round(rnd, "prove", pipeline.COUNTEREXAMPLE, "stub"))
+            return pipeline.Check(False, "counterexample", "COUNTEREXAMPLE: stub")
+        rep.verdict, rep.fuzz, rep.detail = pipeline.TESTED, {"runs": 500, "conclusive": 500}, "stub"
+        rep.rounds.append(pipeline.Round(rnd, "fuzz", pipeline.TESTED, "stub"))
+        return pipeline.Check(True)
+    monkeypatch.setattr(pipeline, "check_candidate", fake_check)
+    b = str(x86.path)
+    args = (b, "clamp", c_of("clamp", 1), prototype("clamp"))
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+        for _ in range(4):
+            await prove(c, *args)
+        await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o", "reset_attempts": True})
+        await prove(c, *args)
+        tested = await prove(c, *args)
+        st = await c.call_tool("drdoom_status", {"binary": b})
+        return tested, st
+    tested, st = call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
+    want = "TESTED (no proof; 500/500 random runs completed and agree), after 5 COUNTEREXAMPLE results"
+    assert tested.structured_content["verdict_text"] == want
+    row = lambda r: next(f for f in r.structured_content["functions"] if f["ghidra_name"] == "clamp")  # noqa: E731
+    assert row(st)["verdict_text"] == want and row(st)["counterexamples"] == 5
+    assert want in (tmp_path / "o" / "SUMMARY.md").read_text()
+
+    async def reopen(c):
+        return await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+    assert row(call(mcp_server.create_server(store_for(x86, root=tmp_path)), reopen))["verdict_text"] == want

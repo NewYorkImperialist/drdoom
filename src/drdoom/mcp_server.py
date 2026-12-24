@@ -244,6 +244,9 @@ class FunctionState:
     # callees whose name or prototype has changed since (status STALE).
     contract: dict[int, tuple[str, str]] = field(default_factory=dict)
     stale: list[int] = field(default_factory=list)
+    # COUNTEREXAMPLE results for this function, in this session and the restored history: never reset (not by
+    # reset_attempts either), and shown with a later TESTED, which many wrong attempts make weaker evidence.
+    counterexamples: int = 0
 
 
 @dataclass
@@ -395,7 +398,7 @@ class Session:
         return {"entry": f"{e:#x}", "ghidra_name": self.shown(e), "size": size, "status": st.status,
                "verdict_text": status_text(st), "label": (rep.label or None) if rep else None,
                "bound": (rep.prover or {}).get("bound") if rep and st.status.startswith("bounded") else None,
-               "attempts": st.attempts, "name": rec[0] if rec else None,
+               "attempts": st.attempts, "counterexamples": st.counterexamples, "name": rec[0] if rec else None,
                "prototype": rec[1] if rec else None, "restored": st.restored}
 
     def coverage(self) -> tuple[str, list[dict[str, Any]]]:
@@ -522,6 +525,8 @@ class Session:
         st.attempts = rnd + 1
         if not check.done and check.kind in _COUNTED:
             st.session_attempts += 1        # not a drdoom error (FAILED) or a setup fault
+        if not check.done and check.kind == "counterexample":
+            st.counterexamples += 1
         st.feedback = "" if check.done else check.feedback
         if not check.done:
             if check.kind == "counterexample":
@@ -764,6 +769,7 @@ class Session:
                 continue
             rep.orig_name = self.shown(e)           # an older report may hold the raw symbol
             st.rep, st.attempts, st.restored = rep, rep.attempts, True
+            st.counterexamples = len({r.round for r in rep.rounds if r.outcome == COUNTEREXAMPLE})
             if rep.verdict in FINAL:
                 st.status = STALE if status.get(f"{e:#x}") == STALE else rep.verdict.lower()
                 st.contract = _restored_contract(contracts.get(f"{e:#x}"))
@@ -1539,12 +1545,21 @@ _STATUS_TEXT = {"todo": "todo", "counterexample": "COUNTEREXAMPLE", "build_error
                 "prover_bug": "PROVER_BUG"}
 
 
+def shown_verdict(st: FunctionState, rep: FunctionReport) -> str:
+    """`pipeline.verdict_text(rep)` for function state `st`: a TESTED says how many COUNTEREXAMPLE results the
+    function had (random testing can miss a difference, and every wrong attempt is another chance to)."""
+    text = pipeline.verdict_text(rep)
+    if rep.verdict == TESTED and st.counterexamples:
+        text += f", after {st.counterexamples} COUNTEREXAMPLE result{'s' if st.counterexamples > 1 else ''}"
+    return text
+
+
 def status_text(st: FunctionState) -> str:
     """A function's status as shown: the verdict with its K or assumption when it is done."""
     if st.status in DONE and st.rep is not None:
-        return pipeline.verdict_text(st.rep)
+        return shown_verdict(st, st.rep)
     if st.status == STALE and st.rep is not None:
-        return f"STALE (was {pipeline.verdict_text(st.rep)}; a callee's name or prototype changed since: resubmit)"
+        return f"STALE (was {shown_verdict(st, st.rep)}; a callee's name or prototype changed since: resubmit)"
     return _STATUS_TEXT.get(st.status, st.status)
 
 
@@ -1779,7 +1794,7 @@ def create_server(store: Store | None = None) -> MCPServer:
             head = [f"function {e:#x} {s.shown(e)}: {pos} of {len(s.order)} in call-graph order; "
                     f"status {st.status}" + (f" after {st.attempts} attempt(s)" if st.attempts else "")]
             if st.status in DONE and st.rep:
-                head.append(f"Already {pipeline.verdict_text(st.rep)} as {st.rep.prototype}"
+                head.append(f"Already {shown_verdict(st, st.rep)} as {st.rep.prototype}"
                             + (" (restored from report.json, not re-checked)" if st.restored else "")
                             + ". Resubmit only for a stronger verdict; a weaker result will not replace it.")
             elif st.status == STALE and st.rep:
@@ -1999,7 +2014,7 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
         data.update(label=rep.label, assumes=list(rep.assumes))
     if check.done and rep.verdict in (BOUNDED, BOUNDED_ASSUMING):
         data["bound"] = (rep.prover or {}).get("bound")
-    shown = pipeline.verdict_text(rep) if check.done else data["verdict"]
+    shown = shown_verdict(st, rep) if check.done else data["verdict"]
     data["verdict_text"] = shown
     head = f"{shown}: {rep.name} for {s.shown(e)} @ {e:#x} (attempt {st.attempts})"
     if check.done:
@@ -2049,8 +2064,8 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
                     + (f". Random testing left out values that differed between the versions, so always show it "
                        f"as {shown}" if rep.assumes else "") + f". {nxt_text}")
         if st.rep is not rep:
-            body += f"\n(The earlier {pipeline.verdict_text(st.rep)} result for this function stands.)"
-            step = f"The earlier {pipeline.verdict_text(st.rep)} result stands; nothing to fix. {nxt_text}"
+            body += f"\n(The earlier {shown_verdict(st, st.rep)} result for this function stands.)"
+            step = f"The earlier {shown_verdict(st, st.rep)} result stands; nothing to fix. {nxt_text}"
         data["next_step"] = step
         return _result(*_with_notes(f"{head}\n\n{body}\n\n{step}", data, None, [getattr(s, "scratch_note", "")]))
 
@@ -2058,7 +2073,7 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
                 counterexample=rep.counterexample)
     if st.rep is not rep:
         # The function was already done: this attempt only failed to improve on it.
-        step = f"The earlier {pipeline.verdict_text(st.rep)} result stands; nothing to fix. {nxt_text}"
+        step = f"The earlier {shown_verdict(st, st.rep)} result stands; nothing to fix. {nxt_text}"
     elif check.kind == "internal error":
         step = f"This is a drdoom internal error, not a problem with your C. Tell the user and move on. {nxt_text}"
     elif st.status == "blocked":
