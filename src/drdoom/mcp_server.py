@@ -474,8 +474,9 @@ class Session:
         BOUNDED); callers get the recovered name and prototype."""
         f, st = self.funcs[e], self.states[e]
         stem = outdir.file_stem(cand.name or self.shown(e))
-        taken = {s.stem for k, s in self.states.items() if k != e}
-        if stem in taken:
+        # casefold: on a case-insensitive volume (the macOS default) Decode.c and decode.c are one file.
+        taken = {s.stem.casefold() for k, s in self.states.items() if k != e and s.stem}
+        if stem.casefold() in taken:
             stem = f"{stem}_{e:x}"
         if st.stem and st.stem != stem:
             self.out.unlink(f"{st.stem}.c", sub=pipeline.ATTEMPTS)
@@ -556,7 +557,11 @@ class Session:
         field is checked: paths are recomputed, verdicts set the status, and a name or prototype that
         isn't a plain identifier / plain C is not shown to callers. Restored results are marked."""
         self.restore_note = ""
-        raw = self.out.read_text("report.json")
+        try:
+            raw = self.out.read_text("report.json")
+        except OutputError as err:
+            self.restore_note = f"Could not read report.json in the output folder ({err}); no earlier results were used."
+            return 0
         if raw is None:
             return 0
         try:
@@ -1088,7 +1093,12 @@ def status_text(st: FunctionState) -> str:
 
 
 def _md(text: str) -> str:
-    return build._printable(text).replace("|", "\\|").replace("\n", " ")[:300]
+    """`text` for a SUMMARY.md table cell: one line, no column break, no link, image or HTML."""
+    out = build._printable(text).replace("\n", " ")[:300]
+    # An escaped [ ] makes no link or image (`![alt](url)`), &lt; no HTML tag or <autolink>.
+    for ch, esc in (("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"), ("|", "\\|"), ("[", "\\["), ("]", "\\]")):
+        out = out.replace(ch, esc)
+    return out
 
 
 def _table(s: Session, start: int = 0, stop: int | None = None) -> str:

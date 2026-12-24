@@ -148,9 +148,11 @@ MAX_LABEL = 128           # longest symbol name or label shown
 
 
 def _visible(ch: str) -> str | None:
-    """An escape for characters that hide or reorder text (bidi overrides, zero-width, tag characters),
-    or None for an ordinary character."""
-    if unicodedata.category(ch) in ("Cf", "Co", "Cn") or 0xE0000 <= ord(ch) <= 0xE007F:
+    """An escape for characters that hide or reorder text (bidi overrides, zero-width, tag characters) or
+    break a line where nothing shows one (C1 controls such as NEL, U+2028/U+2029), or None for an ordinary
+    character."""
+    if (unicodedata.category(ch) in ("Cf", "Co", "Cn", "Zl", "Zp") or 0xE0000 <= ord(ch) <= 0xE007F
+            or 0x80 <= ord(ch) <= 0x9F):
         return f"\\u{{{ord(ch):04x}}}"
     return None
 

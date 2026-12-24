@@ -470,3 +470,57 @@ def test_a_failure_the_probe_shares_is_a_setup_error_in_drdooms_words(x86, tmp_p
 def test_the_probe_is_the_three_headers_only():
     assert re.findall(r"#include <(\w+)\.h>", mcp_server.PROBE_C) == ["stdint", "stddef", "stdbool"]
     assert mcp_server.PROBE_C.count("#") == 3
+
+
+# -- S7, S8, S10: case-insensitive file names, special files, Markdown and hidden characters ---------------
+
+
+def test_stems_that_differ_only_in_case_get_separate_files(x86, tmp_path):
+    binary = str(x86.path)
+    rotl = {"binary": binary, "function": "rotl32", "name": "Clamp", "prototype": prototype("rotl32").replace(
+        "rotl32", "Clamp"), "c_source": c_of("rotl32", 1).replace("rotl32", "Clamp")}
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": binary, "out_dir": "o"})
+        a = await c.call_tool("drdoom_prove", clamp_args(x86, 1))
+        b = await c.call_tool("drdoom_prove", rotl)
+        return a, b
+    a, b = call(mcp_server.create_server(store(x86, tmp_path)), steps)
+    files = {a.structured_content["c_file"].casefold(), b.structured_content["c_file"].casefold()}
+    assert len(files) == 2, files
+
+
+def test_a_fifo_report_does_not_hang_and_unreadable_is_an_output_error(tmp_path):
+    import os
+    import stat as _stat
+    import threading
+    from drdoom.outdir import OutDir, OutputError
+    out = OutDir(tmp_path, ["o"])
+    out.ensure()
+    os.mkfifo(out.file("report.json"))
+    got = []
+    t = threading.Thread(target=lambda: got.append(out.read_text("report.json")), daemon=True)
+    t.start()
+    t.join(5)
+    assert not t.is_alive() and got == [None]
+    os.unlink(out.file("report.json"))
+    out.write_text("report.json", "{}")
+    os.chmod(out.file("report.json"), 0)
+    try:
+        if os.access(out.file("report.json"), os.R_OK):
+            pytest.skip("running as a user who can read anything")
+        with pytest.raises(OutputError):
+            out.read_text("report.json")
+    finally:
+        os.chmod(out.file("report.json"), _stat.S_IRUSR | _stat.S_IWUSR)
+
+
+def test_summary_markdown_cannot_carry_images_or_html():
+    md = mcp_server._md("int f(void) ![x](http://e/a.png) <img src=x> [l](http://e)")
+    assert "<" not in md and not re.search(r"(?<!\\)[\[\]]", md)      # every [ and ] escaped
+
+
+def test_clean_escapes_c1_controls_and_line_separators():
+    from drdoom import scribe
+    t = scribe._clean("a\x85b\x9bc\u2028d\u2029e", 100)
+    assert not any(ch in t for ch in "\x85\x9b\u2028\u2029") and "a" in t and "e" in t
