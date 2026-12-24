@@ -70,16 +70,21 @@ def test_enough_conclusive_runs_is_tested(x86, tmp_path, monkeypatch):
     assert f"{verify.MIN_CONCLUSIVE} of 60 random runs ran to completion and agree" in f.detail
 
 
-def test_tested_says_how_many_runs_reached_refused_code(x86, tmp_path, monkeypatch):
-    """Runs that reached code the prover refused as no C function are not counted (review F3); TESTED says how
-    many there were."""
+def test_runs_reaching_refused_code_rule_out_tested(x86, tmp_path, monkeypatch):
+    """Random testing never runs code the prover refused as no C function (review F3): however many other runs
+    agree, that is UNKNOWN, as with float values not compared, and the detail says in how many runs."""
     no_proof(monkeypatch)
-    fuzz_gives(monkeypatch, runs=200, conclusive=175, inconclusive={replay.LIMIT_REFUSED: 25})
+    fuzz_gives(monkeypatch, runs=200, conclusive=175, inconclusive={replay.LIMIT_REFUSED: 25}, refused=25,
+               refused_detail="the original version reached 0x201165: the jump to 0x201165 is ...")
     report, _, _ = run(x86, ["rotl32"], {"rotl32": [good("rotl32")]}, tmp_path)
     (f,) = report.functions
-    assert f.verdict == pipeline.TESTED
-    assert f"175 of 200 random runs ran to completion and agree; the other runs said nothing: " \
-           f"{replay.LIMIT_REFUSED} (25)" in f.detail, f.detail
+    assert f.verdict == pipeline.UNKNOWN, f.detail
+    assert ("175 of 200 random runs ran to completion and agree, but in 25 of 200 runs random testing reached "
+            "code the prover refused to take for a C function, which it does not run (the original version "
+            "reached 0x201165") in f.detail, f.detail
+    assert f.fuzz["refused"] == 25 and f.fuzz["enough"] is False
+    assert pipeline.verdict_text(f) == ("UNKNOWN (random testing reached code the prover refused to take for a C "
+                                        "function: 25/200 runs)")
 
 
 # -- BOUNDED, then a random-testing difference --------------------------------------------------------------

@@ -57,6 +57,11 @@ class FuzzReport:
     # A floating-point value the runs didn't compare (no float layout, an x87 value...): then no TESTED, however
     # many runs agree (review X1).
     float_blind: str = ""
+    # Runs that agreed but reached code the prover refuses to take for a C function (replay.refused_reason), and
+    # the first one's detail: random testing modelled that code as a callee and never ran it, so it tested
+    # nothing there. Then no TESTED either, however many other runs agree (review F3).
+    refused: int = 0
+    refused_detail: str = ""
     # What the comparison left out that differed between the versions in at least one conclusive run with no
     # difference (replay.skips_that_mattered: replay.SKIP_* keys, in replay.SKIP_ORDER), and the label text of
     # each: what a TESTED verdict then rests on.
@@ -74,8 +79,9 @@ class FuzzReport:
 
     @property
     def enough(self) -> bool:
-        """No difference, enough conclusive runs (MIN_CONCLUSIVE) and every float value compared: TESTED."""
-        return self.ok and self.conclusive >= MIN_CONCLUSIVE and not self.float_blind
+        """No difference, enough conclusive runs (MIN_CONCLUSIVE), every float value compared and no run
+        reaching code the prover refused as no C function: TESTED."""
+        return self.ok and self.conclusive >= MIN_CONCLUSIVE and not self.float_blind and not self.refused
 
     def within_bound(self, bound: int) -> bool:
         """Whether the failing run stayed inside a loop bound of `bound` iterations in both versions: then a
@@ -89,6 +95,8 @@ class FuzzReport:
             d["max_visits"] = list(self.max_visits)
         if self.float_blind:
             d["float_blind"] = self.float_blind
+        if self.refused:
+            d["refused"], d["refused_detail"] = self.refused, self.refused_detail
         if self.skipped:
             d["skipped"] = list(self.skipped)
         if self.relaxed:
@@ -261,7 +269,7 @@ class Pair:
         jump a never-returning one not known to be a function's entry). The concrete runs model a callee as
         the prover does, so a run that reaches such code would compare only the call and agree however the
         code behaves there (review F3): two runs that agree with one of them there are inconclusive
-        (replay.refused_reason), not counted toward TESTED. A function that returns twice (setjmp) is a C
+        (replay.refused_reason), and any such run rules out TESTED (FuzzReport.refused). A function that returns twice (setjmp) is a C
         function and stays a callee."""
         key = (addr, jump)
         if key not in self._targets:
@@ -637,6 +645,9 @@ class Pair:
                     skipped |= replay.skips_that_mattered(self.arch, self.sig, ra, rb, self.floats)
             else:
                 rep.inconclusive[why[0]] = rep.inconclusive.get(why[0], 0) + 1
+                if why[0] == replay.LIMIT_REFUSED:
+                    rep.refused += 1
+                    rep.refused_detail = rep.refused_detail or why[1]
             if diffs:
                 regs = self.floats.args if self.floats is not None else \
                     tuple((r, 8) for r in range(8)) if self.sig.has_float else ()

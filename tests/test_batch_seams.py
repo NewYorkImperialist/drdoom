@@ -102,7 +102,7 @@ def _frag_pair(tmp_path, c: str) -> verify.Pair:
     return verify.Pair(img, entry, code, rec, PTR_SIG, {}, "f")
 
 
-def test_f3_runs_reaching_a_refused_jump_target_are_not_counted(tmp_path):
+def test_f3_runs_reaching_a_refused_jump_target_rule_out_tested(tmp_path):
     from drdoom import replay
     pair = _frag_pair(tmp_path, "extern int FRAG(int, int *);\n"
                                 "int f(int x, int *p) { if (x < 0) return FRAG(x, p); return x + 1; }\n")
@@ -116,7 +116,9 @@ def test_f3_runs_reaching_a_refused_jump_target_are_not_counted(tmp_path):
     sc = replay.random_scenario(pair.arch, random.Random(1))
     diffs, conclusive = pair.run(dataclasses.replace(sc, regs={**sc.regs, "RDI": 0xFFFFFFFF}, sampler=None))
     assert not diffs and not conclusive
-    assert pipeline.inconclusive_text(rep.inconclusive).endswith(f"{replay.LIMIT_REFUSED} ({dropped})")
+    # Not TESTED (the pipeline's test is FuzzReport.enough), though every other run agrees.
+    assert rep.refused == dropped and rep.conclusive >= verify.MIN_CONCLUSIVE and not rep.enough, rep.to_dict()
+    assert "reached 0x" in rep.refused_detail and "not a C function" in rep.refused_detail
 
 
 def test_f3_a_difference_before_the_refused_target_still_counts(tmp_path):
