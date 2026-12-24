@@ -11,10 +11,50 @@ from __future__ import annotations
 
 import pytest
 
-from drdoom import pipeline
-from tests.test_types_from_ir import check
+from drdoom import cproto, pipeline
+from tests.test_types_from_ir import assert_not_proven, check
 
 X, AE, AM = "x86_64-elf", "aarch64-elf", "aarch64-macho"
+
+# ------------------------------------------------------------------ F4: Ghidra's float type names
+
+LD = "long double f(long double *p) { return *p; }\n"
+
+
+@pytest.mark.parametrize("target,ghidra", [(AE, "float16"), (X, "float16"), (AE, "longdouble"), (X, "float10")])
+def test_f4_long_double_with_ghidras_name_is_not_proven(target, ghidra):
+    rep, c = check(target, LD, "void f(long double *p) { }\n", "void f(long double *p)",
+                   original_prototype=f"{ghidra} f({ghidra} *param_1)")
+    assert_not_proven(rep)
+
+
+@pytest.mark.parametrize("target", [AE, X])
+def test_f4_half_with_ghidras_name_is_not_proven(target):
+    rep, c = check(target, "_Float16 f(_Float16 *p) { return *p; }\n", "void f(_Float16 *p) { }\n",
+                   "void f(_Float16 *p)", original_prototype="float2 f(float2 *param_1)")
+    assert_not_proven(rep)
+
+
+@pytest.mark.parametrize("name", ["float", "double", "long double", "float2", "float4", "float8", "float10",
+                                  "float16", "longdouble", "_Float16", "_Float32", "_Float64", "_Float128",
+                                  "__bf16", "__fp16", "__float128", "__float80"])
+def test_f4_every_float_type_name_counts(name):
+    assert cproto.parse_prototype(f"long g({name} x)").has_float
+    assert cproto.parse_prototype(f"{name} g(long x)").has_float
+
+
+@pytest.mark.parametrize("proto", ["long g(float *p)", "long g(undefined8 x)", "long g(floater x)",
+                                   "long g(double_t_ptr x)"])
+def test_f4_twin_pointers_and_other_names_are_not_floats(proto):
+    assert not cproto.parse_prototype(proto).has_float
+
+
+def test_f4_twin_double_prototype_still_refused():
+    rep, c = check(AE, LD, "void f(long double *p) { }\n", "void f(long double *p)",
+                   original_prototype="double f(double *param_1)")
+    assert_not_proven(rep)
+    assert rep.verdict in (pipeline.TESTED, pipeline.UNKNOWN), rep.verdict
+
 
 # ------------------------------------------------------------------ F1: a result wider than the C's type
 
