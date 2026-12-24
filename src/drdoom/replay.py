@@ -163,6 +163,10 @@ class Run:
     refused: str | None = None
     # The system instruction the run stopped at (machine_reason, LIMIT_MACHINE), and why.
     machine: str | None = None
+    # x86: the direction flag at each call (call index: 0 or 1) and at the exit (None: not read). The ABI requires
+    # it clear at both; the prover compares it (equiv: "direction flag (DF) at the exit", "call k direction flag").
+    df_calls: dict[int, int] = field(default_factory=dict)
+    df_exit: int | None = None
     # Of each call to a callee with no Signature, or with a variadic one: where each argument register's value
     # comes from, one (kind, index of the call that left it) per register of Arch.arg_regs, kind as
     # symex.CallEvent.reg_origin (ENTRY / CLOBBER / CLOBBER2 / RESULT2 / SET). compare() leaves out what
@@ -973,6 +977,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 # this argument (UNSET; compare() trusts an original that leaves one unset).
                 args += (UNSET if not meaningful and last is not None and v == last & m else v,)
         kk = k[0]
+        if x86:
+            run.df_calls[kk] = (mu_.reg_read(X86.UC_X86_REG_EFLAGS) >> _X86_FLAGS["DF"]) & 1
         sp_now = mu_.reg_read(ids[arch.sp])
         back = mu_.reg_read(ids[arch.link_reg]) if arch.name == "aarch64" else \
             int.from_bytes(mu_.mem_read(sp_now, 8), "little")
@@ -1272,6 +1278,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         run.error = f"did not return within {max_insns} instructions (stopped at {pc:#x})"
         run.out_of_steps = True
     run.regs = {n: mu.reg_read(ids[n]) for n in set(arch.callee_saved) | {arch.ret_reg, arch.ret_reg2} if n in ids}
+    if x86:
+        run.df_exit = (mu.reg_read(X86.UC_X86_REG_EFLAGS) >> _X86_FLAGS["DF"]) & 1
     vnums = set(range(4)) | (set(_A64_SAVED_VECTORS) if not x86 else set())
     if floats is not None:
         vnums |= {r for r, _ in floats.ret}
@@ -1888,6 +1896,15 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
                 va, vb = a.vregs.get(r, 0) & MASK64, b.vregs.get(r, 0) & MASK64
                 if va != vb:
                     diffs.append(f"callee-saved d{r}: {va:#x} vs {vb:#x}")
+        # x86: the direction flag the caller gets back (after a tail call, what the callee left: clear).
+        if a.df_exit is not None and b.df_exit is not None and a.df_exit != b.df_exit:
+            diffs.append(f"direction flag (DF) at the exit: original {a.df_exit}, recovered {b.df_exit}")
+    if not faulted:
+        for kk in range(min(len(a.events), len(b.events))):
+            da, db = a.df_calls.get(kk), b.df_calls.get(kk)
+            if da is not None and db is not None and da != db:
+                diffs.append(f"call {kk} direction flag (DF): original {da}, recovered {db}")
+                break
     ea, eb = _events_skipped(sig, a, b, _events_by_place(a), _events_by_place(b))
     if _events_unset_like(ea, eb) != ea:
         diffs.append(f"calls: original {[(hex(t), args) for t, args in a.events]}, "
