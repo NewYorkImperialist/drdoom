@@ -472,6 +472,14 @@ A proof is only as good as what it rests on. DrDoom assumes:
   after the call; a callee that returns nothing may have left the value from before the
   call there instead, so if the proof uses that result and the two versions held
   different values in the register before the call, the proof is labelled.
+  A jump the original makes out of the function is taken for a tail call, so its
+  target must be a function: one named as a part of a function (GCC's `f.cold`), or
+  code there that uses what the jump left in registers no call passes (x86-64 RAX,
+  R11; arm64 x9-x17; argument registers past a prototype for code with no symbol), in
+  the flags or below the stack pointer, or that returns the jumper's RAX untouched,
+  is not proven. In a stripped binary, where a cold part has no name, a target with
+  no symbol is also not proven when that check can't follow all its paths (an
+  indirect jump through a jump table, say).
 - Where no prototype says how many stack arguments a call has (no prototype, a
   function-pointer type, a variadic callee's extra arguments, or a prototype from
   Ghidra or from recovered C that was not proven, which may miss a parameter), the
