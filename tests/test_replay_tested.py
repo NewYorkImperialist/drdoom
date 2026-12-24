@@ -12,16 +12,19 @@ T4: stack arguments only the original passes (the prover's A11 run of slots abov
 from __future__ import annotations
 
 import json
+import random
 from pathlib import Path
 
 import pytest
 from rich.console import Console
 
-from drdoom import equiv, pipeline
+from drdoom import equiv, pipeline, replay
+from drdoom.arch import AARCH64
 from drdoom.persona import Output
 from drdoom.symex import Signature
 from tests.fakes import FakeScribe, answer, fake_analyze
 from tests.helpers import _pair, original
+from tests.test_system_writes import PAC_CLANG, a64_asm
 
 OPTIONS = pipeline.Options(timeout_ms=60000, fuzz_proven=20, fuzz_tested=60, max_repairs=0)
 X = ".intel_syntax noprefix\\n"
@@ -220,3 +223,62 @@ def test_t4_a_local_above_the_stack_pointer_is_left_out_with_a_label():
     res, rep = fuzz("x86_64-elf", LOCAL, Q8_C, Signature(8, [8]), ("g",))
     assert rep.ok and rep.enough and "stack" in rep.skipped, rep.to_dict()
     assert any("callees read no stack argument" in a for a in rep.assumes), rep.assumes
+
+
+# =========================================================== red team 2 (spike/patches/burn/tested-redteam2.md)
+# ------------------------------------------------------------------------------------------- R1
+# Return-address signing with a signed copy: execute tracked a signature by x30's value, so a check (or strip)
+# of x30 used it up while a signed copy was still live on the stack or in another register, and the return to
+# that copy went unnoticed. The prover refuses these (symex._PAC_NO), but only its first refusal is reported:
+# an earlier undecided instruction (urecpe) hid it. Now execute signs for real, as hardware with the keys on:
+# x30 gets a signed value, the copies carry it, a check gives back the plain value, and a return to a signed
+# value stops the run (LIMIT_MACHINE).
+URECPE = "urecpe v1.2s, v1.2s\\n"
+PAC_COPIES = {
+    "save-check-reload": "paciasp; sub sp, sp, #16; str x30, [sp]; add sp, sp, #16; autiasp; sub sp, sp, #16; "
+                         "ldr x30, [sp]; add sp, sp, #16; add w0, w0, #1; ret",
+    "copy-check-ret-x9": "paciasp; mov x9, x30; autiasp; add w0, w0, #1; ret x9",
+    "save-strip-reload": "paciasp; mov x9, x30; xpaclri; mov x30, x9; add w0, w0, #1; ret",
+    "strip-check": "paciasp; xpaclri; autiasp; add w0, w0, #1; ret",
+}
+
+
+def a64_execute(text: str, seed: int = 1) -> replay.Run:
+    code = a64_asm(text)
+    sc = replay.random_scenario(AARCH64, random.Random(seed))
+    return replay.execute(AARCH64, [(0x10000, code)], 0x10000, sc, {}, set(), readonly=[(0x10000, 0x10000 + len(code))])
+
+
+@pytest.mark.parametrize("case", sorted(PAC_COPIES))
+def test_r1_a_return_to_a_signed_copy_stops_the_run(case):
+    run = a64_execute(PAC_COPIES[case])
+    assert run.machine and replay.PAC_RETURN in run.machine, (run.machine, run.error)
+
+
+@pytest.mark.parametrize("case", sorted(PAC_COPIES))
+def test_r1_an_earlier_undecided_instruction_does_not_hide_it(case):
+    body = URECPE + PAC_COPIES[case].replace("; ", "\\n") + "\\n"
+    res, rep = fuzz("aarch64-elf", asm_fn("f", body), INC, Signature(4, [4]))
+    assert res.verdict == equiv.UNSUPPORTED and "urecpe" in res.reason.lower(), (res.verdict, res.reason)
+    assert rep.machine == rep.runs and not rep.enough, rep.to_dict()
+
+
+@pytest.mark.parametrize("name", sorted(PAC_CLANG))
+@pytest.mark.parametrize("sign, ret", [("paciasp", "autiasp; ret"), ("pacibsp", "retab")], ids=["a", "retab"])
+def test_r1_clang_pac_ret_code_still_runs(name, sign, ret):
+    run = a64_execute(f"{sign}; " + PAC_CLANG[name][0].replace("RET", ret))
+    assert run.machine is None and run.error is None, (run.machine, run.error)
+
+
+def test_r1_clang_pac_ret_code_behind_an_undecided_instruction_is_still_tested():
+    body = URECPE + "paciasp\\nstr x30, [sp, #-16]!\\nadd w0, w0, #1\\nldr x30, [sp], #16\\nautiasp\\nret\\n"
+    res, rep = fuzz("aarch64-elf", asm_fn("f", body), INC, Signature(4, [4]))
+    assert res.verdict == equiv.UNSUPPORTED and rep.ok and rep.enough and not rep.machine, rep.to_dict()
+
+
+@pytest.mark.slow
+def test_r1_a_signed_copy_behind_an_undecided_instruction_is_not_tested(tmp_path):
+    body = URECPE + PAC_COPIES["copy-check-ret-x9"].replace("; ", "\\n") + "\\n"
+    f = verdict("aarch64-elf", asm_fn("f", body), INC, tmp_path)
+    assert f["verdict"] == pipeline.UNKNOWN, (f["verdict"], f["detail"])
+

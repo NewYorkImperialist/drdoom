@@ -374,7 +374,7 @@ PAC_RUNS = [f"{sign}; " + body.replace("RET", ret) for body, _ in PAC_CLANG.valu
                               ("paciasp", "retaa"))]
 PAC_RUNS += ["pacibsp; autibsp; xpaclri; " + PLUS1_A64, "paciasp; xpaclri; " + PLUS1_A64,
              "bti c; paciasp; nop; csdb; autiasp; " + PLUS1_A64]
-PAC_STOPS = {"autiasp; " + PLUS1_A64: "autiasp", "paciasp; " + PLUS1_A64: "a return to",
+PAC_STOPS = {"autiasp; " + PLUS1_A64: "autiasp", "paciasp; " + PLUS1_A64: "a signed address",
              "add w0, w0, #1; retab": "retab", "paciasp; add w0, w0, #1; retab": "retab",
              "paciaz; add w0, w0, #1; autiasp; ret": "autiasp",
              "paciasp; sub sp, sp, #16; autiasp; add sp, sp, #16; " + PLUS1_A64: "autiasp"}

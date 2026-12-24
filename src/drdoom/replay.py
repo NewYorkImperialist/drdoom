@@ -695,9 +695,10 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         if win_lo <= address < sp0:
             defined.update(range(address, address + size))
             saved_bytes.difference_update(range(address, address + size))
-            if size == 8 and value in entry_saved.values():
+            plain = signed[value][2] if value in signed else value      # a signed return address (on_pac)
+            if size == 8 and plain in entry_saved.values():
                 code_ = _insn_bytes(mu_, mu_.reg_read(pc_id))
-                if any(entry_saved.get(r) == value for r in _store_sources(arch.sleigh, mu_.reg_read(pc_id), code_)):
+                if any(entry_saved.get(r) == plain for r in _store_sources(arch.sleigh, mu_.reg_read(pc_id), code_)):
                     saved_bytes.update(range(address, address + 8))
         g = k[0]
         for i in range(size):
@@ -1008,11 +1009,6 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
 
     def on_callee(mu_, address, size, user):
         fetch_failed[0] = None
-        if signed and any(v == address and not stripped for _, v, _, stripped in signed):
-            # Control went to a return address that was signed and never checked (on_pac): on hardware with the
-            # keys on that address is another number, and the return faults.
-            stop_machine(mu_, f"a return to {address:#x} with the return address still signed: {PAC_RETURN}")
-            return
         if address == ret_target:               # returned (emu_start stops here too)
             mu_.emu_stop()
             return
@@ -1113,7 +1109,11 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         for n in arch.arg_regs:                 # what this call left (Run.origins)
             left[n] = (mu_.reg_read(ids[n]), left_kind(n, sig), kk)
         if arch.name == "aarch64":
-            mu_.reg_write(ids["pc"], mu_.reg_read(ids["x30"]))
+            back = mu_.reg_read(ids["x30"])
+            if back in signed:                  # the callee would return to a signed address (on_pac)
+                stop_machine(mu_, f"a return to {back:#x}, a signed address: {PAC_RETURN}")
+                return
+            mu_.reg_write(ids["pc"], back)
         else:
             rsp = mu_.reg_read(ids["RSP"])
             mu_.reg_write(ids["RIP"], int.from_bytes(mu_.mem_read(rsp, 8), "little"))
@@ -1175,29 +1175,34 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         stop_machine(mu_, machine_at[address])
 
     def on_pac(mu_, address, size, user):
-        """Return-address signing (arm64 pac-ret) as hardware with the keys on runs it, before it runs: a sign
-        notes [key, x30, modifier, stripped], a check (aut*, retaa / retab) needs one with its key and modifier
-        for x30 and uses it up, and a strip (xpaclri) marks those of x30 stripped. A failed check stops the run
-        (LIMIT_MACHINE), and so does a return to an address signed and not stripped (on_callee): the emulator runs
-        all of them as no-ops (red team merge-4 F4). The emulator's x30 is the same number signed or not, so a
-        value stands for every copy of it: a strip keeps the signature, for a signed copy saved before it (clang's
-        `str x30; xpaclri; ...; ldr x30; autiasp`), and the check after it passes. That leaves some unpaired code
-        running (the prover refuses it, pipeline.machine_refusal); paired code never stops."""
+        """Return-address signing (arm64 pac-ret) as hardware with the keys on runs it, before the emulator runs
+        it as a no-op (red team merge-4 F4, red team 2 R1): a sign puts a signed value in x30 (pac_sign: the
+        address with a tag in bits 48-54, another number, as on hardware), which every copy the code makes
+        carries; a check (aut*, retaa / retab) of a value signed with its key and modifier gives back the plain
+        address, of anything else stops the run (on hardware it traps or poisons x30); a strip (xpaclri) gives
+        back the plain address. A branch to a signed value (on_branch, on_callee) stops the run: on hardware the
+        address is not canonical and the fetch faults."""
         m = pac_at[address]
         what, key, by_sp = _PAC_RET[m]
         x30 = mu_.reg_read(ids["x30"])
         mod = mu_.reg_read(ids[arch.sp]) if by_sp else 0
         if what == "sign":
-            signed.append([key, x30, mod, False])
+            v = pac_sign(key, mod, x30)
+            signed[v] = (key, mod, x30)
+            mu_.reg_write(ids["x30"], v)
         elif what == "strip":
-            for s in signed:
-                s[3] = s[3] or s[1] == x30
+            if x30 in signed:
+                mu_.reg_write(ids["x30"], signed[x30][2])
+        elif signed.get(x30, ())[:2] == (key, mod):
+            mu_.reg_write(ids["x30"], signed[x30][2])
         else:
-            hit = next((s for s in signed if s[:3] == [key, x30, mod]), None)
-            if hit is None:
-                stop_machine(mu_, f"{m} at {address:#x}: {PAC_RETURN}")
-            else:
-                signed.remove(hit)
+            stop_machine(mu_, f"{m} at {address:#x}: {PAC_RETURN}")
+
+    def on_branch(mu_, address, size, user):
+        """A ret, br or blr in code that signs return addresses, before it runs: to a signed value, a fault."""
+        t = mu_.reg_read(ids[branch_at[address]])
+        if t in signed:
+            stop_machine(mu_, f"a branch to {t:#x}, a signed address, at {address:#x}: {PAC_RETURN}")
 
     # Decoded from each code range's start (_code_facts): the system instructions, where the run stops
     # (LIMIT_MACHINE), return-address signing (on_pac), and the calls, where it notes the target (`called`).
@@ -1206,7 +1211,9 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     # more per instruction.
     machine_at: dict[int, str] = {}
     pac_at: dict[int, str] = {}
-    signed: list[list] = []                     # [key, x30, modifier, stripped] of each signature not checked yet
+    branch_at: dict[int, str] = {}              # ret / br / blr: the register it branches to
+    signed: dict[int, tuple[str, int, int]] = {}    # signed value -> (key, modifier, plain value), on_pac
+    branches = []
     for lo, hi in code:
         try:
             body = bytes(mu.mem_read(lo, hi - lo))
@@ -1219,11 +1226,17 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         for a, m in facts.pac:
             pac_at[a] = m
             mu.hook_add(uc.UC_HOOK_CODE, on_pac, begin=a, end=a)
+        branches += facts.branches
         if refused is None:
             continue
         for a, t in facts.calls:
             if t is None or (refused(t, True) is None) != (refused(t, False) is None):
                 mu.hook_add(uc.UC_HOOK_CODE, on_call, begin=a, end=a)
+
+    if pac_at:                                  # only code that signs can branch to a signed value
+        for a, reg in branches:
+            branch_at[a] = reg
+            mu.hook_add(uc.UC_HOOK_CODE, on_branch, begin=a, end=a)
 
     # Interrupts: a software interrupt (x86 `int n`, arm64 svc) is a system call (LIMIT_MACHINE); any other
     # exception (a divide trap, an invalid opcode...) ends the run as it did with no hook (UC_ERR_EXCEPTION,
@@ -1297,8 +1310,6 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             mu.emu_start(start, ret_target, count=max_insns if steps_left[0] is None else max(steps_left[0], 1))
             if exception[0] is not None:        # stopped by on_intr: the exception, as with no hook
                 raise uc.UcError(uc.UC_ERR_EXCEPTION)
-            if signed and mu.reg_read(pc_id) == ret_target:
-                on_callee(mu, ret_target, 0, None)  # emu_start stopped before the hook: a signed return?
             e = None
             break
         except uc.UcError as err:
@@ -1824,6 +1835,7 @@ class _CodeFacts:
     machine: tuple[tuple[int, str], ...]        # (address, "<instruction> at <address>: <why>"), machine_reason
     calls: tuple[tuple[int, int | None], ...]   # (address, target of a direct call or None) of each call
     pac: tuple[tuple[int, str], ...] = ()       # (address, mnemonic) of each return-address signing (_PAC_RET)
+    branches: tuple[tuple[int, str], ...] = ()  # arm64 (address, register) of each ret / br / blr
 
 
 _CODE_FACTS: dict[tuple[str, int, bytes, bool], _CodeFacts] = {}
@@ -1840,7 +1852,7 @@ def _code_facts(arch_name: str, sleigh: str, addr: int, code: bytes, resync: boo
         return hit
     ctx = _pcode_context(sleigh)
     step = 1 if arch_name == "x86_64" else 4
-    machine, calls, pac, off = [], [], [], 0
+    machine, calls, pac, branches, off = [], [], [], [], 0
     while off < len(code):
         try:
             (ins,) = ctx.disassemble(code, addr + off, offset=off, max_instructions=1).instructions
@@ -1861,11 +1873,20 @@ def _code_facts(arch_name: str, sleigh: str, addr: int, code: bytes, resync: boo
             calls.append((a, _direct_target(arch_name, code[off:off + n], a + n)))
         if arch_name == "aarch64" and m in _PAC_RET:
             pac.append((a, m))
+        if arch_name == "aarch64" and m in ("ret", "br", "blr"):
+            branches.append((a, ins.body.strip().lower() or "x30"))
         off += n
-    hit = _CODE_FACTS[key] = _CodeFacts(tuple(machine), tuple(calls), tuple(pac))
+    hit = _CODE_FACTS[key] = _CodeFacts(tuple(machine), tuple(calls), tuple(pac), tuple(branches))
     if len(_CODE_FACTS) > 1 << 12:
         _CODE_FACTS.clear()
     return hit
+
+
+def pac_sign(key: str, mod: int, value: int) -> int:
+    """A signed return address as execute models it (on_pac): `value` with a tag, a function of the key, the
+    modifier and the value, in bits 48-54 (never 0: the result is not the plain address, and not canonical)."""
+    h = (value * 0x9E3779B97F4A7C15 ^ mod * 0xC2B2AE3D27D4EB4F ^ ord(key) * 0x165667B19E3779F9) & MASK64
+    return value ^ ((1 + (h >> 40) % 127) << 48)
 
 
 def _direct_target(arch_name: str, insn: bytes, end: int) -> int | None:
