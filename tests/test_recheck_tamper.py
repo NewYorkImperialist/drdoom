@@ -327,6 +327,10 @@ def test_bound_stated_in_the_query_is_checked_against_the_header():
     bad = _bound_query(None, "(assert (! (= drdoom_cut_K8 (not drdoom_cut_K8)) :named assume_cut_K8))\n")
     probs, _ = check(bounded, bad)
     assert any("is not a definition" in p for p in probs), probs
+    bad = _bound_query(None, "(assert (! (let ((drdoom_cut_K8 (bvult in_RSP (_ bv1 64)))) (= drdoom_cut_K8 "
+                             "(bvult in_RSP (_ bv2 64)))) :named assume_cut_K8))\n")
+    probs, _ = check(bounded, bad)           # a let that rebinds the symbol: an assertion, not a definition
+    assert any("is not a definition" in p for p in probs), probs
     bad = _bound_query(8, "(assert (! drdoom_cut_K8 :named assume_A5_DF))\n")
     probs, _ = check(bounded, bad)
     assert any("mentions a loop-bound symbol" in p for p in probs), probs
