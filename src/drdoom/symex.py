@@ -1638,48 +1638,47 @@ class Executor:
 
     def _indirect_placed(self, st: State, insn: Insn, target: z3.BitVecRef):
         """An indirect jump in code whose own sections are placed (A16). A target built from the code's placed
-        address (an own jump table's entry, `entry + own_text_shift`) is either in the function, enumerated as
-        an offset from its placed address, or anywhere else, enumerated as an address. A target not built from
-        it (a pointer, the original's table, a number) is enumerated as before (review finding 12), but may
-        not be in the C's code at drdoom's layout: that is the C's own code only where drdoom links it."""
+        address (an own jump table's entry, `entry + own_text_shift`) is enumerated as an offset from it: every
+        target is that offset plus the code's distance, so this covers them all, and each must be in the
+        function. A target not built from it (a pointer, the original's table, a number) is enumerated as
+        before (review finding 12), but may not be in the C's code at drdoom's layout: that is the C's own
+        code only where drdoom links it."""
         pl = self.placement
         sec = pl.layout.sections[pl.text]
+        if pl.text in pl.own_vars(target):
+            rel = simplify(target - pl.vars[pl.text])
+            forks = []
+            for v in self._enumerate(st, insn, rel):
+                if not self.p.contains(v):
+                    raise Unsupported(f"indirect jump at {insn.addr:#x} to an address computed from the C's own code "
+                                      "that is not in the function")
+                f = st.fork()
+                f.cond.append(rel == v)
+                self._goto(f, v)                # an offset of drdoom's layout of the placed code
+                forks.append(f)
+            return ("fork", forks)
 
         def elsewhere(v: int) -> None:
             if sec.addr <= v < sec.addr + sec.size:
                 raise Unsupported(f"indirect jump at {insn.addr:#x} to {v:#x}, which is the C's own code only where "
                                   "drdoom links it (an address not computed from the code's own address)")
 
-        if not pl.mentions_own(target):
-            if z3.is_bv_value(target):
-                elsewhere(target.as_long())
-                return ("exit", self._leave(st, target))
-            halves = [(None, target)]
-        else:
-            rel = simplify(target - pl.vars[pl.text])
-            inside = z3.ULT(rel - sec.addr, sec.size)
-            halves = [(inside, rel), (z3.Not(inside), target)]
+        if z3.is_bv_value(target):
+            elsewhere(target.as_long())
+            return ("exit", self._leave(st, target))
+        for v in (values := self._enumerate(st, insn, target)):
+            elsewhere(v)
         forks = []
-        for cond, what in halves:
-            for v in self._enumerate(st, insn, what, cond):
-                f = st.fork()
-                f.cond.extend(([cond] if cond is not None else []) + [what == v])
-                if what is target:
-                    elsewhere(v)
-                    self._extra_exits.append(self._leave(f, z3.BitVecVal(v, 64)))
-                elif not self.p.contains(v):
-                    raise Unsupported(f"indirect jump at {insn.addr:#x} into the C's own code outside the function")
-                else:
-                    self._goto(f, v)            # an offset of drdoom's layout of the placed code
-                    forks.append(f)
+        for v in values:
+            f = st.fork()
+            f.cond.append(target == v)
+            self._extra_exits.append(self._leave(f, z3.BitVecVal(v, 64)))
         return ("fork", forks)
 
-    def _enumerate(self, st: State, insn: Insn, what: z3.BitVecRef, cond: z3.BoolRef | None) -> list[int]:
-        """The values `what` can take on this path (with `cond`), for an indirect jump (at most 511)."""
+    def _enumerate(self, st: State, insn: Insn, what: z3.BitVecRef) -> list[int]:
+        """The values `what` can take on this path, for an indirect jump (at most 511)."""
         s = budget(z3.Solver(), ENUM_RLIMIT)
         s.add(*st.cond)
-        if cond is not None:
-            s.add(cond)
         s.add(self._assumptions_for_enum())
         seen: list[int] = []
         while len(seen) < 512:

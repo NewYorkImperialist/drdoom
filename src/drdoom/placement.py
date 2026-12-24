@@ -93,7 +93,7 @@ class Placement:
             for k, words in self._words.items()}
         self._arrays: dict[int, z3.ArrayRef] = {}
         self._warrays: dict[tuple[int, int], tuple[z3.ArrayRef, int] | None] = {}
-        self._own_memo: dict[int, tuple[z3.ExprRef, bool]] = {}
+        self._own_memo: dict[int, tuple[z3.ExprRef, frozenset[int]]] = {}
 
     # ---- the third link, read
     def _decode(self, diff: int, bits: int) -> int | None:
@@ -241,7 +241,11 @@ class Placement:
         return k, off
 
     def mentions_own(self, e: z3.ExprRef) -> bool:
-        """Whether `e` is built from one of the placement variables. Memoised per subterm for the whole proof
+        """Whether `e` is built from one of the placement variables."""
+        return bool(self.own_vars(e))
+
+    def own_vars(self, e: z3.ExprRef) -> frozenset[int]:
+        """The sections whose placement variables `e` is built from. Memoised per subterm for the whole proof
         (the memo keeps its terms alive, so a term id is never reused while it is in there)."""
         memo = self._own_memo
         stack = [(e, False)]
@@ -251,11 +255,11 @@ class Placement:
             if i in memo:
                 continue
             if i in self.ids:
-                memo[i] = (x, True)
+                memo[i] = (x, frozenset((self.ids[i],)))
                 continue
             kids = x.children()
             if expanded:
-                memo[i] = (x, any(memo[c.get_id()][1] for c in kids))
+                memo[i] = (x, frozenset().union(*(memo[c.get_id()][1] for c in kids)))
             else:
                 stack.append((x, True))
                 stack.extend((c, False) for c in kids if c.get_id() not in memo)
