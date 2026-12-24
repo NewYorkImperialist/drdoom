@@ -345,12 +345,14 @@ class _Region:
     lo: int
     hi: int
     name: str                 # function name, "f+0x10" inside one, "stub for abort", "code at 0x..."
+    unnamed: bool = False     # code outside every known function: `name` is drdoom's own "code at 0x..."
 
     @property
     def label(self) -> str:
-        """The region as text shows it: names from the binary only as `shown` allows."""
+        """The region as text shows it: names from the binary only as `shown` allows (a symbol may be named
+        "code at ..." too: only the flag says the name is drdoom's)."""
         n = self.name
-        if n.startswith("code at"):
+        if self.unnamed:
             return n
         if n.startswith("stub for "):
             n = f"stub for {shown(n[len('stub for '):])}"
@@ -453,7 +455,7 @@ class Analysis:
                     hi = min(seg[1], t + STUB_BYTES)
                     if i + 1 < len(self._starts):
                         hi = min(hi, self._starts[i + 1])
-                    r = _Region(t, t, hi, f"code at {t:#x}")
+                    r = _Region(t, t, hi, f"code at {t:#x}", unnamed=True)
         if r is not None:
             self._regions[t] = r
         return r
@@ -660,7 +662,7 @@ class Analysis:
             imps = {k for k in w.callees if isinstance(k, str)}
             unnamed = t not in self._entries or re.fullmatch(r"sub_[0-9a-f]+", reg.name)
             if unnamed and w.callees == imps and len(imps) == 1 and w.insns <= 6:
-                reg.name = f"stub for {imps.pop()}"
+                reg.name, reg.unnamed = f"stub for {imps.pop()}", False
         for t in new:                     # again, now that the stubs have names
             self._final[t] = self._walk(t, never)
         # Which of them may leave by unwinding (least fixed point: only what an unwinding callee implies).
