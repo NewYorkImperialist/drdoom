@@ -129,11 +129,15 @@ Every finished function has exactly one verdict:
 |---|---|
 | **PROVEN** | Full SMT proof of equivalence, with a certificate: loop-free code, or loops that always end within the bound. Holds under the [trusted base and assumptions](#trusted-base-and-assumptions). |
 | **BOUNDED (K=8)** | Proven for every input on which each loop runs at most K iterations (no instruction runs more than K+1 times), with a certificate; inputs that loop longer are not covered by the proof. Default K = 8. The verdict always states K. |
-| **PROVEN (assumes …)** / **BOUNDED (K=…, assumes …)** | Proven only if each named label holds: most say callers and callees use values as the declared types say (for example the return type's width); some rest on the calling convention and on what the compiler kept in registers, on no argument having been passed on the stack, or on callees reading no floating-point argument that the recovered C doesn't pass. Compared in full, the two can differ in what a label leaves out. Never shown as plain PROVEN. |
+| **PROVEN (assumes …)** / **BOUNDED (K=…, assumes …)** | Proven only if each named label holds: most say callers and callees use values as the declared types say (for example the return type's width); some rest on the calling convention and on what the compiler kept in registers, on no argument having been passed on the stack, or on callees reading no floating-point argument that the recovered C doesn't pass. Compared in full, the two can differ in what a label leaves out. Never shown as plain PROVEN. In `report.json` and the plugin's `verdict` field these are PROVEN_ASSUMING and BOUNDED_ASSUMING, with the readable form in `label`. |
 | **TESTED** | No proof. The two versions agreed under differential testing on fuzzed inputs, with at least 50 runs that ran to completion. |
 | **UNKNOWN** | No proof, and either fewer than 50 random runs ran to completion (the rest faulted, ran out of steps, or touched memory the emulator can't model; the detail says which), or the runs agreed but left a floating-point value uncompared ("floating-point values not compared"). Not checked. Its C is kept under `attempts/`, not next to the accepted files. |
 | **COUNTEREXAMPLE** | The two versions behave differently. Comes with a concrete input that shows the difference on both. |
 | **PROVER_BUG** | The prover said PROVEN, or BOUNDED and the input stayed within the bound, but testing found a difference. A DrDoom bug: nothing is recorded as proven. |
+| **REJECTED** | DrDoom's own checks turned the C down before compiling it (for example a call to a function that isn't in the callee list, a prototype that doesn't match the name, or too much C), and the repair rounds ran out. Its C is kept under `attempts/`. |
+| **BUILD_ERROR** | clang or the linker couldn't build the C, and the repair rounds ran out. Its C is kept under `attempts/`. The plugin shows it as BUILD ERROR. |
+| **FAILED** | Not a problem with the C: DrDoom hit an internal error, or (CLI) the call to Claude's API failed. |
+| **REFUSED** | CLI only: Claude declined to write C for the function. |
 
 TESTED is weaker evidence than PROVEN, and DrDoom reports it as such; UNKNOWN is no evidence at all.
 
@@ -146,9 +150,21 @@ the prover has a label for it, e.g. TESTED (no proof; 500/500 random runs comple
 with no known signature read no argument register the original leaves untouched past this function's 1
 declared parameter(s)). The same label is in `report.json` (`label`, `assumes`, and `fuzz.skipped`) and in the
 plugin's result. No label means nothing left out ever differed.
-In the plugin, a function also shows `build_error`, `rejected` or `failed` while it isn't done, and a
-setup problem (no compiler sandbox, no clang, Ghidra or Java missing) comes back as SETUP_ERROR, which
-is never counted against the C.
+
+The plugin also shows these while a function isn't done:
+
+| Status | Meaning |
+|---|---|
+| **todo** | No C has been submitted for it yet. |
+| **COUNTEREXAMPLE**, **BUILD ERROR**, **REJECTED** | The last attempt failed in that way; fix the C from the feedback and submit again (at most 4 attempts per function in a session). |
+| **BLOCKED (a callee is not listed)** | The machine code calls an address that DrDoom's callee list doesn't include, so no C can pass yet. Not a problem with the C. |
+| **FAILED**, **PROVER_BUG** | As in the table above: a DrDoom problem, not a problem with the C. |
+| **SETUP_ERROR** | This machine can't do the check (no compiler sandbox, no clang, Ghidra or Java missing). Not counted against the C and not counted as an attempt; the message names the fix. |
+
+`report.json` and the plugin's result also carry the prover's own answer, `prover.verdict`. Besides
+PROVEN, BOUNDED, COUNTEREXAMPLE and UNKNOWN it can be UNSUPPORTED (the function uses something the prover
+doesn't model, such as floating-point values in its prototype) or LOOP (the code loops and the loop bound
+was set to 0). In both cases the function goes on to random testing and ends as TESTED or UNKNOWN.
 
 ### How BOUNDED works
 
@@ -276,8 +292,8 @@ prover's description stands.
 **Repair.** The counterexample, the failing C, and the observed difference go back
 to Claude, which revises the C. The new version goes through Recompile and Prove
 again. After three repair rounds without success, the function ends as
-COUNTEREXAMPLE if the last problem was a difference, or FAILED if it was anything
-else (the C didn't build, or was rejected).
+COUNTEREXAMPLE if the last problem was a difference, BUILD_ERROR if the C didn't
+build, or REJECTED if DrDoom's checks turned it down.
 
 ## Certificates
 
