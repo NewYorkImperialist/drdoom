@@ -1017,11 +1017,17 @@ def address_literal_problems(image: binfmt.Image, entry: int, code: bytes, c_sou
     when the original function's code has that constant as an absolute operand too and never computes it
     relative to its own address: then the original is no more movable than the C (a non-PIC binary)."""
     hits = binfmt.address_literals(c_source, image)
-    if not hits:
-        return []
     arch = image.arch
+    # arm64 code reaches every symbol relative to its own address (adrp), so an absolute constant in the
+    # recompiled code that is an address in the image is a number the C computed, however it wrote it (main
+    # review 5 F5: `0x2000 + 0x800 * 4`, a quotient, a shift); and a symbol reference there where the
+    # original has the same value as a plain number is the mirror case (red team R4). x86-64 recompiled code
+    # is not PIC, so its absolute constants include symbol references: only the C's own literals count there.
+    pic = arch.name == "aarch64"
+    if not hits and not pic:
+        return []
     in_image = [(lo, hi) for lo, hi in image.ranges()]
-    rec_abs, _ = retuse.placed_constants(arch, rec.base, rec.code)
+    rec_abs, rec_rel = retuse.placed_constants(arch, rec.base, rec.code)
     rec_addrs = sorted(c for c in rec_abs if c >= 0x1000 and any(lo <= c < hi for lo, hi in in_image))
     orig_abs, orig_rel = retuse.placed_constants(arch, entry, code)
     names = {}
@@ -1029,6 +1035,19 @@ def address_literal_problems(image: binfmt.Image, entry: int, code: bytes, c_sou
         names.setdefault(a, n)
     starts = sorted(names)
     problems, seen = [], set()
+    if pic:
+        hits = list(hits) + [(None, c, None) for c in rec_addrs if all(abs(c - v) >= NEAR for _, v, _ in hits)]
+        for c in sorted(rec_rel & orig_abs - orig_rel):
+            if c < 0x1000 or not any(lo <= c < hi for lo, hi in in_image):
+                continue
+            i = bisect.bisect_right(starts, c) - 1
+            sym = names[starts[i]] if i >= 0 else ""
+            where = (f"`{sym}`" if sym and starts[i] == c else f"`{sym}` + {c - starts[i]:#x}" if sym else "it")
+            problems.append(
+                f"the original compares or computes with {c:#x} as a plain number, but the C names "
+                f"{build._printable(where)[:80]} there, which is at that address only where the proof runs the "
+                f"binary (its link address). Write the number instead, as the original does.")
+            seen.add(c)
     for text, value, _ in hits:
         if value < 0x1000:
             continue                    # an ordinary small number, even where a symbol sits at it (address 0)
@@ -1042,8 +1061,9 @@ def address_literal_problems(image: binfmt.Image, entry: int, code: bytes, c_sou
         sym = names[starts[i]] if i >= 0 else ""
         where = (f"the address of `{sym}`" if sym and starts[i] == value else
                  f"`{sym}` + {value - starts[i]:#x}" if sym else "an address inside the original binary")
+        what = f"writes {build._printable(text)[:40]} = {value:#x}" if text is not None else f"computes {value:#x}"
         problems.append(
-            f"the C writes {build._printable(text)[:40]} = {value:#x}, which is {build._printable(where)[:80]} in the "
+            f"the C {what}, which is {build._printable(where)[:80]} in the "
             f"original binary, as a plain number. The proof runs the binary at its link address, so a literal "
             f"address could make the proof hold only there: once the binary is loaded at another address the "
             f"original's reference moves and the number does not. Use the symbol or global instead: declare the "

@@ -213,7 +213,6 @@ F5_FORMS = {
 }
 
 
-@pytest.mark.xfail(strict=True, reason="review5 F5: an address of the original written as arithmetic is certified")
 @pytest.mark.parametrize("form", sorted(F5_FORMS))
 @pytest.mark.parametrize("target", ARM)
 def test_f5_address_written_as_arithmetic_is_not_certified(target, form):
