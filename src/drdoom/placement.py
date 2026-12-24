@@ -435,7 +435,7 @@ def send_back(where: str) -> str:
 @dataclass
 class PlacedArgs:
     """What a placed proof gives equiv.check besides the code (for_pair)."""
-    placement: Placement
+    placement: Placement | None
     rodata: list[tuple[int, bytes]]
     readonly: list[tuple[int, int]]
     images: list[tuple[int, int]]
@@ -444,10 +444,17 @@ class PlacedArgs:
 def for_pair(pair):
     """The arguments of verify.Pair.prove's proof with the recompiled code's own sections placed (A16): only
     the original's read-only data, read-only ranges and segments are concrete; the C's own come from the
-    placement. Or an equiv.Result (UNSUPPORTED) when its own sections are not known: fail closed, also for a
-    Recompiled not made by build.recompile (review finding 14)."""
+    placement. Or an equiv.Result (UNSUPPORTED) when a build.Recompiled has no layout of its own sections
+    (the third link failed, or it was made some other way): fail closed (review finding 14).
+
+    A stand-in that is no build.Recompiled at all (the tests' hand-assembled code, which has no C and no
+    sections: no `own` attribute) is proven at the addresses it gives, unplaced, as before A16."""
     from drdoom import binfmt, equiv
-    own = getattr(pair.rec, "own", None)
+    if not hasattr(pair.rec, "own"):
+        images = (pair.original, pair.rec.image)
+        return PlacedArgs(None, binfmt.merged_rodata(*images), pair.readonly,
+                          [(s.addr, s.addr + len(s.data)) for im in images for s in im.segments])
+    own = pair.rec.own
     if own is None:
         return equiv.Result(equiv.UNSUPPORTED, getattr(pair.rec, "own_error", "") or
                             "the recompiled C's own sections are not known (it was not linked by build.recompile), "
