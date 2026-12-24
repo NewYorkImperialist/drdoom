@@ -178,6 +178,27 @@ _CALL_CLOBBERED = {
     "aarch64": tuple(f"p{i}" for i in range(16)),
     "x86_64": (*(f"ZMM{i}" for i in range(16, 32)), *(f"K{i}" for i in range(8))),
 }
+# arm64 pointer authentication of the return address (pac-ret, arm64e). Ghidra lifts the hints as no-ops and
+# retaa/retab as ret, which is right only when signing and authenticating pair up. A sign makes x30 the
+# uninterpreted PAC(x30, c), one function per key and modifier kind: the sp forms sign with sp = sp0 + c (sp0 is
+# one value in a run, so this is a function of x30 and c), the z forms with 0 (c = 0). An authentication needs
+# x30 to be exactly that term for the same key, kind and c, and gives back the plain value; anything else is
+# refused, and so is a signed value used before it is authenticated (Executor._pac_escape): on PAC hardware the
+# authentication fails (a trap) and the signed value is another number than the plain one.
+_PAC_SIGN = {"paciasp": ("a", True), "pacibsp": ("b", True), "paciaz": ("a", False), "pacibz": ("b", False)}
+_PAC_AUTH = {"autiasp": ("a", True), "autibsp": ("b", True), "autiaz": ("a", False), "autibz": ("b", False),
+             "retaa": ("a", True), "retab": ("b", True)}
+_PAC_FN = {(k, sp): z3.Function(f"drdoom_pac_i{k}{'sp' if sp else 'z'}", z3.BitVecSort(64), z3.BitVecSort(64),
+                                z3.BitVecSort(64))
+           for k in "ab" for sp in (True, False)}
+_PAC_NO = "pointer authentication the prover cannot match"
+
+
+def _pac_term(t: z3.ExprRef) -> bool:
+    """t is a PAC_key(...) application."""
+    return z3.is_app(t) and any(t.decl().eq(f) for f in _PAC_FN.values())
+
+
 # SLEIGH's own temporaries: registers its instruction semantics use for intermediate values. Lifting every
 # instruction the prover tests lift, and clang's output for the repository's C, writes tmpCY..tmpZR, TMPD1
 # (TMPZ1) and xmmTmp1/2 only; the rest are declared by the same specifications for the same purpose. Reading
@@ -762,6 +783,10 @@ class State:
     # Self-calls being executed in place (Executor self_mode "inline"): where each open activation returns to,
     # outermost first.
     returns: tuple = ()
+    # Frame bytes that held a signed return address when a callee could see the frame: {offset: (PAC function,
+    # modifier, byte index, last such call)} (Executor._unsigned_slot); what that callee left there is
+    # authenticated as the signed value (Executor._return_address_auth).
+    pac_saved: dict = field(default_factory=dict)
     lazy_clobber: int | None = None     # the last call's index: Executor._unset_byte
 
     def fork(self) -> "State":
@@ -770,7 +795,8 @@ class State:
                      ro_faults=list(self.ro_faults), frame_visible=self.frame_visible, tainted=self.tainted,
                      entry_regs_at=self.entry_regs_at, exact_access=self.exact_access,
                      clobbers=dict(self.clobbers), accesses=list(self.accesses), fops=self.fops,
-                     fsegs=self.fsegs, returns=self.returns, lazy_clobber=self.lazy_clobber)
+                     fsegs=self.fsegs, returns=self.returns, pac_saved=self.pac_saved,
+                     lazy_clobber=self.lazy_clobber)
 
 
 @dataclass
@@ -1158,6 +1184,8 @@ class Executor:
         self._leaf_cache: dict[int, tuple[z3.ExprRef, frozenset | None]] = {}
         self._saved_ids: set[int] | None = None
         self._q_bases: set[int] | None = None
+        self._signed = False            # some path signed the return address (_return_address_auth)
+        self._signed_bytes: dict[int, tuple] = {}
         self._sp_base = self.inputs.sp0.get_id()
         entry = self.p.base
         st0 = State({}, {}, Memory(self.inputs), entry, 0, [], [], [entry], {entry: 1})
@@ -1176,12 +1204,16 @@ class Executor:
                 if steps > self.max_steps:
                     raise self._too_big("step limit reached")
                 insn = self.p.insn(st.addr)
+                if st.idx == 0 and self.arch.name == "aarch64":
+                    self._return_address_auth(st, insn)
                 if st.idx >= len(insn.ops):           # fall through to the next instruction
                     self._goto(st, insn.addr + insn.length)
                     continue
                 if st.idx == 0 and self.arch.name == "aarch64":
                     self._note_saturating(st, insn)
                 op = insn.ops[st.idx]
+                if self._signed:
+                    self._pac_escape(st, insn, op)
                 outcome = self.step(st, insn, op)
                 if outcome is None:
                     st.idx += 1
@@ -1201,6 +1233,105 @@ class Executor:
         if len(done) > self.max_paths:
             raise self._too_big(f"more than {self.max_paths} paths")
         return done
+
+    def _return_address_auth(self, st: State, insn: Insn) -> None:
+        """arm64 pac-ret: sign, authenticate (retaa/retab before their return) or strip x30 (_PAC_SIGN)."""
+        m = self.p.mnem(insn.addr)
+        sign, auth = _PAC_SIGN.get(m), _PAC_AUTH.get(m)
+        if m == "xpaclri" or sign or auth:
+            x30 = simplify(self.reg(st, "x30"))
+        if m == "xpaclri":
+            if _pac_term(x30):
+                self.set_reg(st, "x30", x30.arg(0))
+            return
+        if not (sign or auth):
+            return
+        key, by_sp = sign or auth
+        c = sp_offset(self.reg(st, self.arch.sp), self.inputs.sp0) if by_sp else 0
+        if c is None:
+            raise Unsupported(f"{m} at {insn.addr:#x}: {_PAC_NO} (a stack pointer that isn't a constant offset "
+                              "from its entry value)")
+        fn = _PAC_FN[key, by_sp]
+        if sign:
+            # The entry return address, or one a bl wrote: canonical, as authentication needs (it fails on
+            # another value, a signed one included).
+            if not (x30.eq(self.inputs.named["x30"]) or (z3.is_bv_value(x30) and x30.as_long() < 1 << 48)):
+                raise Unsupported(f"{m} at {insn.addr:#x}: {_PAC_NO} (x30 is not a return address)")
+            self._signed = True
+            self.set_reg(st, "x30", fn(x30, z3.BitVecVal(c, 64)))
+            return
+        if not (_pac_term(x30) and x30.decl().eq(fn) and z3.is_true(simplify(x30.arg(1) == c))):
+            if self._reloaded_signed(st, x30, fn, c):
+                return                  # as for a plain x30: the value the callee left in the save slot
+            raise Unsupported(f"{m} at {insn.addr:#x}: {_PAC_NO} (x30 is not the return address signed with "
+                              f"key {key.upper()} and {'this stack pointer' if by_sp else 'modifier 0'})")
+        self.set_reg(st, "x30", x30.arg(0))
+
+    def _reloaded_signed(self, st: State, x30: z3.BitVecRef, fn, c: int) -> bool:
+        """x30 is the 8 bytes a callee that could see the frame left in a slot that held a return address
+        signed by fn with modifier c (st.pac_saved)."""
+        for x, (f, mod, i, k) in st.pac_saved.items():
+            if i != 0 or not (f.eq(fn) and z3.is_true(simplify(mod == c))):
+                continue
+            if all(st.pac_saved.get(x + j, (None, None, None, None))[2:] == (j, k) for j in range(8)):
+                left = join_bytes([z3.Select(self.inputs.frame_out(k), z3.BitVecVal(x + j, 64)) for j in range(8)])
+                if z3.is_true(simplify(x30 == left)):
+                    return True
+        return False
+
+    def _holds_signed(self, st: State, vn) -> bool:
+        """Some byte of the register or temporary vn is part of a signed return address."""
+        space = self._space(vn)
+        if space not in ("register", "unique"):
+            return False
+        src = st.regs if space == "register" else st.uniq
+        for o in range(vn.offset, vn.offset + vn.size):
+            b = src.get(o)
+            if b is None:
+                continue
+            hit = self._signed_bytes.get(id(b))
+            if hit is None:
+                todo, seen, found = [b], 0, False
+                while todo and not found and seen < 64:     # through extracts, concats and ifs only
+                    t = todo.pop()
+                    seen += 1
+                    found = _pac_term(t)
+                    if z3.is_app_of(t, z3.Z3_OP_EXTRACT) or z3.is_app_of(t, z3.Z3_OP_CONCAT):
+                        todo.extend(t.children())
+                    elif z3.is_app_of(t, z3.Z3_OP_ITE):
+                        todo.extend(t.children()[1:])
+                hit = self._signed_bytes[id(b)] = (b, found)
+            if hit[1]:
+                return True
+        return False
+
+    def _pac_escape(self, st: State, insn: Insn, op) -> None:
+        """Refuse a signed return address used before it is authenticated: in anything but a move, a load or a
+        store to this function's own frame, or in the registers a call or a return hands over."""
+        o, ins = op.opcode, op.inputs
+        what = None
+        if o == OP.COPY:
+            return
+        if o == OP.LOAD:
+            what = "used as an address" if self._holds_signed(st, ins[1]) else None
+        elif o == OP.STORE:
+            if self._holds_signed(st, ins[1]):
+                what = "used as an address"
+            elif self._holds_signed(st, ins[2]):
+                off = sp_offset(self._addr64(self.read(st, ins[1])), self.inputs.sp0)
+                what = None if off is not None and off + ins[2].size <= 0 else "stored outside the stack frame"
+        elif o in (OP.CALL, OP.CALLIND, OP.RETURN) or (
+                o == OP.BRANCH and self._space(ins[0]) == "ram" and not self.p.contains(ins[0].offset)):
+            names = [*self.arch.arg_regs, *self.arch.vector_arg_regs, "x30"]     # a jump out: a tail call
+            bad = [n for n in names if self._holds_signed(st, self.regs[n])]
+            if any(self._holds_signed(st, v) for v in ins):
+                bad.append("the target")
+            what = f"in {', '.join(bad)} at a {'return' if o == OP.RETURN else 'call'}" if bad else None
+        elif any(self._holds_signed(st, v) for v in ins):
+            what = "computed with or compared"
+        if what:
+            raise Unsupported(f"{self.p.disasm(insn.addr)} at {insn.addr:#x}: {_PAC_NO} (a signed return "
+                              f"address is {what} before it is authenticated)")
 
     def _note_saturating(self, st: State, insn: Insn) -> None:
         """arm64 instructions that sleigh_fixes rebuilds as plain P-code but that set FPSR.QC when they saturate
@@ -1492,6 +1623,8 @@ class Executor:
                 written.append(t.output)
         old = [self.read(st, vn) for vn in written]
         for t in insn.ops[st.idx + 1:]:
+            if self._signed:
+                self._pac_escape(st, insn, t)
             if self.step(st, insn, t) is not None:          # excluded by _skips_rest_of_insn
                 raise Unsupported(f"control flow in a conditional instruction tail at {insn.addr:#x}")
         new = [self.read(st, vn) for vn in written]
@@ -2156,13 +2289,29 @@ class Executor:
             return 0, (), frozenset()
         self._check_frame_escapes(st, k, lo)
         sp0 = self.inputs.sp0
-        before = tuple(st.mem.byte(sp0 + x) for x in range(lo, 0))
+        before = tuple(self._unsigned_slot(st, k, x, st.mem.byte(sp0 + x)) for x in range(lo, 0))
         if self._saved_ids is None:
             names = [n for n in self.arch.callee_saved if n != self.arch.sp] + [self.arch.link_reg]
             self._saved_ids = {self.inputs.named[n].get_id() for n in names if n in self.inputs.named}
         saved = frozenset(x for x, b in zip(range(lo, 0), before)
                           if z3.is_app_of(b, z3.Z3_OP_EXTRACT) and b.arg(0).get_id() in self._saved_ids)
         return lo, before, saved
+
+    def _unsigned_slot(self, st: State, k: int, x: int, b: z3.BitVecRef) -> z3.BitVecRef:
+        """Frame byte x as callee k sees it: a byte of a signed return address as the plain one, the way the
+        recovered version saves it (st.pac_saved remembers the slot). A callee reads its caller's save slots
+        only out of bounds, and the bytes it leaves there are shared (equiv A-callee), as for a plain x30."""
+        prev = st.pac_saved.get(x)
+        if z3.is_app_of(b, z3.Z3_OP_EXTRACT) and _pac_term(b.arg(0)):
+            t = b.arg(0)
+            st.pac_saved = {**st.pac_saved, x: (t.decl(), t.arg(1), b.params()[1] // 8, k)}
+            return z3.Extract(b.params()[0], b.params()[1], t.arg(0))
+        if prev is not None:
+            if b.eq(z3.Select(self.inputs.frame_out(prev[3]), z3.BitVecVal(x, 64))):
+                st.pac_saved = {**st.pac_saved, x: (*prev[:3], k)}
+            else:
+                st.pac_saved = {n: v for n, v in st.pac_saved.items() if n != x}
+        return b
 
     def _check_frame_escapes(self, st: State, k: int, lo: int) -> None:
         """A callee that can see the frame reads every byte of it, including any frame address stored there

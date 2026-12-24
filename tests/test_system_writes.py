@@ -5,7 +5,8 @@
 the machine for everything after it. wbinvd and hlt, and arm64 stg (a tag store) lift to no effect at all. Now
 the executor refuses a write to any register outside symex.writable_registers, borrowed_state counts one as a
 use, and sleigh_fixes refuses instructions Ghidra lifts to no effect that are not no-ops (and MTE, and pointer
-authentication of anything but the return address).
+authentication of anything but the return address). The return address's own signing and authentication must
+pair up (symex _PAC_SIGN).
 """
 
 from __future__ import annotations
@@ -93,7 +94,7 @@ def test_arm64_system_state_is_not_proven(pre, why):
     (X86_64, "endbr64; nop; nop dword ptr [rax]; pause; lfence; prefetcht0 [rsi]; prefetchw [rsi]"),
     (X86_64, "nop word ptr cs:[rax + rax]; mfence; sfence"),
     (AARCH64, "bti c; paciasp; nop; csdb; autiasp"),
-    (AARCH64, "pacibsp; xpaclri; autibsp"),
+    (AARCH64, "pacibsp; autibsp; xpaclri"),
 ], ids=["x86-nops", "x86-nops2", "arm64-pac-ret", "arm64-pacib"])
 def test_real_no_ops_still_prove(arch, pre):
     enc = x86_asm if arch is X86_64 else a64_asm
@@ -111,8 +112,64 @@ def test_arm64_discarded_load_still_proves(pre):
 
 
 def test_arm64_retab_is_a_return():
-    """arm64e: pacibsp ... retab signs and authenticates the return address; without PAC, the same as ret."""
+    """arm64e: pacibsp ... retab signs and authenticates the return address: matched, the same as ret."""
     r = check(AARCH64, a64_asm("pacibsp; add w0, w0, #1; retab"), a64_asm(PLUS1_A64))
+    assert r.verdict == PROVEN, (r.verdict, r.reason)
+
+
+# Sign and authenticate that don't pair up: on PAC hardware each traps (or returns to a corrupted address) or
+# hands out the signed value, and retaa/retab are undefined instructions on a core without PAC. The model
+# treated the hints as no-ops and retab as ret, so all of them were PROVEN equal to working code.
+PAC_BAD = {
+    "retab-unsigned": ("add w0, w0, #1; retab", PLUS1_A64, "cannot match"),
+    "aut-unsigned": ("autiasp; add w0, w0, #1; ret", PLUS1_A64, "cannot match"),
+    "sign-no-aut": ("paciasp; add w0, w0, #1; ret", PLUS1_A64, "cannot match"),
+    "key-a-then-b": ("paciasp; add w0, w0, #1; retab", PLUS1_A64, "cannot match"),
+    "sp-moved": ("paciasp; sub sp, sp, #16; autiasp; add sp, sp, #16; add w0, w0, #1; ret", PLUS1_A64,
+                 "cannot match"),
+    "signed-escapes": ("paciasp; mov x0, x30; autiasp; ret", "mov x0, x30; ret", "cannot match"),
+    "stripped-then-aut": ("pacibsp; xpaclri; autibsp; add w0, w0, #1; ret", PLUS1_A64, "cannot match"),
+    "zero-then-sp": ("paciaz; add w0, w0, #1; autiasp; ret", PLUS1_A64, "cannot match"),
+    "stored": ("paciasp; str x30, [x1]; autiasp; add w0, w0, #1; ret", "str x30, [x1]; add w0, w0, #1; ret",
+               "stored outside"),
+    "compared": ("paciasp; cmp x30, x1; cset w0, eq; autiasp; ret", "cmp x30, x1; cset w0, eq; ret", "compared"),
+    "computed": ("paciasp; add x0, x30, #0; autiasp; ret", "mov x0, x30; ret", "computed"),
+    # x0 need not be canonical, and authenticating a non-canonical pointer fails: x0 comes back changed.
+    "not-a-return-address": ("mov x9, x30; mov x30, x0; paciasp; autiasp; mov x0, x30; mov x30, x9; ret", "ret",
+                             "not a return address"),
+    "signed-twice": ("paciasp; paciasp; autiasp; autiasp; add w0, w0, #1; ret", PLUS1_A64, "not a return address"),
+}
+
+
+@pytest.mark.parametrize("a,b,why", PAC_BAD.values(), ids=PAC_BAD.keys())
+def test_arm64_unmatched_pointer_authentication_is_not_proven(a, b, why):
+    r = check(AARCH64, a64_asm(a), a64_asm(b))
+    assert r.verdict == UNSUPPORTED and "pointer authentication" in r.reason and why in r.reason, \
+        (r.verdict, r.reason)
+
+
+_CALL16 = "movz x16, #0x20, lsl #16; blr x16"
+PAC_CLANG = {
+    # clang -O2 -mbranch-protection=pac-ret(+b-key)(+leaf), with the call to g at 0x200000.
+    "call": (f"stp x29, x30, [sp, #-16]!; mov x29, sp; {_CALL16}; add w0, w0, #1; ldp x29, x30, [sp], #16; RET",
+             S(4, [4])),
+    "frame-visible": ("sub sp, sp, #48; stp x20, x19, [sp, #32]; mov w19, w0; mov x0, sp; stp x29, x30, [sp, #16];"
+                      f" add x29, sp, #16; mov x20, sp; {_CALL16}; and w8, w19, #0x3; ldp x29, x30, [sp, #16];"
+                      " ldr w0, [x20, w8, uxtw #2]; ldp x20, x19, [sp, #32]; add sp, sp, #48; RET", S(0, [8])),
+    "leaf": ("add w0, w0, #1; RET", None),
+    "return-address": ("str x30, [sp, #-16]!; xpaclri; mov x0, x30; ldr x30, [sp], #16; RET", None),
+}
+
+
+@pytest.mark.parametrize("sign,ret", [("paciasp", "autiasp; ret"), ("pacibsp", "autibsp; ret"),
+                                      ("pacibsp", "retab"), ("paciasp", "retaa")], ids=["a", "b", "retab", "retaa"])
+@pytest.mark.parametrize("name", PAC_CLANG)
+def test_arm64_compiler_pointer_authentication_still_proves(name, sign, ret):
+    body, callee = PAC_CLANG[name]
+    sig = S(8, []) if name == "return-address" else S(4, [4])
+    r = equiv.check(AARCH64, equiv.Version(a64_asm(f"{sign}; " + body.replace("RET", ret)), 0x100000, "original"),
+                    equiv.Version(a64_asm(body.replace("RET", "ret")), equiv.RECOMPILED_BASE, "recompiled"), sig,
+                    callee_sigs={0x200000: callee} if callee else {})
     assert r.verdict == PROVEN, (r.verdict, r.reason)
 
 

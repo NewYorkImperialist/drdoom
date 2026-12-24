@@ -682,8 +682,16 @@ hidden pointer, a frame the two versions lay out differently), that covers:
 - instructions Ghidra lifts to no effect that are not no-ops: x86-64 `hlt`, `wbinvd`,
   `invd`, `fwait`, arm64 memory tagging (`stg`, `ldg` and the rest of MTE) and pointer
   authentication of anything but the return address (`pacia`, `autda`, `xpaci`, `braa`,
-  `ldraa`; `paciasp`, `autiasp` and `retab` are modelled as on a machine without pointer
-  authentication, as a no-op and a plain `ret`);
+  `ldraa`). The return address's own signing (`paciasp`, `pacibsp`, `paciaz`, `pacibz`) is
+  modelled as an opaque signed value, and its authentication (`autiasp`, `autibsp`, `autiaz`,
+  `autibz`, and the one in `retaa` and `retab`) must find exactly the value signed with the same
+  key and stack pointer. Otherwise the function is refused ("pointer authentication the prover
+  cannot match"): on hardware with pointer authentication a check that fails traps, and on a
+  core without it `retaa` and `retab` are undefined instructions. A function is refused the
+  same way when a signed value is used before it is authenticated (computed with, compared,
+  stored outside the frame, passed or returned). The signing and checking clang and GCC emit in
+  prologues and epilogues pair up and still prove. A callee that can see the frame sees the
+  saved return address as the unsigned one, as the recovered version saves it;
 - arm64 instructions that Ghidra's instruction semantics get wrong: the atomic instructions
   added in ARMv8.1 (`ldadd`, `swp`, `cas` and the rest of that family) and `rmif`;
 - arm64 saturating multiplies that Ghidra lifts without the saturation (`sqdmull`, `sqdmlal`,

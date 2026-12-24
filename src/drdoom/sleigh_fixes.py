@@ -181,9 +181,10 @@ _NO_EFFECT = {
     # prefetches disassemble as NOP or PREFETCHW/PREFETCHWT1; fences only order memory for other threads
     "x86_64": frozenset({"nop", "endbr64", "endbr32", "pause", "lfence", "mfence", "sfence", "prefetchw",
                          "prefetchwt1"}),
-    # bti: a landing pad; pac/aut with the SP or zero modifier and xpaclri sign, check and strip the return
-    # address in x30 (paired in the prologue and epilogue, and retaa/retab as a plain ret, the model is a
-    # machine without pointer authentication, on which these hints are no-ops too)
+    # bti: a landing pad. pac/aut with the SP or zero modifier and xpaclri sign, check and strip the return
+    # address in x30: no P-code here, the executor models them (and retaa/retab's check before their return) as
+    # an uninterpreted signature that must pair up (symex _PAC_SIGN). Not as no-ops: on PAC hardware unpaired
+    # ones trap or return a signed value, and retaa/retab are undefined instructions on a core without PAC.
     "aarch64": frozenset({"nop", "bti", "paciasp", "pacibsp", "autiasp", "autibsp", "paciaz", "pacibz", "autiaz",
                           "autibz", "xpaclri"}),
 }
