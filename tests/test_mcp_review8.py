@@ -742,3 +742,17 @@ def test_a_build_error_without_a_diagnostic_for_the_c_asks_the_probe(x86, tmp_pa
         return await c.call_tool("drdoom_prove", clamp_args(x86, 1))
     d = call(mcp_server.create_server(store(x86, tmp_path)), steps).structured_content
     assert d["verdict"] == verdict and bool(asked) == probed
+
+
+# -- review: the FUN_<addr> names shown_name gives out can be passed back --------------------------------
+
+
+@pytest.mark.parametrize("form", ["FUN_{:x}", "FUN_{:08x}", "fun_{:X}"])
+def test_a_shown_fun_name_finds_the_function(x86, tmp_path, form):
+    clamp = x86.functions["clamp"].addr
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        return await c.call_tool("drdoom_function", {"binary": str(x86.path), "function": form.format(clamp)})
+    r = call_lenient(mcp_server.create_server(store(x86, tmp_path, hostile_analyze(x86, {"clamp": HOSTILE}))), steps)
+    assert not r.is_error and text(r).startswith(f"function {clamp:#x} FUN_{clamp:x}")

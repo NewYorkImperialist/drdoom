@@ -252,11 +252,16 @@ class Session:
     # -- lookups ---------------------------------------------------------------------------
 
     def entry(self, function: str) -> int:
-        """`function`: a recovered name, Ghidra's name, a symbol, or a hex entry address."""
+        """`function`: a recovered name, Ghidra's name, a symbol, FUN_<addr> (padded or not), or a hex entry
+        address."""
         f = function.strip()
         hits = [e for e, (name, _) in self.pipe.recovered.items() if name == f]
         if hits:
             return hits[0]
+        # FUN_<addr>, as shown_name and Ghidra name functions (Ghidra zero-pads the address).
+        m = re.fullmatch(r"(?i)fun_([0-9a-f]{1,16})", f)
+        if m and int(m.group(1), 16) in self.states:
+            return int(m.group(1), 16)
         try:
             (e, *_) = pipeline.select(self.funcs, self.image, [f])
         except pipeline.PipelineError:
