@@ -368,6 +368,22 @@ def test_runs_reaching_an_unwinding_callee_rule_out_tested(target):
     assert rep.inconclusive.get(replay.LIMIT_REFUSED, 0) > 0 and not rep.enough, rep.to_dict()
 
 
+def test_runs_reaching_setjmp_rule_out_tested(target):
+    """Review R2: random testing models setjmp as a callee that returns once and no callee ever longjmps, so C
+    that differs only after a longjmp agreed on every run. If observe longjmps to b, the original returns x
+    (longjmp restores the callee-saved register holding it), the recovered C x + 1 (from its volatile slot)."""
+    from drdoom import replay
+    orig = "long b[64]; int f(int x) { if (setjmp(b)) return x; x = x + 1; observe(x); return x; }"
+    rec = "long b[64]; int f(int x) { volatile int v = x; if (setjmp(b)) return v; v = v + 1; observe(v); return v; }"
+    pair = _pair(_build(orig, target), rec, INT1)
+    res = pair.prove()
+    assert res.verdict == equiv.UNSUPPORTED and "returns twice" in res.reason, (res.verdict, res.reason)
+    rep = pair.fuzz(200)
+    assert rep.ok, rep.failure
+    assert rep.refused and not rep.enough, rep.to_dict()
+    assert "returns twice" in rep.refused_detail and replay.LIMIT_REFUSED in rep.inconclusive
+
+
 @pytest.mark.parametrize("target", list(ARCHES))
 def test_gcc_cold_part(target):
     arch = ARCHES[target]

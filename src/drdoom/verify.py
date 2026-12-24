@@ -269,11 +269,16 @@ class Pair:
         jump a never-returning one not known to be a function's entry). The concrete runs model a callee as
         the prover does, so a run that reaches such code would compare only the call and agree however the
         code behaves there (review F3): two runs that agree with one of them there are inconclusive
-        (replay.refused_reason), and any such run rules out TESTED (FuzzReport.refused). A function that returns twice (setjmp) is a C
-        function and stays a callee."""
+        (replay.refused_reason), and any such run rules out TESTED (FuzzReport.refused).
+
+        A function that returns twice (setjmp, by symbol or import name) is refused too: the prover refuses
+        it, and random testing models only its first return, so code that differs only after a longjmp back
+        to it agrees on every run (review R2)."""
         key = (addr, jump)
         if key not in self._targets:
-            why = None if self._returns_twice(addr) else self.call_refusal(addr, jump)
+            twice = self._returns_twice(addr) or (self.ends.returns_twice(addr) if self.ends is not None else "")
+            why = (f"{shown_name(twice, addr)} returns twice, and random testing models only its first return"
+                   if twice else self.call_refusal(addr, jump))
             d = None if why or self.ends is None or self.ends.split_part(addr) else self.ends.decision(addr)
             if d is not None and d.unwinds:
                 why = (f"{self.ends.describe(addr)} leaves by unwinding the stack through this function; the "
