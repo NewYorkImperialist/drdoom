@@ -29,6 +29,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from drdoom import build, cproto, noreturn
+from drdoom import scribe as _scribe
 from drdoom.arch import Arch
 from drdoom.contract import APPLE_ARM64
 from drdoom.symex import Signature
@@ -41,7 +42,39 @@ APPLE_UNTESTED = ("Apple arm64: facts come from clang's Apple-target IR; Apple's
 
 
 class FactsError(Exception):
-    """The IR doesn't hold what is needed (no definition of the function, a type the reader can't size)."""
+    """The IR doesn't hold what is needed (no definition of the function, a type the reader can't size).
+
+    Its text goes to the model as feedback, outside the binary-data markers, and may quote the IR, whose
+    global and type names can be the binary's own (a callee declared with the name under <callees>): every
+    IR name in it goes through `shown_ir`."""
+
+    def __init__(self, msg: str):
+        super().__init__(shown_ir(msg))
+
+
+# An IR name in text: `@name`, `%name` or a quoted `@"..."` (cut off by a length limit, maybe unclosed).
+_IR_NAME = re.compile(r'([@%])("(?:[^"\\]|\\.)*"?|[\w.$-]+)')
+NAME_NOT_SHOWN = "<name not shown>"
+
+
+def shown_ir(text: str) -> str:
+    """`text` with every IR name that scribe.shown_name would not show (over 40 characters, or any character
+    outside [A-Za-z0-9_.$@], so any quoted name) replaced by NAME_NOT_SHOWN."""
+    def one(m: re.Match) -> str:
+        name = m.group(2)
+        return m.group(0) if _scribe.shown_name(name, 0) == name else m.group(1) + NAME_NOT_SHOWN
+    return _IR_NAME.sub(one, text)
+
+
+def shown_callee(name: str | None, addr: int | None = None) -> str:
+    """A callee's name from the C (the IR's) as text outside the binary-data markers may name it: the
+    name itself when scribe.shown_name allows it, else FUN_<addr>, or a description without the name when
+    the address is not known."""
+    if name and addr is not None:
+        return _scribe.shown_name(name, addr)
+    if name and _scribe.shown_name(name, 0) == name:
+        return name
+    return "a callee whose name is too long or unusual to show"
 
 
 # --------------------------------------------------------------------------- LLVM IR types
@@ -62,7 +95,8 @@ class Ty:
         if self.kind in ("fp", "other"):
             return self.name
         if self.kind == "named":
-            return f"%{self.name}"
+            # As the IR spells it: quoted unless plain, so shown_ir sees the whole name.
+            return f"%{self.name}" if re.fullmatch(r"[\w.$-]+", self.name, re.A) else f'%"{self.name}"'
         if self.kind == "arr":
             return f"[{self.n} x {self.elem}]"
         if self.kind == "vec":
@@ -343,7 +377,7 @@ class IRModule:
         while t.kind == "named":
             r = self.types.get(t.name)
             if r is None:
-                raise FactsError(f"opaque or unknown struct type %{t.name}")
+                raise FactsError(f"opaque or unknown struct type {t}")
             t = r
         return t
 
@@ -825,7 +859,7 @@ def _float_text(p: Part) -> str:
     return f"a {p.width}-byte floating-point value (in {p.loc})"
 
 
-def signature(f: AbiFacts, arch: Arch, abi: str = "") -> tuple[Signature, list[str]]:
+def signature(f: AbiFacts, arch: Arch, abi: str = "", addr: int | None = None) -> tuple[Signature, list[str]]:
     """`f` as the prover's `Signature` (widths in bytes, integer registers by position, then 8-byte stack
     slots; float and double values by vector register), and plain reasons why the prover can't compare it
     exactly. Any reason means: not PROVEN.
@@ -833,9 +867,12 @@ def signature(f: AbiFacts, arch: Arch, abi: str = "") -> tuple[Signature, list[s
     Signature.has_float is set for a float or vector value anywhere in `f`; float_args / float_ret give the
     scalar float and double parts in vector registers, and float_exact says they are all of them. Any other
     floating-point or vector value (a vector type, long double, half precision, a float on the stack) gives a
-    reason, and the prover refuses calls to such a callee."""
+    reason, and the prover refuses calls to such a callee.
+
+    The reasons name a direct call's callee through `shown_callee` (FUN_<addr> with `addr`, the callee's
+    address, for a name scribe.shown_name would not show), since they are shown outside the markers."""
     who = ("the function" if f.role == "definition" else
-           "a call through a function pointer" if f.indirect else f"the call to {f.callee}")
+           "a call through a function pointer" if f.indirect else f"the call to {shown_callee(f.callee, addr)}")
     reasons: list[str] = []
     float_args: list[tuple[int, int]] = []
     float_ret: list[tuple[int, int]] = []
