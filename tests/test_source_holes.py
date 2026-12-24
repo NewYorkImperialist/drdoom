@@ -154,6 +154,40 @@ def test_facts_refuse_a_definition_the_prototype_compile_does_not_reproduce(tmp_
                            workdir=tmp_path / "facts", ir=rec.ir)
 
 
+# A split on the full path: the prototype field's compile is <work>/facts/f.c, the object's <work>/f.c, six
+# characters shorter, so exactly one of the two sees `sizeof(__FILE__) % 12 < 6` (an integer constant
+# expression: no VLA type for _Generic to miss) and makes T double. Facts read from that compile instead of
+# the object's IR would describe one prototype or the other without noticing the difference.
+PATH_SPLIT = ("typedef __typeof__(_Generic((char (*)[sizeof(__FILE__) % 12 < 6 ? 1 : 2])0, char (*)[1]: (double)0, "
+              "default: (long)0)) T;\nT f(T x) { return x; }\n")
+
+
+@pytest.mark.parametrize("arch", [X86_64, AARCH64], ids=lambda a: a.name)
+def test_a_definition_that_differs_between_the_compiles_is_refused(arch, tmp_path, no_build_dependent_check):
+    rec = build.recompile(PATH_SPLIT, "f", arch, {}, workdir=tmp_path / "w")
+    with pytest.raises(abi_facts.FactsError, match="different definition"):
+        abi_facts.facts_of(PATH_SPLIT, "f", arch, "", "T f(T x)", workdir=tmp_path / "w" / "facts", ir=rec.ir)
+
+
+@pytest.mark.parametrize("arch", [X86_64, AARCH64], ids=lambda a: a.name)
+def test_definition_facts_come_from_the_objects_ir(arch, tmp_path):
+    """The definition and call facts are the IR's, whatever the C text handed to facts_of says (here a
+    different function, with no prototype field, so no second compile can stand in)."""
+    rec = build.recompile("long g(long);\nlong f(long x) { return g(x); }\n", "f", arch, {"g": 0x50_0000},
+                          workdir=tmp_path / "w", base=0x40_0000)
+    facts = abi_facts.facts_of("double f(double x) { return x; }\n", "f", arch, "", None,
+                               workdir=tmp_path / "facts", ir=rec.ir)
+    assert facts.definition.ret.cls == "int" and not facts.definition.has_float, facts.definition
+    assert [c.callee for c in facts.calls] == ["g"], facts.calls
+
+
+@pytest.mark.parametrize("target", list(TARGETS))
+def test_c_that_splits_on_its_path_is_rejected(target, tmp_path, no_build_dependent_check):
+    f = run(target, "long f(long x) { return x * 3; }\n", PATH_SPLIT, tmp_path)
+    assert f.verdict == pipeline.REJECTED, (f.verdict, f.detail)
+    assert "different definition" in f.detail, f.detail
+
+
 @pytest.mark.parametrize("target", list(TARGETS))
 def test_c_that_tells_the_compiles_apart_is_not_tested(target, tmp_path, no_build_dependent_check):
     """The red team's reproducer (p/split.py): TESTED on both ELF routes before."""
