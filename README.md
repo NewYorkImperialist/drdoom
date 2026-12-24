@@ -608,6 +608,13 @@ a function proven equal can still be badly named.
 > And calls and jumps to GCC's `.cold` parts are refused by their name, so in a stripped
 > binary, where that name is gone and Ghidra turns the cold part into a function of its
 > own (`FUN_...`), the refusal doesn't see it.
+> In an x86-64 program loaded at a fixed address, a number in the recovered C can equal
+> the address of something in the original. DrDoom tells the two apart by linking the C a
+> second time with its symbols moved. Two cases get past that: an address of the C's own
+> plus a constant chosen at run time (`k[(x*x+x)&1]`), and numbers kept in the C's own
+> read-only data. In both, the C can be PROVEN equal while it uses a number where the
+> original used an address, or the reverse (`tests/test_x86_literals.py` keeps the first
+> as an expected failure).
 > On x86-64, a call to a function that takes a variable number of arguments (like
 > `printf`) also passes, in the AL register, how many floating-point arguments it carries.
 > AL isn't compared at calls, so a recovered C that drops a floating-point argument that
