@@ -43,6 +43,9 @@ from drdoom.symex import Unsupported
 # of each (with sign) decodes uniquely, and every one is page-aligned (arm64 adrp) and keeps x86-64's small
 # code model (< 2 GiB) for any image below 1 GiB.
 MAX_SECTIONS = 5
+# The most alignment A16 takes for an own section (build._own_layout): a page. Less is always sound (more
+# placements), and recheck refuses a certificate that claims more.
+MAX_ALIGN = 0x1000
 
 
 def section_delta(k: int) -> int:

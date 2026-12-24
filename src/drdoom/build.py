@@ -673,12 +673,21 @@ def _own_layout(work: Path, exe: Path, image: binfmt.Image, func: str, link, obj
         return None, f"linking the recompiled C with its own sections moved failed: {getattr(e, 'msg', e)}"
     finally:
         out.unlink(missing_ok=True)
+    try:
+        least = _least_input_alignment(obj)
+    except BuildError as e:
+        return None, e.msg
     own = []
     for k, s in enumerate(secs):
         m = moved.get(s.name)
         if m is None or m.addr != starts[s.name] or m.size != s.size:
             return None, f"the recompiled C's own {_printable(s.name)[:40]} did not move as asked"
-        own.append(placement.OwnSection(s.name, s.addr, s.size, s.align, placement.section_delta(k), s.writable,
+        # The distance is aligned only as much as the least aligned input section that can be in this output
+        # section (one of the same kind): a linker aligns each input section by itself, and with one
+        # distance per output section the output's alignment (the most aligned input's) would hold for all
+        # (red team of A16, round 2, G4). Capped at a page: drdoom claims no more.
+        align = min(s.align, least.get((s.writable, s.executable), 1), placement.MAX_ALIGN)
+        own.append(placement.OwnSection(s.name, s.addr, s.size, align, placement.section_delta(k), s.writable,
                                         s.executable, s.data, m.data))
     first = image.functions[func]
     text = next((o for o in own if o.executable and o.addr <= first.addr < o.addr + o.size), None)
@@ -691,6 +700,22 @@ def _own_layout(work: Path, exe: Path, image: binfmt.Image, func: str, link, obj
 
 
 _SHN_ABS = 0xFFF1
+
+
+def _least_input_alignment(obj: Path) -> dict[tuple[bool, bool], int]:
+    """{(writable, executable): the smallest alignment of the object's allocated, non-empty sections of that
+    kind}: the input sections lld may put in an output section of that kind."""
+    b = lief.ELF.parse(str(obj))
+    if b is None:
+        raise BuildError(f"could not read {obj.name}", "")
+    F = lief.ELF.Section.FLAGS
+    out: dict[tuple[bool, bool], int] = {}
+    for s in b.sections:
+        if not s.flags & F.ALLOC.value or not s.size:
+            continue
+        key = (bool(s.flags & F.WRITE.value), bool(s.flags & F.EXECINSTR.value))
+        out[key] = min(out.get(key, 1 << 62), max(s.alignment, 1))
+    return out
 
 
 def _relocations(path: Path, names: list[str], moved: dict[str, _Section]) -> list:

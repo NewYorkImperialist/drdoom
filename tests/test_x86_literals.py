@@ -621,3 +621,14 @@ def test_arm64_call_out_of_branch_range_gets_a_thunk_not_an_error(target):
     rep, c = check(original(src, target), "long g(long);\nlong f(long x) { return g(x) + 1 + ((unsigned long)&f >> 28); }\n",
                    "long f(long x)", ["g"])
     not_certified(rep, c)
+
+
+def test_own_string_sharing_an_output_section_with_an_aligned_table_is_not_16_aligned():
+    """G4: one distance for the C's whole .rodata made the string as aligned as the 16-aligned table beside
+    it; a real link puts the string section (alignment 1) anywhere."""
+    img = original("static const long k[2] = {3, 5};\nunsigned long f(long x) { return k[x & 1] + 0; }\n",
+                   "x86_64-elf")
+    rep, c = check(img, "static const long k[2] = {3, 5};\n"
+                        "unsigned long f(long x) { return k[x & 1] + ((unsigned long)\"hello\" & 15); }\n",
+                   "unsigned long f(long x)")
+    not_certified(rep, c)

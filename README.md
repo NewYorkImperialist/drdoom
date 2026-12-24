@@ -760,9 +760,13 @@ a function proven equal can still be badly named.
 > expected failure). Each output section of the C's link gets one unknown distance, not
 > each input section: the linker merges the C's constants and string literals into one
 > section, so the proof takes the distance between a string literal and a constant
-> table as fixed, though a real link may place them apart (C that computes with that
-> distance can be PROVEN). And the C's tables are checked for numbers only in aligned
-> 4- and 8-byte words.
+> table as fixed, though a real link may place them apart. C whose result depends on
+> where one of its objects lies relative to another of its objects in the same output
+> section (a difference, or a comparison, of their addresses) can be PROVEN. Each
+> distance is aligned only as much as the least aligned input section of its kind (a
+> page at most), so the low bits of one object's own address are not taken from its
+> neighbours. And the C's tables are checked for numbers only in aligned 4- and 8-byte
+> words.
 > Details: `spike/SOUNDNESS-AUDIT.md`, `spike/SEMANTICS-VALIDATION.md`, `spike/review/`
 > and the status table in `spike/launch/READINESS.md`.
 
