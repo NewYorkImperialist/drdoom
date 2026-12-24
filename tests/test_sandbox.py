@@ -8,6 +8,7 @@ sandbox, to show the test would catch a sandbox that lets it through.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -688,11 +689,24 @@ def test_inside_cannot_read_ssh_keys_or_the_home_directory(linux_kind, lab):
     key = ssh / "drdoom-test-canary"
     key.write_text(CANARY + "\n")
     try:
-        code = (f"import os\nfor p in ({str(key)!r}, {str(ssh)!r}, {str(Path.home())!r}):\n"
-                "    try:\n        r = open(p).read() if os.path.isfile(p) else os.listdir(p)\n"
-                "    except OSError:\n        continue\n    print('ESCAPED', p)\n")
+        code = (f"import os, json\nfor p in ({str(key)!r}, {str(ssh)!r}, {str(Path.home())!r}):\n"
+                "    try:\n        r = open(p).read() if os.path.isfile(p) else sorted(os.listdir(p))\n"
+                "    except OSError:\n        continue\n    print('ESCAPED', json.dumps([p, r]))\n")
         p = inside(linux_kind, code, lab[2])
-        assert "ESCAPED" not in p.stdout, p.stdout
+        # bwrap makes the parent folders of what it mounts as empty mount points, so where the work folder or
+        # the Python the sandbox runs is under the home directory (a CI checkout in /home/runner), the home
+        # directory exists inside and lists only the next folders on those paths. Anything else is an escape.
+        home = Path.home().resolve()
+        mounted = [lab[2], Path(sys.executable), Path(sys.prefix), Path(sys.base_prefix)]
+        skeleton = {q.resolve().relative_to(home).parts[0] for q in mounted if q.resolve().is_relative_to(home)}
+        escaped = []
+        for line in p.stdout.splitlines():
+            if not line.startswith("ESCAPED"):
+                continue
+            path, got = json.loads(line.split(" ", 1)[1])
+            if not (Path(path).resolve() == home and isinstance(got, list) and set(got) <= skeleton):
+                escaped.append(line)
+        assert not escaped, p.stdout
     finally:
         key.unlink(missing_ok=True)
         if made:
