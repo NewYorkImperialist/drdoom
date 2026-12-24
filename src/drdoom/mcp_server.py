@@ -1023,9 +1023,22 @@ def _signed(doc: dict) -> bool:
 
 
 def _plain_prototype(p: str) -> bool:
-    """One line of plain C: printable ASCII, no comments or preprocessor text to carry other words."""
+    """One line of plain C: printable ASCII, no comments, string or character literals or preprocessor text to
+    carry other words."""
     return (0 < len(p) <= 1000 and all(" " <= ch <= "~" for ch in p)
-            and not any(t in p for t in ("/*", "*/", "//", "#", "\\")))
+            and not any(t in p for t in ("/*", "*/", "//", "#", "\\", '"', "'")))
+
+
+def normal_prototype(prototype: str) -> str:
+    """The `prototype` argument as drdoom stores and shows it: comments dropped, white space collapsed to one
+    space (none inside the ends of parentheses or before a comma), no trailing `;`. The agent's own words must not reach results, status rows or SUMMARY.md as part of
+    a prototype, so what is left must be plain C (`_plain_prototype`); else ToolError."""
+    code = _scribe._LEXEME.sub(lambda m: " " if m.group("com") else m.group(0), prototype)
+    out = re.sub(r"\s+(?=[),\]])|(?<=[(\[])\s+", "", " ".join(code.split())).rstrip(";").rstrip()
+    if not _plain_prototype(out):
+        raise ToolError("prototype must be one line of plain C: printable ASCII, no string or character literals, "
+                        "no preprocessor text or backslashes (comments are dropped). Nothing was checked.")
+    return out
 
 
 def _restored_report(d: Any) -> FunctionReport | None:
@@ -1772,7 +1785,7 @@ def create_server(store: Store | None = None) -> MCPServer:
             if problem:
                 return _setup_result(s, e, problem)
             try:
-                cand = ScribeResult(name=name.strip(), prototype=prototype.strip().rstrip(";"),
+                cand = ScribeResult(name=name.strip(), prototype=normal_prototype(prototype),
                                     c_source=c_source,
                                     globals=[GlobalRef(name=g.name, address=g.address) for g in globals or []],
                                     callees_used=list(callees_used or []), notes=notes, entry=e, model="mcp")
