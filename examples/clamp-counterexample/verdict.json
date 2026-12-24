@@ -16,13 +16,23 @@
       4
     ]
   },
+  "compared": {
+    "ret_bytes": 4,
+    "arg_bytes": [
+      4,
+      4,
+      4
+    ]
+  },
   "verdict": "COUNTEREXAMPLE",
+  "shown": "COUNTEREXAMPLE",
   "reason": "return value",
   "bound": null,
   "paths": [
     1,
     1
   ],
+  "detail": "differs in return value; gave up after 0 repairs",
   "abi": "sysv",
   "compiler": "Homebrew clang version 23.1.1",
   "recompile_flags": [
@@ -36,6 +46,7 @@
     "-fno-asynchronous-unwind-tables",
     "-fno-unwind-tables",
     "-fno-exceptions",
+    "-std=gnu17",
     "-fno-pic",
     "-fno-builtin",
     "-fno-inline-functions",
@@ -47,14 +58,14 @@
   "drdoom_version": "0.0.1",
   "compiler_sandbox": "sandbox-exec",
   "files": {
-    "clamp.c": "the recovered C",
+    "clamp.c": "the recovered C, as the pipeline saved it",
     "clamp.query.smt2": "sat: an input where the versions differ exists"
   },
   "counterexample": {
     "arguments": [
-      "RDI = 1216383106 (0x48808882)",
-      "RSI = 1216383106 (0x48808882)",
-      "RDX = -1073741825 (0xbfffffff)"
+      "RDI = -32766 (0xffff8002)",
+      "RSI = -32766 (0xffff8002)",
+      "RDX = -32768 (0xffff8000)"
     ],
     "registers": {
       "AF": "0x0",
@@ -68,16 +79,16 @@
       "R13": "0x0",
       "R14": "0x0",
       "R15": "0x0",
-      "R8": "0x0",
-      "R9": "0x0",
+      "R8": "0x1",
+      "R9": "0x1",
       "RAX": "0x0",
       "RBP": "0x0",
       "RBX": "0x0",
-      "RCX": "0x0",
-      "RDI": "0x48808882",
-      "RDX": "0xbfffffff",
-      "RSI": "0x48808882",
-      "RSP": "0x7be07affffe8",
+      "RCX": "0x1",
+      "RDI": "0xffff8002",
+      "RDX": "0xffff8000",
+      "RSI": "0xffff8002",
+      "RSP": "0x7efdffffffe8",
       "SF": "0x0",
       "ZF": "0x0"
     },
@@ -140,14 +151,14 @@
       "0x20018d": "0x0",
       "0x20018e": "0x0",
       "0x20018f": "0x0",
-      "0x7be07affffe8": "0x0",
-      "0x7be07affffe9": "0x0",
-      "0x7be07affffea": "0x0",
-      "0x7be07affffeb": "0x0",
-      "0x7be07affffec": "0x0",
-      "0x7be07affffed": "0x0",
-      "0x7be07affffee": "0x0",
-      "0x7be07affffef": "0x0"
+      "0x7efdffffffe8": "0x0",
+      "0x7efdffffffe9": "0x0",
+      "0x7efdffffffea": "0x0",
+      "0x7efdffffffeb": "0x0",
+      "0x7efdffffffec": "0x0",
+      "0x7efdffffffed": "0x0",
+      "0x7efdffffffee": "0x0",
+      "0x7efdffffffef": "0x0"
     },
     "call_results": {},
     "differs": [
@@ -155,6 +166,7 @@
     ]
   },
   "replay": [
-    "return value: original 0xbfffffff, recovered 0x48808882"
-  ]
+    "return value: original 0xffff8000, recovered 0xffff8002"
+  ],
+  "replay_conclusive": true
 }

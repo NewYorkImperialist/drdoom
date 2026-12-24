@@ -1,4 +1,4 @@
-/* drdoom: PROVEN. Recovered C for clamp in spike/target.c, x86_64-elf build. */
+/* drdoom: PROVEN: equal to the machine code on every input, under drdoom's stated assumptions; certificate clamp.smt2. clamp recovered from clamp @ 0x201190. */
 #include <stddef.h>
 #include <stdint.h>
 

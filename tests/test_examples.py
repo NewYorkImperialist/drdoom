@@ -42,7 +42,7 @@ def test_example_rechecks(d: Path):
         assert z3_answers(d / f"{stem}.query.smt2") == ["sat"]
         assert doc["replay"], "a counterexample example must replay"
         return
-    assert doc["verdict"] in ("PROVEN", "BOUNDED")
+    assert doc["verdict"] in ("PROVEN", "PROVEN_ASSUMING", "BOUNDED", "BOUNDED_ASSUMING")
     assert z3_answers(d / f"{stem}.smt2") == ["unsat"]
     lemmas = d / f"{stem}.lemmas.smt2"
     if lemmas.exists():

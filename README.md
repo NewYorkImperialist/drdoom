@@ -871,8 +871,9 @@ standalone `drdoom prove` command calls the Claude API itself.
 You need [uv](https://docs.astral.sh/uv/getting-started/installation/) and git. On Linux and macOS,
 uv installs with `curl -LsSf https://astral.sh/uv/install.sh | sh` (restart your shell afterwards).
 
-[`examples/`](examples/) holds four real results: two PROVEN functions, a BOUNDED loop and a
-COUNTEREXAMPLE, each with its recovered C and certificate files. Checking them needs only z3, which
+[`examples/`](examples/) holds four real results: two PROVEN functions (one of them, on arm64,
+under a stated assumption about its return type), a BOUNDED loop and a COUNTEREXAMPLE, each with
+its recovered C and certificate files. Checking them needs only z3, which
 uvx fetches:
 
 ```sh

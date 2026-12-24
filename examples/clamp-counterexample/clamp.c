@@ -1,4 +1,4 @@
-/* drdoom: COUNTEREXAMPLE. Recovered C for clamp in spike/target.c, x86_64-elf build. */
+/* drdoom: COUNTEREXAMPLE: an attempt, not a result: it differs from the machine code. clamp recovered from clamp @ 0x201190. */
 #include <stddef.h>
 #include <stdint.h>
 
