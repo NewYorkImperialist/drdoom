@@ -475,3 +475,45 @@ def test_assuming_result_wording_follows_the_label(x86, tmp_path, monkeypatch, a
     assert r.structured_content["verdict_text"] == f"PROVEN (assumes {assumes[0]})"
     assert ("the type says are unused" in said) is typed and ("declare that type" in said) is typed
     assert ("calling convention behave as the label says" in said) is not typed
+
+
+# -- review F1: a stale result keeps R8's protection ---------------------------------------------------
+
+
+def test_a_stale_result_is_replaced_only_by_a_final_result_as_strong(x86, tmp_path, monkeypatch):
+    b = str(x86.path)
+    out = tmp_path / "o"
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+        await prove(c, b, "clamp", c_of("clamp", 1), prototype("clamp"))
+        await prove(c, b, "scaled_clamp", _scaled("clamp"), prototype("scaled_clamp"), callees_used=["clamp"])
+        await prove(c, b, "clamp", *renamed("clamp", 1, "clampy"), name="clampy")
+        wrong = c_of("scaled_clamp", 2).replace(" clamp(", " clampy(").replace("= clamp(", "= clampy(")
+        r = await prove(c, b, "scaled_clamp", wrong, prototype("scaled_clamp"), callees_used=["clampy"])
+        st = await c.call_tool("drdoom_status", {"binary": b})
+        return r, st
+    r, st = call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
+    assert r.structured_content["verdict"] == "COUNTEREXAMPLE"
+    assert "result stands" in r.structured_content["next_step"]
+    row = next(f for f in st.structured_content["functions"] if f["ghidra_name"] == "scaled_clamp")
+    assert row["status"] == "stale"
+    assert (out / "scaled_clamp.c").exists() and (out / "scaled_clamp.smt2").exists()
+
+
+def test_a_weaker_final_result_does_not_replace_a_stale_one(x86, tmp_path, monkeypatch):
+    plan = [("PROVEN", [], None, None), ("TESTED", LENIENT, {"runs": 500, "conclusive": 500}, None)]
+    b = str(x86.path)
+    store = store_for(x86, root=tmp_path)
+    s = store.open(b, "o")
+    _stubbed_results(monkeypatch, plan)
+
+    async def steps(c):
+        first = await prove(c, b, "clamp", c_of("clamp", 1), prototype("clamp"))
+        s.states[x86.functions["clamp"].addr].status = mcp_server.STALE      # as a callee change makes it
+        second = await prove(c, b, "clamp", c_of("clamp", 1), prototype("clamp"))
+        return first, second
+    first, second = call(mcp_server.create_server(store), steps)
+    assert "result stands" in second.structured_content["next_step"]
+    st = s.states[x86.functions["clamp"].addr]
+    assert st.status == mcp_server.STALE and st.rep.verdict == "PROVEN"

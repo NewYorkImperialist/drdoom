@@ -537,8 +537,9 @@ class Session:
                 rep.verdict = _VERDICT_OF_KIND.get(check.kind, FAILED)
                 rep.detail = f"{check.kind}: {rep.rounds[-1].detail[:200] if rep.rounds else ''}"
         old = st.rep
-        keep_old = (old is not None and old.verdict in FINAL and st.status != STALE
-                    and not at_least_as_strong(rep, old))
+        # A STALE result too: only a FINAL result at least as strong replaces it (a failed attempt goes to
+        # attempts/ and leaves its files alone).
+        keep_old = old is not None and old.verdict in FINAL and not at_least_as_strong(rep, old)
         if keep_old:
             old.rounds = rep.rounds          # the history still records the attempt
         else:
