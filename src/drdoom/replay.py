@@ -853,6 +853,12 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             v = float_value(vec)
             mu_.reg_write(rid, v)
             vset[n] = (v, n < 2)                # xmm0/xmm1 (v0/v1) may be the callee's float result
+        if not x86:
+            # AAPCS64: a callee keeps only d8-d15, the low halves of q8-q15: the upper halves are junk after the
+            # call, different in each version, as the prover's (red team T3).
+            for n in _A64_SAVED_VECTORS:
+                rid = _vector_id(arch, n)
+                mu_.reg_write(rid, (mu_.reg_read(rid) & MASK64) | (junk_rng.getrandbits(64) << 64))
         sp = mu_.reg_read(ids[arch.sp])
         lo = max(sp - BELOW_SP_JUNK, win_lo)
         if lo < sp:

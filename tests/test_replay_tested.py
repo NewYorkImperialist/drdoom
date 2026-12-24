@@ -5,6 +5,7 @@ random testing agreed on every run.
 
 T1: the x86 direction flag, at the exit and at each call (the ABI requires it clear at both; equiv compares it).
 T2: x86 float control state that outlives the function: MXCSR, the x87 control word, the x87 stack.
+T3: arm64 callees keep only the low halves of q8-q15.
 """
 
 from __future__ import annotations
@@ -135,5 +136,35 @@ def test_t2_float_control_state_put_back_is_no_difference(case):
 @pytest.mark.parametrize("case", ["ldmxcsr", "fldcw", "fld1-left"])
 def test_t2_float_control_state_left_changed_is_not_tested(tmp_path, case):
     f = verdict("x86_64-elf", asm_fn("f", T2[case][0]), INC, tmp_path)
+    assert f["verdict"] != pipeline.TESTED, (f["verdict"], f["detail"])
+
+
+# ------------------------------------------------------------------------------------------- T3
+# arm64: AAPCS64 makes a callee keep only d8-d15, the low halves of q8-q15. A callee stub kept the whole of them,
+# so an original that parks a value in the upper half of v8 across a call agreed with C that keeps it properly.
+G64 = "__attribute__((noinline)) long g(long x) { return x * 3; }\n"
+Q8_C = "long g(long);\nlong f(long x) { g(x); return x; }\n"
+NEON = "urecpe v2.4s, v3.4s\\n"             # a NEON op the prover leaves UNSUPPORTED
+
+
+def q8_body(lane: str) -> str:
+    return (NEON + "stp x29, x30, [sp, #-32]!\\nstr d8, [sp, #16]\\n" + f"mov v8.d[{lane}], x0\\nbl g\\n"
+            f"mov x0, v8.d[{lane}]\\n" + "ldr d8, [sp, #16]\\nldp x29, x30, [sp], #32\\nret\\n")
+
+
+def test_t3_the_upper_half_of_q8_does_not_survive_a_call():
+    res, rep = fuzz("aarch64-elf", G64 + asm_fn("f", q8_body("1")), Q8_C, Signature(8, [8]), ("g",))
+    assert res.verdict == equiv.UNSUPPORTED, (res.verdict, res.reason)
+    assert not rep.ok and any("return value" in d for d in rep.failure), rep.to_dict()
+
+
+def test_t3_the_lower_half_of_q8_does():
+    res, rep = fuzz("aarch64-elf", G64 + asm_fn("f", q8_body("0")), Q8_C, Signature(8, [8]), ("g",))
+    assert rep.ok and rep.enough, rep.to_dict()
+
+
+@pytest.mark.slow
+def test_t3_a_value_kept_in_the_upper_half_of_q8_is_not_tested(tmp_path):
+    f = verdict("aarch64-elf", G64 + asm_fn("f", q8_body("1")), Q8_C, tmp_path, calls={"f": ["g"]})
     assert f["verdict"] != pipeline.TESTED, (f["verdict"], f["detail"])
 
