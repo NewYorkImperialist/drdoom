@@ -198,11 +198,13 @@ EMIT = "\n__attribute__((noinline)) void emit(int v) { static volatile int s; s 
 
 
 @pytest.mark.parametrize("target", ELF)
-def test_divergence_clang_turns_into_a_loop_is_at_most_bounded(built, target):
-    """clang makes this divergence an infinite loop: left out of the claim like any loop past the bound."""
+def test_divergence_clang_turns_into_a_loop_is_not_accepted(built, target):
+    """clang makes this divergence an infinite loop. The original has no loop there, so a bounded claim would
+    leave out exactly the inputs the recompiled loop picks out: no claim (equiv's "only the recovered C loops"
+    rule, main review 5 F3; before it this was BOUNDED)."""
     r, _, _ = _run(built, target, "fact", H + "int fact(int n) { if (n <= 1) return 1; if (n == 77) "
                    "return fact(n) ^ 5; return (n * fact(n - 1)) ^ 5; }")
-    assert r.verdict == BOUNDED, (r.verdict, r.reason)
+    assert r.verdict not in OK, (r.verdict, r.reason)
 
 
 @pytest.mark.parametrize("target", ELF)
