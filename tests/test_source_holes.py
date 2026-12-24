@@ -61,6 +61,13 @@ BUILD_DEPENDENT = {
     "spliced": "long f(long x) { return sizeof(__FI\\\nLE__) > 8 ? x + 1 : 0; }\n",
     "builtin": "long f(long x) { return sizeof(*__builtin_FILE()) ? x + 1 : 0; }\n",
     "builtin-name": "long f(long x) { return __builtin_FILE_NAME()[0] == 'f' ? x + 1 : 0; }\n",
+    # Not a macro: `(unnamed at <full path>:1:20)` for the enum (source-holes review S1).
+    "pretty-function": ("static long g(enum { A } e) { return sizeof(__PRETTY_FUNCTION__) > 60; }\n"
+                        "long f(long x) { return g(0) ? x + 1 : 0; }\n"),
+    "pretty-function-struct": ("static long g(__typeof__((struct { int a; } *)0) p) "
+                               "{ return sizeof(__PRETTY_FUNCTION__) > 60; }\n"
+                               "long f(long x) { return g(0) ? x + 1 : 0; }\n"),
+    "funcsig": "long f(long x) { return sizeof(__FUNCSIG__) > 60 ? x + 1 : 0; }\n",
 }
 ORIG_PLUS_ONE = "long f(long x) { return x + 1; }\n"
 
@@ -79,13 +86,14 @@ def test_build_dependent_words_are_refused_by_the_build(src):
         build.recompile(src, "f", X86_64, {})
 
 
-def test_builtin_file_is_refused_after_preprocessing(monkeypatch):
-    """The macros vanish in clang's -E output, the builtins don't: the preprocessed check sees them even if
-    the raw-text check missed one."""
+@pytest.mark.parametrize("case,word", [("builtin", "__builtin_FILE"), ("pretty-function", "__PRETTY_FUNCTION__")])
+def test_builtin_file_is_refused_after_preprocessing(case, word, monkeypatch):
+    """The macros vanish in clang's -E output, the builtins and __PRETTY_FUNCTION__ don't: the preprocessed
+    check sees them even if the raw-text check missed one."""
     real = build._build_dependent
     monkeypatch.setattr(build, "_build_dependent", lambda text, after="": real(text, after) if after else None)
-    with pytest.raises(build.BuildError, match="after preprocessing, the C uses __builtin_FILE"):
-        build.emit_ir(BUILD_DEPENDENT["builtin"], AARCH64)
+    with pytest.raises(build.BuildError, match=f"after preprocessing, the C uses {word}"):
+        build.emit_ir(BUILD_DEPENDENT[case], AARCH64)
 
 
 @pytest.mark.parametrize("src", [
@@ -93,8 +101,11 @@ def test_builtin_file_is_refused_after_preprocessing(monkeypatch):
     '// built on __DATE__ at __TIME__\nlong f(long x) { return x + 1; }\n',
     'static const char *s = "__FILE__ __TIMESTAMP__";\nlong f(long x) { return x + s[0]; }\n',
     "long my__FILE__(void);\nlong __FILE__x;\nlong f(long x) { return x + 1; }\n",   # other words
-    # Fixed by the text, so allowed: the line, the counter, the include level.
+    # Fixed by the text, so allowed: the line, the counter, the include level, and the plain function name
+    # (only the name, even with an unnamed type in the signature).
     "long f(long x) { return x + __LINE__ + __COUNTER__ + __INCLUDE_LEVEL__; }\n",
+    "static long g(enum { A } e) { return sizeof(__func__) + sizeof(__FUNCTION__); }\n"
+    "long f(long x) { return x + g(0); }\n",
 ])
 def test_comments_strings_and_deterministic_macros_pass(src):
     assert not any("depends on where" in p for p in scribe_problems(src))
@@ -102,10 +113,11 @@ def test_comments_strings_and_deterministic_macros_pass(src):
 
 
 @pytest.mark.parametrize("target", list(TARGETS))
-@pytest.mark.parametrize("case", ["file-length", "date"])
+@pytest.mark.parametrize("case", ["file-length", "date", "pretty-function"])
 def test_build_dependent_c_is_not_proven(target, case, tmp_path):
-    """The red team's reproducer (p/macros.py): PROVEN on every route before the refusal. Built by the user
-    as `clang -c f.c`, the file-length version returns 0."""
+    """The red team's reproducer (p/macros.py) and the review's (S1, p/pretty.py): PROVEN on every route
+    before the refusal. Built by the user as `clang -c f.c`, the file-length and pretty-function versions
+    return 0."""
     f = run(target, ORIG_PLUS_ONE, BUILD_DEPENDENT[case], tmp_path)
     assert f.verdict == pipeline.REJECTED, (f.verdict, f.detail)
     assert "depends on where or when the C is built" in f.detail

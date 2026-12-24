@@ -772,7 +772,8 @@ def _check_preprocessed(cflags: list[str], src: Path, c_source: str) -> None:
     if m:
         raise BuildError(f"after preprocessing, the C uses {m.group(0)!r}, which is not allowed "
                          "(no inline assembly, include probes or pragmas)", "")
-    # The macros are gone after preprocessing (`_clean_source` checks the raw text); __builtin_FILE() is not.
+    # The macros are gone after preprocessing (`_clean_source` checks the raw text); __PRETTY_FUNCTION__ and
+    # __builtin_FILE() are not.
     bad = _build_dependent(pre, "after preprocessing, ") or _thread_local(pre, "after preprocessing, ")
     if bad:
         raise BuildError(bad, "")
