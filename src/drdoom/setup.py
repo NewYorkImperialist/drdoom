@@ -7,9 +7,11 @@ Nothing here modifies an existing Ghidra install. The only things written are
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib
 import importlib.util
+import io
 import json
 import os
 import platform
@@ -233,7 +235,13 @@ SERVER_IMPORT_TIMEOUT = 180     # a first import with no bytecode compiled took 
 def _error_line(stderr: str) -> str:
     """The line of a traceback that says what went wrong: its last line."""
     lines = [ln.strip() for ln in stderr.splitlines() if ln.strip()]
-    return lines[-1][:400] if lines else ""
+    if not lines:
+        return ""
+    last = lines[-1]
+    kind, sep, _ = last.partition(": ")
+    if "incompatible architecture" in last and sep and kind.replace(".", "_").isidentifier():
+        return f"{kind}: {_short_line(last)}"      # the library and the CPU it was built for, not every path tried
+    return last[:400]
 
 
 def check_server_import(timeout: float = SERVER_IMPORT_TIMEOUT) -> Check:
@@ -262,10 +270,105 @@ def _reinstall_command() -> str:
     return _uv_command("sync", "--reinstall") or "uv sync --extra ghidra --reinstall"
 
 
+# -- compiled packages ----------------------------------------------------------------
+# drdoom.build loads lief, z3 and (through symex) pypcode. A wheel built for the other CPU (an
+# x86_64 Python under Rosetta with arm64 wheels) or a broken one makes that import raise, so the checks that need
+# drdoom.build import it through native_module(), which turns the failure into a failed row instead of a crash.
+
+
+class ModuleImportError(Exception):
+    """A drdoom module could not be imported because a compiled package under it failed to load."""
+
+    def __init__(self, module: str, error: BaseException):
+        super().__init__(f"python module {module} does not import: {import_error_text(error)}")
+        self.module = module        # the package that failed (lief, z3, ...), or the drdoom module if unknown
+        self.error = error
+
+
+def wrong_arch(error: BaseException) -> bool:
+    """Whether an import failure looks like a wheel built for the other CPU."""
+    return under_rosetta() or "incompatible architecture" in str(error)
+
+
+def _short_line(text: str) -> str:
+    """The first line of an error, short: a dlopen error lists every path it tried on one long line, so one for a
+    wheel built for the other CPU becomes just the library and that fact."""
+    m = re.search(r"incompatible architecture \(have '[^']*', need '[^']*'\)", text)
+    if m:
+        lib = re.search(r"dlopen\(([^,)]+)", text)
+        return f"{os.path.basename(lib.group(1))}: {m.group(0)}" if lib else m.group(0)
+    line = _first_line(text) or "(no message)"
+    return line if len(line) <= 300 else line[:297] + "..."
+
+
+def import_error_text(error: BaseException) -> str:
+    """The error's type and the first line of its message, short."""
+    return f"{type(error).__name__}: {_short_line(str(error))}"
+
+
+def _quiet_import(name: str):
+    """importlib.import_module, with what the package prints while failing (z3 prints every path it tried for
+    libz3) kept off the setup report: the failed row says it. A module already loaded is just returned."""
+    if sys.modules.get(name) is not None:
+        return importlib.import_module(name)        # nothing to print: no redirect of another thread's output
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        return importlib.import_module(name)
+
+
+def import_fix(error: BaseException) -> str:
+    """The fix for a package that does not import: an arm64 Python when the CPU looks wrong, else uv sync (and a
+    reinstall when the package is there but broken)."""
+    if wrong_arch(error):
+        return rosetta_hint()
+    if isinstance(error, ModuleNotFoundError) or str(error).startswith("No module named"):
+        return sync_command()
+    return f"{sync_command()}\n{_reinstall_command()}   # if that doesn't fix it"
+
+
+def _culprit(error: BaseException, default: str) -> tuple[str, BaseException]:
+    """Which of PY_MODULES made importing `default` fail, and its own error."""
+    name = (getattr(error, "name", None) or "").split(".")[0].lstrip("_")
+    if name in PY_MODULES:
+        return name, error
+    tb = error.__traceback__
+    frames = []
+    while tb is not None:
+        frames.append(tb.tb_frame.f_code.co_filename.replace(os.sep, "/"))
+        tb = tb.tb_next
+    for filename in reversed(frames):
+        for mod in PY_MODULES:
+            if f"/{mod}/" in filename or filename.endswith(f"/{mod}.py"):
+                return mod, error
+    for mod in PY_MODULES:
+        if sys.modules.get(mod) is not None:
+            continue
+        try:
+            _quiet_import(mod)
+        except Exception as e:  # noqa: BLE001 - any failure names the package
+            return mod, e
+    return default, error
+
+
+def native_module(name: str):
+    """Import drdoom.<name>, which needs compiled packages. Raises ModuleImportError instead of the import error."""
+    full = f"drdoom.{name}"
+    try:
+        return _quiet_import(full)
+    except Exception as e:  # noqa: BLE001 - a broken wheel raises OSError, Z3Exception, ...
+        module, error = _culprit(e, full)
+        raise ModuleImportError(module, error) from e
+
+
+def import_failure_check(name: str, e: ModuleImportError, note: str = "") -> Check:
+    """The failed row for a check that could not run because a compiled package does not import."""
+    return Check(name, False, f"not checked: python module {e.module} does not import "
+                 f"({import_error_text(e.error)})", import_fix(e.error), note=note)
+
+
 def _find_tool(name: str) -> str | None:
     """The copy of an LLVM tool that the build will run (build.tool: Homebrew's LLVM under /opt/homebrew or
-    /usr/local, else PATH), or None if there is none."""
-    from drdoom import build
+    /usr/local, else PATH), or None if there is none. Raises ModuleImportError when drdoom.build can't load."""
+    build = native_module("build")
     path = build.tool(name)
     if os.path.isabs(path):
         return path if os.access(path, os.X_OK) else None
@@ -273,7 +376,10 @@ def _find_tool(name: str) -> str | None:
 
 
 def check_clang() -> Check:
-    path = _find_tool("clang")
+    try:
+        path = _find_tool("clang")
+    except ModuleImportError as e:
+        return import_failure_check("clang", e)
     if not path:
         return Check("clang", False, "not found", install_hint("clang"))
     r = _run([path, "--version"])
@@ -282,7 +388,10 @@ def check_clang() -> Check:
 
 
 def check_lld() -> Check:
-    path = _find_tool("ld.lld")
+    try:
+        path = _find_tool("ld.lld")
+    except ModuleImportError as e:
+        return import_failure_check("ld.lld", e)
     if not path:
         return Check("ld.lld", False, "not found", install_hint("lld"))
     return Check("ld.lld", True, path)
@@ -301,13 +410,13 @@ def check_modules() -> list[Check]:
     out = []
     for mod in PY_MODULES:
         try:
-            m = importlib.import_module(mod)
+            m = _quiet_import(mod)
             ver = getattr(m, "__version__", "") or ""
             if not ver and hasattr(m, "get_version_string"):  # z3
                 ver = m.get_version_string()
             out.append(Check(f"python module {mod}", True, str(ver)))
         except Exception as e:  # noqa: BLE001 - any import failure is a failed check
-            out.append(Check(f"python module {mod}", False, f"{type(e).__name__}: {e}", sync_command()))
+            out.append(Check(f"python module {mod}", False, import_error_text(e), import_fix(e)))
     # Only find it: importing pyghidra is not needed to know it's installed.
     if importlib.util.find_spec("pyghidra") is not None:
         out.append(Check("python module pyghidra", True, "installed"))
@@ -742,6 +851,12 @@ def check_sandbox() -> Check:
     name = "Compiler sandbox"
     if sandbox.opted_out():
         return Check(name, True, f"off ({sandbox.OPT_OUT_ENV} or --no-sandbox): compiling without a sandbox")
+    # The probe compiles with build's clang: without drdoom.build it would fail quietly and (cached) say no
+    # sandbox works, so the import is checked first.
+    try:
+        native_module("build")
+    except ModuleImportError as e:
+        return import_failure_check(name, e, note=NO_SANDBOX_EFFECT)
     kind = sandbox.pick()
     if kind != sandbox.NONE:
         detail = (f"{kind}: clang and lld run inside it, so C written for a hostile binary can't read or change "
@@ -814,7 +929,11 @@ def sandbox_hint() -> str:
 def sandbox_exec_failure() -> str:
     """Why sandbox-exec, which is present, failed drdoom's probe: no clang to probe with, sandbox-exec unable
     to apply any profile (as inside another sandbox), or clang failing under drdoom's profile."""
-    from drdoom import build, sandbox
+    from drdoom import sandbox
+    try:
+        build = native_module("build")
+    except ModuleImportError as e:
+        return f"not checked: {e}"
     cc = build.clang()
     if not ((os.path.isabs(cc) and os.path.exists(cc)) or shutil.which(cc)):
         return "the check runs clang inside it, and clang was not found"
@@ -969,20 +1088,35 @@ def install_ghidra(asset: ReleaseAsset,
 # -- whole report ------------------------------------------------------------------
 
 
+def _guarded(name: str, check: Callable[[], Check | list[Check] | None]) -> list[Check]:
+    """Run one check; a check that raises becomes its failed row, so `drdoom setup` reports rows and never a
+    traceback."""
+    try:
+        got = check()
+    except ModuleImportError as e:
+        return [import_failure_check(name, e)]
+    except Exception as e:  # noqa: BLE001 - a crashing check is a failed check
+        return [Check(name, False, f"the check failed: {import_error_text(e)}",
+                      f"{sync_command()}\n{_reinstall_command()}   # if that doesn't fix it")]
+    if got is None:
+        return []
+    return got if isinstance(got, list) else [got]
+
+
 def run_checks(ghidra_arg: str | None, cfg: _config.Config) -> tuple[list[Check], GhidraFind]:
-    checks = [check_python(), check_clang(), check_lld()]
-    sdk = check_macos_sdk()
-    if sdk:
-        checks.append(sdk)
-    checks += check_modules()
-    checks.append(check_server_import())
+    checks = _guarded("Python 3.12", check_python)
+    checks += _guarded("clang", check_clang)
+    checks += _guarded("ld.lld", check_lld)
+    checks += _guarded("macOS SDK", check_macos_sdk)
+    checks += _guarded("Python modules", check_modules)
+    checks += _guarded("MCP server imports", check_server_import)
     found = find_ghidra(ghidra_arg, cfg)
-    checks.append(check_java(ghidra_java_min(found.path)))
-    checks.append(check_ghidra(found))
-    checks += sandbox_checks()
-    checks.append(check_disk_space())
-    checks.append(check_credentials())
-    checks.append(check_z3_cli())
+    checks += _guarded(f"JDK {JAVA_MIN}+", lambda: check_java(ghidra_java_min(found.path)))
+    checks += _guarded("Ghidra", lambda: check_ghidra(found))
+    checks += _guarded("Compiler sandbox", sandbox_checks)
+    checks += _guarded("Disk space", check_disk_space)
+    checks += _guarded("Claude credentials", check_credentials)
+    checks += _guarded("z3 command", check_z3_cli)
     return checks, found
 
 
