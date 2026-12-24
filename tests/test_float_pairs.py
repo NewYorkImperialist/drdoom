@@ -23,7 +23,7 @@ import random
 
 import pytest
 
-from drdoom import abi_facts, build, contract, equiv, verify
+from drdoom import abi_facts, build, contract, cproto, equiv, verify
 from drdoom.symex import Signature
 from tests import realrun
 from tests import test_float_sleigh_fixes as tf
@@ -224,9 +224,14 @@ def test_float_pair(name, target):
     else:
         assert res.verdict in (equiv.PROVEN, equiv.UNKNOWN), (res.verdict, res.reason)
         if res.verdict == equiv.PROVEN:
-            # The only label a G pair may need: the versions ran different float operations, whose exception
-            # flags are not compared (A13, "fpflags"; the native run below compares results, not flags).
-            assert not [a for a in res.relaxed if "exception flags" not in a], res.relaxed
+            # The only labels a G pair may need: the versions ran different float operations, whose exception
+            # flags are not compared (A13, "fpflags"; the native run below compares results, not flags), and,
+            # for a function whose prototype returns no float, its vector result registers (A14, "fret":
+            # G_int_roundtrip's original leaves (double)i in XMM0 / d0, which only a caller of a function
+            # returning double would read; the native run compares the declared result).
+            fret_ok = not cproto.parse_prototype(proto).float_ret
+            assert not [a for a in res.relaxed if "exception flags" not in a
+                        and not (fret_ok and a.startswith("callers read no floating-point value"))], res.relaxed
             if (name, target) in _NO_NATIVE:
                 return
             why = realrun.native_differs(pair, proto, edge_inputs(proto, name), decls)

@@ -852,8 +852,9 @@ def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[st
     sig = dataclasses.replace(own, ret_bytes=contract.ret_bytes(own.ret_bytes, abi))
     # The strict return: the whole first result register, and the whole of each vector register that carries
     # part of a float result (a function declared float may return a double). A function declared to return
-    # no float has its vector result registers left out, as RDX / x1 past an 8-byte integer (A14; Ghidra's
-    # prototype of the original, when there is one, must agree: original_prototype above). Both integer result
+    # no float has its vector result registers left out only with the label "fret" (A14; equiv.Differ.
+    # _float_return_parts; Ghidra's prototype of the original, when there is one, must agree:
+    # original_prototype above). Both integer result
     # registers when Ghidra's prototype of the original returns more than 8 bytes (signature review 9 F1): the
     # C's narrower type is then trusted only by the relaxed pass, with its label.
     fret = tuple((i, 16) for i, _ in own.float_ret)

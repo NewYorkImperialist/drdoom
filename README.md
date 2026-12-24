@@ -590,7 +590,9 @@ A proof is only as good as what it rests on. DrDoom assumes:
   junk the receiver doesn't read; a callee reads a vector register as an argument
   only where its prototype declares a float or double (or, for an x86-64 variadic
   callee, the whole of XMM i when AL > i, compared); callers read a function's vector result registers only
-  as its return type says; after a call, every caller-saved vector register holds
+  as its return type says (a return type with no float part, `void` or `long` say, is only the recovered
+  C's word, so where the two versions can leave different values there the proof is labelled: assumes
+  callers read no floating-point value from this function's vector result registers); after a call, every caller-saved vector register holds
   junk except the callee's declared float result (with no known prototype, the low 8
   bytes of each vector result register), and on arm64 d8-d15 are preserved.
 - No other thread, signal handler or device changes memory while the function runs.

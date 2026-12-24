@@ -87,6 +87,9 @@ ONLY = {"Q7_fma_split": ("aarch64",)}          # drdoom_fma is arm64's (x86 FMA3
 # arm64: converting to double quiets a signalling NaN, so it loses its priority in the multiply: a real
 # difference (test_q5_differs_on_arm64), which the solver may or may not find within the budget.
 PER_ARCH = {("Q5_float_via_double", "aarch64"): "not unsat"}
+# Expected sat, but unknown is accepted too: how long the solver takes depends on the z3 work done before in the
+# same process (term ids, solver order): from under a second to past the budget (floats-fix/NOTES.md).
+SAT_OR_UNKNOWN = {("Q7_fma_split", "aarch64")}
 CASES = [(q, a) for q in QUERIES for a in ONLY.get(q, ARCHS)]
 
 
@@ -108,6 +111,8 @@ def test_query(name, arch):
         return
     if expect == "not unsat":
         assert r != z3.unsat, name
+        return
+    if (name, arch) in SAT_OR_UNKNOWN and r == z3.unknown:
         return
     assert str(r) == expect, (name, arch, r)
     if r == z3.sat:

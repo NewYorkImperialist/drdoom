@@ -122,16 +122,17 @@ Assumptions (part of the trusted base, recorded in every certificate):
       XMM0-1 / v0-v3), the rest of the register junk that the receiver doesn't read. A callee reads a vector
       argument register only where its signature declares a float or double (else it is compared, or left
       out with the label "fargs"), or the whole of XMM i at an x86-64 variadic call when AL > i (compared). A
-      caller of this function reads its vector result registers only as its declared return type says: a
-      function declared to return an integer, a pointer or a struct with no float part has them left out,
-      with no label (as the second result register past an 8-byte integer result; that it returns no float
-      rests on that declaration, and on Ghidra's prototype of the original when the pipeline has one);
-      declared void, they are left out with the label "fret". A callee's float result is a function of what
-      it can observe (A4; with no signature, the low 8 bytes of each vector result register are its result),
-      and the rest of every caller-saved vector register is junk after a call; arm64 callees preserve d8-d15
-      (the low 8 bytes of v8-v15), and so must this function (compared at exit). A complex float or double
-      is its two parts, as the calling convention passes them. Vector (SIMD) values, long double, half
-      precision and binary128 are refused.
+      caller of this function reads its vector result registers only as its declared return type says: one
+      declared to return a float or double (or a struct with float parts) has the registers past those parts
+      left out, with no label (as the second result register past an 8-byte integer result); one whose
+      declared return type has no float part (void, an integer, a pointer, a struct of integers) has them
+      left out with the label "fret", unless both versions return what the same call left there (junk, A10:
+      the label "clobber" if the calls may have left them as they were). A callee's float result is a
+      function of what it can observe (A4; with no signature, the low 8 bytes of each vector result register
+      are its result), and the rest of every caller-saved vector register is junk after a call; arm64 callees
+      preserve d8-d15 (the low 8 bytes of v8-v15), and so must this function (compared at exit). A complex
+      float or double is its two parts, as the calling convention passes them. Vector (SIMD) values, long
+      double, half precision and binary128 are refused.
 Relaxations (only with a label: Result.relaxed names them, the certificate header lists each place):
   "entry": at a call whose callee has no signature, an argument register the original never writes, past
       the function's own declared parameters, is the caller's junk and is not compared (trusts the declared
@@ -175,8 +176,9 @@ Relaxations (only with a label: Result.relaxed names them, the certificate heade
   "fargs": at a call, a vector argument register the callee's signature declares no float or double in (or,
       at a callee with no signature, one the original leaves as it was at entry and that doesn't hold this
       function's own floating-point parameter) is not compared (A14; trusts the declaration).
-  "fret": at the return of a function declared void, the vector result registers (XMM0-1, v0-v3) are not
-      compared (A14; trusts the declaration).
+  "fret": at the return of a function whose declared return type has no float part (void, an integer, a
+      pointer, a struct of integers), the vector result registers (XMM0-1, v0-v3) are not compared (A14;
+      trusts the declaration: callers of a function that really returns a float or double read XMM0 / d0).
   "fpflags": at a call, or at the return, where the versions ran different floating-point operations in some
       segment before it (entry to the first call, between two calls, the last call to this point: State.fops;
       the same instruction on the same operands raises the same flags, and a callee may set, clear or restore
@@ -955,12 +957,16 @@ class Differ:
 
     def _float_return_parts(self, pa: PathResult, pb: PathResult) -> list[tuple[str, z3.BoolRef]]:
         """The function's floating-point result (Signature.float_ret), in the low 4 or 8 bytes of each declared
-        register. A function declared to return something (a float, an integer, a struct) has its result where
-        that type puts it: the other vector result registers are not compared (A14: callers read the declared
-        parts only, as RDX / x1 past a declared 8-byte integer result). A function declared void has XMM0-1 /
-        v0-v3 left out only with the label "fret" (as its RAX / x0 is in the pipeline's strict pass), unless
-        both versions return what the same call left there (junk; the label "clobber" if the calls may have
-        left the register as it was before them, A10)."""
+        register. A function declared to return a float part has its result where that type puts it: the other
+        vector result registers are not compared (A14: callers read the declared parts only, as RDX / x1 past
+        a declared 8-byte integer result). A function whose declared return type has no float part (void, an
+        integer, a pointer, a struct of integers) has XMM0-1 / v0-v3 left out only with the label "fret":
+        that type is the C's word, and if the original really returns a double its callers read XMM0 / d0
+        (the integer register is compared either way, so the type alone can't be checked). The same rule for
+        every such type, whatever ret_bytes says: the pipeline's strict pass compares RAX / x0 whole even for
+        void (ret_bytes 8), so ret_bytes can't tell void from long here. Not labelled: both versions return
+        what the same call left there (junk; the label "clobber" if the calls may have left the register as
+        it was before them, A10)."""
         out = []
         decl = dict(self.sig.float_ret)
         for i, name in enumerate(self.arch.vector_ret_regs):
@@ -969,7 +975,7 @@ class Differ:
                 w = decl[i]
                 out.append((f"floating-point return value ({name})", _width(xa, w) != _width(xb, w)))
                 continue
-            if decl or self.sig.ret_bytes or self.sig.sret or xa.eq(xb):
+            if decl or xa.eq(xb):
                 continue
             oa, ob = pa.vorigin.get(name), pb.vorigin.get(name)
             if oa is not None and ob is not None and oa[0] in (CLOBBER, FRESULT) and ob[0] in (CLOBBER, FRESULT) \
@@ -978,13 +984,13 @@ class Differ:
                 # ones since left the register as it was before them (_kept): then the earlier values return.
                 cond = self._kept_differs(oa[1][2], ob[1][2], xb)
                 if cond is not None:
-                    self.twins.append(Twin("clobber", f"{name} is not compared at the return (the function is "
-                                           f"declared void, and both versions return what call {oa[1][0]} left "
-                                           "there; the calls since the original last set it are assumed to have "
-                                           "changed it)", cond))
+                    self.twins.append(Twin("clobber", f"{name} is not compared at the return (the declared return "
+                                           f"type has no floating-point part, and both versions return what call "
+                                           f"{oa[1][0]} left there; the calls since the original last set it are "
+                                           "assumed to have changed it)", cond))
                 continue
-            self.twins.append(Twin("fret", f"{name} is not compared at the return (the function is declared void)",
-                                   xa != xb))
+            self.twins.append(Twin("fret", f"{name} is not compared at the return (the declared return type has no "
+                                   "floating-point part)", xa != xb))
         return out
 
     def _stack_parts(self, k: int, ea, eb) -> list[tuple[str, z3.BoolRef]]:
@@ -1458,7 +1464,9 @@ def _relaxation_labels(arch: Arch, sig: Signature) -> dict[str, str]:
                   "declares a float or double there (a callee with no known signature: none the original leaves as "
                   "it was at entry, unless it holds this function's own floating-point parameter)"),
         "fret": ("callers read no floating-point value from this function's vector result registers ("
-                 + ("XMM0-1" if arch.name == "x86_64" else "v0-v3") + "): it is declared void"),
+                 + ("XMM0-1" if arch.name == "x86_64" else "v0-v3") + "): its declared return type has no "
+                 "floating-point part (wrong if the original returns a float or double, which its callers read "
+                 "in " + ("XMM0" if arch.name == "x86_64" else "d0") + ")"),
         "fpflags": ("callees, and this function's callers, don't read the floating-point exception flags ("
                     + ("MXCSR status bits" if arch.name == "x86_64" else "FPSR, saturation flag QC included")
                     + ") at the calls, or at the return, that the certificate names: there the two versions "
