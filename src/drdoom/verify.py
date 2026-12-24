@@ -186,15 +186,17 @@ class Pair:
         if addr not in self._refusals:
             if self._names is None:
                 self._names = {}
-                for n, a in self.original.symbols.items():
+                for n, a in getattr(self.original, "symbols", {}).items():
                     self._names.setdefault(a, []).append(n)
             why = None
             names = self._names.get(addr, [])
             twice = sorted({t for n in names if (t := abi_facts.returns_twice_name(n))})
             if twice:
                 why = abi_facts.RETURNS_TWICE_TEXT.format(who=f"{twice[0]}")
-            cold = sorted(n for n in names if n.endswith(".cold") or ".cold." in n and n.rpartition(".cold.")[2].isdigit())
-            inside = [f for f in self.original.functions.values() if f.addr < addr < f.addr + f.size]
+            cold = sorted(n for n in names
+                          if n.endswith(".cold") or ".cold." in n and n.rpartition(".cold.")[2].isdigit())
+            inside = [f for f in getattr(self.original, "functions", {}).values()
+                      if f.addr < addr < f.addr + f.size]
             if why is None and cold:
                 why = (f"{cold[0]} is the cold part of a function split by the compiler, not a function: it may "
                        "read registers, flags and stack its parent left, which the prover does not compare")
@@ -202,6 +204,24 @@ class Pair:
                 why = (f"the target is inside {inside[0].name} (past its entry at {inside[0].addr:#x}), not a "
                        "function entry: that code may read registers, flags and stack the jump left, which the "
                        "prover does not compare")
+            fn = self.original.function_at(addr) if hasattr(self.original, "function_at") else None
+            if why is None and fn is not None and fn.size:
+                # Code that breaks the calling convention (main review 5 F6: LLVM's outlined fragments).
+                try:
+                    body = self.original.read(addr, fn.size)
+                except Exception:  # noqa: BLE001 - bytes the image can't give: nothing to scan
+                    body = b""
+                csig = self.callee_sigs.get(addr)
+                # Whether it takes stack arguments: known only from a signature its own proof bounds (a prototype
+                # may miss a stack parameter, review H3); unknown, only writes to the caller's frame count.
+                many = csig is not None and (csig.variadic or len(csig.arg_bytes) > len(self.arch.arg_regs))
+                stack = True if many else False if csig is not None and csig.trusted else None
+                from drdoom.symex import convention_breaks
+                breaks = convention_breaks(self.arch, body, addr, stack_args=stack) if body else []
+                if breaks:
+                    kind = " (a fragment LLVM's machine outliner made)" if "OUTLINED_FUNCTION" in fn.name else ""
+                    why = (f"the callee {fn.name}{kind} breaks the C calling convention the prover assumes of every "
+                           f"callee: it {breaks[0]}")
             self._refusals[addr] = why
         return self._refusals[addr]
 

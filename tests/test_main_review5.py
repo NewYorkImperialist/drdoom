@@ -258,7 +258,6 @@ def _prove_outl(target, out_body):
     return prove(img, "f", F6_REC, S(8, [8, 8]), {img.symbols["OUT"]: S(0, [8, 8])}, ["OUT"])
 
 
-@pytest.mark.xfail(strict=True, reason="review5 F6: an outlined callee writing the caller's frame through sp")
 @pytest.mark.parametrize("target", ARM)
 def test_f6_outlined_callee_writing_the_callers_frame_is_not_proven(target):
     r = _prove_outl(target, " str x1, [sp, #8]\\n ret\\n")

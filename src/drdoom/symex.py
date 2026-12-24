@@ -1978,3 +1978,96 @@ USEROPS = {
     "psubusw": _psubusw,                         # x86 SSE2
     "pshuflw": _pshuflw,                         # x86 SSE2
 }
+
+
+# --------------------------------------------------------------------------- callees that break the convention
+
+_CALLEE_SAVED_GPR = {"aarch64": tuple(f"x{i}" for i in range(19, 29)),
+                     "x86_64": ("RBX", "RBP", "R12", "R13", "R14", "R15")}
+SCAN_INSNS = 64                     # instructions scanned from a callee's entry
+
+
+def convention_breaks(arch: Arch, code: bytes, base: int, regs: dict | None = None,
+                       stack_args: bool | None = None) -> list[str]:
+    """What a callee's code does, from its entry up to its first branch, call or return, that a function
+    following the C calling convention never does (main review 5, F6; LLVM's machine outliner makes such
+    fragments: OUTLINED_FUNCTION_N): writes a callee-saved register it has not saved to memory first, or
+    writes the caller's frame (memory at or above its entry stack pointer, past the return address on x86-64),
+    or reads it when it takes no stack arguments. stack_args: whether the callee's signature declares stack
+    arguments (None: no signature). Those live in the caller's frame and belong to the callee, so with
+    stack_args nothing there counts; with None only writes do. The prover models every callee as a C function,
+    so a call to such code is refused. Straight-line code only: a fragment with a branch before the break is
+    not seen (no worse than before)."""
+    regs = regs or register_table(arch)
+    prog = Program(arch, code, base)
+    sp = regs[arch.sp]
+    saved_names = _CALLEE_SAVED_GPR.get(arch.name, ())
+    csaved = {n: regs[n] for n in saved_names if n in regs}
+    floor = 8 if arch.call_pushes_return else 0      # x86-64: [rsp] holds the return address
+    delta = 0                                         # sp - entry sp, while it is known
+    saved: set[str] = set()
+    out: list[str] = []
+
+    def overl(vn, r) -> bool:
+        return vn is not None and vn.space.name == "register" and vn.offset < r.offset + r.size \
+            and r.offset < vn.offset + vn.size
+
+    addr = base
+    for _ in range(SCAN_INSNS):
+        if not prog.contains(addr):
+            break
+        try:
+            insn = prog.insn(addr)
+        except Unsupported:
+            break
+        spoff: dict = {}                              # unique/register varnode key -> sp offset it holds
+        new_delta = delta
+
+        def off_of(vn):
+            if vn is None:
+                return None
+            if overl(vn, sp) and vn.offset == sp.offset and vn.size == sp.size:
+                return delta
+            return spoff.get((vn.space.name, vn.offset, vn.size))
+
+        stop = False
+        for op in insn.ops:
+            o, ins, out_vn = op.opcode, op.inputs, op.output
+            if o in (OP.BRANCH, OP.CBRANCH, OP.BRANCHIND, OP.CALL, OP.CALLIND, OP.RETURN):
+                stop = True
+                break
+            if o in (OP.COPY, OP.INT_ADD, OP.INT_SUB) and out_vn is not None:
+                base_off = off_of(ins[0])
+                val = None
+                if o == OP.COPY:
+                    val = base_off
+                elif base_off is not None and ins[1].space.name == "const":
+                    c = ins[1].offset if ins[1].offset < 1 << 63 else ins[1].offset - (1 << 64)
+                    val = base_off + c if o == OP.INT_ADD else base_off - c
+                if out_vn.space.name == "register" and out_vn.offset == sp.offset and out_vn.size == sp.size:
+                    new_delta = val if val is not None else None
+                    delta = new_delta if new_delta is not None else delta
+                    if val is None:
+                        stop = True
+                        break
+                    continue
+                if val is not None:
+                    spoff[(out_vn.space.name, out_vn.offset, out_vn.size)] = val
+            if o in (OP.STORE, OP.LOAD):
+                a = off_of(ins[1])
+                if a is not None and a >= floor and not stack_args and (o == OP.STORE or stack_args is False):
+                    out.append(f"{'writes' if o == OP.STORE else 'reads'} the caller's stack frame (sp{a:+d} at "
+                               f"entry) at {addr:#x} ({prog.disasm(addr)})")
+                if o == OP.STORE:
+                    for n, r in csaved.items():
+                        if overl(ins[2], r):
+                            saved.add(n)
+            if out_vn is not None:
+                for n, r in csaved.items():
+                    if overl(out_vn, r) and n not in saved:
+                        out.append(f"changes callee-saved {n} without saving it, at {addr:#x} ({prog.disasm(addr)})")
+                        saved.add(n)          # report once
+        if stop or out:
+            break
+        addr += insn.length
+    return out
