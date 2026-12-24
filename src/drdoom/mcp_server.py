@@ -256,6 +256,10 @@ class Session:
     started: float = field(default_factory=time.monotonic)
     rounds_made: dict[tuple[int, int], None] = field(default_factory=dict)   # (entry, round) scratch, oldest first
     lock_fd: int | None = None              # the output folder's lock (LOCK_FILE), held while the session is open
+    # A private copy of the bytes `sha256` is of (Store.open): what was loaded and analyzed, and what anything
+    # else that reads the file (the section table) reads. None: read `binary` itself (tests).
+    copy: Path | None = None
+    copy_dir: tempfile.TemporaryDirectory | None = None
 
     def __post_init__(self) -> None:
         self.base = build.recompile_base(self.image)
@@ -385,7 +389,7 @@ class Session:
         cached = getattr(self, "_coverage", None)
         if cached is None:
             try:
-                sections = gaps.exec_sections(self.binary)
+                sections = gaps.exec_sections(self.copy or self.binary)
             except Exception:  # noqa: BLE001 - lief raises many kinds; no section table, no gap report
                 log.exception("could not read the sections of %s", self.binary)
                 sections = []
@@ -1178,6 +1182,18 @@ def build_setup_problem(check: pipeline.Check, c_source: str,
 LOCK_FILE = "drdoom.lock"       # in the output folder: one session at a time uses it
 
 
+def read_binary(path: Path) -> bytes:
+    """The file's bytes (one read), refused past binfmt.MAX_FILE_BYTES."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(binfmt.MAX_FILE_BYTES + 1)
+    except OSError as e:
+        raise ToolError(f"could not read {path}: {e.strerror or e}") from None
+    if len(data) > binfmt.MAX_FILE_BYTES:
+        raise ToolError(f"{path.name} is larger than the {binfmt.MAX_FILE_BYTES >> 20} MiB drdoom loads")
+    return data
+
+
 def lock_out(out: OutDir, sha: str) -> int:
     """Lock `out` for one session of the binary with this sha256 (OutDir.lock); ToolError if another session,
     in this server or another process, holds it: two sessions in one folder would delete and overwrite each
@@ -1318,7 +1334,11 @@ class Store:
                                                        "folder: pass an absolute path)" if relative else ""))
         out = self.out_for(path, out_dir) if out_dir else None
         s = self.sessions.get(path)
-        sha = _decompile.sha256_file(path)
+        # The file is read once: the sha256 is of these bytes, and the image and Ghidra's analysis come from a
+        # private copy of them, so a file swapped while this runs can't put one file's proofs under the
+        # other's sha256.
+        data = read_binary(path)
+        sha = hashlib.sha256(data).hexdigest()
         if s is not None and s.sha256 == sha and (out is None or out == s.out):
             s.take_lock()                   # given up when a client disconnected (create_server's lifespan)
             return s
@@ -1336,13 +1356,23 @@ class Store:
             out.check()                     # refuse a planted symlink before any analysis
         except OutputError as e:
             raise ToolError(str(e)) from None
+        copy_dir = tempfile.TemporaryDirectory(prefix="drdoom-binary-")
+        copy = Path(copy_dir.name) / outdir.component(path.name)
+        copy.write_bytes(data)
+        copy.chmod(0o400)
+        del data
         try:
-            image = binfmt.load(path)
+            image = binfmt.load(copy)
         except Exception as e:  # noqa: BLE001 - lief raises many kinds
-            raise ToolError(f"could not read {path}: {e}") from None
+            copy_dir.cleanup()
+            raise ToolError(f"could not read {path}: {str(e).replace(str(copy), str(path))}") from None
         if sha not in self.analyses:
             log.info("analyzing %s with Ghidra", path)
-            self.analyses[sha] = self.analyze(path, progress)
+            try:
+                self.analyses[sha] = self.analyze(copy, progress)
+            except BaseException:
+                copy_dir.cleanup()
+                raise
         funcs = self.analyses[sha]
         try:
             out.ensure()                    # made only once the binary has loaded and been analyzed
@@ -1354,7 +1384,8 @@ class Store:
         if old is not None:
             old.release()                   # replaced: the file changed, or another out_dir was asked for
         lock = lock_out(out, sha)
-        s = Session(path, out, image, sha, funcs, order, self.options, scratch_cap=self.work_cap, lock_fd=lock)
+        s = Session(path, out, image, sha, funcs, order, self.options, scratch_cap=self.work_cap, lock_fd=lock,
+                    copy=copy, copy_dir=copy_dir)
         s.out_note = out_note
         restored = s.restore()
         if restored:

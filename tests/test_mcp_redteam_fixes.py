@@ -287,3 +287,40 @@ def test_a_symbol_named_like_drdoom_unnamed_code_goes_through_shown():
              noreturn.PathEnds(_image(code, funcs)).describe(0x1000)]
     assert texts and all("SYSTEM" not in t for t in texts), texts
     assert any("FUN_1000" in t for t in texts)
+
+
+# -- R4: the binary is read once: the sha256 is of the bytes loaded and analyzed -------------------------
+
+
+def test_a_file_swapped_during_open_does_not_change_what_is_proven(x86, tmp_path, monkeypatch):
+    import hashlib
+
+    from drdoom import binfmt
+    from tests.fakes import fake_analyze
+    from tests.test_pipeline import ALL, FAST
+    other = original(TARGET.replace("return x < lo ? lo", "return x <= lo ? lo", 1), "x86_64-elf")
+    prog = tmp_path / "bin" / "prog"
+    prog.parent.mkdir()
+    shutil.copy(x86.path, prog)
+    real_load, analyzed = binfmt.load, []
+
+    def swapped(fn):
+        def run(path):
+            shutil.copy(other.path, prog)           # the file changes after drdoom hashed it ...
+            try:
+                return fn(path)
+            finally:
+                shutil.copy(x86.path, prog)         # ... and changes back
+        return run
+
+    def analyze(path):
+        analyzed.append(hashlib.sha256(Path(path).read_bytes()).hexdigest())
+        return fake_analyze(x86, ALL)(path)
+    monkeypatch.setattr(mcp_server.binfmt, "load", swapped(real_load))
+    store = mcp_server.Store(analyze=swapped(analyze), options=FAST, out_root=tmp_path)
+    s = store.open(str(prog), "o")
+    clamp = x86.functions["clamp"]
+    assert s.sha256 == hashlib.sha256(x86.path.read_bytes()).hexdigest() == analyzed[0]
+    assert s.image.read(clamp.addr, clamp.size) == x86.read(clamp.addr, clamp.size)
+    assert other.read(clamp.addr, clamp.size) != x86.read(clamp.addr, clamp.size)
+    store.release()
