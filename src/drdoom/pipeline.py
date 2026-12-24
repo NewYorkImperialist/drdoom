@@ -140,7 +140,7 @@ class FunctionReport:
 
 
 CERT_SUFFIXES = (".smt2", ".original.smt2", ".lemmas.smt2", ".pairs.smt2", ".link.smt2", ".assumptions.smt2",
-                 ".feasible.smt2")
+                 ".feasible.smt2", ".recursion.smt2")
 
 
 def certificate_extra(res: equiv.Result, header: list[str] = ()) -> dict[str, str]:
@@ -1268,7 +1268,7 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
     # field (what callers will be shown) must say the same as the definition.
     try:
         facts = abi_facts.facts_of(result.c_source, result.name, ctx.image.arch, ctx.abi, result.prototype,
-                                   workdir=work / "facts")
+                                   workdir=work / "facts", ir=rec.ir)
     except build.BuildError as e:
         log = build.summarize_log(e.log)
         return _reject(rep, rnd, [f"the prototype field {result.prototype!r} does not compile as a declaration "

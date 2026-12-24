@@ -350,7 +350,7 @@ files sit next to it, and nothing about the rewriting has to be taken on trust:
 | `<name>.smt2` | The normalised query: is there an input where the two versions differ? | `unsat` |
 | `<name>.original.smt2` | The same query before normalisation. | `unsat` (may be slow; this is why normalisation exists) |
 | `<name>.lemmas.smt2` | One small lemma per rewrite, each in its own `(push)`/`(pop)` block. | `unsat` for every block |
-| `<name>.recursion.smt2` | Only for a proof that treats recursive calls as calls of the original: the side conditions that makes necessary. | `unsat` for every `check-sat-assuming` |
+| `<name>.recursion.smt2` | Only for a proof that treats recursive calls as calls of the original: the side conditions that makes necessary, and the stripping lemmas they rest on, one block each. | `unsat` for every block |
 | `<name>.pairs.smt2` | Only when the whole query ran out of its work budget and was then proven one path pair at a time: the shared assumptions once, then one `(push)`/`(pop)` block per pair of paths (the parts of the query's final `or`, in order). A pair too hard to prove whole is proven one compared part at a time: one block per part, then one block asserting the pair and the negation of its parts' `or` (the parts cover the pair). | `unsat` for every block |
 
 ```bash
@@ -687,8 +687,16 @@ hidden pointer, a frame the two versions lay out differently), that covers:
 - instructions Ghidra lifts to no effect that are not no-ops: x86-64 `hlt`, `wbinvd`,
   `invd`, `fwait`, arm64 memory tagging (`stg`, `ldg` and the rest of MTE) and pointer
   authentication of anything but the return address (`pacia`, `autda`, `xpaci`, `braa`,
-  `ldraa`; `paciasp`, `autiasp` and `retab` are modelled as on a machine without pointer
-  authentication, as a no-op and a plain `ret`);
+  `ldraa`). The return address's own signing (`paciasp`, `pacibsp`, `paciaz`, `pacibz`) is
+  modelled as an opaque signed value, and its authentication (`autiasp`, `autibsp`, `autiaz`,
+  `autibz`, and the one in `retaa` and `retab`) must find exactly the value signed with the same
+  key and stack pointer. Otherwise the function is refused ("pointer authentication the prover
+  cannot match"): on hardware with pointer authentication a check that fails traps, and on a
+  core without it `retaa` and `retab` are undefined instructions. A function is refused the
+  same way when a signed value is used before it is authenticated (computed with, compared,
+  stored outside the frame, passed or returned). The signing and checking clang and GCC emit in
+  prologues and epilogues pair up and still prove. A callee that can see the frame sees the
+  saved return address as the unsigned one, as the recovered version saves it;
 - arm64 instructions that Ghidra's instruction semantics get wrong: the atomic instructions
   added in ARMv8.1 (`ldadd`, `swp`, `cas` and the rest of that family) and `rmif`;
 - arm64 saturating multiplies that Ghidra lifts without the saturation (`sqdmull`, `sqdmlal`,
@@ -765,10 +773,14 @@ DrDoom reads untrusted binaries and compiles C written by a language model, so:
   own, and DrDoom reads back only the one file it expects from there, refusing links and
   anything that isn't a regular file. As a second layer, DrDoom checks the C: only
   `<stdint.h>`, `<stddef.h>`, `<stdbool.h>` and `<stdarg.h>` may be included, inline assembly,
-  `.incbin`, include probes, pragmas (`#pragma`, `_Pragma`), attributes, token pasting in macros
-  and stray carriage returns are refused, clang's list of the files it opened must name nothing
+  `.incbin`, include probes, pragmas (`#pragma`, `_Pragma`), attributes, token pasting in macros,
+  stray carriage returns, the names whose value depends on where or when the C is built
+  (`__FILE__`, `__FILE_NAME__`, `__BASE_FILE__`, `__DATE__`, `__TIME__`, `__TIMESTAMP__`, and
+  `__PRETTY_FUNCTION__`, which spells an unnamed type with the file's full path) and
+  thread-local storage (`_Thread_local`, `thread_local`, `__thread`; the prover can't tell a thread-local
+  variable of the C's own from the original's) are refused, clang's list of the files it opened must name nothing
   but the C and those headers, the compiled object may hold only the sections plain C makes
-  (no `section`, constructor, `retain` or ifunc), and lld ignores libraries named inside object
+  (no `section`, constructor, `retain`, ifunc or thread-local data), and lld ignores libraries named inside object
   files. These checks give
   the model useful feedback; the sandbox is the boundary. If no sandbox works, DrDoom refuses
   to compile (see [Sandbox](#sandbox)). Compiler messages about any file other than the C itself are dropped before they reach the

@@ -325,7 +325,8 @@ class Result:
     relaxed_detail: list[str] = field(default_factory=list)
     # Why each callee a path ended at never returns (assumption A12; noreturn.Analysis.why).
     noreturn_facts: list[str] = field(default_factory=list)
-    # A proof that used the recursive-call rule (A15): the side queries it rests on, each (check-sat) unsat.
+    # A proof that used the recursive-call rule (A15): the side queries and the stripping lemmas it rests on, one
+    # block each, every (check-sat) unsat (recursion_certificate).
     recursion_smt2: str | None = None
     # UNSUPPORTED because the original's behaviour may depend on more than the self signature says (A15); a
     # caller with narrower callee signatures may try again.
@@ -1255,11 +1256,12 @@ def _leaves(terms) -> list[z3.ExprRef]:
 
 
 def _without_stack_tests(inputs: Inputs, facts: list[z3.BoolRef], terms: list, rlimit: int,
-                         timeout_ms: int | None) -> list:
+                         timeout_ms: int | None, proved: list[z3.BoolRef] | None = None) -> list:
     """`terms` with every if-then-else test on the stack pointer that `facts` rule out replaced by false: the
     same values wherever `facts` hold. A load through a pointer is a chain of "is it this saved register's
     slot?" tests, which A6 (in the path condition) answers; without them most of what the dependence query
-    compares doesn't mention the stack at all."""
+    compares doesn't mention the stack at all. proved: gets each test replaced, in order (facts AND test is
+    unsat: the stripping lemmas of the recursion certificate)."""
     sp = {inputs.sp0.get_id()}
     seen: set[int] = set()
     tests: dict[int, z3.BoolRef] = {}
@@ -1282,6 +1284,8 @@ def _without_stack_tests(inputs: Inputs, facts: list[z3.BoolRef], terms: list, r
         if s.check() == z3.unsat:       # unknown: the test stays
             false.append((t, no))
         s.pop()
+    if proved is not None:
+        proved.extend(t for t, _ in false)
     if not false:
         return terms
     return [z3.simplify(z3.substitute(t, *false)) for t in terms]
@@ -1300,9 +1304,13 @@ def _fop_terms(where: str, segments) -> list:
 
 def _dependence_query(arch: Arch, inputs: Inputs, assume: list[z3.BoolRef], paths: list[PathResult],
                       cuts: list[list[z3.BoolRef]], sig: Signature, rlimit: int, timeout_ms: int | None
-                      ) -> tuple[list[z3.BoolRef], list[list[z3.BoolRef]]] | str:
+                      ) -> tuple[list[z3.BoolRef], list[list[z3.BoolRef]], list[tuple[int, list[z3.BoolRef]]]] | str:
     """"Can the original behave differently in two activations that get the same declared arguments?", as
-    (shared facts, one query per way it could: all unsat means no), or why it can't be asked. One query per
+    (shared facts, one query per way it could: all unsat means no, the stripping lemmas the queries rest on),
+    or why it can't be asked. A stripping lemma (path index, formulas) is one stack-pointer test that
+    _without_stack_tests replaced by false in that path's compared terms: the formulas (assume, the path's
+    condition, the test) are unsat. The queries use the path's terms so stripped, and in the second activation
+    their renamed copy, which the same lemma justifies (renaming symbols keeps a formula unsat). One query per
     path pair and byte of an observable, since the solver does those in seconds and their OR not at all.
     The second activation is the first with every input renamed
     except those in _COMMON and the declared bits of the arguments: another stack address (with a disjoint
@@ -1356,12 +1364,13 @@ def _dependence_query(arch: Arch, inputs: Inputs, assume: list[z3.BoolRef], path
 
     if any(ev.frame for p in paths for ev in p.events):
         return "a callee can see this recursive function's stack frame"
-    obs = []
-    for p in paths:
-        named_terms = observed(p)
+    obs, strips = [], []
+    for i, p in enumerate(paths):
+        named_terms, tests = observed(p), []
         stripped = _without_stack_tests(inputs, [*assume, *p.cond], [t for _, t in named_terms],
-                                        LEMMA_RLIMIT, timeout_ms)
+                                        LEMMA_RLIMIT, timeout_ms, tests)
         obs.append([(n, t) for (n, _), t in zip(named_terms, stripped)])
+        strips += [(i, [*assume, *p.cond, t]) for t in tests]
     conds = [z3.And(*p.cond) for p in paths]
     cut_conds = [z3.And(*c) for c in cuts]
     declared = {inputs.named[r].decl().name(): n for r, n in zip(arch.arg_regs, sig.arg_bytes)}
@@ -1417,14 +1426,17 @@ def _dependence_query(arch: Arch, inputs: Inputs, assume: list[z3.BoolRef], path
         # One activation passes the loop bound where the other finishes.
         for cut in cut_conds:
             ask(cut, other(conds[i]))
-    return [*assume, *[other(f) for f in assume], apart, *outside], list(queries.values())
+    return [*assume, *[other(f) for f in assume], apart, *outside], list(queries.values()), strips
 
 
 def _recursion_checks(arch: Arch, inputs: Inputs, assume: list[z3.BoolRef], ex_a: Executor, ex_b: Executor,
                       paths_a: list[PathResult], sig: Signature, rlimit: int,
-                      timeout_ms: int | None) -> tuple[str, str, bool]:
-    """The side conditions of the recursive-call rule (A15): (why it doesn't apply, or "", the queries as
-    SMT-LIB, a check hit the wall-clock backstop). Only unsat lets the proof stand."""
+                      timeout_ms: int | None, names: list[str] = (), header: list[str] = ()
+                      ) -> tuple[str, str, bool]:
+    """The side conditions of the recursive-call rule (A15): (why it doesn't apply, or "", their certificate
+    (recursion_certificate), a check hit the wall-clock backstop). Only unsat lets the proof stand. names:
+    the assumptions' names in the main certificate (assume is in their order); header: the certificate's
+    first lines (what it is about, the code's hashes)."""
     if ex_a.writes_above or ex_b.writes_above:
         return ("recursive function that stores through the stack pointer into its caller's frame", "", False)
     groups: list[tuple[str, list[z3.BoolRef], list[list[z3.BoolRef]]]] = []
@@ -1435,16 +1447,13 @@ def _recursion_checks(arch: Arch, inputs: Inputs, assume: list[z3.BoolRef], ex_a
     dependence = _dependence_query(arch, inputs, assume, paths_a, ex_a.cuts, sig, rlimit, timeout_ms)
     if isinstance(dependence, str):
         return dependence, "", False
+    facts, queries, strips = dependence
     groups.append(("the original's behaviour in a recursive call may depend on more than its declared arguments "
-                   "(its stack address, stale stack bytes or other registers)", *dependence))
-    # One SMT-LIB script: every query's formulas behind a switch of its own, and a check per switch.
-    record, checks = z3.Solver(), []
+                   "(its stack address, stale stack bytes or other registers)", facts, queries))
+    sides: list[tuple[str, list[z3.BoolRef]]] = []
     left = rlimit                       # one budget for all the queries, spent in order
     for why, facts, queries in groups:
         for query in queries:
-            switch = z3.Bool(f"side{len(checks)}")
-            record.add(z3.Implies(switch, z3.And(*facts, *query)))
-            checks += [f"; unsat rules out: {why}", f"(check-sat-assuming ({switch}))"]
             if left <= 0:
                 return f"{why} (the solver used up its work budget)", "", False
             s = budget(z3.Solver(), left, timeout_ms)
@@ -1455,10 +1464,38 @@ def _recursion_checks(arch: Arch, inputs: Inputs, assume: list[z3.BoolRef], ex_a
             if r != z3.unsat:
                 backstop = r == z3.unknown and hit_backstop(s, time.monotonic() - t0, timeout_ms)
                 return why if r == z3.sat else f"{why} (the solver could not rule it out)", "", backstop
-    body = [ln for ln in record.to_smt2().splitlines() if ln != "(check-sat)" and not ln.startswith("(set-info")]
-    text = ["; drdoom recursion side conditions (assumption A15). Every (check-sat-assuming) must answer unsat.",
-            *body, *checks]
-    return "", "\n".join(text) + "\n", False
+            sides.append((why, [*facts, *query]))
+    return "", recursion_certificate(strips, sides, list(names), list(header)), False
+
+
+def recursion_certificate(strips: list[tuple[int, list[z3.BoolRef]]], sides: list[tuple[str, list[z3.BoolRef]]],
+                          names: list[str], header: list[str]) -> str:
+    """The recursion side conditions (A15) as one SMT-LIB script, a (push)/(pop) block per query in the form
+    of feasible_certificate: the block declares its symbols, asserts the main certificate's assumptions first,
+    named as there, then the rest, and ends in one (check-sat). Every answer must be unsat. strips: the
+    stripping lemmas (_dependence_query: path index of A, formulas); sides: (what unsat rules out, formulas)
+    for the ABI check and the dependence query (D)."""
+    lines = [
+        *header,
+        f"; {len(strips) + len(sides)} queries: {len(strips)} stripping lemmas and {len(sides)} side conditions. "
+        "Every answer must be unsat.",
+        "; Each block asserts the assumptions first, named as in <name>.smt2 (<name>.original.smt2 when that one",
+        "; is normalised). A stripping lemma shows that one test on the stack pointer is false wherever the",
+        "; assumptions and the condition of one path of A hold (equiv._without_stack_tests): the side conditions",
+        "; compare that path's terms with the test replaced by false, and the second activation's renamed copy of",
+        "; them, which the same lemma covers (renaming the symbols of an unsat formula leaves it unsat). A side",
+        "; condition's unsat rules out what the comment before it says (A15 in drdoom/equiv.py, and the",
+        "; induction in spike/recursion/REPORT.md).",
+    ]
+    strip_q = [_query_smt2(fs, names) for _, fs in strips]
+    side_q = [_query_smt2(fs, names) for _, fs in sides]
+    lines.append(f"(set-logic {smt_logic(any(uses_fp(q) for q in (*strip_q, *side_q)))})")
+    for n, ((path, _), q) in enumerate(zip(strips, strip_q)):
+        lines += [f"; path {path} of A: this stack-pointer test is false under the assumptions and the path's "
+                  "condition", f"; stripping lemma {n}", "(push 1)", q, "(pop 1)"]
+    for n, ((why, _), q) in enumerate(zip(sides, side_q)):
+        lines += [f"; unsat rules out: {why}", f"; side condition {n}", "(push 1)", q, "(pop 1)"]
+    return "\n".join(lines) + "\n"
 
 
 def check(arch: Arch, a: Version, b: Version, sig: Signature,
@@ -1649,8 +1686,13 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             return Result(UNKNOWN, why, paths=paths, seconds=time.monotonic() - t0, smt2=smt2,
                           assumptions_smt2=assumptions_certificate(named, about), backstop=backstop)
         if ex_a.self_calls or ex_b.self_calls:
+            head = [f"; drdoom recursion side conditions (assumption A15) for the certificate of {about}",
+                    f"; drdoom certificate format {CERT_FORMAT}",
+                    f"; sha256 A (original bytes): {hashlib.sha256(a.code).hexdigest()}",
+                    f"; sha256 B (recompiled bytes): {hashlib.sha256(b.code).hexdigest()}",
+                    *[f"; sha256 A cold part {addr:#x}: {hashlib.sha256(code).hexdigest()}" for addr, code in a.parts]]
             why, side, side_backstop = _recursion_checks(arch, inputs, assume, ex_a, ex_b, paths_a, me, rlimit,
-                                                         timeout_ms)
+                                                         timeout_ms, names, head)
             backstop = backstop or side_backstop
             if why:
                 return Result(UNSUPPORTED, f"recursive call: {why}", paths=paths, seconds=time.monotonic() - t0,
@@ -3213,7 +3255,8 @@ def certificate_files(res: Result) -> dict[str, str]:
     out = {}
     for suffix, text in ((".original.smt2", res.original_smt2), (".lemmas.smt2", res.lemmas_smt2),
                          (".link.smt2", res.link_smt2), (".pairs.smt2", res.pairs_smt2),
-                         (".assumptions.smt2", res.assumptions_smt2), (".feasible.smt2", res.feasible_smt2)):
+                         (".assumptions.smt2", res.assumptions_smt2), (".feasible.smt2", res.feasible_smt2),
+                         (".recursion.smt2", res.recursion_smt2)):
         if text:
             out[suffix] = text
     return out
