@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,17 @@ def clang_major() -> int:
         if line.startswith("#define __clang_major__"):
             return int(line.split()[2])
     return 0
+
+
+@functools.lru_cache(maxsize=None)
+def clang_marks_indirect_args() -> bool:
+    """Whether clang's IR marks an arm64 struct over 16 bytes passed by value (a pointer to the caller's copy)
+    with dead_on_return, the attribute abi_facts reads to tell it from a plain pointer argument. LLVM 21 added
+    the attribute, but Ubuntu's clang 21.1.8 does not write it there yet; Homebrew's clang 23 does. Measured
+    on clang's own output, not guessed from its version."""
+    ir = build.emit_ir("typedef struct { long a, b, c; } T;\nlong f(T t) { return t.a; }\n", AARCH64,
+                       stem="dead-on-return-probe")
+    return any(ln.startswith("define") and "dead_on_return" in ln for ln in ir.splitlines())
 
 
 def original(c_source: str, target: str) -> binfmt.Image:

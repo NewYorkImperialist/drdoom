@@ -103,6 +103,9 @@ def linux_sandbox(monkeypatch, picked: str, bwrap_installed: bool, apparmor: str
     monkeypatch.setattr(dsetup, "package_manager", lambda: "apt")
     monkeypatch.setattr(dsetup.shutil, "which",
                         lambda name: "/usr/bin/bwrap" if name == "bwrap" and bwrap_installed else None)
+    # The stubbed which() also hides clang from the probe's lookup, which on Linux (no Homebrew) comes from
+    # PATH: without this, check_sandbox stops early at "clang was not found", the message these tests are not about.
+    monkeypatch.setattr(dsetup, "_sandbox_probe_tool", lambda: "/usr/bin/clang")
     monkeypatch.setattr(sandbox, "pick", lambda: picked)
     monkeypatch.setattr(sandbox, "_sysctl", lambda name: apparmor)
     return dsetup.check_sandbox()

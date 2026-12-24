@@ -6,14 +6,16 @@ description: >-
 runs:
   using: composite
   steps:
-    - name: Install clang, lld, z3 and bubblewrap
+    - name: Install clang, lld, LLVM's tools, z3 and bubblewrap
       shell: bash
       run: |
         sudo apt-get update
-        # Ubuntu's own clang and lld, as the README's Debian/Ubuntu instructions install them (clang 18 on
-        # 24.04). Tests whose premise is newer clang output skip or xfail below the version they need.
+        # Ubuntu's own clang and lld, as the README's Debian/Ubuntu instructions install them (ubuntu-latest
+        # is 26.04: clang 21; 24.04 has 18). Tests whose premise is newer clang output skip or xfail without it.
+        # llvm: llvm-mc, llvm-objcopy, llvm-readelf, llvm-strip for the tests. Ubuntu installs most of them
+        # only in /usr/lib/llvm-<N>/bin, where build.tool finds them next to clang.
         # bubblewrap: the compiler sandbox (src/drdoom/sandbox.py; Landlock is the fallback without it).
-        sudo apt-get install -y clang lld z3 bubblewrap
+        sudo apt-get install -y clang lld llvm z3 bubblewrap
         clang --version
         ld.lld --version
         z3 --version
@@ -36,3 +38,14 @@ runs:
         uv python install 3.12
         uv sync --locked
         uv run python -c "from drdoom import sandbox; print('compiler sandbox:', sandbox.pick())"
+        # Every LLVM tool the tests run, as build.tool finds it: a bare name here means it isn't installed.
+        uv run python -c "
+        import os
+        from drdoom import build
+        tools = {t: build.tool(t) for t in ('clang', 'ld.lld', 'llvm-mc', 'llvm-objcopy', 'llvm-objdump',
+                                            'llvm-readelf', 'llvm-strip')}
+        for t, p in tools.items():
+            print(f'{t}: {p}')
+        missing = [t for t, p in tools.items() if not os.path.isabs(p)]
+        assert not missing, f'not found: {missing}'
+        "

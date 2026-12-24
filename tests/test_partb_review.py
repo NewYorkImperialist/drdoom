@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import pytest
 
-from drdoom import equiv, pipeline
+from drdoom import build, equiv, pipeline
 from drdoom.arch import AARCH64, X86_64
 from drdoom.equiv import COUNTEREXAMPLE, PROVEN, UNSUPPORTED
 from drdoom.symex import Signature as S
@@ -175,12 +175,11 @@ SITE_B = f"{SITE_HEAD}; mov rax, rdi; mov edi, 1; mov esi, 3; call rax; ret; 1: 
 
 def _x86_text(src: str) -> bytes:
     """Labels need an assembled object: llvm-mc to .o, then the .text bytes."""
-    import shutil
     import subprocess
     import tempfile
     from pathlib import Path
-    mc = shutil.which("llvm-mc") or "/opt/homebrew/opt/llvm/bin/llvm-mc"
-    oc = shutil.which("llvm-objcopy") or "/opt/homebrew/opt/llvm/bin/llvm-objcopy"
+    mc = build.tool("llvm-mc")
+    oc = build.tool("llvm-objcopy")
     d = Path(tempfile.mkdtemp(prefix="drdoom-f5-"))
     (d / "a.s").write_text(".intel_syntax noprefix\n.text\n" + src.replace(";", "\n") + "\n")
     subprocess.run([mc, "-triple=x86_64-linux-gnu", "-filetype=obj", str(d / "a.s"), "-o", str(d / "a.o")],

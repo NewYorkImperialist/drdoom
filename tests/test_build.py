@@ -268,6 +268,26 @@ def test_tools_fall_back_to_path(monkeypatch, tmp_path):
     assert build.clang() == "/usr/bin/clang"
 
 
+def test_tools_missing_from_path_come_from_clangs_own_folder(monkeypatch, tmp_path):
+    # Debian/Ubuntu: /usr/bin/clang -> ../lib/llvm-21/bin/clang, and llvm-strip is only in that folder
+    # (on PATH as llvm-strip-21). The tool must be the one installed with that clang.
+    llvm = tmp_path / "usr" / "lib" / "llvm-21" / "bin"
+    llvm.mkdir(parents=True)
+    for name in ("clang", "llvm-strip"):
+        (llvm / name).write_text("#!/bin/sh\n")
+        (llvm / name).chmod(0o755)
+    (llvm / "llvm-readelf").write_text("not executable\n")
+    (tmp_path / "usr" / "bin").mkdir()
+    (tmp_path / "usr" / "bin" / "clang").symlink_to("../lib/llvm-21/bin/clang")
+    monkeypatch.setattr(build, "LLVM_BIN", tmp_path / "none")
+    monkeypatch.setattr(build, "LLD", tmp_path / "none" / "ld.lld")
+    monkeypatch.setattr(build.shutil, "which",
+                        lambda name: str(tmp_path / "usr" / "bin" / "clang") if name == "clang" else None)
+    assert build.tool("llvm-strip") == str(llvm.resolve() / "llvm-strip")
+    assert build.tool("llvm-readelf") == "llvm-readelf"      # not executable: not a tool
+    assert build.tool("llvm-mc") == "llvm-mc"                # not installed anywhere: the bare name, which fails
+
+
 # -- pragmas (spike/review/SANDBOX-REVIEW.md H2): refused before clang runs, however they are spelled ------
 # `#pragma comment(lib, "<path>")` makes lld open a file and quote its first line; `#pragma GCC dependency`
 # is a file-existence oracle evaluated by the preprocessor itself; `#pragma clang __debug ...` crashes or
