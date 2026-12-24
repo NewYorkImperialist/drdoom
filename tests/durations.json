@@ -24,6 +24,7 @@
  "tests/test_return_label_chain.py": 54,
  "tests/test_signature_review9.py": 223,
  "tests/test_soundness.py": 63,
+ "tests/test_survey_scripts.py": 111,
  "tests/test_symex_ops.py": 7,
  "tests/test_tested_holes.py": 497,
  "tests/test_types_from_ir.py": 536,
