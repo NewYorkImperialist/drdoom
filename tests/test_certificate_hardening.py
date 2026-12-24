@@ -421,3 +421,34 @@ def test_parted_certificate_without_its_cover_block_fails_recheck(tmp_path, part
     pairs = _pairs_result(recheck.check_set(main, _opts()))
     assert not pairs.ok
     assert any(f"pair {i} is proven part by part but has 0" in p for p in pairs.problems), pairs.problems
+
+
+def test_check_pairs_reads_a_parted_certificate(parted_proof):
+    n, bad = equiv.check_pairs(parted_proof.pairs_smt2)
+    assert n == len(re.findall(r"^\(check-sat\)", parted_proof.pairs_smt2, re.M)) and not bad, bad
+
+
+@pytest.mark.parametrize("which", ["first part", "last part", "cover"])
+def test_check_pairs_catches_a_missing_part_or_cover(parted_proof, which):
+    """drdoom's own re-check finds the shape problems recheck finds, though every block left is still unsat."""
+    text = parted_proof.pairs_smt2
+    i, m = max(((int(a), int(b)) for a, b in re.findall(r"^; pair (\d+) part (\d+)$", text, re.M)),
+               key=lambda t: t[1])
+    name, want = {
+        "first part": (f"pair {i} part 0", "not numbered"),
+        "last part": (f"pair {i} part {m}", "cover block names"),
+        "cover": (f"pair {i} covered by its parts", f"pair {i} is proven part by part but has 0"),
+    }[which]
+    n, bad = equiv.check_pairs(_drop_block(text, name))
+    assert not any(b.endswith(("(sat)", "(unknown)")) for b in bad), bad
+    assert any(want in b for b in bad), bad
+
+
+def test_check_pairs_catches_a_missing_whole_pair(str_len_orig):
+    text = _split_proof(str_len_orig, parted=False).pairs_smt2
+    last = re.findall(r"^; pair (\d+)$", text, re.M)[-1]
+    assert not equiv.check_pairs(text)[1]
+    bad = equiv.check_pairs(_drop_block(text, f"pair {last}"))[1]
+    assert any("header says" in b for b in bad), bad
+    bad = equiv.check_pairs(_drop_block(text, "pair 0"))[1]
+    assert any("not numbered" in b for b in bad), bad

@@ -2019,20 +2019,70 @@ def _logic_of(smt2: str) -> str:
 def check_pairs(text: str, rlimit: int = MAIN_RLIMIT, timeout_ms: int | None = None) -> tuple[int, list[str]]:
     """Re-check a per-pair certificate: each block in a fresh solver with the shared prelude. Returns (blocks
     checked: one per pair, or per part and cover of a pair proven part by part; the ones not unsat, each named
-    with its answer)."""
-    first = re.search(r"\n; pair 0[ \n]", text)
-    head = text[:first.start()] if first else text
+    with its answer, and anything wrong with the file's shape). The shape is checked as spike/recheck does:
+    the header's path-pair count equals the number of distinct pairs, numbered 0..n-1; each pair has either one
+    whole block, or part blocks numbered 0..m-1 and exactly one cover block, whose (not (or ...)) names m parts
+    (a missing part or cover block could otherwise go unnoticed: every block left may still be unsat)."""
+    pat = r"^; (pair (\d+)(?: part (\d+)|( covered by its parts))?)\n\(push 1\)\n(.*?)\n\(check-sat\)\n\(pop 1\)$"
+    matches = list(re.finditer(pat, text, re.S | re.M))
+    head = text[:matches[0].start()] if matches else text
     prelude = "\n".join(ln for ln in head.splitlines() if not ln.startswith("(set-logic"))
-    blocks = re.findall(r"; pair (\d+(?: [a-z][a-z0-9 ]*)?)\n\(push 1\)\n(.*?)\n\(check-sat\)\n\(pop 1\)", text,
-                        re.S)
-    bad = []
-    for i, body in blocks:
+    bad: list[str] = []
+    whole: dict[int, int] = {}
+    parts: dict[int, list[int]] = {}
+    covers: dict[int, list[int | None]] = {}
+    for m in matches:
+        name, i, body = m.group(1), int(m.group(2)), m.group(5)
         s = budget(z3.Solver(), rlimit, timeout_ms)
         s.from_string(prelude + "\n" + body)
+        if m.group(3) is not None:
+            parts.setdefault(i, []).append(int(m.group(3)))
+        elif m.group(4):
+            covers.setdefault(i, []).append(_cover_parts(s.assertions()[-1]) if len(s.assertions()) else None)
+        else:
+            whole[i] = whole.get(i, 0) + 1
         r = s.check()
         if r != z3.unsat:
-            bad.append(f"pair {i} ({r})")
-    return len(blocks), bad
+            bad.append(f"{name} ({r})")
+    seen = set(whole) | set(parts) | set(covers)
+    h = re.search(r"^; (\d+) path pairs\b", text, re.M)
+    if h is None:
+        bad.append("the header gives no path-pair count")
+    elif int(h.group(1)) != len(seen):
+        bad.append(f"the header says {h.group(1)} path pairs, the file has {len(seen)}")
+    if seen != set(range(len(seen))):
+        missing = sorted(set(range(max(seen) + 1)) - seen)
+        bad.append(f"the path pairs are not numbered 0..{len(seen) - 1}: no block for pair {missing[0]}")
+    for i in sorted(seen):
+        if i in whole:
+            if i in parts or i in covers:
+                bad.append(f"pair {i} has a whole block and part or cover blocks")
+            elif whole[i] > 1:
+                bad.append(f"pair {i} has {whole[i]} blocks")
+            continue
+        js = sorted(parts.get(i, []))
+        if not js:
+            bad.append(f"pair {i} has a cover block but no part blocks")
+            continue
+        if js != list(range(len(js))):
+            bad.append(f"pair {i}'s parts are not numbered 0..{len(js) - 1}, each once: {js}")
+        cs = covers.get(i, [])
+        if len(cs) != 1:
+            bad.append(f"pair {i} is proven part by part but has {len(cs)} 'covered by its parts' blocks (needs one)")
+        elif cs[0] is None:
+            bad.append(f"pair {i}'s cover block is not one assertion (and <pair> (not (or <parts>)))")
+        elif cs[0] != len(js):
+            bad.append(f"pair {i}'s cover block names {cs[0]} parts, the file has {len(js)} part blocks")
+    return len(matches), bad
+
+
+def _cover_parts(f: z3.ExprRef) -> int | None:
+    """How many parts a cover block's assertion And(<pair>, Not(Or(p_0, .., p_m-1))) names; None for any other
+    shape."""
+    if not (z3.is_and(f) and f.num_args() >= 2 and z3.is_not(f.arg(f.num_args() - 1))):
+        return None
+    some = f.arg(f.num_args() - 1).arg(0)
+    return some.num_args() if z3.is_or(some) else 1
 
 
 def backstop_text(timeout_ms: int | None) -> str:
