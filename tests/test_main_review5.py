@@ -157,7 +157,6 @@ F3_LOOP = "long f(long x) { long s = 0; for (long i = 0; i < x; i++) s += i ^ (s
 BOTH = ["x86_64-elf", "aarch64-elf"]
 
 
-@pytest.mark.xfail(strict=True, reason="review5 F3: BOUNDED although only the recovered C loops past the bound")
 @pytest.mark.parametrize("target", BOTH)
 def test_f3_bound_from_the_recovered_cs_loop_alone_is_not_bounded(target):
     img = original(F3_ORIG, target)
@@ -165,7 +164,6 @@ def test_f3_bound_from_the_recovered_cs_loop_alone_is_not_bounded(target):
     assert not certified(r), (r.verdict, r.bound, r.reason)
 
 
-@pytest.mark.xfail(strict=True, reason="review5 F3: the pipeline certifies BOUNDED from the recovered C's loop")
 @pytest.mark.parametrize("target", BOTH)
 def test_f3_bound_from_the_recovered_cs_loop_alone_is_not_certified_by_the_pipeline(target):
     rep, _ = check(target, F3_ORIG, F3_REC, "long f(long x)")

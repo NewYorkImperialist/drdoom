@@ -902,6 +902,18 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     if res == z3.unsat:
         extra = {}
         verdict, reason, bound = PROVEN, "", None
+        if ex_b.cuts and not ex_a.cuts:
+            # BOUNDED leaves out the inputs on which either version loops past K. When the original has no loop
+            # there at all, those are inputs only the recovered C's own loop picks out, and the bound would hide
+            # whatever it does on them: no claim (main review 5, F3). (With a loop in both, an input past K in
+            # either is outside the claim, as the label says.)
+            longer, long_backstop = _feasible(assume, ex_b.cuts, timeout_ms)
+            backstop = backstop or long_backstop
+            if longer:
+                return Result(UNKNOWN, f"only the recovered C loops (past the loop bound K={k} on some inputs, where "
+                              "the original has no loop), so a bounded proof would leave out exactly the inputs "
+                              "its loop picks out", paths=(len(paths_a), len(paths_b)),
+                              seconds=time.monotonic() - t0, backstop=backstop)
         if cuts:
             reach, cut_backstop = _feasible(assume, cuts, timeout_ms)
             backstop = backstop or cut_backstop
