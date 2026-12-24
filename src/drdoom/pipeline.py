@@ -571,6 +571,14 @@ def return_use_lookup(image: binfmt.Image, funcs: dict) -> Callable[[int], retus
         if entry not in cache:
             cache[entry] = retuse.return_use(image.arch, entry, ranges, noreturn=never_returns)
         return cache[entry]
+    cache2: dict[int, retuse.ReturnUse] = {}
+
+    def second(entry: int) -> retuse.ReturnUse:
+        """The same for the second result register (RDX / x1), which only a 9-16 byte result uses."""
+        if entry not in cache2:
+            cache2[entry] = retuse.return_use(image.arch, entry, ranges, noreturn=never_returns,
+                                              reg=image.arch.ret_reg2)
+        return cache2[entry]
     analysis: list = []
 
     def full_analysis() -> retuse.DemandAnalysis:
@@ -618,6 +626,7 @@ def return_use_lookup(image: binfmt.Image, funcs: dict) -> Callable[[int], retus
         return labels[(entry, width)]
 
     lookup.demand = demand                # type: ignore[attr-defined]
+    lookup.second = second                # type: ignore[attr-defined]
     lookup.return_label = return_label    # type: ignore[attr-defined]
     lookup.never_returns = never_returns  # type: ignore[attr-defined]
     return lookup
@@ -719,6 +728,24 @@ def _ret_type_text(prototype: str) -> str:
     return build._printable(ret)[:60]
 
 
+_GHIDRA_ARRAY = re.compile(r"^\s*(?:undefined|byte|uchar|char)(\d*)\s*\[(\d+)\]\s*$")
+
+
+def _ghidra_ret_bytes(prototype: str) -> int:
+    """The return width of Ghidra's prototype of the original: its own `undefined1 [16]` form for a value
+    in two registers, else cproto's width (__int128, undefined16: 16). 0 when it can't be read."""
+    try:
+        ret = cproto.split_prototype(prototype)[0]
+    except cproto.PrototypeError:
+        return 0
+    m = _GHIDRA_ARRAY.match(ret)
+    if m:
+        return int(m.group(1) or 1) * int(m.group(2))
+    if re.match(r"^\s*(?:struct|union)\b", ret):
+        return 0                    # a size cproto doesn't know (it would say 16)
+    return cproto.type_bytes(ret, is_return=True) if ret else 0
+
+
 def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[str, int],
               known: dict[int, Signature], prototype: str, original_prototype: str = "") -> Plan:
     """The function's Signature and its callees' from the facts of its C. A callee's known signature (its
@@ -739,6 +766,7 @@ def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[st
         reasons += why
         if c.callee is not None and c.callee in pinned:
             sites.setdefault(pinned[c.callee], []).append(s)
+    wide_ret = bool(original_prototype) and _ghidra_ret_bytes(original_prototype) > 8
     if original_prototype:
         # Ghidra's view of the original machine code: a float there that the C doesn't have (a `void f(void)`
         # for a function returning double) would otherwise go unseen, since the prover compares no vector
@@ -774,7 +802,12 @@ def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[st
         if 0 < m.ret_bytes < 8 and max(ret_abi, m.ret_bytes) < 8 or 8 < m.ret_bytes < 16:
             narrow_ret.append(addr)
     sig = dataclasses.replace(own, ret_bytes=contract.ret_bytes(own.ret_bytes, abi))
-    strict_sig = dataclasses.replace(own, ret_bytes=contract.strict_ret_bytes(own.ret_bytes))
+    # Both result registers when Ghidra's prototype of the original returns more than 8 bytes (signature review
+    # 9 F1): the C's narrower type is then trusted only by the relaxed pass, with its label.
+    strict_ret = contract.strict_ret_bytes(own.ret_bytes)
+    if wide_ret and not own.sret and strict_ret <= 8 and arch.ret_reg2:
+        strict_ret = 16
+    strict_sig = dataclasses.replace(own, ret_bytes=strict_ret)
     return Plan(sig, strict_sig, callees, strict, narrow, names, _ret_type_text(prototype),
                 list(dict.fromkeys(reasons)), nargs, narrow_ret)
 
@@ -1092,6 +1125,20 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
                 f"byte(s) of the return register after calling this function (call sites: {sites}). "
                 f"The function returns a value: declare a return type of that width "
                 f"(4 bytes: int/uint32_t; 8 bytes: long/uint64_t/a pointer) and return it."], "proving")
+    second = getattr(ctx.return_use, "second", None)
+    reg2 = ctx.image.arch.ret_reg2
+    if second is not None and reg2 and plan.sig.ret_bytes <= 8 and not plan.sig.sret:
+        # Only the first result register is compared for a result of 8 bytes or less (signature review 9 F1):
+        # reject the type when callers in the original read the second one, where a 9-16 byte result's upper
+        # half comes back.
+        use = second(rep.entry)
+        if use.width:
+            sites = ", ".join(f"{a:#x}" for a in use.readers[:5])
+            return _reject(rep, rnd, [
+                f"the prototype returns {plan.sig.ret_bytes} byte(s), but callers in the original binary read "
+                f"{reg2} after calling this function (call sites: {sites}), where the second half of a 9-16 byte "
+                f"result comes back. The function returns more: declare a 16-byte return type (__int128, or a "
+                f"struct of two 8-byte fields) and return all of it."], "proving")
 
     phase("prove")
     if unsupported or plan.reasons:

@@ -334,7 +334,11 @@ match:
 
 - the return value: the whole return register. If the two differ only in bits the declared
   return type leaves unused, the proof is repeated at that width and the verdict is labelled,
-  e.g. PROVEN (assumes return type int);
+  e.g. PROVEN (assumes return type int). The second result register (RDX, x1) is compared when
+  the C declares a 9-16 byte result, or when Ghidra's prototype of the original does (then a
+  narrower C type is at best labelled). A type of 8 bytes or less is sent back for repair when
+  callers in the binary read the second register after the call. With neither, a result that
+  is wider than the C declares goes unseen in the second register;
 - the sequence of calls: each call's target and arguments, and the memory visible
   to the callee at the time of the call (including the function's own stack frame,
   once a callee may reach it). Arguments are compared whole: every argument
