@@ -531,7 +531,9 @@ class Pair:
         targets = self.callees | set(callees)
         kw = dict(protect=self.code_ranges, fixed=self.fixed, readonly=self.readonly, count_visits=count_visits,
                   floats=self.floats, never_returns=self.ends.stops_at if self.ends else None,
-                  refused=self.target_refusal)
+                  refused=self.target_refusal,
+                  # Apple arm64 packs stack arguments (float_layout says random testing doesn't read them).
+                  stack_slots=contract.abi_of(self.original) != contract.APPLE_ARM64)
         if any(self.recursive):
             kw.update(max_insns=RECURSIVE_STEPS, max_calls=RECURSIVE_CALLS)
         ra = replay.execute(self.arch, self.segments, self.entry, sc, callees, targets, **kw)
@@ -672,7 +674,7 @@ class Pair:
         the rest."""
         text = equiv._relaxation_labels(self.arch, self.sig)
         return {**{k: text[k] for k in (replay.SKIP_CLOBBER, replay.SKIP_RET2, replay.SKIP_ENTRY,
-                                        replay.SKIP_VARARGS)}, **SKIP_LABELS}
+                                        replay.SKIP_VARARGS, replay.SKIP_STACK)}, **SKIP_LABELS}
 
     def fuzz(self, runs: int = 200, seed: str | None = None) -> FuzzReport:
         rng = random.Random(seed or f"{self.arch.name}:{self.entry:#x}")

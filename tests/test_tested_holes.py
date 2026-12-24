@@ -194,8 +194,13 @@ FP9 = "typedef long (*fp9)(long,long,long,long,long,long,long,long,long);\n"
 def test_e4_stack_argument_through_a_function_pointer_is_not_tested(target, tmp_path):
     f = check(target, FP9 + "long f(fp9 g, long x) { return g(1,2,3,4,5,6,7,8,x); }\n",
               FP9 + "long f(fp9 g, long x) { return g(1,2,3,4,5,6,7,8,x + 1); }\n", [], tmp_path)
-    assert f.verdict == pipeline.UNKNOWN, (f.verdict, f.detail)
-    assert "a call through a function pointer passes arguments on the stack, which are not compared" in f.detail
+    # Random testing now compares the slots the original stored above the stack pointer (replay StackArgs, red
+    # team T4), and finds the difference; where it could not, the layout makes the verdict UNKNOWN.
+    if f.verdict == pipeline.COUNTEREXAMPLE:
+        assert "call 0 stack argument " in f.detail and "(undeclared)" in f.detail, f.detail
+    else:
+        assert f.verdict == pipeline.UNKNOWN, (f.verdict, f.detail)
+        assert "a call through a function pointer passes arguments on the stack, which are not compared" in f.detail
 
 
 def test_e4_float_layout_names_stack_arguments_it_cannot_read():

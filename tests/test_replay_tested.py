@@ -6,6 +6,7 @@ random testing agreed on every run.
 T1: the x86 direction flag, at the exit and at each call (the ABI requires it clear at both; equiv compares it).
 T2: x86 float control state that outlives the function: MXCSR, the x87 control word, the x87 stack.
 T3: arm64 callees keep only the low halves of q8-q15.
+T4: stack arguments only the original passes (the prover's A11 run of slots above the stack pointer).
 """
 
 from __future__ import annotations
@@ -168,3 +169,54 @@ def test_t3_a_value_kept_in_the_upper_half_of_q8_is_not_tested(tmp_path):
     f = verdict("aarch64-elf", G64 + asm_fn("f", q8_body("1")), Q8_C, tmp_path, calls={"f": ["g"]})
     assert f["verdict"] != pipeline.TESTED, (f["verdict"], f["detail"])
 
+
+# ------------------------------------------------------------------------------------------- T4
+# Stack arguments only the original passes: the callee's signature (merged from the C's own calls) gave none, so
+# neither version's were read. Now random testing compares the run of slots the original stored above the stack
+# pointer at a call no trusted signature describes, as the prover does (assumption A11, equiv._stack_parts).
+V = ("#include <stdarg.h>\n__attribute__((noinline)) long v(int n, ...) { va_list ap; va_start(ap, n); long s = 0;"
+     " for (int i = 0; i < n; i++) s = s * 31 + va_arg(ap, long); va_end(ap); return s; }\n")
+UNDECIDED = {"x86_64-elf": '__asm__ volatile("pmaddwd %%xmm3, %%xmm2" ::: "xmm2");',
+             "aarch64-elf": '__asm__ volatile("urecpe v2.4s, v3.4s" ::: "v2");'}
+# The original passes eight values to v; the C only those that go in the argument registers (x86 5, arm64 7).
+# Not as tail calls: a tail jump to v is refused (its prologue spills the argument registers).
+T4_C = {"x86_64-elf": "long v(int n, ...);\nlong f(long a) { return v(8, a, a, a, a, a) - 1; }\n",
+        "aarch64-elf": "long v(int n, ...);\nlong f(long a) { return v(8, a, a, a, a, a, a, a + 1) - 1; }\n"}
+V_SIG = {"v": Signature(8, [4], variadic=True)}
+T4_SAME = "long v(int n, ...);\nlong f(long a) { return v(8, a, a, a, a, a, a, a + 1, a + 2) - 1; }\n"
+
+
+def t4_original(target: str) -> str:
+    return V + "long f(long a) { " + UNDECIDED[target] + " return v(8, a, a, a, a, a, a, a + 1, a + 2) - 1; }\n"
+
+
+@pytest.mark.parametrize("target", sorted(T4_C))
+def test_t4_stack_arguments_only_the_original_passes_are_compared(target):
+    res, rep = fuzz(target, t4_original(target), T4_C[target], Signature(8, [8]), ("v",), callee_sigs=V_SIG)
+    assert res.verdict == equiv.UNSUPPORTED, (res.verdict, res.reason)
+    assert not rep.ok and any("stack argument" in d for d in rep.failure), rep.to_dict()
+
+
+@pytest.mark.parametrize("target", sorted(T4_C))
+def test_t4_the_same_stack_arguments_are_no_difference(target):
+    res, rep = fuzz(target, t4_original(target), T4_SAME, Signature(8, [8]), ("v",), callee_sigs=V_SIG)
+    assert rep.ok and rep.enough, rep.to_dict()
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("target", sorted(T4_C))
+def test_t4_c_that_drops_variadic_stack_arguments_is_not_tested(tmp_path, target):
+    f = verdict(target, t4_original(target), T4_C[target], tmp_path, calls={"f": ["v"]})
+    assert f["verdict"] != pipeline.TESTED, (f["verdict"], f["detail"])
+
+
+# Where the original leaves its last argument register unset, a slot it stored above the stack pointer is likely a
+# local: left out, as the prover leaves it, and the verdict says so when the versions differ there (label "stack").
+LOCAL = (G64 + asm_fn("f", X + "push rbx\\nsub rsp, 16\\nmov qword ptr [rsp], 5\\nmov rbx, rdi\\n" + PMADDWD
+                      + "call g\\nmov rax, rbx\\nadd rsp, 16\\npop rbx\\nret\\n"))
+
+
+def test_t4_a_local_above_the_stack_pointer_is_left_out_with_a_label():
+    res, rep = fuzz("x86_64-elf", LOCAL, Q8_C, Signature(8, [8]), ("g",))
+    assert rep.ok and rep.enough and "stack" in rep.skipped, rep.to_dict()
+    assert any("callees read no stack argument" in a for a in rep.assumes), rep.assumes

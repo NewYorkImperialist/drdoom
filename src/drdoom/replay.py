@@ -117,6 +117,20 @@ class FrameView:
     defined: frozenset[int] = frozenset()     # bytes this function (or an earlier callee) set before the call
 
 
+STACK_RUN_SLOTS = 16            # undeclared stack-argument slots read at a call (the prover's MAX_STACK_RUN: 128)
+STACK_RUN_GAP = 3               # most empty slots in a row in the run (as symex.STACK_RUN_GAP)
+
+
+@dataclass(frozen=True)
+class StackArgs:
+    """The undeclared stack-argument slots at one call (symex.CallEvent.stack_bytes): slot i is the 8 bytes at
+    the first stack-argument address + 8 * i, from the first slot the callee's signature does not declare."""
+    stored: dict[int, int]      # slot -> mask of the bytes this version stored there since entry (the run)
+    mem: dict[int, int]         # slot -> its 8 bytes as the callee would load them, for every slot read
+    last: str                   # where the last argument register's value comes from (ENTRY, SET...)
+    full: bool                  # the signature makes the callee take stack arguments (symex stack_full)
+
+
 @dataclass
 class Run:
     """Everything observable about one concrete execution."""
@@ -171,6 +185,9 @@ class Run:
     # bits, the x87 stack top) at each call and at the exit. The prover refuses code that changes it (red team T2).
     fp_calls: dict[int, tuple[int, int, int]] = field(default_factory=dict)
     fp_exit: tuple[int, int, int] | None = None
+    # Of each call no trusted signature describes (none, a variadic one, one its own proof doesn't bound): the
+    # stack slots past the declared ones, as the prover's A11 takes them (StackArgs; red team T4).
+    stack_args: dict[int, "StackArgs"] = field(default_factory=dict)
     # Of each call to a callee with no Signature, or with a variadic one: where each argument register's value
     # comes from, one (kind, index of the call that left it) per register of Arch.arg_regs, kind as
     # symex.CallEvent.reg_origin (ENTRY / CLOBBER / CLOBBER2 / RESULT2 / SET). compare() leaves out what
@@ -432,8 +449,10 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             readonly: list[tuple[int, int]] = (), count_visits: bool = False,
             floats: FloatLayout | None = None, side: str = "original",
             never_returns: Callable[[int], bool] | None = None, max_calls: int | None = None,
-            refused: Callable[[int, bool], str | None] | None = None) -> Run:
+            refused: Callable[[int, bool], str | None] | None = None, stack_slots: bool = True) -> Run:
     """Run one function on a scenario.
+
+    stack_slots: stack arguments go in 8-byte slots (not Apple arm64, which packs them): Run.stack_args is read.
 
     never_returns(address): the callee at address never returns (the prover's answer, noreturn.PathEnds, from
     the original): the run stops at a call to it.
@@ -869,6 +888,48 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             for b in range(lo, sp):
                 cur[b] = k[0]
 
+    def stack_args(mu_, sig, at: int, last: int) -> StackArgs:
+        """StackArgs at a call whose stack arguments start at `at` (below the entry stack pointer); last: the
+        last argument register's value. As symex._stack_run: the run of slots this function stored to from
+        the first undeclared one, up to STACK_RUN_GAP empty slots in a row, ending below the entry stack
+        pointer (nothing above it is an argument)."""
+        nregs = len(arch.arg_regs)
+        first = max(0, len(sig.arg_bytes) - nregs) if sig is not None else 0
+        end = min(first + STACK_RUN_SLOTS, max(first, (sp0 - at) // 8))
+        lo = at + 8 * first
+        try:
+            blob = bytes(mu_.mem_read(lo, 8 * (end - first)))
+        except uc.UcError:
+            blob = None
+        stored, mem, empty, gap = {}, {}, 0, False
+        for slot in range(first, end):
+            word = mask = 0
+            for i in range(8):
+                b = at + 8 * slot + i
+                if cur.get(b) is None:          # never set: what a load gets (on_read seeds it)
+                    v = sc.mem(b) & 0xFF
+                elif blob is not None:
+                    v = blob[b - lo]
+                else:
+                    try:
+                        v = mu_.mem_read(b, 1)[0]
+                    except uc.UcError:
+                        v = 0
+                word |= v << (8 * i)
+                if b in writes:
+                    mask |= 0xFF << (8 * i)
+            mem[slot] = word
+            if gap:
+                continue
+            if mask:
+                stored[slot], empty = mask, 0
+            else:
+                empty += 1
+                gap = empty > STACK_RUN_GAP
+        fixed = sig is not None and not sig.variadic
+        full_sig = sig is not None and (len(sig.arg_bytes) > nregs if fixed else len(sig.arg_bytes) >= nregs)
+        return StackArgs(stored, mem, origin(arch.arg_regs[-1], last)[0], full_sig)
+
     def junk_of(table: dict, kk: int) -> int:
         v = table.get(side, {}).get(kk)
         return junk_rng.getrandbits(64) if v is None else v
@@ -1014,6 +1075,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         run.seen.append(dict(own))
         nstack = max(0, len(sig.arg_bytes) - len(arch.arg_regs)) if sig is not None else 0
         args_at = sp_now + (8 if arch.call_pushes_return else 0)
+        if stack_slots and (sig is None or sig.variadic or not sig.trusted) and args_at < sp0:
+            run.stack_args[kk] = stack_args(mu_, sig, args_at, full[len(arch.arg_regs) - 1])
         frame_writes(mu_, kk, sig, full, args_at, nstack)
         if never_returns is not None and never_returns(address):
             run.noreturn = True
@@ -1936,6 +1999,7 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
             if fd:
                 diffs += [f"call {kk} {d}" for d in fd]
                 break
+        diffs += _stack_arg_diffs(arch, sig, a, b)[:1]
     ea, eb = _events_skipped(sig, a, b, _events_by_place(a), _events_by_place(b))
     if _events_unset_like(ea, eb) != ea:
         diffs.append(f"calls: original {[(hex(t), args) for t, args in a.events]}, "
@@ -1955,6 +2019,36 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
     return diffs
 
 
+def _stack_arg_diffs(arch: Arch, sig: Signature, a: Run, b: Run, left_out: list | None = None) -> list[str]:
+    """Undeclared stack arguments that differ (equiv.Differ._stack_parts): at each call both versions make to the
+    same callee, the slots the original stored (StackArgs.stored), compared at those bytes with what the
+    rewrite's callee would load from the same slots. Compared outright when the call can have stack arguments
+    by its registers alone (the original sets its last argument register, or passes its own last parameter
+    there) or by the callee's signature; otherwise likely the original's locals: left out, and appended to
+    left_out (skips_that_mattered: SKIP_STACK). Not when both versions' callee saw the frame (compared there).
+    `a` is the original."""
+    nregs = len(arch.arg_regs)
+    out = []
+    for kk in range(min(len(a.events), len(b.events))):
+        sa, sb = a.stack_args.get(kk), b.stack_args.get(kk)
+        if sa is None or sb is None or a.events[kk][0] != b.events[kk][0] or (kk in a.frames and kk in b.frames):
+            continue
+        full = sa.full or sb.full or sa.last == SET or \
+            (sa.last == ENTRY and (sig.variadic or len(sig.arg_bytes) >= nregs))
+        for slot, mask in sorted(sa.stored.items()):
+            if slot not in sb.mem:
+                continue
+            va, vb = sa.mem[slot] & mask, sb.mem[slot] & mask
+            if va == vb:
+                continue
+            if full:
+                out.append(f"call {kk} stack argument {slot} (undeclared): original {va:#x}, recovered {vb:#x}")
+            elif left_out is not None:
+                left_out.append(SKIP_STACK)
+            break
+    return out
+
+
 def _fp_diffs(where: str, a: tuple | None, b: tuple | None) -> list[str]:
     """The parts of two fp_state values that differ, worded "<part> <where>: original .., recovered ..".
     """
@@ -1972,7 +2066,8 @@ SKIPPED = ("not compared",)
 # a float argument the original never set, and the bits of NaN results.
 SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_UNSET, SKIP_NAN = "clobber", "ret2", "entry", "unset", "nan"
 SKIP_VARARGS = "varargs"
-SKIP_ORDER = (SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_VARARGS, SKIP_UNSET, SKIP_NAN)
+SKIP_STACK = "stack"
+SKIP_ORDER = (SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_VARARGS, SKIP_STACK, SKIP_UNSET, SKIP_NAN)
 
 
 def _skip_reason(sig: Signature, i: int, o: tuple[str, int | None], ob: tuple[str, int | None] | None
@@ -2058,6 +2153,9 @@ def skips_that_mattered(arch: Arch, sig: Signature, a: Run, b: Run, floats: Floa
             if va != vb and _same_float(va, vb, n):
                 out.add(SKIP_NAN)
     ea, eb = _events_skipped(sig, a, b, _events_by_place(a), _events_by_place(b), out)
+    left_out: list[str] = []
+    _stack_arg_diffs(arch, sig, a, b, left_out)
+    out.update(left_out)
     for (_, aa), (_, ab) in zip(ea, eb):
         if UNSET in aa and len(aa) == len(ab) and any(x == UNSET and y != UNSET for x, y in zip(aa, ab)):
             out.add(SKIP_UNSET)
