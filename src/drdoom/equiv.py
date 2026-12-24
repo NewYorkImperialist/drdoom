@@ -1617,14 +1617,20 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     pairs_smt2, split_why = None, ""
     q = normalised if used_norm else query
     main_backstop = res == z3.unknown and hit_backstop(s, main_secs, timeout_ms)
-    if (res == z3.unknown and not main_backstop and len(disjuncts) > 1 and z3.is_or(q[-1])
-            and q[-1].num_args() == len(disjuncts)):
-        # The whole query ran out of budget: ask it one path pair at a time (spike/rd12/SOLVERS.md).
-        split = _per_pair(q[:-1], list(q[-1].children()), query, disjuncts, rlimit, timeout_ms)
+    if len(disjuncts) > 1 and z3.is_or(q[-1]) and q[-1].num_args() == len(disjuncts):
+        split_pairs = list(q[-1].children())
+    elif len(disjuncts) == 1 and len(_pair_parts(q[-1])) > 1:
+        split_pairs = [q[-1]]           # one path pair, several compared parts: split into those
+    else:
+        split_pairs = None
+    if res == z3.unknown and not main_backstop and split_pairs is not None:
+        # The whole query ran out of budget: ask it one path pair at a time (spike/rd12/SOLVERS.md), and a pair
+        # that is still too hard one compared part at a time (_pair_parts).
+        split = _per_pair(q[:-1], split_pairs, query, disjuncts, rlimit, timeout_ms)
         if split.result == z3.unsat:
             res = z3.unsat
-            pairs_smt2 = pairs_certificate(smt2, q[:-1], list(q[-1].children()),
-                                           f"{a.label} vs {b.label} ({arch.name})")
+            pairs_smt2 = pairs_certificate(smt2, q[:-1], split_pairs, f"{a.label} vs {b.label} ({arch.name})",
+                                           parted=split.parted)
         elif split.result == z3.sat:
             res, s = z3.sat, split.solver
         else:
@@ -1896,6 +1902,19 @@ class _PairSplit:
     solver: z3.Solver | None = None
     why: str = ""
     backstop: bool = False
+    parted: dict = dataclasses.field(default_factory=dict)  # pair index -> part count, for pairs proven by parts
+
+
+def _pair_parts(d: z3.BoolRef) -> list[z3.BoolRef]:
+    """A path pair And(c_1, ..., c_k, Or(p_1, ..., p_m)) (the path conditions, then "some compared part
+    differs", as _check builds it) as the m formulas And(c_1, ..., c_k, p_j). Their Or is the pair itself (And
+    distributes over Or), so the pair is unsat exactly when each of them is. Anything else: [d]."""
+    if z3.is_and(d) and d.num_args() >= 1:
+        last = d.arg(d.num_args() - 1)
+        if z3.is_or(last) and last.num_args() > 1:
+            head = [d.arg(i) for i in range(d.num_args() - 1)]
+            return [z3.And(*head, p) for p in last.children()]
+    return [d]
 
 
 def _per_pair(assume: list[z3.BoolRef], pairs: list[z3.BoolRef], query: list[z3.BoolRef],
@@ -1903,13 +1922,19 @@ def _per_pair(assume: list[z3.BoolRef], pairs: list[z3.BoolRef], query: list[z3.
     """assume AND (pairs[0] OR ...), asked one pair at a time: unsat iff every pair is unsat. Each pair gets a
     fresh solver (z3's incremental mode can be far slower on hard bit-vector queries, spike/rd18), and all
     pairs together get one more budget of rlimit units, spent in order, so the outcome is reproducible.
+    A pair with several compared parts (_pair_parts) is first asked whole with at most half its share of what
+    is left (left // pairs not yet asked // 2, so its parts keep a real budget: with a single pair, the whole
+    ask repeats the main query that just ran out); if that doesn't decide it, it is asked one part at a time,
+    with the rest (one disjunction of many large terms can cost z3 far more than its parts asked alone: the x86-64
+    tree walk, 3e9 units whole against 0.17e9 for its parts; spike/patches/burn/recursion-budget.md).
     pairs may be normalised; a model is only trusted if it satisfies the original query (else that pair is
     asked again in its original form for a counterexample, and the pair is never counted as proven)."""
     left, undecided, backstop = rlimit, 0, False
+    parted: dict[int, int] = {}
 
-    def ask(fa, fd):
+    def ask(fa, fd, cap=None):
         nonlocal left
-        s = budget(z3.Solver(), left, timeout_ms)
+        s = budget(z3.Solver(), left if cap is None else min(cap, left), timeout_ms)
         s.add(*fa, fd)
         w0, t1 = _work(s), time.monotonic()
         r = _pair_check(s)
@@ -1920,7 +1945,19 @@ def _per_pair(assume: list[z3.BoolRef], pairs: list[z3.BoolRef], query: list[z3.
         if left <= 0:
             undecided += len(pairs) - i
             break
-        r, s, bs = ask(assume, d)
+        parts = _pair_parts(d)
+        r, s, bs = ask(assume, d, left // (len(pairs) - i) // 2 if len(parts) > 1 else None)
+        if r == z3.unknown and not bs and len(parts) > 1:
+            # Too hard whole: each compared part on its own. Unsat only if every part is.
+            for p in parts:
+                if left <= 0:
+                    r = z3.unknown
+                    break
+                r, s, bs = ask(assume, p)
+                if r != z3.unsat:
+                    break
+            if r == z3.unsat:
+                parted[i] = len(parts)
         if r == z3.unsat:
             continue
         if r == z3.sat:
@@ -1933,16 +1970,20 @@ def _per_pair(assume: list[z3.BoolRef], pairs: list[z3.BoolRef], query: list[z3.
         undecided += 1
         backstop = backstop or bs
     if not undecided:
-        return _PairSplit(z3.unsat)
+        return _PairSplit(z3.unsat, parted=parted)
     return _PairSplit(z3.unknown, why=f"asked one path pair at a time, {undecided} of {len(pairs)} pairs stayed "
-                  "undecided", backstop=backstop)
+                      "undecided", backstop=backstop)
 
 
-def pairs_certificate(main_smt2: str, assume: list[z3.BoolRef], pairs: list[z3.BoolRef], about: str) -> str:
+def pairs_certificate(main_smt2: str, assume: list[z3.BoolRef], pairs: list[z3.BoolRef], about: str,
+                      parted: dict[int, int] | None = None) -> str:
     """The split proof: the shared declarations and assumptions once, then one (push)/(pop) block per path
     pair. Each (check-sat) must answer unsat; the pairs are, in order, the arguments of the final `or` in the
-    main certificate, so together they cover it. check_pairs re-checks the blocks one by one in fresh solvers
-    (z3's incremental mode can be slow on these); any SMT-LIB solver can also run the file as it is."""
+    main certificate, so together they cover it. A pair in `parted` (proven one compared part at a time,
+    _per_pair) has one block per part and one more that asserts the pair and the negation of its parts' `or`
+    (unsat: the parts cover the pair). check_pairs re-checks the blocks one by one in fresh solvers (z3's
+    incremental mode can be slow on these); any SMT-LIB solver can also run the file as it is."""
+    parted = parted or {}
     decls = [ln for ln in main_smt2.splitlines() if ln.startswith(("(declare-fun", "(declare-const",
                                                                   "(declare-sort", "(define-sort"))]
     lines = [
@@ -1955,8 +1996,19 @@ def pairs_certificate(main_smt2: str, assume: list[z3.BoolRef], pairs: list[z3.B
         *decls,
         *[f"(assert {f.sexpr()})" for f in assume],
     ]
+    if parted:
+        lines.insert(4, "; A pair proven part by part: one block per compared part, then one showing the parts "
+                     "cover the pair.")
     for i, d in enumerate(pairs):
-        lines += [f"; pair {i}", "(push 1)", f"(assert {d.sexpr()})", "(check-sat)", "(pop 1)"]
+        if i not in parted:
+            lines += [f"; pair {i}", "(push 1)", f"(assert {d.sexpr()})", "(check-sat)", "(pop 1)"]
+            continue
+        parts = _pair_parts(d)
+        for j, p in enumerate(parts):
+            lines += [f"; pair {i} part {j}", "(push 1)", f"(assert {p.sexpr()})", "(check-sat)", "(pop 1)"]
+        cover = z3.And(d, z3.Not(z3.Or(*parts)))
+        lines += [f"; pair {i} covered by its parts", "(push 1)", f"(assert {cover.sexpr()})", "(check-sat)",
+                  "(pop 1)"]
     return "\n".join(lines) + "\n"
 
 
@@ -1966,19 +2018,75 @@ def _logic_of(smt2: str) -> str:
 
 
 def check_pairs(text: str, rlimit: int = MAIN_RLIMIT, timeout_ms: int | None = None) -> tuple[int, list[str]]:
-    """Re-check a per-pair certificate: each block in a fresh solver with the shared prelude. Returns (pairs
-    checked, the ones not unsat, each named with its answer)."""
-    head, _, _ = text.partition("\n; pair 0\n")
+    """Re-check a per-pair certificate: each block in a fresh solver with the shared prelude. Returns (blocks
+    checked: one per pair, or per part and cover of a pair proven part by part; the ones not unsat, each named
+    with its answer, and anything wrong with the file's shape). The shape checked: the header's path-pair
+    count equals the number of distinct pairs, numbered 0..n-1; each pair has either one whole block, or part
+    blocks numbered 0..m-1 and exactly one cover block, whose (not (or ...)) names m parts.
+    This does not tie the blocks to the main query: a file whose blocks are unsat but are not the main
+    query's pairs (or whose part blocks are not the pair's parts) passes here. spike/recheck does tie them,
+    with its link query (main AND NOT (shared AND some block)) and by comparing the prelude with the main
+    certificate's declarations and assumptions; that, not this, is what shows the file covers the query."""
+    pat = r"^; (pair (\d+)(?: part (\d+)|( covered by its parts))?)\n\(push 1\)\n(.*?)\n\(check-sat\)\n\(pop 1\)$"
+    matches = list(re.finditer(pat, text, re.S | re.M))
+    head = text[:matches[0].start()] if matches else text
     prelude = "\n".join(ln for ln in head.splitlines() if not ln.startswith("(set-logic"))
-    blocks = re.findall(r"; pair (\d+)\n\(push 1\)\n(.*?)\n\(check-sat\)\n\(pop 1\)", text, re.S)
-    bad = []
-    for i, body in blocks:
+    bad: list[str] = []
+    whole: dict[int, int] = {}
+    parts: dict[int, list[int]] = {}
+    covers: dict[int, list[int | None]] = {}
+    for m in matches:
+        name, i, body = m.group(1), int(m.group(2)), m.group(5)
         s = budget(z3.Solver(), rlimit, timeout_ms)
         s.from_string(prelude + "\n" + body)
+        if m.group(3) is not None:
+            parts.setdefault(i, []).append(int(m.group(3)))
+        elif m.group(4):
+            covers.setdefault(i, []).append(_cover_parts(s.assertions()[-1]) if len(s.assertions()) else None)
+        else:
+            whole[i] = whole.get(i, 0) + 1
         r = s.check()
         if r != z3.unsat:
-            bad.append(f"pair {i} ({r})")
-    return len(blocks), bad
+            bad.append(f"{name} ({r})")
+    seen = set(whole) | set(parts) | set(covers)
+    h = re.search(r"^; (\d+) path pairs\b", text, re.M)
+    if h is None:
+        bad.append("the header gives no path-pair count")
+    elif int(h.group(1)) != len(seen):
+        bad.append(f"the header says {h.group(1)} path pairs, the file has {len(seen)}")
+    if seen != set(range(len(seen))):
+        missing = sorted(set(range(max(seen) + 1)) - seen)
+        bad.append(f"the path pairs are not numbered 0..{len(seen) - 1}: no block for pair {missing[0]}")
+    for i in sorted(seen):
+        if i in whole:
+            if i in parts or i in covers:
+                bad.append(f"pair {i} has a whole block and part or cover blocks")
+            elif whole[i] > 1:
+                bad.append(f"pair {i} has {whole[i]} blocks")
+            continue
+        js = sorted(parts.get(i, []))
+        if not js:
+            bad.append(f"pair {i} has a cover block but no part blocks")
+            continue
+        if js != list(range(len(js))):
+            bad.append(f"pair {i}'s parts are not numbered 0..{len(js) - 1}, each once: {js}")
+        cs = covers.get(i, [])
+        if len(cs) != 1:
+            bad.append(f"pair {i} is proven part by part but has {len(cs)} 'covered by its parts' blocks (needs one)")
+        elif cs[0] is None:
+            bad.append(f"pair {i}'s cover block is not one assertion (and <pair> (not (or <parts>)))")
+        elif cs[0] != len(js):
+            bad.append(f"pair {i}'s cover block names {cs[0]} parts, the file has {len(js)} part blocks")
+    return len(matches), bad
+
+
+def _cover_parts(f: z3.ExprRef) -> int | None:
+    """How many parts a cover block's assertion And(<pair>, Not(Or(p_0, .., p_m-1))) names; None for any other
+    shape."""
+    if not (z3.is_and(f) and f.num_args() >= 2 and z3.is_not(f.arg(f.num_args() - 1))):
+        return None
+    some = f.arg(f.num_args() - 1).arg(0)
+    return some.num_args() if z3.is_or(some) else 1
 
 
 def backstop_text(timeout_ms: int | None) -> str:
