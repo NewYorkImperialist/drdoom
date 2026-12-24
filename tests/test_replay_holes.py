@@ -103,7 +103,7 @@ def test_f1_a_guarded_system_instruction_is_found_in_the_code():
     pair = _pair(img, "f", LINC, Signature(8, [8]), {}, [])
     rep = pair.fuzz(60)
     assert rep.enough and not rep.machine, rep.to_dict()            # what random testing alone would say
-    assert pair.system_instruction().startswith("SYSCALL at "), pair.system_instruction()
+    assert pair.system_instruction().startswith("the original: SYSCALL at "), pair.system_instruction()
 
 
 @pytest.mark.slow
@@ -265,3 +265,20 @@ def test_s2_a_float_signature_for_an_integer_function_is_not_tested(tmp_path, ta
     (f,) = [fn for fn in json.loads((out / "report.json").read_text())["functions"] if fn["orig_name"] == "f"]
     assert f["verdict"] != pipeline.TESTED, (f["verdict"], f["detail"])
     assert "returns an integer in" in f["fuzz"]["float_blind"], f["fuzz"]
+
+
+# The recovered C's own system instruction counts too (Pair.system_instruction): a guarded cycle-counter read
+# that no random run reaches (only x = 0xcd1698158a71780f takes it) still rules out TESTED. (In the pipeline
+# scribe refuses `__builtin_` names and build every header with an intrinsic; Pair takes the C as built.)
+GUARD_C = "(unsigned long)x * 0xbf584a7c9e377c15ul == 0x0e6a2c915eaf1d3bul"
+COUNTER_C = "long f(long x) { if (" + GUARD_C + ") return (long)__builtin_readcyclecounter(); return x + 1; }\n"
+
+
+@pytest.mark.parametrize("target, mnem", [("x86_64-elf", "RDTSC"), ("aarch64-elf", "mrs x0, cntvct_el0")])
+def test_f1_a_guarded_system_instruction_in_the_c_is_found(target, mnem):
+    img = original(LINC, target)
+    pair = _pair(img, "f", COUNTER_C, Signature(8, [8]), {}, [])
+    rep = pair.fuzz(60)
+    assert rep.enough and not rep.machine, rep.to_dict()            # what random testing alone would say
+    found = pair.system_instruction()
+    assert found.startswith(f"the recovered C: {mnem}"), found

@@ -1422,7 +1422,7 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
     if system:
         rep.fuzz["system"] = system
         what = ("that is machine state, which" if refused_state else
-                f"the original runs a system instruction ({system}), which")
+                f"the code runs a system instruction ({system}), which")
         rep.verdict, rep.detail = UNKNOWN, (f"{why}; {agree}, but {what} random testing can't test: the emulator "
                                             f"runs code as the kernel, with its own CPU's values{labels}")
     elif fz.machine:
