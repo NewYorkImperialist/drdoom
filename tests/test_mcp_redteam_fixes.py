@@ -719,3 +719,67 @@ def test_a_dropped_record_leaves_another_functions_files_where_they_are(x86, tmp
     row, notes = _reopen_row(x86, tmp_path)
     assert row["status"] == "todo" and c.exists() and not (o / "attempts" / "clamp.dropped.c").exists()
     assert not any("moved to attempts" in n for n in notes)
+
+
+# -- review F7: smaller name-resolution gaps -------------------------------------------------------------
+
+
+def _renamed_analyze(x86, names: dict[str, str]):
+    """fake_analyze with some Ghidra names changed (two static functions called `init`, a `foo.cold` part)."""
+    from tests.fakes import fake_analyze
+    from tests.test_pipeline import ALL
+
+    def analyze(path):
+        out = fake_analyze(x86, ALL)(path)
+        for f in out.values():
+            f.name = names.get(f.name, f.name)
+        return out
+    return analyze
+
+
+def test_a_name_two_functions_share_can_be_recovered_for_one_of_them(x86, tmp_path):
+    b = str(x86.path)
+    absd = x86.functions["abs_diff"].addr
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+        return await prove(c, b, f"{absd:#x}", *renamed("abs_diff", 1, "init"), name="init")
+    store = store_for(x86, _renamed_analyze(x86, {"abs_diff": "init", "clamp": "init"}), root=tmp_path)
+    r = call(mcp_server.create_server(store), steps)
+    assert not r.is_error and r.structured_content["verdict"] == "PROVEN"
+    s = next(iter(store.sessions.values()))
+    with pytest.raises(mcp_server.ToolError, match="matches more than one function"):
+        s.entry("init")
+    store.release()
+
+
+def test_a_name_as_shown_in_callees_is_taken_too(x86, tmp_path):
+    b = str(x86.path)
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+        return await prove(c, b, "abs_diff", *renamed("abs_diff", 1, "clamp_cold"), name="clamp_cold")
+    store = store_for(x86, _renamed_analyze(x86, {"clamp": "clamp.cold"}), root=tmp_path)
+    r = call(mcp_server.create_server(store), steps)
+    assert r.is_error and "already names the function at" in text(r)
+
+
+def test_restore_leaves_out_a_recovered_name_another_function_has(x86, tmp_path):
+    b = str(x86.path)
+
+    async def first(c):
+        await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+        return await prove(c, b, "abs_diff", c_of("abs_diff", 1), prototype("abs_diff"))
+    assert call(mcp_server.create_server(store_for(x86, root=tmp_path)), first).structured_content["verdict"] == "PROVEN"
+    path = tmp_path / "o" / "report.json"           # as a report from before names were checked could say
+    doc = json.loads(path.read_text())
+    for fd in doc["functions"]:
+        if fd["name"] == "abs_diff":
+            fd["name"], fd["prototype"] = "rotl32", fd["prototype"].replace("abs_diff", "rotl32")
+    path.write_text(json.dumps(mcp_server.sign_report(doc)))
+
+    async def reopen(c):
+        await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+        return await c.call_tool("drdoom_function", {"binary": b, "function": "rotl32"})
+    fn = call(mcp_server.create_server(store_for(x86, root=tmp_path)), reopen)
+    assert not fn.is_error and text(fn).startswith(f"function {x86.functions['rotl32'].addr:#x} rotl32:")

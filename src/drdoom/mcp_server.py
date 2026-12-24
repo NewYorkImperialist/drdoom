@@ -347,20 +347,25 @@ class Session:
         return e
 
     def name_owner(self, name: str, e: int) -> int | None:
-        """Another function that `name` already names (its Ghidra name or symbol, FUN_/sub_<its address>, or its
-        recovered name), or None. A function recovered under such a name would take that name over in lookups."""
+        """Another function that `name` already names (its Ghidra name or symbol, that name as a C identifier,
+        FUN_/sub_<its address>, or its recovered name), or None. A function recovered under such a name would take
+        that name over in lookups. A name `e` has itself (two static functions called `init`) stays allowed: a
+        lookup by it is ambiguous already, and `entry` refuses it."""
         m = re.fullmatch(r"(?i)(?:fun|sub)_([0-9a-f]{1,16})", name)
         if m and int(m.group(1), 16) != e and int(m.group(1), 16) in self.funcs:
             return int(m.group(1), 16)
         if getattr(self, "_names", None) is None:
             self._names: dict[str, set[int]] = {}
             for k, f in self.funcs.items():
-                self._names.setdefault(f.name, set()).add(k)
+                for n in (f.name, pipeline._c_ident(f.name)):    # <callees> shows `foo.cold` as foo_cold
+                    self._names.setdefault(n, set()).add(k)
             for sym in self.image.functions.values():
                 if sym.addr in self.funcs:
-                    self._names.setdefault(sym.name, set()).add(sym.addr)
-        others = sorted(self._names.get(name, set()) - {e})
-        if others:
+                    for n in (sym.name, pipeline._c_ident(sym.name)):
+                        self._names.setdefault(n, set()).add(sym.addr)
+        have = self._names.get(name, set())
+        others = sorted(have - {e})
+        if others and e not in have:
             return others[0]
         return next((k for k, (n, _) in self.pipe.recovered.items() if k != e and n == name), None)
 
@@ -831,7 +836,10 @@ class Session:
                                + (f"; its files were moved to attempts/{st.stem}.dropped.*" if moved else "") + ")")
                 self.states[e] = FunctionState()
                 continue
-            if rep.verdict in FINAL and _NAME_OK.fullmatch(rep.name) and _plain_prototype(rep.prototype):
+            # A name another function has (a report from before names were checked) is left out: callers then see
+            # this function by its Ghidra name, and their results go STALE below.
+            if (rep.verdict in FINAL and _NAME_OK.fullmatch(rep.name) and _plain_prototype(rep.prototype)
+                    and self.name_owner(rep.name, e) is None):
                 try:
                     if cproto.prototype_name(rep.prototype) == rep.name:
                         sig = pipeline.caller_signature(rep)
