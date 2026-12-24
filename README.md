@@ -674,7 +674,14 @@ hidden pointer, a frame the two versions lay out differently), that covers:
 - reading a system register the prover doesn't model (a counter such as arm64's
   `cntvct_el0`, an id such as `midr_el1`, all the arm64 flags at once through `mrs nzcv`):
   one value shared by both versions would hide a difference. Writing any system register
-  with arm64's `msr` is refused too;
+  is refused too: arm64's `msr`, and on x86-64 anything outside the general, vector and
+  stack registers and the arithmetic and direction flags (segment registers, `cli`, `popfq`,
+  `xsetbv`, control and debug registers);
+- instructions Ghidra lifts to no effect that are not no-ops: x86-64 `hlt`, `wbinvd`,
+  `invd`, `fwait`, arm64 memory tagging (`stg`, `ldg` and the rest of MTE) and pointer
+  authentication of anything but the return address (`pacia`, `autda`, `xpaci`, `braa`,
+  `ldraa`; `paciasp`, `autiasp` and `retab` are modelled as on a machine without pointer
+  authentication, as a no-op and a plain `ret`);
 - arm64 instructions that Ghidra's instruction semantics get wrong: the atomic instructions
   added in ARMv8.1 (`ldadd`, `swp`, `cas` and the rest of that family) and `rmif`;
 - arm64 saturating multiplies that Ghidra lifts without the saturation (`sqdmull`, `sqdmlal`,
