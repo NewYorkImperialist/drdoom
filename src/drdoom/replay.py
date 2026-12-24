@@ -167,6 +167,10 @@ class Run:
     # it clear at both; the prover compares it (equiv: "direction flag (DF) at the exit", "call k direction flag").
     df_calls: dict[int, int] = field(default_factory=dict)
     df_exit: int | None = None
+    # x86: the float control state that outlives the function (fp_state: MXCSR's and the x87 control word's control
+    # bits, the x87 stack top) at each call and at the exit. The prover refuses code that changes it (red team T2).
+    fp_calls: dict[int, tuple[int, int, int]] = field(default_factory=dict)
+    fp_exit: tuple[int, int, int] | None = None
     # Of each call to a callee with no Signature, or with a variadic one: where each argument register's value
     # comes from, one (kind, index of the call that left it) per register of Arch.arg_regs, kind as
     # symex.CallEvent.reg_origin (ENTRY / CLOBBER / CLOBBER2 / RESULT2 / SET). compare() leaves out what
@@ -280,6 +284,18 @@ SRET_KEY, CHAIN_KEY = 1000, 1001
 # x86 MXCSR at every run's start: all exceptions masked, round to nearest (the float plan's assumption A8;
 # Unicorn starts it at 0). arm64 FPCR's default, 0, is already right.
 MXCSR_DEFAULT = 0x1F80
+FPCW_DEFAULT = 0x037F           # x87 control word at a function's entry (SysV ABI: extended precision, all masked)
+_MXCSR_CONTROL = 0xFFC0         # MXCSR without its exception flags (bits 0-5)
+_FPCW_CONTROL = 0x1F3F          # the x87 control word's masks, precision and rounding control
+_FP_STATE = ("MXCSR", "x87 control word", "x87 stack top")
+
+
+def fp_state(mu) -> tuple[int, int, int]:
+    """x86: (MXCSR control bits, x87 control word, x87 stack top): what a caller or callee sees of the float
+    control state. Not the exception flags (the prover's A8 doesn't model them), nor the tag word (Unicorn's is
+    not the hardware's): a value left on the x87 stack moves the top."""
+    return (mu.reg_read(X86.UC_X86_REG_MXCSR) & _MXCSR_CONTROL, mu.reg_read(X86.UC_X86_REG_FPCW) & _FPCW_CONTROL,
+            (mu.reg_read(X86.UC_X86_REG_FPSW) >> 11) & 7)
 
 
 def _reg_ids(arch: Arch) -> dict[str, int]:
@@ -979,6 +995,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         kk = k[0]
         if x86:
             run.df_calls[kk] = (mu_.reg_read(X86.UC_X86_REG_EFLAGS) >> _X86_FLAGS["DF"]) & 1
+            run.fp_calls[kk] = fp_state(mu_)
         sp_now = mu_.reg_read(ids[arch.sp])
         back = mu_.reg_read(ids[arch.link_reg]) if arch.name == "aarch64" else \
             int.from_bytes(mu_.mem_read(sp_now, 8), "little")
@@ -1165,6 +1182,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         mu.reg_write(_vector_id(arch, n), val & (2**128 - 1))
     if x86:
         mu.reg_write(X86.UC_X86_REG_MXCSR, MXCSR_DEFAULT)
+        mu.reg_write(X86.UC_X86_REG_FPCW, FPCW_DEFAULT)
     flags = _A64_FLAGS if arch.name == "aarch64" else _X86_FLAGS
     fl = sum(((sc.regs.get(n, 0) & 1) << bit) for n, bit in flags.items())
     mu.reg_write(A64.UC_ARM64_REG_NZCV if arch.name == "aarch64" else X86.UC_X86_REG_EFLAGS, fl | (0 if arch.name == "aarch64" else 2))
@@ -1280,6 +1298,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     run.regs = {n: mu.reg_read(ids[n]) for n in set(arch.callee_saved) | {arch.ret_reg, arch.ret_reg2} if n in ids}
     if x86:
         run.df_exit = (mu.reg_read(X86.UC_X86_REG_EFLAGS) >> _X86_FLAGS["DF"]) & 1
+        run.fp_exit = fp_state(mu)
     vnums = set(range(4)) | (set(_A64_SAVED_VECTORS) if not x86 else set())
     if floats is not None:
         vnums |= {r for r, _ in floats.ret}
@@ -1899,11 +1918,17 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
         # x86: the direction flag the caller gets back (after a tail call, what the callee left: clear).
         if a.df_exit is not None and b.df_exit is not None and a.df_exit != b.df_exit:
             diffs.append(f"direction flag (DF) at the exit: original {a.df_exit}, recovered {b.df_exit}")
+        diffs += _fp_diffs("at the exit", a.fp_exit, b.fp_exit)
     if not faulted:
         for kk in range(min(len(a.events), len(b.events))):
             da, db = a.df_calls.get(kk), b.df_calls.get(kk)
             if da is not None and db is not None and da != db:
                 diffs.append(f"call {kk} direction flag (DF): original {da}, recovered {db}")
+                break
+        for kk in range(min(len(a.events), len(b.events))):
+            fd = _fp_diffs("", a.fp_calls.get(kk), b.fp_calls.get(kk))
+            if fd:
+                diffs += [f"call {kk} {d}" for d in fd]
                 break
     ea, eb = _events_skipped(sig, a, b, _events_by_place(a), _events_by_place(b))
     if _events_unset_like(ea, eb) != ea:
@@ -1922,6 +1947,15 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
             diffs.append(f"memory at {addr:#x}: original {va:#04x}, recovered {vb:#04x}")
             break
     return diffs
+
+
+def _fp_diffs(where: str, a: tuple | None, b: tuple | None) -> list[str]:
+    """The parts of two fp_state values that differ, worded "<part> <where>: original .., recovered ..".
+    """
+    if a is None or b is None:
+        return []
+    return [f"{what}{' ' + where if where else ''}: original {x:#x}, recovered {y:#x}"
+            for what, x, y in zip(_FP_STATE, a, b) if x != y]
 
 
 SKIPPED = ("not compared",)
