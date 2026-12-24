@@ -375,12 +375,31 @@ match:
   must hand the address back; on arm64 x0 is undefined and is left out with a
   label. The pipeline does not yet ask for such proofs: a function that returns a
   struct through a hidden pointer, or calls one, is tested only;
+- float and double values: a floating-point return value, and each float or double
+  argument passed at a call, in the low 4 or 8 bytes of its vector register (XMM or
+  v), bit for bit. NaN payloads count: two versions that give different NaN bits
+  for some input (`a*b` against `b*a` with two NaN operands, say) are not proven
+  equal. A vector register no prototype declares a float in is compared at a call
+  whose callee has no known prototype (when the original writes it or it holds a
+  floating-point parameter) and otherwise left out with a label; so are the vector
+  result registers of a function declared `void`. As with integer widths, the
+  whole vector register is compared first; a proof that needs the declared float
+  or double width (a callee declared to take a float, a function declared to
+  return one) is labelled, e.g. PROVEN (assumes argument types of g). At an x86-64
+  variadic call each XMM i with AL > i is compared whole (a `va_arg` of a vector
+  type reads all 16 bytes). A call to a `<fenv.h>` function (`fetestexcept`,
+  `fesetround`, ...) is not supported, nor is code that writes the floating-point
+  status (arm64 `msr fpsr`, any x87 instruction such as `fnclex`). A
+  `_Complex float` or `_Complex double` is compared as its two parts. Floating-point
+  SIMD (vector) code, `long double`, x87 code, half precision, `__float128` and code
+  that changes the rounding mode are not supported;
 - what a callee returns is the same in both versions only in the bits its ABI makes
   it define (the declared width; Apple arm64: 32 bits for char and short). The bits
   above are unknown and may differ between the versions. If a proof needs them to
   be zero, as the prototype says, it is labelled, e.g. PROVEN (assumes result types
   of g);
-- callee-saved registers and the stack pointer on return;
+- callee-saved registers and the stack pointer on return (on arm64 also the low
+  8 bytes of v8-v15, d8-d15, which the calling convention makes callee-saved);
 - on x86-64, the direction flag at every call, return and tail call (the ABI requires it clear
   there, so a version that leaves it set differs, even at a call that never returns, such as `exit`);
 - the return target;
@@ -456,7 +475,9 @@ A proof is only as good as what it rests on. DrDoom assumes:
   leaves untouched on to that callee, as the original does), not their widths, and
   not that the unused bits of its result are zero. Prototypes of callees whose
   recovered C was not proven are not used for comparison at all (Ghidra's prototype
-  is; a floating-point value in either makes the call unsupported).
+  is: its float and double values are compared in their vector registers; a
+  floating-point value only the recovered prototype has, or one of another type,
+  makes the call unsupported).
 - Out-parameters and local buffers (`int v; get(&v);`): a callee may reach the
   caller's stack frame when a pointer into it is in an argument register (on arm64
   also x8, where a function returning a struct takes the address to fill; and GCC's
@@ -553,6 +574,25 @@ A proof is only as good as what it rests on. DrDoom assumes:
 - A call that never returns does not: an imported function on the list in `src/drdoom/noreturn.py`
   (`abort`, `exit`, `__assert_fail`, `__stack_chk_fail`, ...) is that library function, and code in the
   binary from which no return can be reached never returns. Each use is written in the certificate header.
+- Floating point runs in its default mode, in the function and in every callee:
+  round to nearest, ties to even, no flush-to-zero or denormals-are-zero, exceptions
+  masked (x86-64 MXCSR = 0x1F80; arm64 FPCR = 0). Code that writes the control
+  register or reads the exception flags is not proven; a callee that changes the
+  rounding mode (`fesetround`) breaks this assumption unseen. The exception flags
+  are not compared: where the two versions ran different floating-point operations
+  before a call or the return, the proof is labelled (assumes callees, and this
+  function's callers, don't read the floating-point exception flags). NaN results
+  follow each chip's rules as measured on an Apple M1
+  and under Rosetta 2 (x86-64: the first NaN operand, quieted; arm64: the first
+  signalling NaN, then the first quiet one).
+- Floating-point values cross calls as the C calling convention says: in the low 4
+  or 8 bytes of the vector argument and result registers, the rest of each register
+  junk the receiver doesn't read; a callee reads a vector register as an argument
+  only where its prototype declares a float or double (or, for an x86-64 variadic
+  callee, the whole of XMM i when AL > i, compared); callers read a function's vector result registers only
+  as its return type says; after a call, every caller-saved vector register holds
+  junk except the callee's declared float result (with no known prototype, the low 8
+  bytes of each vector result register), and on arm64 d8-d15 are preserved.
 - No other thread, signal handler or device changes memory while the function runs.
 
 Where DrDoom can see that code would break one of these assumptions, it doesn't try a proof: the
@@ -580,7 +620,7 @@ hidden pointer, a frame the two versions lay out differently), that covers:
   `sqdmlsl`, and `sqdmulh` and `sqrdmulh` by element).
 
 Certificates refer to "the assumptions in drdoom/equiv.py": that file's docstring lists
-them, numbered A1-A12, in the prover's own terms.
+them, numbered A1-A14, in the prover's own terms.
 
 The proof is about the recovered C **as compiled by clang with the recorded
 flags**. A different compiler, different flags, or undefined behavior that another

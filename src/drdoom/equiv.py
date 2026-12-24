@@ -77,7 +77,7 @@ Assumptions (part of the trusted base, recorded in every certificate):
   A9. Memory is total: no load or store faults, except a store into read-only data or code (symex.py).
   A10. The original follows the C calling convention at its calls (results come back in the result
       registers only, not, as Swift or LLVM's fastcc may return them, in further argument registers), and
-      when it passes a callee a caller-saved register that an
+      when it passes a callee a caller-saved register (a vector register included) that an
       earlier call left untouched, either the callee doesn't read it, or the calls since the register was last
       set are direct calls that left it unchanged, so it still holds its value from before them (compilers
       that allocate registers across functions, such as GCC's -fipa-ra, keep live values in caller-saved
@@ -105,6 +105,33 @@ Assumptions (part of the trusted base, recorded in every certificate):
       binary from which no return can be reached never returns. Such a callee reads nothing of its caller but
       what an ordinary callee may (arguments, memory, a frame it can reach), so the caller's callee-saved
       registers and return address are not compared there. The certificate header lists each use.
+  A13. Floating point runs in its default mode throughout, in this function and in every callee: round to
+      nearest, ties to even, no flush-to-zero or denormals-are-zero, exceptions masked (MXCSR = 0x1F80 on
+      x86-64; FPCR = 0 on arm64, so default-NaN and alternate handling are off). Code the proof covers that
+      writes the control register, or reads the exception flags, is refused; a callee that changes the mode
+      (fesetround) is outside this assumption. The exception flags (and arm64's saturation flag QC, which
+      saturating NEON integer ops set) are not compared: a callee, or this function's caller, is assumed not
+      to read them where the versions ran different floating-point operations before (labelled "fpflags");
+      the pipeline refuses calls to the C library's flag functions (<fenv.h>), and covered code that writes
+      FPSR or touches the x87 state is refused. The bits of a NaN result
+      follow drdoom/floatsem.py's rules (the first NaN operand quieted, else the default NaN, on x86-64 SSE;
+      the first signalling then the first quiet NaN on arm64), measured on an Apple M1 (arm64) and under
+      Rosetta 2 (x86-64).
+  A14. Floating-point values cross calls as the C calling convention puts them in vector registers: a float
+      or double argument or result in the low 4 or 8 bytes of its register (arguments XMM0-7 / v0-v7, results
+      XMM0-1 / v0-v3), the rest of the register junk that the receiver doesn't read. A callee reads a vector
+      argument register only where its signature declares a float or double (else it is compared, or left
+      out with the label "fargs"), or the whole of XMM i at an x86-64 variadic call when AL > i (compared). A
+      caller of this function reads its vector result registers only as its declared return type says: a
+      function declared to return an integer, a pointer or a struct with no float part has them left out,
+      with no label (as the second result register past an 8-byte integer result; that it returns no float
+      rests on that declaration, and on Ghidra's prototype of the original when the pipeline has one);
+      declared void, they are left out with the label "fret". A callee's float result is a function of what
+      it can observe (A4; with no signature, the low 8 bytes of each vector result register are its result),
+      and the rest of every caller-saved vector register is junk after a call; arm64 callees preserve d8-d15
+      (the low 8 bytes of v8-v15), and so must this function (compared at exit). A complex float or double
+      is its two parts, as the calling convention passes them. Vector (SIMD) values, long double, half
+      precision and binary128 are refused.
 Relaxations (only with a label: Result.relaxed names them, the certificate header lists each place):
   "entry": at a call whose callee has no signature, an argument register the original never writes, past
       the function's own declared parameters, is the caller's junk and is not compared (trusts the declared
@@ -145,11 +172,16 @@ Relaxations (only with a label: Result.relaxed names them, the certificate heade
       format string or a count, decide that at run time, and no signature bounds it).
   "result": a direct callee's result register is taken to hold its result after the call, and the versions held
       different values there before it (A10).
-  "fargs": at a call (direct, through a pointer, or a tail call), a vector argument register (XMM0-7, v0-v7)
-      is not compared, 8 bytes at a time, where the versions can pass different values in it: the callee is
-      taken to read no floating-point argument the recovered C doesn't pass (a callee whose signature has a
-      float is refused). Where the original passes on what an earlier call left there, "clobber" instead,
-      as above (review replay-6 E8, signature review 9 F3).
+  "fargs": at a call, a vector argument register the callee's signature declares no float or double in (or,
+      at a callee with no signature, one the original leaves as it was at entry and that doesn't hold this
+      function's own floating-point parameter) is not compared (A14; trusts the declaration).
+  "fret": at the return of a function declared void, the vector result registers (XMM0-1, v0-v3) are not
+      compared (A14; trusts the declaration).
+  "fpflags": at a call, or at the return, where the versions ran different floating-point operations in some
+      segment before it (entry to the first call, between two calls, the last call to this point: State.fops;
+      the same instruction on the same operands raises the same flags, and a callee may set, clear or restore
+      them), the exception flags (and arm64's QC) are not compared (A13): the callee, or the caller, is
+      assumed not to read them.
 Struct returns (Signature.sret): x86-64 compares RAX (the struct's address) and not RDX; at a call to an
 sret callee, arm64 compares x8, and x86-64 compares RDI as the first argument.
 """
@@ -166,10 +198,10 @@ import z3
 
 from drdoom import contract, replayable
 from drdoom.arch import Arch
-from drdoom.symex import (BACKSTOP_MS, CLOBBER, CLOBBER2, ENTRY, RESULT2, SET, SRET_PTR, STACK_ABOVE, STACK_FLOOR,
-                          STATIC_CHAIN, STATIC_CHAIN_REG, Executor, Inputs, LoopFound, PathResult, Program, Signature,
-                          Unsupported, _merge_ranges, _work, args_by_signature, budget, clear_caches, hit_backstop,
-                          simplify, site_register_count)
+from drdoom.symex import (BACKSTOP_MS, CLOBBER, CLOBBER2, ENTRY, FRESULT, RESULT2, SET, SRET_PTR, STACK_ABOVE,
+                          STACK_FLOOR, STATIC_CHAIN, STATIC_CHAIN_REG, Executor, Inputs, LoopFound, PathResult,
+                          Program, Signature, Unsupported, _merge_ranges, _work, args_by_signature, budget,
+                          clear_caches, float_refused, hit_backstop, simplify, site_register_count)
 
 STACK_LO = STACK_FLOOR
 STACK_HI = 0x7FFF_FFFF_0000
@@ -188,6 +220,11 @@ MAIN_RLIMIT = 1_000_000_000     # the equivalence query (~200 CPU s on an idle M
 CUT_RLIMIT = 50_000_000         # can any input reach a cut path (unknown: the verdict stays BOUNDED)
 FRIENDLY_RLIMIT = 50_000_000    # a nicer counterexample (used up: the plain model is reported)
 LEMMA_RLIMIT = 10_000_000       # one normaliser lemma in check_lemmas
+# A query with floating-point terms is first given to z3's bit-blasting FP tactic, with at most this much of the
+# query's budget (spike/floats/PLAN.md 9.3: z3's default solver picks its general engine once arrays appear,
+# 10-20x slower on these); unknown or a failed tactic -> the default solver with the whole budget.
+FP_TACTIC_RLIMIT = 200_000_000
+FP_TACTIC = ("simplify", "propagate-values", "solve-eqs", "elim-uncnstr", "qffpbv")
 
 
 def bound_text(k: int) -> str:
@@ -222,6 +259,11 @@ class Counterexample:
     # {"original" / "recompiled": {k: the 64-bit junk value}}, for the result register and the second one.
     ret_junk: dict[str, dict[int, int]] = field(default_factory=dict)
     ret_hi_junk: dict[str, dict[int, int]] = field(default_factory=dict)
+    # Vector registers at entry the query mentions ({"XMM0" / "q0": 128-bit value}), and the floating-point
+    # results callees left in vector registers ({k: {vector register index: 64 bits, of which the declared
+    # width counts}}): for replay to seed (spike/floats/PLAN.md section 8).
+    vregs: dict[str, int] = field(default_factory=dict)
+    call_fresults: dict[int, dict[int, int]] = field(default_factory=dict)
 
 
 @dataclass
@@ -451,24 +493,7 @@ class Twin:
     who: str = ""                   # the callee it is about, for a label that names it ("fargs": its address)
 
 
-_RESULT_VAR = re.compile(r"call\d+_ret(_hi)?")     # symex.Inputs.call_result / call_result_hi
-
-
-_CLOBBER_VAR = re.compile(r"([AB])_clobber(\d+)_(\w+)")       # symex.Executor._call's per-version junk
-
-
-def _clobber_call(t: z3.BitVecRef, tag: str, reg: str, arch: Arch) -> int | None:
-    """The call index whose junk `t` is, when t is a slice of the vector register `reg` (or the register it is
-    part of, x86-64 ZMM for XMM) as version `tag`'s call left it; else None."""
-    if z3.is_app_of(t, z3.Z3_OP_EXTRACT):
-        t = t.arg(0)
-    if not z3.is_const(t) or z3.is_bv_value(t):
-        return None
-    m = _CLOBBER_VAR.fullmatch(t.decl().name())
-    if m is None or m.group(1) != tag:
-        return None
-    wide = "Z" + reg[1:] if arch.name == "x86_64" and reg.startswith("XMM") else reg
-    return int(m.group(2)) if m.group(3) in (reg, wide) else None
+_RESULT_VAR = re.compile(r"call\d+_(ret(_hi)?|fret\d+)")     # symex.Inputs.call_result / _hi / call_fresult
 
 
 class Differ:
@@ -486,7 +511,6 @@ class Differ:
         self.twins: list[Twin] = []
         self._results_in: dict[int, tuple] = {}
         self._events_a: list = []               # the original's call events of the pair being compared
-        self._events_b: list = []               # the rewrite's
 
     def event_probe(self, k: int) -> z3.BitVecRef:
         if k not in self._event_probes:
@@ -499,7 +523,6 @@ class Differ:
     def parts(self, pa: PathResult, pb: PathResult) -> list[tuple[str, z3.BoolRef]]:
         self.twins = []
         self._events_a = pa.events
-        self._events_b = pb.events
         out = self._crash_parts(pa, pb)
         self._result_twins(pa, pb, out)
         return out
@@ -516,7 +539,11 @@ class Differ:
             return
         entry_rax = self.inputs.named.get("RAX") if self.arch.name == "x86_64" else None
         for k, (ea, eb) in enumerate(zip(pa.events, pb.events)):
-            for (reg, chain_a, var), (_, chain_b, _) in zip(ea.ret_pre, eb.ret_pre):
+            other = {reg: chain for reg, chain, _ in eb.ret_pre}
+            for reg, chain_a, var in ea.ret_pre:
+                if reg not in other:
+                    continue
+                chain_b = other[reg]
                 if entry_rax is not None and reg == "RAX" and chain_a[0][1].eq(entry_rax):
                     continue        # the original's RAX at entry: the caller's junk, which no compiler keeps
                 cond = self._kept_differs(chain_a, chain_b, None)
@@ -677,6 +704,7 @@ class Differ:
         return xa != xb
 
     def _event_parts(self, k: int, ea, eb) -> list[tuple[str, z3.BoolRef]]:
+        self._flag_parts(f"call {k}", ea.fops, eb.fops)
         if ea.tail != eb.tail:
             return [(f"call {k} tail-call mismatch", z3.BoolVal(True))]
         out = [(f"call {k} target", ea.target != eb.target)]
@@ -752,7 +780,7 @@ class Differ:
             # x86-64: the ABI requires the direction flag clear at a call; a callee's string instructions run
             # backwards when it is set (a tail call's is compared at the exit, Differ._parts).
             out.append((f"call {k} direction flag (DF)", ea.df != eb.df))
-        self._vector_arg_twins(k, ea, eb)
+        out.extend(self._float_arg_parts(k, ea, eb))
         out.extend(self._stack_parts(k, ea, eb))
         out.extend(self._frame_parts(k, ea, eb))
         out.append((f"call {k} memory seen by callee", self.mem_differs(ea.mem, eb.mem, self.event_probe(k))))
@@ -842,46 +870,122 @@ class Differ:
                                    "variadic one)", xa != xb, who))
         return []
 
-    _HALVES = (("low 8 bytes", 63, 0), ("high 8 bytes", 127, 64))
-
-    def _vector_arg_twins(self, k: int, ea, eb) -> None:
-        """The vector argument registers at call k (Arch.vector_arg_regs; review replay-6 E8). The prover refuses
-        a callee whose signature (or call-site type) has a float, so the callee is taken to read none of them:
-        the label "fargs" wherever the versions can pass different values there, 8 bytes at a time (a double
-        is the low 8). Where the original passes on what an earlier call left (junk, A10), the label "clobber"
-        instead, if those calls leaving the register as it was would make the values differ (_kept_differs)."""
-        if not ea.vraw or not eb.vraw:
-            return
+    def _float_arg_parts(self, k: int, ea, eb) -> list[tuple[str, z3.BoolRef]]:
+        """The vector argument registers at call k (spike/floats/PLAN.md section 7, assumption A14). Compared:
+        each float or double argument either version's signature for the callee declares, in the low 4 or 8
+        bytes of its register (the rest is junk under both ABIs); for an x86-64 variadic callee, every XMM i
+        whole (va_arg of a vector type reads all 16 bytes) when i < AL. The others the callee may still read
+        if its signature is wrong: compared only with the label "fargs", like an argument register past a
+        declared count, unless the original passes on what an earlier call left there (junk, A10: labelled
+        "clobber" if those calls may have left it as it was). At a call whose callee has no signature, every vector argument register the original writes,
+        and one holding this function's own floating-point parameter, is compared at its full 16 bytes."""
+        regs = self.arch.vector_arg_regs
+        if not regs or not ea.vraw or not eb.vraw:
+            return []
+        decl: dict[int, int] = {}
+        # Not a call-site type's (eb.site: the recovered C's function-pointer type, Part B item 2): it would
+        # narrow the original's register unlabelled. The original's call then has no signature (as for its
+        # integer arguments, read the original's way), and the no-signature rules below apply.
+        for i, w in (*ea.fdecl, *(eb.fdecl if eb.site is None else ())):
+            decl[i] = max(decl.get(i, 0), w)
+        own = {i for i, _ in self.sig.float_args}
         t = ea.target
         who = f"{t.as_long():#x}" if z3.is_bv_value(t) else f"the callee of call {k} (through a pointer)"
-        for i, name in enumerate(self.arch.vector_arg_regs):
-            for half, hi, lo in self._HALVES:
-                xa, xb = simplify(z3.Extract(hi, lo, ea.vraw[i])), simplify(z3.Extract(hi, lo, eb.vraw[i]))
-                if xa.eq(xb):
-                    continue
-                ja = _clobber_call(xa, "A", name, self.arch)
-                if ja is None:
-                    self.twins.append(Twin("fargs", f"call {k} (to {who}): {name} ({half}) is not compared (the "
-                                           "callee is taken to read no floating-point argument there)", xa != xb,
-                                           who))
-                    continue
-                va, first, ok = xa, ja, True
-                while (j := _clobber_call(va, "A", name, self.arch)) is not None:
-                    evs = self._events_a
-                    if j >= len(evs) or not evs[j].vraw or not z3.is_bv_value(evs[j].target):
-                        ok = False      # a call through a pointer: it leaves junk (as _kept_differs)
-                        break
-                    first, va = j, simplify(z3.Extract(hi, lo, evs[j].vraw[i]))
-                vb = xb
-                while ok and (j := _clobber_call(vb, "B", name, self.arch)) is not None and j >= first:
-                    evs = self._events_b
-                    if j >= len(evs) or not evs[j].vraw:
-                        break
-                    vb = simplify(z3.Extract(hi, lo, evs[j].vraw[i]))
-                if ok and not va.eq(vb):
-                    self.twins.append(Twin("clobber", f"call {k}: {name} ({half}) is not compared; the original last "
-                                           f"set it before call {first}, and the calls since are assumed to have "
-                                           "changed it (it would differ if they had left it as it was)", va != vb))
+        out = []
+        for i, name in enumerate(regs):
+            xa, xb = ea.vraw[i], eb.vraw[i]
+            if i in decl:
+                w = decl[i]
+                out.append((f"call {k} floating-point argument in {name}", _width(xa, w) != _width(xb, w)))
+            if ea.fvariadic or eb.fvariadic:
+                # The callee's va_arg may take a vector from XMM i (all 16 bytes), whatever the call site's
+                # argument types say (a named parameter too, kept simple: only ever more is compared).
+                if not xa.eq(xb):
+                    al = ea.al if ea.al is not None else eb.al
+                    out.append((f"call {k} {name} (all 16 bytes: read by a variadic callee when AL > {i})",
+                                xa != xb if al is None else z3.And(z3.UGT(al, i), xa != xb)))
+                continue
+            if i in decl or xa.eq(xb):
+                continue
+            o = ea.vorigin[i]
+            if o == FRESULT:
+                # What an earlier call's floating-point result left: its low 8 bytes are that result (the same
+                # in both versions), compared as an argument (with a signature that doesn't declare it: only
+                # with the label "fargs"); the rest is what that call left, junk under A10 as below.
+                lo = _width(xa, 8) != _width(xb, 8)
+                if not ea.fsig:
+                    out.append((f"call {k} vector register {name} (low 8 bytes: an earlier call's result)", lo))
+                elif not _width(xa, 8).eq(_width(xb, 8)):
+                    self.twins.append(Twin("fargs", f"call {k} (to {who}): the low 8 bytes of {name} are not "
+                                           "compared (the callee's signature declares no floating-point argument "
+                                           "there)", lo, who))
+                hi_a, hi_b = z3.Extract(127, 64, xa), z3.Extract(127, 64, xb)
+                if not hi_a.eq(hi_b):
+                    by_b = eb.vby.get(i) if eb.vorigin[i] in (CLOBBER, FRESULT) else None
+                    for key, detail, cond in self._kept(k, name, ea.vby.get(i), by_b, xb):
+                        self.twins.append(Twin(key, detail, cond))
+                continue
+            if o == CLOBBER:
+                by_b = eb.vby.get(i) if eb.vorigin[i] == CLOBBER else None
+                for key, detail, cond in self._kept(k, name, ea.vby.get(i), by_b, xb):
+                    self.twins.append(Twin(key, detail, cond))
+                continue
+            if not ea.fsig and (o == SET or i in own):
+                out.append((f"call {k} vector register {name}", xa != xb))
+                continue
+            why = ("the callee's signature declares no floating-point argument there" if ea.fsig else
+                   "the callee has no known signature, and the original leaves it as it was at entry")
+            self.twins.append(Twin("fargs", f"call {k} (to {who}): {name} is not compared ({why})", xa != xb, who))
+        return out
+
+    def _flag_parts(self, where: str, fa: tuple, fb: tuple) -> None:
+        """The floating-point exception flags at a call or at the return (A13). They are sticky, and a callee
+        may also set, clear or restore them, so they are compared segment by segment (CallEvent.fops: the
+        operations, symex.FloatOp, between entry, each call and this point): the same flags at entry, the same
+        callees (compared) and the same operations in every segment leave the same flags. Where a segment
+        differs they are not compared: the label "fpflags" (the condition is the pair of paths itself)."""
+        if fa == fb:
+            return
+        j = next((i for i, (x, y) in enumerate(zip(fa, fb)) if x != y), min(len(fa), len(fb)) - 1)
+        start = "entry" if j == 0 else f"call {j - 1}"
+        end = where if j >= len(fa) - 1 else f"call {j}"
+        self.twins.append(Twin("fpflags", f"{where}: the floating-point exception flags are not compared (the "
+                               f"versions ran different floating-point operations between {start} and {end})",
+                               z3.BoolVal(True)))
+
+    def _float_return_parts(self, pa: PathResult, pb: PathResult) -> list[tuple[str, z3.BoolRef]]:
+        """The function's floating-point result (Signature.float_ret), in the low 4 or 8 bytes of each declared
+        register. A function declared to return something (a float, an integer, a struct) has its result where
+        that type puts it: the other vector result registers are not compared (A14: callers read the declared
+        parts only, as RDX / x1 past a declared 8-byte integer result). A function declared void has XMM0-1 /
+        v0-v3 left out only with the label "fret" (as its RAX / x0 is in the pipeline's strict pass), unless
+        both versions return what the same call left there (junk; the label "clobber" if the calls may have
+        left the register as it was before them, A10)."""
+        out = []
+        decl = dict(self.sig.float_ret)
+        for i, name in enumerate(self.arch.vector_ret_regs):
+            xa, xb = pa.regs[name], pb.regs[name]
+            if i in decl:
+                w = decl[i]
+                out.append((f"floating-point return value ({name})", _width(xa, w) != _width(xb, w)))
+                continue
+            if decl or self.sig.ret_bytes or self.sig.sret or xa.eq(xb):
+                continue
+            oa, ob = pa.vorigin.get(name), pb.vorigin.get(name)
+            if oa is not None and ob is not None and oa[0] in (CLOBBER, FRESULT) and ob[0] in (CLOBBER, FRESULT) \
+                    and oa[1] is not None and ob[1] is not None and oa[1][0] == ob[1][0]:
+                # Both return what the same call left there: junk to any caller (A10), unless that call and the
+                # ones since left the register as it was before them (_kept): then the earlier values return.
+                cond = self._kept_differs(oa[1][2], ob[1][2], xb)
+                if cond is not None:
+                    self.twins.append(Twin("clobber", f"{name} is not compared at the return (the function is "
+                                           f"declared void, and both versions return what call {oa[1][0]} left "
+                                           "there; the calls since the original last set it are assumed to have "
+                                           "changed it)", cond))
+                continue
+            self.twins.append(Twin("fret", f"{name} is not compared at the return (the function is declared void)",
+                                   xa != xb))
+        return out
 
     def _stack_parts(self, k: int, ea, eb) -> list[tuple[str, z3.BoolRef]]:
         """Stack arguments no signature describes (CallEvent.stack_bytes; assumption A11): the bytes the original
@@ -1014,6 +1118,7 @@ class Differ:
                 out.append(("direction flag (DF) at the exit", pa.regs["DF"] != pb.regs["DF"]))
             return out
         if pa.kind == "return":
+            self._flag_parts("the return", pa.fops, pb.fops)
             out.append(("return address", pa.ret_target != pb.ret_target))
             r = self.arch.ret_reg
             if self.sig.sret and self.arch.name == "x86_64":
@@ -1030,8 +1135,11 @@ class Differ:
             if self.sig.ret_bytes > 8 and not self.sig.sret:
                 r2, n2 = self.arch.ret_reg2, self.sig.ret_bytes - 8
                 out.append(("return value (second register)", _width(pa.regs[r2], n2) != _width(pb.regs[r2], n2)))
+            out.extend(self._float_return_parts(pa, pb))
         if pa.kind != "fault":          # at a trap only the calls made and memory written so far are observable
             for name in self.arch.callee_saved:
+                out.append((f"callee-saved {name}", pa.regs[name] != pb.regs[name]))
+            for name in self.arch.vector_callee_saved:      # arm64 d8-d15
                 out.append((f"callee-saved {name}", pa.regs[name] != pb.regs[name]))
             if "DF" in pa.regs and "DF" in pb.regs:
                 # x86-64: the ABI requires the direction flag clear at a return and at a call (a tail call
@@ -1097,9 +1205,10 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
            loop_bound: int, readonly, rlimit: int, site_sigs=None, call_refusal=None, images=None,
            ends=None) -> Result:
     t0 = time.monotonic()
-    if sig.has_float:
-        return Result(UNSUPPORTED, "the prototype has floating-point or vector values, which the prover "
-                      "does not compare yet", seconds=0.0)
+    if float_refused(sig):
+        return Result(UNSUPPORTED, "the prototype has floating-point or vector values the prover does not model "
+                      "(vector types, long double, a float on the stack, or float parts that are not known)",
+                      seconds=0.0)
     inputs = Inputs(arch, rodata or [], readonly=readonly)
     # Every assumption but A3, which is stated only for the argument registers the original reads: the
     # original is explored under these alone, the recovered C (and the query) under these plus A3 for what
@@ -1170,13 +1279,14 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                 twins.append((pa.cond + pb.cond, differ.twins))
 
     query = [*assume, z3.Or(*disjuncts) if len(disjuncts) > 1 else disjuncts[0]]
+    floats = bool(ex_a.float_ops or ex_b.float_ops)
     norm, normalised = _normalise(query)
     s = budget(z3.Solver(), rlimit, timeout_ms)
     s.add(*(normalised or query))
     note = k if cuts else None
-    smt2 = _certificate(s, arch, a, b, normalised is not None, note, rlimit, facts=facts, names=names)
+    smt2 = _certificate(s, arch, a, b, normalised is not None, note, rlimit, facts=facts, names=names, floats=floats)
     t1 = time.monotonic()
-    res = _main_check(s)
+    res, s = _solve(s, normalised or query, query, floats, rlimit, timeout_ms)
     main_secs = time.monotonic() - t1
     used_norm = normalised is not None
     if res == z3.sat and normalised is not None and not _satisfies(s.model(), query):
@@ -1184,10 +1294,10 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         # original query.
         s = budget(z3.Solver(), rlimit, timeout_ms)
         s.add(*query)
-        smt2 = _certificate(s, arch, a, b, False, note, rlimit, facts=facts, names=names)
+        smt2 = _certificate(s, arch, a, b, False, note, rlimit, facts=facts, names=names, floats=floats)
         used_norm = False
         t1 = time.monotonic()
-        res = _main_check(s)
+        res, s = _solve(s, query, query, floats, rlimit, timeout_ms)
         main_secs = time.monotonic() - t1
     backstop = rung_backstop
     pairs_smt2, split_why = None, ""
@@ -1250,7 +1360,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             o = z3.Solver()
             o.add(*query)
             ls, inst = _lemma_set(norm)
-            original = _certificate(o, arch, a, b, False, note, rlimit, facts=facts, names=names)
+            original = _certificate(o, arch, a, b, False, note, rlimit, facts=facts, names=names, floats=floats)
             extra.update(original_smt2=_unrolled(original, k) if unreachable is not None else original,
                          lemmas_smt2=lemma_certificate(norm, about, ls),
                          link_smt2=link_certificate(norm, query, normalised, about, inst, ls))
@@ -1334,9 +1444,6 @@ def _relaxation_labels(arch: Arch, sig: Signature) -> dict[str, str]:
         "stack": ("callees read no stack argument at calls where the original leaves its last argument register "
                   "unset (wrong if an argument went on the stack anyway: a struct passed in memory, an __int128 "
                   "or long double, a floating-point argument past the vector registers)"),
-        "fargs": ("{who} {verb} no vector argument register (floating-point argument) that the recovered C doesn't "
-                  "pass a value in ({regs}; the prover doesn't compare them, and refuses a callee declared with a "
-                  "float)"),
         "clobber": ("a register the original left untouched across earlier calls holds nothing the next callee "
                     "reads, as the C calling convention says (wrong if the compiler kept a value there across "
                     "those calls, as GCC's -fipa-ra does)"),
@@ -1347,8 +1454,20 @@ def _relaxation_labels(arch: Arch, sig: Signature) -> dict[str, str]:
                      "function's caller sets to its vector-register count, holds nothing its callees read)"),
         "al": ("{who} {verb} not variadic, as declared, so {pron} {reads} no AL (the vector-register count of a "
                "variadic call), although the original sets AL to such a count before the call"),
+        "fargs": ("{who} {verb} no vector register ({regs}) as a floating-point argument unless {whose} signature "
+                  "declares a float or double there (a callee with no known signature: none the original leaves as "
+                  "it was at entry, unless it holds this function's own floating-point parameter)"),
+        "fret": ("callers read no floating-point value from this function's vector result registers ("
+                 + ("XMM0-1" if arch.name == "x86_64" else "v0-v3") + "): it is declared void"),
+        "fpflags": ("callees, and this function's callers, don't read the floating-point exception flags ("
+                    + ("MXCSR status bits" if arch.name == "x86_64" else "FPSR, saturation flag QC included")
+                    + ") at the calls, or at the return, that the certificate names: there the two versions "
+                    "had run different floating-point operations since entry or between calls (wrong for code "
+                    "that tests the flags, as fetestexcept does)"),
         "result": (f"callees write their result to {arch.ret_reg}"
                    + (f" (and {arch.ret_reg2}, for a 16-byte result)" if arch.ret_reg2 else "")
+                   + (" or, for a floating-point result, to " + ("XMM0-1" if arch.name == "x86_64" else "v0-v3")
+                      if arch.vector_ret_regs else "")
                    + " rather than leave the value it held before the call (wrong for a callee that returns "
                    "nothing, if the compiler kept a value there across the call, as GCC's -fipa-ra does)"),
     }
@@ -1383,8 +1502,9 @@ def _relaxations(assume: list[z3.BoolRef], twins: list[tuple[list[z3.BoolRef], l
     if "fargs" in used:
         who = sorted({t.who for _, ts in twins for t in ts if t.key == "fargs" and t.who})
         one = len(who) == 1
-        text["fargs"] = text["fargs"].format(who=("the callee " if one else "the callees ") + ", ".join(who),
-                                             verb="reads" if one else "read", regs=", ".join(arch.vector_arg_regs))
+        text["fargs"] = text["fargs"].format(
+            who=("the callee " if one else "the callees ") + ", ".join(who) if who else "callees",
+            verb="reads" if one else "read", whose="its" if one else "their", regs=", ".join(arch.vector_arg_regs))
     if "al" in used:
         who = sorted({t.who for _, ts in twins for t in ts if t.key == "al" and t.who})
         one = len(who) == 1
@@ -1403,6 +1523,35 @@ def _twin_check(s: z3.Solver):
 def _main_check(s: z3.Solver):
     """The whole equivalence query's check (a seam for tests)."""
     return s.check()
+
+
+def _fp_check(s: z3.Solver):
+    """The FP tactic's try at the equivalence query (a seam for tests)."""
+    return s.check()
+
+
+def fp_tactic_solver() -> z3.Solver:
+    return z3.Then(*FP_TACTIC).solver()
+
+
+def _solve(s: z3.Solver, fs: list[z3.BoolRef], query: list[z3.BoolRef], floats: bool, rlimit: int,
+           timeout_ms: int | None) -> tuple[object, z3.Solver]:
+    """(answer, the solver that gave it) for the formulas fs, already in s. With floating-point terms, z3's FP
+    tactic gets the first try (FP_TACTIC_RLIMIT of the budget); its sat counts only with a model of the
+    original query. unknown, a failed tactic or an untrusted model -> s, the default solver, with the whole
+    budget."""
+    if floats:
+        t = budget(fp_tactic_solver(), min(rlimit, FP_TACTIC_RLIMIT), timeout_ms)
+        try:
+            t.add(*fs)
+            r = _fp_check(t)
+            if r == z3.unsat:
+                return r, t
+            if r == z3.sat and _satisfies(t.model(), query):
+                return r, t
+        except z3.Z3Exception:
+            pass
+    return _main_check(s), s
 
 
 def _pair_check(s: z3.Solver):
@@ -1471,13 +1620,18 @@ def pairs_certificate(main_smt2: str, assume: list[z3.BoolRef], pairs: list[z3.B
         "; pair n-1); the whole query ran out of its work budget, so each pair was asked on its own. Every",
         "; block below must answer unsat: an OR is unsat exactly when each of its parts is.",
         f"; Asked of z3 {z3.get_version_string()}.",
-        "(set-logic QF_ABV)",
+        f"(set-logic {_logic_of(main_smt2)})",
         *decls,
         *[f"(assert {f.sexpr()})" for f in assume],
     ]
     for i, d in enumerate(pairs):
         lines += [f"; pair {i}", "(push 1)", f"(assert {d.sexpr()})", "(check-sat)", "(pop 1)"]
     return "\n".join(lines) + "\n"
+
+
+def _logic_of(smt2: str) -> str:
+    m = re.search(r"^\(set-logic (\S+)\)$", smt2, re.M)
+    return m.group(1) if m else "QF_ABV"
 
 
 def check_pairs(text: str, rlimit: int = MAIN_RLIMIT, timeout_ms: int | None = None) -> tuple[int, list[str]]:
@@ -1508,7 +1662,15 @@ _X86_ONLY_CLAUSES = (", nor, on x86-64, at the return address the call pushed", 
                      " On x86-64, at a call to a variadic or unprototyped callee the original sets AL to the number of "
                      "vector registers the call uses (a constant from 0 to 8; at a call made in a variadic function "
                      "it may instead pass on its own AL untouched), so a callee with no known signature, called with "
-                     "anything else in AL, doesn't read AL.")
+                     "anything else in AL, doesn't read AL.",
+                     "MXCSR = 0x1F80 on x86-64; ", "the first NaN operand quieted, else the default NaN, on x86-64 "
+                     "SSE; ", " and under Rosetta 2 (x86-64)", ", or the whole of XMM i at an x86-64 variadic call "
+                     "when AL > i (compared)", "XMM0-7 / ", "XMM0-1 / ", "XMM0-1, ")
+# Text in A13 and A14 that applies only to arm64, left out of x86-64 certificates.
+_ARM64_ONLY_CLAUSES = (" (and arm64's saturation flag QC, which saturating NEON integer ops set)", "; FPCR = 0 on arm64, so default-NaN and alternate handling are off", "; the first signalling "
+                       "then the first quiet NaN on arm64", "on an Apple M1 (arm64) and ", " / v0-v7", " / v0-v3",
+                       ", v0-v3", "; arm64 callees preserve d8-d15 (the low 8 bytes of v8-v15), and so must this "
+                       "function (compared at exit)")
 
 
 def _assumption_text(arch: Arch) -> list[str]:
@@ -1523,6 +1685,9 @@ def _assumption_text(arch: Arch) -> list[str]:
             if item.split(" ", 1)[1].startswith("(x86-64)"):
                 continue
             for clause in _X86_ONLY_CLAUSES:
+                item = item.replace(clause, "")
+        else:
+            for clause in _ARM64_ONLY_CLAUSES:
                 item = item.replace(clause, "")
         out.append(item)
     return out
@@ -1667,11 +1832,29 @@ def _name_assumptions(smt2: str, names: list[str]) -> str | None:
 CERT_FORMAT = 2     # 2: named assumptions, code hashes, .assumptions/.feasible/.link companions (none: format 1)
 
 
+def smt_logic(floats: bool) -> str:
+    """The certificate's logic: arrays and bit-vectors, plus IEEE floating point when the code has float ops."""
+    return "QF_ABVFP" if floats else "QF_ABV"
+
+
+# A FloatingPoint sort, operation, conversion or rounding mode in SMT-LIB text (z3's spellings and the
+# standard's). A false match only widens the logic.
+_FP_TERM = re.compile(r"\(_ FloatingPoint\b|\bRoundingMode\b|\(fp[ .]|\(_ (?:to_fp|fp\.)|\bFloat(?:16|32|64|128)\b|"
+                      r"\b(?:RNE|RNA|RTP|RTN|RTZ|roundNearestTies\w+|roundToward\w+)\b")
+
+
+def uses_fp(smt2: str) -> bool:
+    """Whether SMT-LIB text has floating-point terms: its logic must then include FP, or a solver may reject it
+    (a query can have them without a float op in the code: a float argument or result compared, say)."""
+    return _FP_TERM.search(smt2) is not None
+
+
 def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: bool,
                  bound: int | None = None, rlimit: int = MAIN_RLIMIT, facts: list[str] = (),
-                 names: list[str] | None = None) -> str:
+                 names: list[str] | None = None, floats: bool = False) -> str:
     """The query in s as a certificate. facts: why each callee a path ends at never returns (A12); names: the
-    assumptions' names (s asserts the assumptions first, then the question), see _name_assumptions."""
+    assumptions' names (s asserts the assumptions first, then the question), see _name_assumptions; floats:
+    the code ran floating-point operations (the logic then has FP; so does a query with FP terms, uses_fp)."""
     header = [
         f"; drdoom equivalence certificate ({arch.name})",
         f"; drdoom certificate format {CERT_FORMAT}",
@@ -1693,13 +1876,18 @@ def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: b
     header += [f"; split-off cold part of A: {addr:#x} ({len(code)} bytes)" for addr, code in a.parts]
     header += [f"; never returns (A12): {' '.join(line.split())}" for line in facts]
     body = s.to_smt2()
+    floats = floats or uses_fp(body)
+    if floats:
+        header += ["; Floating-point operations are IEEE 754 in SMT-LIB's FloatingPoint theory, rounding to nearest even",
+                   "; (assumption A13), with the result bits of NaNs chosen by the architecture's rules (strict: NaN",
+                   "; payloads are compared); fp.to_ieee_bv is z3's, applied to non-NaN values only."]
     named = _name_assumptions(body, names) if names is not None else None
     if named is not None:
         body = named
         header += [f"; The {len(names)} assertions named assume_* are the assumptions (equiv.named_assumptions); the",
                    "; unnamed one is the question. <name>.assumptions.smt2 asks for an input they all allow (sat)."]
     header += [
-        "(set-logic QF_ABV)",
+        f"(set-logic {smt_logic(floats)})",
     ]
     return "\n".join(header) + "\n" + body
 
@@ -1731,12 +1919,13 @@ def _query_smt2(fs: list[z3.BoolRef], names: list[str]) -> str:
 def assumptions_certificate(named: list[tuple[str, z3.BoolRef]], about: str) -> str:
     """The assumptions alone: must be sat. If no input satisfies them, every certificate resting on them is
     unsat for no reason (vacuous); drdoom checks this before it calls a proof PROVEN or BOUNDED."""
+    body = _query_smt2([f for _, f in named], [n for n, _ in named])
     return "\n".join([
         f"; drdoom assumptions for the certificate of {about}",
         f"; drdoom certificate format {CERT_FORMAT}",
         f"; {len(named)} assumptions, named as in <name>.smt2. Must answer sat: some entry state satisfies them all.",
-        "(set-logic QF_ABV)",
-        _query_smt2([f for _, f in named], [n for n, _ in named]),
+        f"(set-logic {smt_logic(uses_fp(body))})",
+        body,
     ]) + "\n"
 
 
@@ -1748,10 +1937,11 @@ def feasible_certificate(blocks: list[tuple[str, list[z3.BoolRef]]], names: list
         f"; drdoom certificate format {CERT_FORMAT}",
         f"; {len(blocks)} queries. Each asks for an input the assumptions allow (named as in <name>.smt2) that",
         "; reaches what the verdict says no input reaches; every answer must be unsat.",
-        "(set-logic QF_ABV)",
     ]
-    for title, fs in blocks:
-        lines += [f"; query: {title}", "(push 1)", _query_smt2(fs, names), "(pop 1)"]
+    queries = [_query_smt2(fs, names) for _, fs in blocks]
+    lines.append(f"(set-logic {smt_logic(any(uses_fp(q) for q in queries))})")
+    for (title, _), q in zip(blocks, queries):
+        lines += [f"; query: {title}", "(push 1)", q, "(pop 1)"]
     return "\n".join(lines) + "\n"
 
 
@@ -1829,9 +2019,15 @@ def _extract(m: z3.ModelRef, inputs: Inputs, differs: list[str], query: list[z3.
         if hit and d.arity() == 0:
             who = "original" if hit.group(1) == "A" else "recompiled"
             junk[hit.group(3) or ""][who][int(hit.group(2))] = m[d].as_long()
+    declared = {d.name() for d in m.decls()}
+    vregs = {name: m.eval(bv, model_completion=True).as_long() for name, bv in inputs.vectors.items()
+             if bv.decl().name() in declared}
+    fres: dict[int, dict[int, int]] = {}
+    for (k, i), v in sorted(inputs._call_fresults.items()):
+        fres.setdefault(k, {})[i] = m.eval(v, model_completion=True).as_long()
     return Counterexample(regs, default, mem, calls, differs, calls_hi, frame_out,
                           call_mem=reads(inputs._call_mems), args_out=reads(inputs._args_outs),
-                          ret_junk=junk[""], ret_hi_junk=junk["_hi"])
+                          ret_junk=junk[""], ret_hi_junk=junk["_hi"], vregs=vregs, call_fresults=fres)
 
 
 # Executor's names for the junk above a narrow callee result ({tag}_call{k}_ret_junk, ..._ret_hi_junk).

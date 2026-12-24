@@ -1,10 +1,10 @@
 """Float arguments the recovered C leaves out of a call (replay review 6 E8, signature review 9 F3).
 
-The prover refuses a callee whose signature has a float, but a call whose C (and whose known prototype)
-declares none was compared on its integer argument registers only: an original passing a double in XMM0/v0
-to a callee that reads it, and a rewrite dropping that argument, were plain PROVEN (and fuzzing agrees, since
-replay doesn't compare vector registers either). Now the vector argument registers are compared at every call
-with the label "fargs" (equiv.Differ._vector_arg_twins), so such a proof is never plain PROVEN.
+A call whose C (and whose known prototype) declares no float was compared on its integer argument registers
+only: an original passing a double in XMM0/v0 to a callee that reads it, and a rewrite dropping that argument,
+were plain PROVEN (and fuzzing agrees, since replay doesn't compare vector registers either). Now the vector
+argument registers a signature doesn't declare are left out only with the label "fargs", naming the callee
+(equiv.Differ._float_arg_parts), so such a proof is never plain PROVEN.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from tests.test_types_from_ir import check
 
 ALL = ["x86_64-elf", "aarch64-elf", "aarch64-macho"]
 ELF = ["x86_64-elf", "aarch64-elf"]
-LABEL = "no vector argument register (floating-point argument) that the recovered C doesn't pass a value in"
+LABEL = "as a floating-point argument unless"
 
 # g reads its double; the barrier keeps clang from folding g's result into f.
 G = ("__attribute__((noinline)) long g(long a, double d) { __asm__ volatile(\"\" : \"+r\"(a)); "

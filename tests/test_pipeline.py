@@ -73,7 +73,9 @@ def by_name(report):
     ("void h(void)", Signature(0, [])),
     ("_Bool k(uint8_t a, int8_t b, uint16_t c, long long d, enum mode m)", Signature(1, [1, 1, 2, 8, 4])),
     ("struct pair make(struct pair p, my_handle_t h, int a[4])", Signature(16, [8, 8, 8])),
-    ("double mix(double a, int b, float c, int d)", Signature(8, [4, 4], has_float=True)),
+    # Floats sit in the vector registers (in order: a in XMM0 / v0, c in XMM1 / v1), the result too.
+    ("double mix(double a, int b, float c, int d)", Signature(0, [4, 4], has_float=True, float_args=((0, 8), (1, 4)),
+                                                              float_ret=((0, 8),), float_exact=True)),
     ("static inline const unsigned int *__attribute__((noinline)) p(void)", Signature(8, [])),
     ("undefined4 FUN_00401000(undefined8 param_1, uint param_2, byte param_3)", Signature(4, [8, 4, 1])),
 ])
