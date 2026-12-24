@@ -182,6 +182,34 @@ BOUNDED functions are also fuzzed. A difference on inputs past the bound is a
 real counterexample and goes back to Claude for repair. A difference on inputs
 that stayed within the bound contradicts the proof, so it is a PROVER_BUG.
 
+### Recursive functions
+
+A function that calls itself is proven in one of two ways.
+
+**Both versions call themselves.** Each recursive call is treated as a call of the
+original, the way a proof by induction assumes the claim for smaller cases: the
+two versions must pass the same arguments at that point, and then get the same
+result. This covers any recursion depth, so the verdict can be a full PROVEN. It
+is only valid if the original's behaviour depends on nothing but its declared
+arguments and ordinary memory, so DrDoom checks that for each proof (not on where
+its stack is, on leftover stack bytes or on other registers; callee-saved
+registers restored, and on x86-64 the direction flag clear; nothing written into
+the caller's frame). A function with a floating-point parameter or result isn't
+proven this way. If a check fails,
+or the function passes a pointer to one of its locals to itself, there is no
+proof and the function is tested instead. The checks are saved as
+`<name>.recursion.smt2`.
+
+**Only one version calls itself** (one turned tail recursion into a loop). The
+recursive calls are executed like any other code, up to the loop bound, so the
+verdict is at best BOUNDED unless the recursion always ends within the bound.
+
+Neither way says anything about stack depth: a proven version may use more stack
+per call than the original and overflow earlier. As with loops, BOUNDED says
+nothing about inputs past the bound, including inputs on which one version never
+finishes. Random testing of a recursive function gives each run few steps, and a
+recursive version that uses them up counts as saying nothing.
+
 ## Supported targets
 
 | Architecture | Binary format | Status |
@@ -315,6 +343,7 @@ files sit next to it, and nothing about the rewriting has to be taken on trust:
 | `<name>.smt2` | The normalised query: is there an input where the two versions differ? | `unsat` |
 | `<name>.original.smt2` | The same query before normalisation. | `unsat` (may be slow; this is why normalisation exists) |
 | `<name>.lemmas.smt2` | One small lemma per rewrite, each in its own `(push)`/`(pop)` block. | `unsat` for every block |
+| `<name>.recursion.smt2` | Only for a proof that treats recursive calls as calls of the original: the side conditions that makes necessary. | `unsat` for every `check-sat-assuming` |
 | `<name>.pairs.smt2` | Only when the whole query ran out of its work budget and was then proven one path pair at a time: the shared assumptions once, then one `(push)`/`(pop)` block per pair of paths (the parts of the query's final `or`, in order). | `unsat` for every block |
 
 ```bash
@@ -369,11 +398,19 @@ match:
   original never writes past the function's own declared parameters, or the second
   result register after a callee declared to return at most 8 bytes (or a struct
   through memory). The vector registers that carry floating-point arguments (XMM0-7 on x86-64,
-  v0-v7 on arm64) are not compared. The prover refuses a callee declared with a floating-point
-  argument or result, so it takes each callee to read no floating-point argument the recovered C
-  doesn't pass; where the two versions can leave different values in those registers, the proof
-  is labelled, e.g. PROVEN (assumes the callee g reads no vector argument register
-  (floating-point argument) that the recovered C doesn't pass a value in ...). On arm64 every callee is also given x8 (where a function
+  v0-v7 on arm64) are compared where the callee's prototype declares a float or double (its low 4
+  or 8 bytes), and at a callee with no known prototype wherever the original writes them. Elsewhere
+  each callee is taken to read no floating-point argument its prototype doesn't declare; where the
+  two versions can leave different values in those registers, the proof is labelled, e.g. PROVEN
+  (assumes the callee g reads no vector register (XMM0, ...) as a floating-point argument unless its
+  signature declares a float or double there ...). On x86-64 a call to a
+  variadic function (like `printf`) also passes, in AL, how many vector registers it uses. AL is compared
+  wherever the callee may be variadic: its prototype says so, or it has no known prototype (a call through
+  a function pointer, say) and the original sets AL to such a count (a constant from 0 to 8, which is what
+  compilers emit for a variadic call). With no prototype and any other value there, the original treats
+  the callee as not variadic, and AL is not compared. AL that the original leaves as it was at entry is
+  left out with a label, since it is junk only if the function itself isn't variadic, as its recovered C
+  says; so is a count the original sets before a callee whose prototype says it isn't variadic. On arm64 every callee is also given x8 (where a function
   returning a struct takes the address to fill), whatever its prototype or proof
   says: compared for a callee declared to return a struct, otherwise left out with
   a label (a frame address in it counts as one in any argument register; x8 still
@@ -384,14 +421,33 @@ match:
   must hand the address back; on arm64 x0 is undefined and is left out with a
   label. The pipeline does not yet ask for such proofs: a function that returns a
   struct through a hidden pointer, or calls one, is tested only;
+- float and double values: a floating-point return value, and each float or double
+  argument passed at a call, in the low 4 or 8 bytes of its vector register (XMM or
+  v), bit for bit. NaN payloads count: two versions that give different NaN bits
+  for some input (`a*b` against `b*a` with two NaN operands, say) are not proven
+  equal. A vector register no prototype declares a float in is compared at a call
+  whose callee has no known prototype (when the original writes it or it holds a
+  floating-point parameter) and otherwise left out with a label; so are the vector
+  result registers of a function declared `void`. As with integer widths, the
+  whole vector register is compared first; a proof that needs the declared float
+  or double width (a callee declared to take a float, a function declared to
+  return one) is labelled, e.g. PROVEN (assumes argument types of g). At an x86-64
+  variadic call each XMM i with AL > i is compared whole (a `va_arg` of a vector
+  type reads all 16 bytes). A call to a `<fenv.h>` function (`fetestexcept`,
+  `fesetround`, ...) is not supported, nor is code that writes the floating-point
+  status (arm64 `msr fpsr`, any x87 instruction such as `fnclex`). A
+  `_Complex float` or `_Complex double` is compared as its two parts. Floating-point
+  SIMD (vector) code, `long double`, x87 code, half precision, `__float128` and code
+  that changes the rounding mode are not supported;
 - what a callee returns is the same in both versions only in the bits its ABI makes
   it define (the declared width; Apple arm64: 32 bits for char and short). The bits
   above are unknown and may differ between the versions. If a proof needs them to
   be zero, as the prototype says, it is labelled, e.g. PROVEN (assumes result types
   of g);
-- callee-saved registers and the stack pointer on return;
-- on x86-64, the direction flag at a return or tail call (the ABI requires it clear there, so
-  a version that leaves it set differs);
+- callee-saved registers and the stack pointer on return (on arm64 also the low
+  8 bytes of v8-v15, d8-d15, which the calling convention makes callee-saved);
+- on x86-64, the direction flag at every call, return and tail call (the ABI requires it clear
+  there, so a version that leaves it set differs, even at a call that never returns, such as `exit`);
 - the return target;
 - all memory outside the function's own stack frame.
 
@@ -465,7 +521,9 @@ A proof is only as good as what it rests on. DrDoom assumes:
   leaves untouched on to that callee, as the original does), not their widths, and
   not that the unused bits of its result are zero. Prototypes of callees whose
   recovered C was not proven are not used for comparison at all (Ghidra's prototype
-  is; a floating-point value in either makes the call unsupported).
+  is: its float and double values are compared in their vector registers; a
+  floating-point value only the recovered prototype has, or one of another type,
+  makes the call unsupported).
 - Out-parameters and local buffers (`int v; get(&v);`): a callee may reach the
   caller's stack frame when a pointer into it is in an argument register (on arm64
   also x8, where a function returning a struct takes the address to fill; and GCC's
@@ -509,10 +567,18 @@ A proof is only as good as what it rests on. DrDoom assumes:
   goes for the second result register when both versions pass on what the same earlier
   call left there, for registers past a function-pointer type's count, for tail calls,
   and on arm64 for x8 (where a function returning a struct takes the address to
-  fill). Likewise a callee's result register is taken to hold its result
+  fill). At a call to a variadic callee whose prototype is known, the argument registers
+  past its named parameters are left out the same way, with a label wherever the two
+  versions can pass different values there: the callee is assumed to read no more
+  variadic arguments than the original passes (one whose format string asks for more
+  would read that junk). Likewise a callee's result register is taken to hold its result
   after the call; a callee that returns nothing may have left the value from before the
   call there instead, so if the proof uses that result and the two versions held
   different values in the register before the call, the proof is labelled.
+  On x86-64 the original also sets AL before every call to a variadic or unprototyped function, to the
+  number of vector registers the call uses (a constant from 0 to 8), unless it is itself variadic and
+  passes its own AL on; so a callee with no known prototype that it calls with anything else in AL
+  doesn't read AL.
   The calling convention lets every callee overwrite the "caller-saved" registers, so code
   normally treats what is left in them after a call as junk. GCC's `-fipa-ra` goes further:
   when it can see that a direct callee doesn't touch some of those
@@ -554,11 +620,45 @@ A proof is only as good as what it rests on. DrDoom assumes:
 - A call that never returns does not: an imported function on the list in `src/drdoom/noreturn.py`
   (`abort`, `exit`, `__assert_fail`, `__stack_chk_fail`, ...) is that library function, and code in the
   binary from which no return can be reached never returns. Each use is written in the certificate header.
+- Floating point runs in its default mode, in the function and in every callee:
+  round to nearest, ties to even, no flush-to-zero or denormals-are-zero, exceptions
+  masked (x86-64 MXCSR = 0x1F80; arm64 FPCR = 0). Code that writes the control
+  register or reads the exception flags is not proven; a callee that changes the
+  rounding mode (`fesetround`) breaks this assumption unseen. The exception flags
+  are not compared: where the two versions ran different floating-point operations
+  before a call or the return, the proof is labelled (assumes callees, and this
+  function's callers, don't read the floating-point exception flags). NaN results
+  follow each chip's rules as measured on an Apple M1
+  and under Rosetta 2 (x86-64: the first NaN operand, quieted; arm64: the first
+  signalling NaN, then the first quiet one).
+- Floating-point values cross calls as the C calling convention says: in the low 4
+  or 8 bytes of the vector argument and result registers, the rest of each register
+  junk the receiver doesn't read; a callee reads a vector register as an argument
+  only where its prototype declares a float or double (or, for an x86-64 variadic
+  callee, the whole of XMM i when AL > i, compared; past that, only with the label for variadic
+  callees reading no more variadic arguments than the original passes); callers read a function's vector result registers only
+  as its return type says (a return type with no float part, `void` or `long` say, is only the recovered
+  C's word, so where the two versions can leave different values there the proof is labelled: assumes
+  callers read no floating-point value from this function's vector result registers); after a call, every caller-saved vector register holds
+  junk except the callee's declared float result (with no known prototype, the low 8
+  bytes of each vector result register), and on arm64 d8-d15 are preserved.
+- Recursion: in a function that calls itself, no callee overwrites the function's own
+  return address. Where both versions call themselves, the assumptions
+  above also hold at every recursive call, not only the first. In particular, no
+  pointer the function did not compute from its stack pointer points into the frame
+  of any of the nested calls, and no argument's value happens to lie in a nested
+  call's stack window. Where DrDoom ignores something without a label because both
+  versions hold the same value there (undeclared stack arguments or x8 that a callee
+  is taken not to read; a callee leaving its result in the result register), it also
+  assumes it inside recursive calls, where the two could differ. Neither version runs
+  out of stack. In mutual recursion (f calls g calls f), g is an ordinary callee:
+  its results are assumed, not checked, to depend only on what it can observe.
 - No other thread, signal handler or device changes memory while the function runs.
 
 Where DrDoom can see that code would break one of these assumptions, it doesn't try a proof: the
 function is "not supported" and falls back to differential testing (TESTED at best). Besides the
-cases named above (a callee declared with a floating-point value, a struct returned through a
+cases named above (a floating-point value the prover doesn't model, such as a vector type or
+`long double`, a struct returned through a
 hidden pointer, a frame the two versions lay out differently), that covers:
 
 - a call to a function that can return twice (`setjmp`, `sigsetjmp`, `vfork`, `getcontext`):
@@ -581,7 +681,7 @@ hidden pointer, a frame the two versions lay out differently), that covers:
   `sqdmlsl`, and `sqdmulh` and `sqrdmulh` by element).
 
 Certificates refer to "the assumptions in drdoom/equiv.py": that file's docstring lists
-them, numbered A1-A12, in the prover's own terms.
+them, numbered A1-A15, in the prover's own terms.
 
 The proof is about the recovered C **as compiled by clang with the recorded
 flags**. A different compiler, different flags, or undefined behavior that another
@@ -615,11 +715,6 @@ a function proven equal can still be badly named.
 > read-only data. In both, the C can be PROVEN equal while it uses a number where the
 > original used an address, or the reverse (`tests/test_x86_literals.py` keeps the first
 > as an expected failure).
-> On x86-64, a call to a function that takes a variable number of arguments (like
-> `printf`) also passes, in the AL register, how many floating-point arguments it carries.
-> AL isn't compared at calls, so a recovered C that drops a floating-point argument that
-> happens to be in the right register already can be PROVEN equal to the original, while
-> the callee reads a different argument on real hardware. This is being fixed.
 > Details: `spike/SOUNDNESS-AUDIT.md`, `spike/SEMANTICS-VALIDATION.md`, `spike/review/`
 > and the status table in `spike/launch/READINESS.md`.
 

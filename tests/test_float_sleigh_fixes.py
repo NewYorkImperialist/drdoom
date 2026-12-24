@@ -37,7 +37,7 @@ from unicorn import x86_const as X86
 
 from drdoom import equiv, sleigh_fixes
 from drdoom.arch import AARCH64, X86_64
-from drdoom.equiv import UNSUPPORTED
+from drdoom.equiv import PROVEN, UNSUPPORTED
 from drdoom.symex import Signature as S
 
 pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
@@ -137,7 +137,20 @@ REFUSED = [
     ("x86_64", "ldmxcsr dword ptr [rdi]", "0fae17", "MXCSR"),
     ("x86_64", "stmxcsr dword ptr [rdi]", "0fae1f", "MXCSR"),
     ("x86_64", "addpd xmm0, xmm1", "660f58c1", "not been checked"),
-    ("aarch64", "msr fpsr, x0", 0xd51b4420, "system register"),     # main review 5, F1: every msr
+    # Writes to the floating-point status or state that callers can see (review round 4): refused, as reads are.
+    ("aarch64", "msr fpsr, x0", 0xd51b4420, "fpsr"),
+    ("aarch64", "msr fpsr, xzr", 0xd51b443f, "fpsr"),
+    ("x86_64", "fnclex", "dbe2", "x87"),
+    ("x86_64", "fninit", "dbe3", "x87"),
+    ("x86_64", "fldcw word ptr [rdi]", "d92f", "x87"),
+    ("x86_64", "fnstcw word ptr [rdi]", "d93f", "x87"),
+    ("x86_64", "fnstsw ax", "dfe0", "x87"),
+    ("x86_64", "fnsave [rdi]", "dd37", "x87"),
+    ("x86_64", "frstor [rdi]", "dd27", "x87"),
+    ("x86_64", "fldenv [rdi]", "d927", "x87"),
+    ("x86_64", "fnstenv [rdi]", "d937", "x87"),
+    ("x86_64", "fxch st(1)", "d9c9", "x87"),
+    ("x86_64", "emms", "0f77", "x87"),
 ]
 
 # Checked against the chip in spike/floats (section 6.7) and lifted right: left exactly as Ghidra lifts them.
@@ -891,12 +904,12 @@ def _check_a64(*words):
                        equiv.Version(code, equiv.RECOMPILED_BASE, "recompiled"), S(8, [8]))
 
 
-def test_executor_refuses_fma_cleanly():
-    """The executor has no drdoom_fma yet: UNSUPPORTED naming the op, not a crash or a proof."""
-    r = _check_a64(A64_INSNS["fmadd d0, d1, d2, d3"])
-    assert r.verdict == UNSUPPORTED and "drdoom_fma" in r.reason, (r.verdict, r.reason)
-    r = _check_a64(A64_INSNS["fnmsub d0, d1, d2, d3"])
-    assert r.verdict == UNSUPPORTED, (r.verdict, r.reason)
+def test_executor_models_fma():
+    """drdoom_fma is modelled (floatsem.fma): the same fused instruction on both sides is a proof, not a
+    refusal (tests/test_float_ops.py checks its bits against Unicorn and the chip)."""
+    for name in ("fmadd d0, d1, d2, d3", "fnmsub d0, d1, d2, d3"):
+        r = _check_a64(A64_INSNS[name])
+        assert r.verdict == PROVEN and not r.relaxed, (name, r.verdict, r.reason)
 
 
 def test_executor_refuses_refused_instructions():

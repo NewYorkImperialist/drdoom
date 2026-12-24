@@ -802,15 +802,44 @@ def _gpr_index(arch: Arch, loc: str) -> int | None:
     return names.index(loc.upper()) if loc.upper() in names else None
 
 
+_VREG = re.compile(r"(?:XMM|v)(\d)")
+
+
+def _float_reg(p: Part) -> int | None:
+    """The vector register index of a scalar float or double part the prover compares (Signature.float_args,
+    float_ret), or None for anything it doesn't model: a vector type, x87 or binary128 long double, half
+    precision, a float on the stack."""
+    m = _VREG.fullmatch(p.loc)
+    if p.kind != "float" or p.width not in (4, 8) or m is None or int(m.group(1)) >= 8:
+        return None
+    return int(m.group(1))
+
+
+def _float_text(p: Part) -> str:
+    if p.kind == "x87" or (p.kind == "float" and p.width == 16):
+        return f"a long double (in {p.loc})"
+    if p.kind == "vector":
+        return f"a vector value (in {p.loc})"
+    if p.stack_offset is not None:
+        return f"a floating-point value on the stack ({p.loc})"
+    return f"a {p.width}-byte floating-point value (in {p.loc})"
+
+
 def signature(f: AbiFacts, arch: Arch, abi: str = "") -> tuple[Signature, list[str]]:
     """`f` as the prover's `Signature` (widths in bytes, integer registers by position, then 8-byte stack
-    slots), and plain reasons why the prover can't compare it exactly. Any reason means: not PROVEN.
+    slots; float and double values by vector register), and plain reasons why the prover can't compare it
+    exactly. Any reason means: not PROVEN.
 
-    Signature.has_float is set for a float or vector value anywhere in `f` (the prover refuses calls to such
-    a callee); the reasons say it too."""
+    Signature.has_float is set for a float or vector value anywhere in `f`; float_args / float_ret give the
+    scalar float and double parts in vector registers, and float_exact says they are all of them. Any other
+    floating-point or vector value (a vector type, long double, half precision, a float on the stack) gives a
+    reason, and the prover refuses calls to such a callee."""
     who = ("the function" if f.role == "definition" else
            "a call through a function pointer" if f.indirect else f"the call to {f.callee}")
     reasons: list[str] = []
+    float_args: list[tuple[int, int]] = []
+    float_ret: list[tuple[int, int]] = []
+    exact = True
     if f.returns_twice:
         reasons.append(RETURNS_TWICE_TEXT.format(who=who))
     r = f.ret
@@ -822,9 +851,15 @@ def signature(f: AbiFacts, arch: Arch, abi: str = "") -> tuple[Signature, list[s
     else:
         ints = [p for p in r.parts if not p.is_float]
         ret_bytes = (ints[0].width if len(ints) == 1 else 8 + ints[1].width if len(ints) == 2 else 8) if ints else 0
-        if r.cls != "int":
-            locs = ", ".join(p.loc for p in r.parts if p.is_float)
-            reasons.append(f"{who} returns a floating-point or vector value (in {locs})")
+        for p in r.parts:
+            if not p.is_float:
+                continue
+            i = _float_reg(p)
+            if i is None or i >= len(arch.vector_ret_regs):
+                exact = False
+                reasons.append(f"{who} returns {_float_text(p)}, which the prover does not model")
+            else:
+                float_ret.append((i, p.width))
     regs: list[tuple[int, int]] = []            # (register index, width)
     if r.cls == "sret" and _gpr_index(arch, r.sret_reg) == 0:
         regs.append((0, 8))                     # x86-64: the hidden pointer is the first argument (RDI)
@@ -839,7 +874,12 @@ def signature(f: AbiFacts, arch: Arch, abi: str = "") -> tuple[Signature, list[s
                            "to a copy in the caller's frame")
         for p in a.parts:
             if p.is_float:
-                reasons.append(f"{who}: argument {a.index} is a floating-point or vector value (in {p.loc})")
+                i = _float_reg(p)
+                if i is None:
+                    exact = False
+                    reasons.append(f"{who}: argument {a.index} is {_float_text(p)}, which the prover does not model")
+                else:
+                    float_args.append((i, p.width))
             elif p.kind == "memory":
                 reasons.append(f"{who}: argument {a.index} is a {p.width}-byte struct passed by value on the stack")
             elif p.stack_offset is None:
@@ -887,7 +927,9 @@ def signature(f: AbiFacts, arch: Arch, abi: str = "") -> tuple[Signature, list[s
         reasons.append(f"{who} is variadic: Apple arm64 passes variadic arguments on the stack (not proven yet)")
     ints = [p for p in r.parts if not p.is_float] if r.cls == "int" else []
     ext = {"signext": "sext", "zeroext": "zext"}.get(ints[0].ext, "") if len(ints) == 1 else ""
-    sig = Signature(ret_bytes, widths, variadic=f.variadic or f.unprototyped, has_float=f.has_float, ret_ext=ext)
+    sig = Signature(ret_bytes, widths, variadic=f.variadic or f.unprototyped, has_float=f.has_float, ret_ext=ext,
+                    float_args=tuple(sorted(float_args)), float_ret=tuple(sorted(float_ret)),
+                    float_exact=f.has_float and exact)
     return sig, list(dict.fromkeys(reasons))
 
 
@@ -899,8 +941,21 @@ def merge(sigs: list[Signature]) -> Signature:
     ret = max((s.ret_bytes for s in sigs), default=8)
     # The extension of a narrow result only when every view of that width agrees on it.
     exts = {s.ret_ext for s in sigs if s.ret_bytes == ret}
-    return Signature(ret, widths, variadic=any(s.variadic for s in sigs), has_float=any(s.has_float for s in sigs),
-                     ret_ext=exts.pop() if len(exts) == 1 else "")
+    # Floating-point values: every float argument any view declares, at the widest width (comparing more can
+    # only report more). A result register two views give different widths is not modelled (sharing the wider
+    # one would trust the bytes the narrower view calls junk), nor are floats a view doesn't describe exactly.
+    fargs: dict[int, int] = {}
+    fret: dict[int, set[int]] = {}
+    for s in sigs:
+        for i, w in s.float_args:
+            fargs[i] = max(fargs.get(i, 0), w)
+        for i, w in s.float_ret:
+            fret.setdefault(i, set()).add(w)
+    has_float = any(s.has_float for s in sigs)
+    exact = has_float and all(s.float_exact for s in sigs if s.has_float) and all(len(w) == 1 for w in fret.values())
+    return Signature(ret, widths, variadic=any(s.variadic for s in sigs), has_float=has_float,
+                     ret_ext=exts.pop() if len(exts) == 1 else "", float_args=tuple(sorted(fargs.items())),
+                     float_ret=tuple(sorted((i, min(w)) for i, w in fret.items())), float_exact=exact)
 
 
 def summary(ff: FunctionFacts, reasons: list[str] | None = None) -> dict:

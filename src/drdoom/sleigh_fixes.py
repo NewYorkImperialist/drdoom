@@ -51,8 +51,9 @@ chips (spike/floats/PLAN.md 6.7); the rest are refused (`drdoom_refused: <reason
 executor turns into UNSUPPORTED): vector and by-element float ops, half precision and x87 (FLOAT ops on
 sizes other than 4 and 8 bytes), x86 FMA3/FMA4 (NaN order unverified on Intel/AMD: refused in strict
 NaN mode), VEX scalar float ops (Ghidra zeroes bits 127:64), packed conversions that round by MXCSR,
-FJCVTZS, FRINT32/64, FCVTXN, writes to FPCR and reads of FPSR, any access to MXCSR, and float
-instructions not yet checked. A float fix whose P-code shape is not the one checked is refused too
+FJCVTZS, FRINT32/64, FCVTXN, writes to FPCR and reads or writes of FPSR, any access to MXCSR, every x87
+instruction and anything touching the x87 status, control or tag word (emms), and float instructions not yet
+checked. A float fix whose P-code shape is not the one checked is refused too
 (leaving Ghidra's float P-code in place would be wrong, not just slow).
 
 The float fixes use only ordinary P-code ops plus drdoom_fma, with this meaning (which the executor must
@@ -636,8 +637,10 @@ def _float_arm64(m: str, b: str, ops: list, registers: dict) -> list:
     if _touches(ops, registers.get("fpcr"), reads=False, writes=True):
         return _refuse("writes fpcr (rounding mode, flush-to-zero, default NaN): the prover assumes "
                        "FPCR = 0 throughout (A8)")
-    if _touches(ops, registers.get("fpsr"), reads=True, writes=False):
-        return _refuse("reads fpsr (the float exception flags, which the prover does not model)")
+    if _touches(ops, registers.get("fpsr"), reads=True, writes=True):
+        # Writes too (msr fpsr): the caller sees the cumulative flags (and QC) this function leaves.
+        return _refuse("reads or writes fpsr (the float exception flags and QC, which the prover does not "
+                       "model; the caller sees what the function leaves there)")
     if m == "msr":
         # A write to a system register (tpidr_el0, nzcv as a whole, ...): state the caller or later code can
         # see that the prover does not model (main review 5, F1).
@@ -815,6 +818,10 @@ _X86_MXCSR = frozenset({"ldmxcsr", "vldmxcsr", "stmxcsr", "vstmxcsr", "fxrstor",
                         "xrstor64", "xrstors", "xrstors64", "fxsave", "fxsave64", "xsave", "xsave64",
                         "xsaveopt", "xsaveopt64", "xsavec", "xsavec64", "xsaves", "xsaves64"})
 _X86_MXCSR_ROUNDED = frozenset({"cvtpd2dq", "cvtps2dq", "cvtpd2pi", "cvtps2pi"})
+# The x87 state a caller can see: status word (exception flags, TOP), control word (precision, rounding),
+# tag word, the last-instruction pointers and the condition codes. emms/femms rewrite the tag word.
+_X87_STATE = ("C0", "C1", "C2", "C3", "FPUControlWord", "FPUStatusWord", "FPUTagWord", "FPULastInstructionOpcode",
+              "FPUDataPointer", "FPUInstructionPointer", "FPUPointerSelector", "FPUDataSelector")
 
 
 def _float_x86(m: str, b: str, ops: list, registers: dict) -> list:
@@ -825,7 +832,14 @@ def _float_x86(m: str, b: str, ops: list, registers: dict) -> list:
         return _refuse(f"{m}: x86 FMA3/FMA4 fused multiply-add; the chip's NaN-propagation order is not "
                        "verified on Intel/AMD hardware (Rosetta 2 disagrees with the documented order), so it "
                        "is refused in strict NaN mode")
-    if not any(o.opcode in _FLOAT_OPS for o in ops):
+    floaty = any(o.opcode in _FLOAT_OPS for o in ops)
+    if not floaty and (m.startswith("f") or m in ("emms", "femms")
+                       or any(_touches(ops, registers.get(r), reads=True, writes=True) for r in _X87_STATE)):
+        # fnclex, fninit, fldcw, fnsave / frstor, fldenv / fnstenv, fxch, ...: every x87 instruction (they all
+        # start with f) and anything else that touches the x87 status, control or tag word (review round 4).
+        return _refuse(f"{m}: x87 state (status, control or tag word, x87 registers), which the prover does not "
+                       "model and the caller can see")
+    if not floaty:
         return ops
     size = _bad_float_size(ops)
     if size is not None:
