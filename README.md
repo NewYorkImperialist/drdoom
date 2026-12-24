@@ -632,10 +632,12 @@ DrDoom reads untrusted binaries and compiles C written by a language model, so:
   symbolic links, FIFOs, sockets or devices, every tool call writes into a new folder of its
   own, and DrDoom reads back only the one file it expects from there, refusing links and
   anything that isn't a regular file. As a second layer, DrDoom checks the C: only
-  `<stdint.h>`, `<stddef.h>` and `<stdbool.h>` may be included, inline assembly, `.incbin`,
-  include probes, pragmas (`#pragma`, `_Pragma`), token pasting in macros and stray carriage
-  returns are refused, clang's list of the files it opened must name nothing but the C and
-  clang's own headers, and lld ignores libraries named inside object files. These checks give
+  `<stdint.h>`, `<stddef.h>`, `<stdbool.h>` and `<stdarg.h>` may be included, inline assembly,
+  `.incbin`, include probes, pragmas (`#pragma`, `_Pragma`), attributes, token pasting in macros
+  and stray carriage returns are refused, clang's list of the files it opened must name nothing
+  but the C and those headers, the compiled object may hold only the sections plain C makes
+  (no `section`, constructor, `retain` or ifunc), and lld ignores libraries named inside object
+  files. These checks give
   the model useful feedback; the sandbox is the boundary. If no sandbox works, DrDoom refuses
   to compile (see [Sandbox](#sandbox)). Compiler messages about any file other than the C itself are dropped before they reach the
   agent, and `report.json` keeps only the error lines.

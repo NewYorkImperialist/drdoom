@@ -170,3 +170,49 @@ def test_a_null_directive_does_not_swallow_the_next_line():
     # `#` alone is the null directive; reading on past its newline took the next line as its text.
     p = problems(HEAD + "#\n#include <emmintrin.h>\n" + BODY)
     assert any("emmintrin.h" in m and "not allowed" in m for m in p), p
+
+
+# --- raw strings as clang reads them (review of the attribute check, section 3) ------------------------
+# clang takes `"` as a raw-string delimiter character, and `$` continues an identifier: a lexer that disagreed
+# read a comment (or a string) where clang sees code, and hid an attribute or a vector type in it.
+
+RAW_HIDES = [
+    'static const char s[] = R""(/*)"";\n[[gnu::used, gnu::section(".x")]] static int g = 1;\n'
+    'static const char t[] = R""(*/)"";\n',
+    'static const char s[] = R""(/*)"";\n__attribute__((used, section(".x"))) static int g = 1;\n'
+    'static const char t[] = R""(*/)"";\n',
+    'static const char s[] = R""(/*)"";\ntypedef int v4 __attribute__((vector_size(16)));\n'
+    'static const char t[] = R""(*/)"";\n',
+    '#if 0\n$R"x(\n#endif\n__attribute__((used, section(".x"))) static int g = 1;\n#if 0\n)x"\n#endif\n',
+    '#if 0\n\u00e9R"x(\n#endif\n__attribute__((used, section(".x"))) static int g = 1;\n#if 0\n)x"\n#endif\n',
+]
+RAW_IDS = ["quote-delimiter-brackets", "quote-delimiter-attribute", "quote-delimiter-vector", "dollar-prefix",
+           "non-ascii-prefix"]
+
+
+@pytest.mark.parametrize("src", RAW_HIDES, ids=RAW_IDS)
+def test_raw_strings_hide_no_attribute(src):
+    p = problems(HEAD + src + BODY)
+    assert any("attribute" in m and "not allowed" in m for m in p), p
+
+
+def test_a_number_after_a_dollar_hides_nothing():
+    # clang: identifier `$1`, `.`, `__attribute__`; a pp-number `1.__attribute__` would hide the word
+    p = problems(HEAD + "#define X $1.__attribute__((section(\".x\")))\n" + BODY)
+    assert any("attribute" in m and "not allowed" in m for m in p), p
+
+
+@pytest.mark.parametrize("src", [
+    'static const char s[] = R""(x)"";\n',
+    'static const char s[] = R"!#(a)b"c)!#";\n',
+    "static const char s[] = u8R\"(\n/* not a comment */\n)\";\n",
+])
+def test_raw_strings_clang_accepts_still_lex(src):
+    assert problems(HEAD + src + BODY) == []
+
+
+@pytest.mark.parametrize("word", ["__seg_gs", "__seg_fs"])
+def test_x86_segment_qualifiers_are_refused(word):
+    # clang predefines them as __attribute__((address_space(256))) and (257) on x86
+    p = problems(HEAD + f"uint32_t f(uint32_t x) {{ return *(uint32_t {word} *)(uintptr_t)x; }}\n")
+    assert any(word in m and "not allowed" in m for m in p), p

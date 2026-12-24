@@ -132,7 +132,7 @@ TY = ", ".join(["long"] * N)
 CAP_F = f"typedef long (*cb)({TY});\n" + "long f(cb g, long x) {{ return g({args}) + 1; }}\n"
 CAP_A = CAP_F.format(args=", ".join(["x"] * N))
 CAP_B = CAP_F.format(args=", ".join(["x"] * (N - 1) + ["x + 1"]))
-AL_T = ("typedef struct { long a; } __attribute__((aligned(32))) A32;\n"
+AL_T = ("typedef struct { _Alignas(32) long a; } A32;\n"    # aligned like aligned(32): the build refuses attributes
         "typedef long (*cb)(long, long, long, long, long, long, long, A32);\n")
 AL_F = "long f(cb g, long x) {{ A32 s = {{ x + {k} }}; return g(1, 2, 3, 4, 5, 6, x, s) + 1; }}\n"
 

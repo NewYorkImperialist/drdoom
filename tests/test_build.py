@@ -424,3 +424,122 @@ def test_attributes_are_refused_after_preprocessing(src, step):
 ])
 def test_no_false_attribute_alarm_after_preprocessing(src):
     assert build.recompile(src, "f", AARCH64, {}).code
+
+
+# -- the text checks' lexer must read raw strings as clang does, and what attributes make is refused in the
+# compiled object whatever their spelling (review of the attribute check, section 3) ----------------------
+
+RAW_HIDES = [
+    'static const char s[] = R""(/*)"";\n[[gnu::used, gnu::section(".x")]] static int g = 1;\n'
+    'static const char t[] = R""(*/)"";\nint f(void) { return g + s[0] + t[0]; }\n',
+    'static const char s[] = R""(/*)"";\n__attribute__((used, section(".x"))) static int g = 1;\n'
+    'static const char t[] = R""(*/)"";\nint f(void) { return g + s[0] + t[0]; }\n',
+    '#if 0\n$R"x(\n#endif\n__attribute__((used, section(".x"))) static int g = 1;\n#if 0\n)x"\n#endif\n'
+    "int f(void) { return g; }\n",
+]
+
+
+@pytest.mark.parametrize("src", RAW_HIDES, ids=["brackets", "attribute", "dollar"])
+def test_raw_strings_hide_no_attribute_from_the_build(src):
+    with pytest.raises(build.BuildError, match="attribute|raw string prefix"):
+        build.recompile(src, "f", AARCH64, {})
+
+
+@pytest.mark.parametrize("word", ["__seg_gs", "__seg_fs"])
+def test_x86_segment_qualifiers_are_refused_by_the_build(word):
+    from drdoom.arch import ARCHES
+    with pytest.raises(build.BuildError, match=word):
+        build.recompile(f"int f(long p) {{ return *(int {word} *)p; }}\n", "f", ARCHES["x86_64"], {})
+
+
+@pytest.fixture
+def no_attribute_text_check(monkeypatch):
+    """The object check on its own, as if a spelling got past the text checks."""
+    monkeypatch.setattr(build, "_check_attributes", lambda pre, c_source: None)
+
+
+OBJECT_EFFECTS = {
+    "section": '__attribute__((section(".x"))) int g = 1;\nint f(void) { return g; }\n',
+    "text-section": '__attribute__((section(".text.x"))) int f(void) { return 1; }\n',
+    # calling out: -O2 drops a constructor it can run at compile time
+    "constructor": "extern void ext(void);\n__attribute__((constructor)) void init(void) { ext(); }\n"
+                   "int f(void) { return 0; }\n",
+    "destructor": "extern void ext(void);\n__attribute__((destructor)) void fini(void) { ext(); }\n"
+                  "int f(void) { return 0; }\n",
+    "retain": "__attribute__((used, retain)) static int q = 3;\nint f(void) { return 0; }\n",
+    "ifunc": "static int impl(void) { return 1; }\nstatic void *pick(void) { return (void *)impl; }\n"
+             "int g(void) __attribute__((ifunc(\"pick\")));\nint f(void) { return g(); }\n",
+}
+
+
+@pytest.mark.parametrize("src", OBJECT_EFFECTS.values(), ids=OBJECT_EFFECTS.keys())
+@pytest.mark.parametrize("arch_name", ["aarch64", "x86_64"])
+def test_what_attributes_make_is_refused_in_the_object(src, arch_name, no_attribute_text_check):
+    from drdoom.arch import ARCHES
+    with pytest.raises(build.BuildError, match="compiled object"):
+        build.recompile(src, "f", ARCHES[arch_name], {"ext": 0x1000})
+
+
+def test_a_library_named_in_the_object_is_refused(monkeypatch):
+    monkeypatch.setattr(build, "_clean_source", lambda s: s)         # the pragma word check off
+    monkeypatch.setattr(build, "_check_preprocessed", lambda *a, **k: None)
+    with pytest.raises(build.BuildError, match="compiled object has a section '.deplibs'"):
+        build.recompile('#pragma comment(lib, "m")\n' + OK, "f", AARCH64, {})
+
+
+def test_what_attributes_make_is_refused_in_the_apple_object(no_attribute_text_check, monkeypatch):
+    monkeypatch.setattr(build, "_check_ir", lambda ir: None)      # the object check on its own
+    src = '__attribute__((section("__DATA,__x"))) int g = 1;\nint f(void) { return g; }\n'   # Mach-O spelling
+    with pytest.raises(build.BuildError, match="compiled object"):
+        build.recompile(src, "f", AARCH64, {}, abi="apple-arm64")
+
+
+@pytest.mark.parametrize("src", [OBJECT_EFFECTS[k] for k in ("section", "constructor", "ifunc")],
+                         ids=["section", "constructor", "ifunc"])
+def test_what_attributes_make_is_refused_in_the_ir(src, no_attribute_text_check):
+    with pytest.raises(build.BuildError, match="compiled C"):
+        build.emit_ir(src, AARCH64)
+
+
+# Plain C that puts something in every section clang -O2 makes for it: constants of each size, strings
+# (narrow and wide), a jump table, read-only pointers (relocated), data, bss, thread-locals, a variadic.
+PLAIN_SECTIONS = r"""#include <stdint.h>
+#include <stddef.h>
+#include <stdarg.h>
+extern _Thread_local int tl;
+_Thread_local int tl2 = 3;
+_Thread_local int tl3;
+static const char *msg = "hello";
+const uint32_t *wide = (const uint32_t *)U"wide";
+const uint16_t *wide16 = (const uint16_t *)u"w16";
+static const uint32_t tbl[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+double dd = 3.5;
+int gdata = 5;
+int gbss;
+const int *const pp = &gdata;
+float fk(float x) { return x * 1.25f + 3.0f; }
+double dk(double x) { return x * 1.2345 + dd; }
+int sw(int x) { switch (x) { case 0: return 3; case 1: return 7; case 2: return 9; case 3: return 11;
+                             case 4: return 13; case 5: return 2; case 6: return 99; default: return 0; } }
+int v(int n, ...) { va_list ap; va_start(ap, n); int r = va_arg(ap, int); va_end(ap); return r; }
+__int128 m(__int128 a, __int128 b) { return a * b; }
+long f(int i) {
+    static const char *t[] = {"a", "bb", "ccc"};
+    struct { long a[8]; } s = {{1, 2, 3, 4, 5, 6, 7, 8}};
+    tl3 = i;
+    return t[i & 1][0] + msg[0] + wide[0] + wide16[0] + tbl[i & 7] + s.a[i & 7] + *pp + gbss + tl + tl2 + sw(i)
+           + v(1, i) + (long)fk((float)i) + (long)dk(i) + (long)m(i, 3);
+}
+"""
+
+
+@pytest.mark.parametrize("arch_name,abi", [("aarch64", ""), ("x86_64", ""), ("aarch64", "apple-arm64")])
+def test_plain_c_sections_are_not_refused(arch_name, abi):
+    from drdoom.arch import ARCHES
+    try:
+        # x86 -fno-pic code reaches its data with 32-bit absolute addresses: link it low
+        assert build.recompile(PLAIN_SECTIONS, "f", ARCHES[arch_name], {"tl": 0x1000}, base=0x40_0000,
+                               abi=abi).code
+    except build.Unsupported:
+        assert abi
+    assert build.emit_ir(PLAIN_SECTIONS, ARCHES[arch_name], abi)

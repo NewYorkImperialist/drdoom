@@ -636,14 +636,17 @@ C_STD = "gnu17"
 
 # One token-level pass, left to right: a pp-number, a raw string, a string or character literal, or a comment.
 # Literals are emptied and comments become a space, so a word inside them is not code, and a "/*" inside a
-# string can't hide the code after it. Raw strings: clang accepts R"d(...)d" in gnu17. A string or character
+# string can't hide the code after it. Raw strings: clang accepts R"d(...)d" in gnu17, with a delimiter of up to
+# 16 printable ASCII characters other than space, ( ) and \ (`"` included), and only where the prefix starts a
+# token: after `$` or a non-ASCII character it continues an identifier, as a number does. A string or character
 # literal ends at the end of its line, as in clang, even after a backslash (a backslash and a newline that
 # were a line splice are already gone); one that ends there unclosed is refused (`_literal_problems`).
 # The lookahead (the characters a lexeme can start with) only makes it quicker.
 _LEXEME = re.compile(
     r"(?=[\d.'\"/uULR])(?:"
-    r"(?P<num>(?<![\w.])\.?\d(?:[eEpP][+-]|[\w.])*+)"
-    r"|(?P<raw>(?<!\w)(?:u8|[uUL])?R\"(?P<delim>[^\s()\\\"]{0,16})\(.*?(?:\)(?P=delim)\"|\Z))"
+    r"(?P<num>(?<![\w.$\u0080-\U0010FFFF])\.?\d(?:[eEpP][+-]|[\w.])*+)"
+    r"|(?P<raw>(?<![\w$\u0080-\U0010FFFF])(?:u8|[uUL])?R\"(?P<delim>[!-'*-\[\]-~]{0,16})\("
+    r".*?(?:\)(?P=delim)\"|\Z))"
     r"|(?P<str>\"(?:\\[^\n]|[^\"\\\n])*+(?P<str_end>\")?)"
     r"|(?P<chr>'(?:\\[^\n]|[^'\\\n])*+(?P<chr_end>')?)"
     r"|(?P<com>/\*.*?(?:\*/|\Z)|//[^\n]*))", re.S)
@@ -679,12 +682,27 @@ def _directive_text(c_source: str) -> str:
 
 def _literal_problems(c_source: str) -> list[str]:
     """A string or character literal with no closing quote on its line: clang warns and reads on, and a check
-    that guessed differently where it ends would search the wrong text."""
+    that guessed differently where it ends would search the wrong text. Also `ambiguous_raw_prefix`."""
+    if ambiguous_raw_prefix(c_source):
+        return ["c_source has a raw string prefix (R\") right after a $ or a non-ASCII character, which is not "
+                "allowed; put a space before it, or remove the character"]
     for m in _LEXEME.finditer(_spliced(c_source)):
         if (m.group("str") and not m.group("str_end")) or (m.group("chr") and not m.group("chr_end")):
             return ["c_source has an unterminated string or character literal (a \" or ' with no closing quote "
                     "on its line), which is not allowed; close it"]
     return []
+
+
+_AFTER_IDENTIFIER_CHAR = re.compile(r"[$\u0080-\U0010FFFF](?:u8|[uUL])?R\Z")
+
+
+def ambiguous_raw_prefix(c_source: str) -> bool:
+    """A string (outside comments and literals) whose quote follows `R` after a `$` or a non-ASCII character.
+    The lexer reads an identifier and a plain string there; whether clang does depends on which non-ASCII
+    characters it takes in identifiers, which this doesn't model, so the text is refused instead."""
+    text = _spliced(c_source)
+    return any(m.group("str") and _AFTER_IDENTIFIER_CHAR.search(text, max(0, m.start() - 4), m.start())
+               for m in _LEXEME.finditer(text))
 
 
 # Rule 8: no attributes in any spelling. Callee prototypes reach the model with attributes stripped
@@ -693,7 +711,8 @@ def _literal_problems(c_source: str) -> list[str]:
 # `[[` (two `[` tokens in a row, `<:` is a digraph for `[`) only ever starts a C23 attribute. Not seen here:
 # an expansion that puts two `[` side by side (an empty macro between them, or a macro argument that starts
 # with `[`); that needs the preprocessor, which this check doesn't run (build._check_attributes does).
-_ATTRIBUTE_WORD = re.compile(r"\b(?:__attribute__|__attribute|__declspec)\b")
+# `__seg_gs` and `__seg_fs`: clang predefines them on x86 as __attribute__((address_space(256 and 257))).
+_ATTRIBUTE_WORD = re.compile(r"\b(?:__attribute__|__attribute|__declspec|__seg_gs|__seg_fs)\b")
 _DOUBLE_BRACKET = re.compile(r"\[\s*\[")
 # Rule 8: no vector types. Attributes that make one (refused above too, named here for a clearer message),
 # and the vector type names clang knows without a header (aarch64 __Int32x4_t, SVE __SVInt32_t) or that the

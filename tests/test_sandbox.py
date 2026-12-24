@@ -48,9 +48,12 @@ def clean_state(monkeypatch):
 
 @pytest.fixture
 def no_text_checks(monkeypatch):
-    """build.py's text checks off: the C reaches clang exactly as written."""
+    """build.py's checks off: the C reaches clang exactly as written, and what clang makes of it reaches lld
+    (the object check would refuse a `.deplibs` section, for one)."""
     monkeypatch.setattr(build, "_clean_source", lambda s: s)
     monkeypatch.setattr(build, "_check_preprocessed", lambda *a, **k: None)
+    monkeypatch.setattr(build, "_check_object", lambda data: None)
+    monkeypatch.setattr(build, "_check_ir", lambda ir: None)
 
 
 @pytest.fixture(params=_backend_params())

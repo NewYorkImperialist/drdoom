@@ -19,6 +19,8 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
+import lief
+
 from drdoom import binfmt, sandbox, scribe
 from drdoom.contract import APPLE_ARM64
 from drdoom.arch import Arch
@@ -516,6 +518,7 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
         _check_preprocessed(cflags, src, c_source)
         data, _ = _produce(work, obj.name, lambda out: [*cflags, "-c", "-o", str(out), str(src)],
                            "compile recovered C", (src,), own=str(src))
+        _check_object(data)
         _put(obj, data)
 
     def link(out: Path, pins: dict[str, int] = pinned) -> list[str]:
@@ -706,10 +709,49 @@ def _check_attributes(pre: str, c_source: str) -> None:
     if scribe._DOUBLE_BRACKET.search(scribe._code_text(pre).replace("<:", "[")):
         raise BuildError("after preprocessing, the C uses a [[...]] attribute, which is not allowed "
                          "(recovered C needs no attributes)", "")
+    if scribe.ambiguous_raw_prefix(c_source):
+        raise BuildError("the C has a raw string prefix (R\") right after a $ or a non-ASCII character, which "
+                         "is not allowed", "")
     m = scribe._ATTRIBUTE_WORD.search(scribe._code_text(c_source))
     if m:
         raise BuildError(f"the C uses {m.group(0)!r} (an attribute), which is not allowed "
                          "(recovered C needs no attributes)", "")
+
+
+# What attributes make, checked where it lands, so no spelling of them matters (the text checks above go
+# through a lexer that imitates clang's, and a disagreement hid attributes from them before).
+# The sections clang -O2 puts plain C in, in an ELF relocatable object (sections a function or variable is
+# given its own, by `section` or `retain`, have other names). The merge sections are named by entry size.
+_OBJECT_SECTION = re.compile(r"|\.(?:text|data|bss|rodata|tdata|tbss)|\.rodata\.(?:cst\d+|str\d+\.\d+)"
+                             r"|\.rela?\.(?:text|data|rodata|tdata)"
+                             r"|\.(?:comment|note\.GNU-stack|llvm_addrsig|symtab|strtab|shstrtab)")
+_SHF_GNU_RETAIN = 0x200000
+# In the frontend's IR (before any pass: -O2 drops a constructor that does nothing): a section, the lists
+# that keep or run a function (`used`, `constructor`, `destructor`), an alias or ifunc.
+_IR_ATTRIBUTE = re.compile(r'\bsection "|^@llvm\.(?:used|compiler\.used|global_ctors|global_dtors)\b|'
+                           r"^@(?:\"[^\"\n]*\"|[-\w.$]+)\s*=\s*(?:\w+\s+)*?(?:alias|ifunc)\b", re.M)
+
+
+def _check_object(data: bytes) -> None:
+    """The compiled object holds only the sections plain C makes, none kept by `retain`, and no ifunc."""
+    obj = lief.ELF.parse(data)
+    if obj is None:
+        raise BuildError("could not read the compiled object", "")
+    for sec in obj.sections:
+        if not _OBJECT_SECTION.fullmatch(sec.name) or sec.flags & _SHF_GNU_RETAIN:
+            raise BuildError(f"the compiled object has a section {sec.name[:40]!r} that plain C doesn't make, "
+                             "which is not allowed (recovered C needs no attributes)", "")
+    for sym in obj.symbols:
+        if sym.type == lief.ELF.Symbol.TYPE.GNU_IFUNC:
+            raise BuildError("the compiled object has an ifunc, which is not allowed (recovered C needs no "
+                             "attributes)", "")
+
+
+def _check_ir(ir: str) -> None:
+    m = _IR_ATTRIBUTE.search(ir)
+    if m:
+        raise BuildError(f"the compiled C has {m.group(0).strip()[:40]!r}, which plain C doesn't make and is not "
+                         "allowed (recovered C needs no attributes)", "")
 
 
 def frontend_flags(arch: Arch, abi: str = "") -> list[str]:
@@ -740,6 +782,7 @@ def emit_ir(c_source: str, arch: Arch, abi: str = "", workdir: Path | None = Non
     ir = data.decode(errors="replace")
     if _IR_ASM.search(ir):
         raise BuildError("the compiled C contains inline assembly, which is not allowed", "")
+    _check_ir(ir)
     return ir
 
 
@@ -771,6 +814,7 @@ def _compile_apple_arm64(src: Path, obj: Path, work: Path, arch: Arch) -> str | 
     ir = data.decode(errors="replace")
     if _IR_ASM.search(ir):
         raise BuildError("the compiled C contains inline assembly, which is not allowed", "")
+    _check_ir(ir)
     problem = apple_abi_problem(ir)
     ll = work / f"{src.stem}.ll"
     _put(ll, retarget_ir(ir, elf_target(arch)).encode())
@@ -778,6 +822,7 @@ def _compile_apple_arm64(src: Path, obj: Path, work: Path, arch: Arch) -> str | 
         clang(), f"--target={arch.clang_target_elf}", *COMMON_CFLAGS, *RECOMPILE_CFLAGS, "-ffixed-x18",
         "-mno-outline-atomics", "-Wno-unused-command-line-argument", "-fno-color-diagnostics",
         "-c", "-o", str(out), str(ll)], "compile recovered C (retargeted IR)", (ll,))
+    _check_object(data)
     _put(obj, data)
     return problem
 
