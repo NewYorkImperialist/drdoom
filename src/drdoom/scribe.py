@@ -30,6 +30,7 @@ Request route, and why (checked against the claude-api skill docs and the instal
 from __future__ import annotations
 
 import logging
+import bisect
 import re
 import secrets
 import unicodedata
@@ -592,6 +593,281 @@ def _directive_problems(c_source: str) -> list[str]:
     return problems
 
 
+# One token-level pass, left to right: a pp-number, a raw string, a string or character literal, or a comment.
+# Literals are emptied and comments become a space, so a word inside them is not code, and a "/*" inside a
+# string can't hide the code after it. Raw strings: clang accepts R"d(...)d" in its default C mode.
+_LEXEME = re.compile(
+    r"(?P<num>(?<![\w.])\.?\d(?:[eEpP][+-]|'\w|[\w.])*)"
+    r"|(?P<raw>(?<!\w)(?:u8|[uUL])?R\"(?P<delim>[^\s()\\\"]{0,16})\(.*?(?:\)(?P=delim)\"|\Z))"
+    r"|(?P<str>\"(?:\\.|[^\"\\\n])*\"?)"
+    r"|(?P<chr>'(?:\\.|[^'\\\n])*'?)"
+    r"|(?P<com>/\*.*?(?:\*/|\Z)|//[^\n]*)", re.S)
+
+
+def _code_text(c_source: str) -> str:
+    """c_source as clang's tokenizer sees it, for word searches: spliced lines joined, comments one space,
+    string and character literals empty, numbers `0` (so `1.e5` is no `.e5` member access)."""
+    def sub(m: re.Match) -> str:
+        if m.group("num"):
+            return "0"
+        if m.group("com"):
+            return " "
+        return "0" if m.group("chr") else '""'
+    return _LEXEME.sub(sub, re.sub(r"\\[ \t]*\n", "", c_source.replace("\r\n", "\n")))
+
+
+# Rule 8: no attributes in any spelling. Callee prototypes reach the model with attributes stripped
+# (cproto.ghidra_to_c), and nothing the prompt asks for needs one. Searched as words in the text, so a macro
+# that holds one is caught where it is defined (build refuses `##`, so no macro can paste a name together).
+# `[[` (two `[` tokens in a row, `<:` is a digraph for `[`) only ever starts a C23 attribute. Not seen here:
+# an expansion that puts two `[` side by side (an empty macro between them, or a macro argument that starts
+# with `[`); that needs the preprocessor, which this check doesn't run.
+_ATTRIBUTE_WORD = re.compile(r"\b(?:__attribute__|__attribute|__declspec)\b")
+_DOUBLE_BRACKET = re.compile(r"\[\s*\[")
+# Rule 8: no vector types. Attributes that make one (refused above too, named here for a clearer message),
+# and the vector type names clang knows without a header (aarch64 __Int32x4_t, SVE __SVInt32_t) or that the
+# refused headers (<arm_neon.h>, <arm_sve.h>, <immintrin.h>, ...) would declare.
+_VECTOR = re.compile(
+    r"\b(?:vector_size|ext_vector_type|neon_vector_type|neon_polyvector_type|arm_sve_vector_bits|"
+    r"riscv_rvv_vector_bits|matrix_type"
+    r"|__m(?:64|128|256|512)\w*"                                       # x86 SSE/AVX
+    r"|__v\d+[a-z]{2,3}"                                               # x86 header internals (__v4sf)
+    r"|_*(?:[Uu]?[Ii]nt|[Ff]loat|[Pp]oly|[Bb][Ff]loat|[Mm][Ff]loat)\d+x\d+(?:x\d+)?_t"    # NEON
+    r"|__SV\w+_t|__clang_sv\w+|sv(?:u?int|float|bfloat|mfloat|bool|count)\w*_t"         # SVE
+    r"|__rvv_\w+)\b")
+
+
+def _attribute_problems(code: str) -> list[str]:
+    problems = [f"c_source uses {w}, which is not allowed; remove it (recovered C needs no attributes)"
+                for w in dict.fromkeys(_ATTRIBUTE_WORD.findall(code))]
+    if _DOUBLE_BRACKET.search(code.replace("<:", "[")):
+        problems.append("c_source uses a [[...]] attribute, which is not allowed; remove it "
+                        "(recovered C needs no attributes)")
+    problems += [f"c_source uses {w!r} (a vector type), which is not allowed; use plain integer types and "
+                 "handle one element at a time" for w in dict.fromkeys(_VECTOR.findall(code))]
+    return problems
+
+
+# Rule 9: a `_Static_assert(offsetof(T, field) == ...)` for each struct field the code uses. Found without a C
+# parser, so only where it is certain: a field counts as used when `.name` or `->name` appears (outside the
+# asserts and #include lines), and it is required of the one struct or union defined here that has a field of
+# that name. When several have one, it is required only if it is for each of them, and any of them having an
+# assert for it is enough (which one the code means would take type checking), and so is an assert naming a type this can't resolve (a typedef of a typedef, a
+# macro): so a missing assert can go unseen, but a present one is never reported missing. Not required: bit-fields (offsetof can't name them) and a union's own members
+# (always at offset 0). A field of an anonymous struct or union member belongs to the type around it.
+_C_KEYWORDS = frozenset(
+    "auto bool break case char const continue default do double else enum extern float for goto if inline int "
+    "long register restrict return short signed sizeof static struct switch typedef union unsigned void "
+    "volatile while _Alignas _Atomic _Bool _Complex _Noreturn _Thread_local alignas __restrict".split())
+_AGGREGATE_HEAD = re.compile(r"\b(struct|union|enum)\b\s*(\w*)\s*\{")
+_STATIC_ASSERT = re.compile(r"\b(?:_Static_assert|static_assert)\s*\(")
+_OFFSETOF = re.compile(r"\boffsetof\s*\(")
+_MEMBER_USE = re.compile(r"(?:\.|->)\s*([A-Za-z_]\w*)")
+_TYPEDEF_OF_TAG = re.compile(r"\btypedef\s+(?:(?:const|volatile)\s+)*(struct|union)\s+(\w+)\s+(\w+)\s*;")
+_OPEN, _CLOSE = "([{", ")]}"
+_MAX_NESTING = 32
+
+
+def _closers(text: str) -> dict[int, int]:
+    """Index of every opening bracket -> index of the bracket closing it (len(text) if none), in one pass."""
+    out, stack = {}, []
+    for j, ch in enumerate(text):
+        if ch in _OPEN:
+            stack.append(j)
+        elif ch in _CLOSE and stack:
+            out[stack.pop()] = j
+    out.update((j, len(text)) for j in stack)
+    return out
+
+
+def _match_close(text: str, i: int) -> int:
+    """Index of the bracket closing the one at text[i], or len(text) if it never closes."""
+    depth = 0
+    for j in range(i, len(text)):
+        if text[j] in _OPEN:
+            depth += 1
+        elif text[j] in _CLOSE:
+            depth -= 1
+            if depth == 0:
+                return j
+    return len(text)
+
+
+def _split_top(text: str, sep: str) -> list[str]:
+    """`text` split at each `sep` outside brackets."""
+    parts, depth, start = [], 0, 0
+    for j, ch in enumerate(text):
+        if ch in _OPEN:
+            depth += 1
+        elif ch in _CLOSE:
+            depth -= 1
+        elif ch == sep and depth == 0:
+            parts.append(text[start:j])
+            start = j + 1
+    parts.append(text[start:])
+    return parts
+
+
+def _strip_groups(text: str) -> str:
+    """`text` without its bracketed groups (array sizes, _Alignas(...))."""
+    out, depth = [], 0
+    for ch in text:
+        if ch in _OPEN:
+            depth += 1
+        elif ch in _CLOSE:
+            depth = max(depth - 1, 0)
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def _declarator_name(decl: str) -> str | None:
+    """The member a declarator names (`*next`, `tag[4]`, `(*cb)(uint32_t)`, `const char *const name`),
+    None for a bit-field or when there is no name."""
+    m = re.search(r"\(\s*\*[\s*]*(?:(?:const|volatile|restrict)\b[\s*]*)*([A-Za-z_]\w*)", decl)
+    if m:
+        return m.group(1)
+    flat = _strip_groups(decl)
+    if ":" in flat:
+        return None
+    words = [w for w in re.findall(r"[A-Za-z_]\w*", flat) if w not in _C_KEYWORDS]
+    return words[-1] if words else None
+
+
+def _members(body: str, in_union: bool, depth: int = 0) -> dict[str, bool]:
+    """name -> whether its offset needs an assert, for the members declared in a struct or union body."""
+    fields: dict[str, bool] = {}
+    if depth > _MAX_NESTING:
+        return fields
+    for decl in _split_top(body, ";"):
+        decl = decl.strip()
+        if not decl or _STATIC_ASSERT.match(decl):
+            continue
+        rest = decl
+        m = _AGGREGATE_HEAD.search(decl)
+        if m:
+            close = _match_close(decl, m.end() - 1)
+            rest = decl[close + 1:]
+            if not rest.strip() and m.group(1) != "enum" and not m.group(2):     # anonymous member
+                for name, need in _members(decl[m.end():close], m.group(1) == "union", depth + 1).items():
+                    fields[name] = need or not in_union
+                continue
+            rest = "int " + rest
+        for d in _split_top(rest, ","):
+            name = _declarator_name(d)
+            if name:
+                fields[name] = not in_union
+    return fields
+
+
+@dataclass
+class _Aggregate:
+    kind: str                       # struct | union
+    spellings: list[str]            # how offsetof may name it: "struct tag", typedef names
+    fields: dict[str, bool]
+
+
+def _aggregates(code: str, closers: dict[int, int]) -> list[_Aggregate] | None:
+    """Every struct and union defined (with a body) in `code`, except anonymous members. None when they nest
+    deeper than any real layout does (each body is read once per level)."""
+    semis = [j for j, ch in enumerate(code) if ch == ";"]
+    stops = [j for j, ch in enumerate(code) if ch in ";{}"]
+    tag_typedefs: dict[str, list[str]] = {}
+    for kind, tag, name in _TYPEDEF_OF_TAG.findall(code):
+        tag_typedefs.setdefault(f"{kind} {tag}", []).append(name)
+    heads, open_bodies = [], []                         # bodies around the current head (they nest)
+    for m in _AGGREGATE_HEAD.finditer(code):
+        if m.group(1) == "enum":
+            continue
+        close = closers[m.end() - 1]
+        while open_bodies and open_bodies[-1] < m.start():
+            open_bodies.pop()
+        heads.append((m, close, bool(open_bodies)))
+        open_bodies.append(close)
+        if len(open_bodies) > _MAX_NESTING:
+            return None
+    out = []
+    for m, close, nested in heads:
+        kind, tag = m.group(1), m.group(2)
+        k = bisect.bisect_right(semis, close)
+        after = code[close + 1:min(semis[k] if k < len(semis) else len(code), close + 4096)]   # declarators
+        if nested and not tag and not after.strip():
+            continue                                    # an anonymous member: its fields are the outer type's
+        k = bisect.bisect_left(stops, m.start())
+        start = stops[k - 1] if k else -1
+        spellings = [f"{kind} {tag}"] if tag else []
+        if re.search(r"\btypedef\b", code[start + 1:m.start()]):
+            spellings += [d.strip() for d in _split_top(after, ",") if re.fullmatch(r"\s*[A-Za-z_]\w*\s*", d)]
+        spellings += tag_typedefs.get(f"{kind} {tag}", []) if tag else []
+        out.append(_Aggregate(kind, spellings, _members(code[m.end():close], kind == "union")))
+    return out
+
+
+def _layout_problems(code: str) -> list[str]:
+    if re.search(r"^[ \t]*#[ \t]*define\b[^\n]*\b(?:offsetof|_Static_assert|static_assert)\b", code, re.M):
+        return []           # asserts written through a macro (CHECK(S, f, 8)): which fields they name is unknown
+    closers = _closers(code)
+    asserted: set[tuple[str, str]] = set()      # (type as written, field): offsetof(type, field...)
+    loose: set[str] = set()                     # fields named after the first in a designator (s.b, a[1].c),
+                                                #   or by an offsetof whose type isn't resolved here
+    kept, pos = [], 0                           # the code outside the asserts
+    for m in _STATIC_ASSERT.finditer(code):
+        if m.start() < pos:
+            continue
+        close = closers[m.end() - 1]
+        after = m.end()                         # an offsetof inside another's arguments is not read again
+        for o in _OFFSETOF.finditer(code, m.end(), close):
+            if o.start() < after:
+                continue
+            after = min(closers[o.end() - 1], close)
+            args = _split_top(code[o.end():after], ",")
+            if len(args) < 2:
+                continue
+            path = re.findall(r"[A-Za-z_]\w*", _strip_groups(args[-1]))
+            ty = " ".join(w for w in ",".join(args[:-1]).split() if w not in ("const", "volatile"))
+            if path:
+                asserted.add((ty, path[0]))
+                loose.update(path[1:])
+        kept.append(code[pos:m.start()])
+        pos = close + 1
+    uses = re.sub(r"^[ \t]*#[ \t]*include\b[^\n]*", "", "".join(kept) + code[pos:], flags=re.M)
+    used = list(dict.fromkeys(_MEMBER_USE.findall(uses)))
+    types = _aggregates(code, closers)
+    if types is None:
+        return []
+    known = {s for t in types for s in t.spellings}
+    loose.update(f for ty, f in asserted if ty not in known)
+    owners_of: dict[str, list[_Aggregate]] = {}
+    for t in types:
+        for f in t.fields:
+            owners_of.setdefault(f, []).append(t)
+    missing_of: dict[int, list[str]] = {}
+    for f in used:
+        owners = owners_of.get(f, [])
+        if not owners or not all(o.fields[f] for o in owners):
+            continue                            # not a field here, or maybe one that needs no assert
+        if f in loose or any((s, f) in asserted for o in owners for s in o.spellings):
+            continue
+        for o in owners:
+            missing_of.setdefault(id(o), []).append(f)
+    problems = []
+    for t in types:
+        missing = missing_of.get(id(t))
+        if not missing:
+            continue
+        if t.spellings:
+            name = t.spellings[0]
+            problems.append(f"add _Static_assert(offsetof({name}, <field>) == <offset>, \"...\"); for each field "
+                            f"of {name} the code uses, with the offset the original uses; missing: "
+                            + ", ".join(missing))
+        else:
+            problems.append(f"a {t.kind} type the code uses has no name, so its layout can't be checked; give it "
+                            f"a tag ({t.kind} name {{ ... }}) and add _Static_assert(offsetof({t.kind} name, "
+                            "<field>) == <offset>, \"...\"); for each field the code uses; missing: "
+                            + ", ".join(missing))
+    return problems
+
+
 def check(request: ScribeRequest, result: ScribeOutput) -> list[str]:
     """Rule violations visible without compiling. Pass a non-empty list to `repair` as feedback."""
     problems = _directive_problems(result.c_source)
@@ -607,9 +883,9 @@ def check(request: ScribeRequest, result: ScribeOutput) -> list[str]:
             problems.append(f"global {g.name!r} has the same name as a function")
         if g.addr not in known:
             problems.append(f"global {g.name!r} at {g.address} is not a listed data or string address")
-    code = _COMMENT.sub(" ", result.c_source)
+    code = _code_text(result.c_source)
     for word, pattern in (("volatile", r"\bvolatile\b"), ("inline assembly", r"\b(?:__asm__|asm)\b"),
                           ("compiler builtins", r"\b__builtin_\w+")):
         if re.search(pattern, code):
             problems.append(f"c_source uses {word}, which is not allowed")
-    return problems
+    return problems + _attribute_problems(code) + _layout_problems(code)

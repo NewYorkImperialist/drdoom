@@ -44,6 +44,9 @@ CB = ("typedef long (*cb1)(long);\ntypedef long (*cb3)(long, long, long);\n"
       "struct S { cb1 fn; cb3 fn3; };\n")
 H_DEF = "__attribute__((noinline)) long h(long a) { __asm__ volatile(\"\" ::: \"memory\"); return a * 7; }\n"
 H_DECL = "long h(long);\n"
+# The layout checks the prompt asks for in the recovered C (scribe.check refuses used fields without them).
+CB_ASSERTS = ("#include <stddef.h>\n_Static_assert(offsetof(struct S, fn) == 0, \"fn\");\n"
+              "_Static_assert(offsetof(struct S, fn3) == 8, \"fn3\");\n")
 # Identical C: after h returns, the argument registers the callback doesn't take hold what h left there,
 # different unknowns in the two versions. Compared, they made this pair a counterexample.
 # (The callback is loaded before h runs: loading it after h's memory effect makes a much slower query.)
@@ -136,6 +139,8 @@ def test_second_result_register_of_a_wrongly_declared_callee_is_not_plain_proven
 CB2 = "typedef long (*cb2)(long, long);\nstruct S { cb2 fn; long *out; long x; };\n"
 # Same calls and stores; the rewrite keeps a temporary in r8 (x86-64), which the original never writes and
 # which is past f's three parameters: the two-argument callback can't be relying on it.
+CB2_ASSERTS = ("#include <stddef.h>\n_Static_assert(offsetof(struct S, fn) == 0, \"fn\");\n"
+               "_Static_assert(offsetof(struct S, out) == 8, \"out\");\n")
 SCRATCH_A = CB2 + """
 long f(struct S *s, long a, long b) {
     cb2 g = s->fn; long *o = s->out;
@@ -197,13 +202,14 @@ def test_argument_the_original_writes_is_compared(target):
 
 @targets
 def test_pipeline_junk_from_an_earlier_call_is_plain_proven(target):
-    rep, _ = check(target, CB + H_DEF + AFTER_3, CB + H_DECL + AFTER_3, "long f(struct S *s, long a)",
+    rep, _ = check(target, CB + H_DEF + AFTER_3, CB + CB_ASSERTS + H_DECL + AFTER_3, "long f(struct S *s, long a)",
                    {"h": "long h(long a)"})
     assert_plain_proven(rep)
 
 
 def test_pipeline_untouched_register_past_own_parameters_is_labelled():
-    rep, _ = check("x86_64-elf", SCRATCH_A, SCRATCH_B, "long f(struct S *s, long a, long b)")
+    rep, _ = check("x86_64-elf", SCRATCH_A, SCRATCH_B.replace(CB2, CB2 + CB2_ASSERTS, 1),
+                   "long f(struct S *s, long a, long b)")
     assert_not_plain_proven(rep)
     assert rep.verdict == pipeline.PROVEN_ASSUMING, (rep.verdict, rep.prover, rep.detail)
     assert any("declared parameter" in a for a in rep.assumes), rep.assumes

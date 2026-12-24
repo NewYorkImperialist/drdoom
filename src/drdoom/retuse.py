@@ -41,10 +41,10 @@ class ReturnUse:
 
 
 class _Lifter:
-    def __init__(self, arch: Arch):
+    def __init__(self, arch: Arch, reg: str | None = None):
         self.arch = arch
         self.ctx = pypcode.Context(arch.sleigh)
-        ret = self.ctx.registers[arch.ret_reg]
+        ret = self.ctx.registers[reg or arch.ret_reg]
         self.ret_lo, self.ret_hi = ret.offset, ret.offset + ret.size
 
     def insns(self, rng: CodeRange):
@@ -141,15 +141,16 @@ def _call_sites(lifter: _Lifter, rng: CodeRange, target: int):
 
 
 def return_use(arch: Arch, target: int, functions: dict[int, CodeRange], depth: int = 2,
-               noreturn: Callable[[int], bool] | None = None) -> ReturnUse:
+               noreturn: Callable[[int], bool] | None = None, reg: str | None = None) -> ReturnUse:
     """How many bytes of `target`'s return value its direct callers read (scanning all `functions`).
 
     `functions` maps each function entry in the binary to its code. Callers that return the value
     straight away are followed through their own call sites, up to `depth` levels. `noreturn(addr)`: the
     code at addr never returns (noreturn.py). The bytes after a call to such a target are not read: they are
-    not the caller's continuation (often they are the next function's code).
+    not the caller's continuation (often they are the next function's code). `reg`: another result register
+    to ask about instead (arch.ret_reg2: the second half of a 9-16 byte result; signature review 9 F1).
     """
-    lifter = _Lifter(arch)
+    lifter = _Lifter(arch, reg)
     return _use(lifter, target, functions, depth, set(), noreturn)
 
 

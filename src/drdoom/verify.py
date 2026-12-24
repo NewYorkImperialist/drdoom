@@ -20,7 +20,7 @@ import dataclasses
 import random
 from dataclasses import dataclass, field
 
-from drdoom import binfmt, build, equiv, replay
+from drdoom import abi_facts, binfmt, build, equiv, replay
 from drdoom.arch import Arch
 from drdoom.symex import Signature
 
@@ -28,6 +28,16 @@ from drdoom.symex import Signature
 # Differential testing alone (no proof) gives TESTED only with at least this many conclusive runs; fewer is
 # UNKNOWN with the count. One constant so the threshold is chosen in one place.
 MIN_CONCLUSIVE = 50
+
+# Label texts for what random testing leaves out that the prover has no label for (replay.SKIP_UNSET,
+# SKIP_NAN); left-out argument registers ("clobber", "ret2", "entry") use the prover's own texts
+# (Pair.skip_labels).
+SKIP_LABELS = {
+    replay.SKIP_UNSET: ("callees read no floating-point argument register the original leaves unset (random "
+                        "testing passed a value there in the recovered C only)"),
+    replay.SKIP_NAN: ("callers don't depend on the sign or payload bits of a NaN result (random testing saw "
+                      "the two versions return NaNs with different bits)"),
+}
 
 
 @dataclass
@@ -45,6 +55,11 @@ class FuzzReport:
     # A floating-point value the runs didn't compare (no float layout, an x87 value...): then no TESTED, however
     # many runs agree (review X1).
     float_blind: str = ""
+    # What the comparison left out that differed between the versions in at least one conclusive run with no
+    # difference (replay.skips_that_mattered: replay.SKIP_* keys, in replay.SKIP_ORDER), and the label text of
+    # each: what a TESTED verdict then rests on.
+    skipped: list[str] = field(default_factory=list)
+    assumes: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -67,6 +82,8 @@ class FuzzReport:
             d["max_visits"] = list(self.max_visits)
         if self.float_blind:
             d["float_blind"] = self.float_blind
+        if self.skipped:
+            d["skipped"], d["assumes"] = list(self.skipped), list(self.assumes)
         return d
 
 
@@ -156,6 +173,57 @@ class Pair:
         self.readonly = ([(a, a + len(d)) for im in images for a, d in im.rodata if d]
                          + [(s.addr, s.addr + len(s.data)) for im in images for s in im.segments
                             if not s.writable])
+        self._refusals: dict[int, str | None] = {}
+        self._names: dict[int, list[str]] | None = None
+
+    def call_refusal(self, addr: int) -> str | None:
+        """Why the prover can't model a direct call to `addr` in the original binary, or None (equiv.check's
+        call_refusal; also asked about every jump out of the function, which it takes for a tail call): a
+        function that returns twice, named by a symbol at that address (setjmp: main review 5, F2); a part of
+        a function rather than a function (GCC's `f.cold`, or an address inside a known function past its
+        entry: red team R1), which may read registers, flags and stack its parent left, none of them
+        compared."""
+        if addr not in self._refusals:
+            if self._names is None:
+                self._names = {}
+                for n, a in getattr(self.original, "symbols", {}).items():
+                    self._names.setdefault(a, []).append(n)
+            why = None
+            names = self._names.get(addr, [])
+            twice = sorted({t for n in names if (t := abi_facts.returns_twice_name(n))})
+            if twice:
+                why = abi_facts.RETURNS_TWICE_TEXT.format(who=f"{twice[0]}")
+            cold = sorted(n for n in names
+                          if n.endswith(".cold") or ".cold." in n and n.rpartition(".cold.")[2].isdigit())
+            inside = [f for f in getattr(self.original, "functions", {}).values()
+                      if f.addr < addr < f.addr + f.size]
+            if why is None and cold:
+                why = (f"{cold[0]} is the cold part of a function split by the compiler, not a function: it may "
+                       "read registers, flags and stack its parent left, which the prover does not compare")
+            elif why is None and inside:
+                why = (f"the target is inside {inside[0].name} (past its entry at {inside[0].addr:#x}), not a "
+                       "function entry: that code may read registers, flags and stack the jump left, which the "
+                       "prover does not compare")
+            fn = self.original.function_at(addr) if hasattr(self.original, "function_at") else None
+            if why is None and fn is not None and fn.size:
+                # Code that breaks the calling convention (main review 5 F6: LLVM's outlined fragments).
+                try:
+                    body = self.original.read(addr, fn.size)
+                except Exception:  # noqa: BLE001 - bytes the image can't give: nothing to scan
+                    body = b""
+                csig = self.callee_sigs.get(addr)
+                # Whether it takes stack arguments: known only from a signature its own proof bounds (a prototype
+                # may miss a stack parameter, review H3); unknown, only writes to the caller's frame count.
+                many = csig is not None and (csig.variadic or len(csig.arg_bytes) > len(self.arch.arg_regs))
+                stack = True if many else False if csig is not None and csig.trusted else None
+                from drdoom.symex import convention_breaks
+                breaks = convention_breaks(self.arch, body, addr, stack_args=stack) if body else []
+                if breaks:
+                    kind = " (a fragment LLVM's machine outliner made)" if "OUTLINED_FUNCTION" in fn.name else ""
+                    why = (f"the callee {fn.name}{kind} breaks the C calling convention the prover assumes of every "
+                           f"callee: it {breaks[0]}")
+            self._refusals[addr] = why
+        return self._refusals[addr]
 
     def prove(self, timeout_ms: int | None = None, loop_bound: int = equiv.DEFAULT_LOOP_BOUND,
               rlimit: int = equiv.MAIN_RLIMIT) -> equiv.Result:
@@ -167,6 +235,8 @@ class Pair:
             self.sig, self.callee_sigs,
             rodata=binfmt.merged_rodata(self.original, self.rec.image),
             timeout_ms=timeout_ms, loop_bound=loop_bound, readonly=self.readonly, rlimit=rlimit,
+            call_refusal=self.call_refusal,
+            images=[(s.addr, s.addr + len(s.data)) for im in (self.original, self.rec.image) for s in im.segments],
         )
 
     def run(self, sc: replay.Scenario) -> tuple[list[str], bool]:
@@ -240,9 +310,16 @@ class Pair:
             return "floating-point values are not compared (no float layout)"
         return ""
 
+    def skip_labels(self) -> dict[str, str]:
+        """{replay.SKIP_* key: label text}: the prover's texts for left-out argument registers, SKIP_LABELS for
+        the rest."""
+        text = equiv._relaxation_labels(self.arch, self.sig)
+        return {**{k: text[k] for k in (replay.SKIP_CLOBBER, replay.SKIP_RET2, replay.SKIP_ENTRY)}, **SKIP_LABELS}
+
     def fuzz(self, runs: int = 200, seed: str | None = None) -> FuzzReport:
         rng = random.Random(seed or f"{self.arch.name}:{self.entry:#x}")
         rep = FuzzReport(float_blind=self.float_blind)
+        skipped: set[str] = set()
         for i in range(runs):
             sc = replay.random_scenario(self.arch, rng)
             diffs, ra, rb = self._run(sc)
@@ -250,6 +327,8 @@ class Pair:
             rep.runs += 1
             if why is None:
                 rep.conclusive += 1
+                if not diffs:
+                    skipped |= replay.skips_that_mattered(self.arch, self.sig, ra, rb, self.floats)
             else:
                 rep.inconclusive[why[0]] = rep.inconclusive.get(why[0], 0) + 1
             if diffs:
@@ -263,4 +342,7 @@ class Pair:
                 if ca.max_visits is not None and cb.max_visits is not None:
                     rep.max_visits = (ca.max_visits, cb.max_visits)
                 break
+        labels = self.skip_labels()
+        rep.skipped = [k for k in replay.SKIP_ORDER if k in skipped]
+        rep.assumes = [labels[k] for k in rep.skipped]
         return rep

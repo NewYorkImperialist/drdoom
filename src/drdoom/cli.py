@@ -87,7 +87,18 @@ def _print_fix_list(out: Output, checks: list[_setup.Check]) -> None:
             out.console.print(Text(f"  {label:<{width}}{h}", style="yellow"), soft_wrap=True)
 
 
-def _offer_ghidra_download(out: Output, yes: bool) -> tuple[Path, str] | None:
+def _say(out: Output, message: str) -> None:
+    """A message with paths or a command to copy: kept for --json, printed unwrapped otherwise."""
+    if not message:
+        return
+    out.messages.append(message)
+    if not out.json:
+        out.console.print(Text(message), soft_wrap=True)
+
+
+def _offer_ghidra_download(out: Output, yes: bool, instead: bool = False) -> tuple[Path, str] | None:
+    """Ask before downloading Ghidra (--yes: don't ask). `instead`: the user's own ghidra_dir is wrong, so the
+    question offers the download as the other way out."""
     if out.json and not yes:
         out.info("Ghidra download skipped: --json without --yes")
         return None
@@ -97,8 +108,9 @@ def _offer_ghidra_download(out: Output, yes: bool) -> tuple[Path, str] | None:
         out.error(f"could not look up the latest Ghidra release: {e}")
         return None
     size = f"{asset.size / 1e6:.0f} MB" if asset.size else "unknown size"
-    prompt = (f"No Ghidra found. Download {asset.name} ({size}) from the official "
-              f"NationalSecurityAgency/ghidra release into {_setup.managed_ghidra_root()}?")
+    where = (f"{asset.name} ({size}) from the official NationalSecurityAgency/ghidra release into "
+             f"{_setup.managed_ghidra_root()}")
+    prompt = f"Download {where} instead?" if instead else f"No Ghidra found. Download {where}?"
     if not yes:
         try:
             if not click.confirm(prompt, default=False):
@@ -130,34 +142,31 @@ def setup(ctx: click.Context, ghidra_path: Path | None, yes: bool) -> None:
     out.banner()
     if out.normal:
         out.console.print(Text(f"Config: {_config.config_path()}", style="dim"))
-    saved_config = False
 
     checks, found = _setup.run_checks(str(ghidra_path) if ghidra_path else None, cfg)
 
-    if found.path is not None and (ghidra_path is not None or (
-            found.source == "GHIDRA_INSTALL_DIR" and cfg.ghidra_dir != str(found.path))):
-        # Save it: the plugin's MCP server is started by Claude Code and may not see this shell's env.
-        cfg.ghidra_dir = str(found.path)
-        _config.save(cfg)
-        saved_config = True
+    # Saved so the plugin's MCP server (started by Claude Code, maybe without this shell's environment) and
+    # `drdoom mcp` find it; a ghidra_dir the user set is never replaced.
+    update = _setup.remember_ghidra(cfg, found, explicit=ghidra_path is not None)
 
     # The results come first; the download question after them, so the user sees what else is missing.
     for c in checks:
         _print_check(out, c)
-    if saved_config:
-        out.info(f"Saved ghidra_dir to {_config.config_path()}")
+    _say(out, update.message)
+    # A Ghidra path the user gave that isn't Ghidra: what is wrong with it and how to fix it.
+    for problem in _setup.ghidra_setting_problems(found, cfg):
+        _say(out, problem)
 
-    # No download when the user pointed --ghidra or GHIDRA_INSTALL_DIR somewhere wrong: the fix list says so.
+    # No download when the user pointed --ghidra or GHIDRA_INSTALL_DIR somewhere wrong: the message above and the
+    # fix list say how to fix it. A wrong ghidra_dir of their own gets the download as the other way out.
     if found.path is None and _setup.wrong_user_ghidra(found) is None:
-        got = _offer_ghidra_download(out, yes)
+        got = _offer_ghidra_download(out, yes, instead=_setup.wrong_config_ghidra(found, cfg) == "user")
         if got:
-            cfg.ghidra_dir = str(got[0])
-            _config.save(cfg)
-            saved_config = True
             found = _setup.GhidraFind(got[0], got[1], "download", [])
             checks = [_setup.check_ghidra(found) if c.name == "Ghidra" else c for c in checks]
             _print_check(out, next(c for c in checks if c.name == "Ghidra"))
-            out.info(f"Saved ghidra_dir to {_config.config_path()}")
+            update = _setup.remember_ghidra(cfg, found, explicit=False)
+            _say(out, update.message)
     ok = not _setup.missing(checks)
     _print_fixes(out, checks)
     out.emit_json({
@@ -166,7 +175,8 @@ def setup(ctx: click.Context, ghidra_path: Path | None, yes: bool) -> None:
         "missing": [{"name": c.name, "fix": c.hint.splitlines(), "note": c.note}
                     for c in _setup.missing(checks)],
         "ghidra_dir": str(found.path) if found.path else None,
-        "config_path": str(_config.config_path()), "config_saved": saved_config,
+        "config_path": str(_config.config_path()), "config_saved": update.saved,
+        "config_message": update.message or None,
         "messages": out.messages, "errors": out.errors,
     })
     ctx.exit(0 if ok else 1)

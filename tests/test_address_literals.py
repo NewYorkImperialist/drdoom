@@ -104,3 +104,47 @@ def test_placed_constants_tells_absolute_from_pc_relative(arch, code, start, abs
     a, r = placed_constants(arch, start, bytes.fromhex(code))
     assert absolute in a and absolute not in r
     assert relative in r and relative not in a
+
+
+# ------------------------------------------------------------------ GCC red team R4: the other direction
+# The original returns a plain number that happens to equal g's link address (a PIE is modelled at its link
+# address, so small numbers do); the recovered C names g instead. Equal only at the link address. (A number the
+# original only compares with can be split across instructions, `sub x8, x0, #0x220, lsl #12; cmp x8, #0x168`,
+# and is not seen: retuse.placed_constants finds values the code builds, not ones it compares in pieces.)
+
+R4_REC = "extern char g[64];\nunsigned long f(void) { return (unsigned long)g; }\n"
+R4_PROTO = "unsigned long f(void)"
+
+
+def _r4_original(target):
+    """An original whose number is g's own address (rebuilt until the constant's encoding stops moving g)."""
+    addr = 0x1000
+    for _ in range(4):
+        img = original(f"char g[64];\nunsigned long f(void) {{ return {addr:#x}; }}\n", target)
+        if img.symbols["g"] == addr:
+            return img, addr
+        addr = img.symbols["g"]
+    raise AssertionError(f"g keeps moving: {addr:#x}")
+
+
+@pytest.mark.parametrize("target", ARM)
+def test_r4_number_in_the_original_recovered_as_a_symbol_is_sent_back(target):
+    img, addr = _r4_original(target)
+    rep, c = check(img, R4_REC, R4_PROTO, ["g"])
+    assert not c.done and c.kind == "lint", (c.kind, rep.verdict, c.feedback)
+    assert f"{addr:#x}" in c.feedback and "plain number" in c.feedback, c.feedback
+
+
+@pytest.mark.parametrize("target", ARM)
+def test_r4_twin_the_number_kept_as_a_number_is_proven(target):
+    img, addr = _r4_original(target)
+    rep, c = check(img, f"unsigned long f(void) {{ return {addr:#x}UL; }}\n", R4_PROTO)
+    # The C's number is the original's own absolute constant: kept (the original is no more movable).
+    assert c.done and rep.verdict == pipeline.PROVEN, (c.kind, rep.verdict, c.feedback)
+
+
+@pytest.mark.parametrize("target", ARM)
+def test_r4_twin_symbol_in_both_is_proven(target):
+    img = original("char g[64];\n" + R4_REC.split("\n", 1)[1], target)
+    rep, c = check(img, R4_REC, R4_PROTO, ["g"])
+    assert c.done and rep.verdict == pipeline.PROVEN, (c.kind, rep.verdict, c.feedback)

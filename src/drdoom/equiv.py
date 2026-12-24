@@ -16,8 +16,11 @@ see symex.Signature.)
 
 Assumptions (part of the trusted base, recorded in every certificate):
   A1. Ghidra's SLEIGH semantics for the instruction set are correct.
-  A2. The stack pointer at entry is ABI-aligned and lies in [STACK_LO, STACK_HI); the stack window
-      [sp - stack_max, sp) does not overlap either binary image.
+  A2. The stack pointer at entry is ABI-aligned; the stack window [sp - stack_max, sp) and the STACK_ABOVE
+      bytes above sp (the caller's frame, stack arguments) don't wrap past either end of the address space
+      and overlap no segment of either binary image (equiv.check's `images`; without them, the read-only
+      ranges). Nothing more: a real stack may sit anywhere else (arm64 macOS 0x16f..., Linux 0xffff...,
+      a thread stack on the heap; main review 5 F4).
   A3. No integer argument register points into the stack window (callers don't pass pointers into a
       callee's future frame), nor, on x86-64, at the return address the call pushed.
   A4. Callees behave as functions of what they can observe (same inputs -> same results). Of a callee's
@@ -151,10 +154,10 @@ import z3
 
 from drdoom import contract
 from drdoom.arch import Arch
-from drdoom.symex import (BACKSTOP_MS, CLOBBER, CLOBBER2, ENTRY, FRESULT, RESULT2, SET, SRET_PTR, STACK_FLOOR, STATIC_CHAIN,
-                          STATIC_CHAIN_REG, Executor, Inputs, LoopFound, PathResult, Program, Signature, Unsupported,
-                          _work, args_by_signature, budget, clear_caches, float_refused, hit_backstop,
-                          site_register_count)
+from drdoom.symex import (BACKSTOP_MS, CLOBBER, CLOBBER2, ENTRY, FRESULT, RESULT2, SET, SRET_PTR, STACK_ABOVE,
+                          STACK_FLOOR, STATIC_CHAIN, STATIC_CHAIN_REG, Executor, Inputs, LoopFound, PathResult,
+                          Program, Signature, Unsupported, _merge_ranges, _work, args_by_signature, budget,
+                          clear_caches, float_refused, hit_backstop, site_register_count)
 
 STACK_LO = STACK_FLOOR
 STACK_HI = 0x7FFF_FFFF_0000
@@ -244,7 +247,7 @@ class Result:
     relaxed_detail: list[str] = field(default_factory=list)
 
 
-def assumptions(arch: Arch, inputs: Inputs) -> list[z3.BoolRef]:
+def assumptions(arch: Arch, inputs: Inputs, images: list[tuple[int, int]] | None = None) -> list[z3.BoolRef]:
     """Facts about the inputs every proof rests on (README, "Trusted base and assumptions").
 
     A6, addresses not computed from the entry stack pointer stay out of the frame, is added per memory
@@ -279,11 +282,17 @@ def assumptions(arch: Arch, inputs: Inputs) -> list[z3.BoolRef]:
         in memory.
     Nothing here trusts the recovered C."""
     sp0 = inputs.sp0
+    # A2: aligned; [sp0 - stack_max, sp0 + STACK_ABOVE) doesn't wrap and misses every image segment.
+    lo, above = inputs.stack_max, STACK_ABOVE
     a = [
         (sp0 & (arch.stack_align - 1)) == arch.sp_mod_at_entry,
-        z3.UGE(sp0, STACK_LO),
-        z3.ULT(sp0, STACK_HI),
+        z3.UGE(sp0, lo),
+        z3.ULE(sp0, 2**64 - above),
     ]
+    if images is None:
+        images = list(inputs.readonly) + [(r, r + len(d)) for r, d in inputs.rodata if d]
+    for start, end in _merge_ranges(images):
+        a.append(z3.Or(z3.ULE(end, sp0 - lo), z3.ULE(sp0 + above, start)))
     for name in arch.arg_regs:
         v = inputs.named[name]
         a.append(z3.Not(inputs.in_stack_window(v)))
@@ -311,6 +320,7 @@ class Twin:
     key: str                        # which assumption ("entry", "ret2")
     detail: str
     cond: z3.BoolRef
+    who: str = ""                   # the callee it is about, for a label that names it ("fargs": its address)
 
 
 _RESULT_VAR = re.compile(r"call\d+_(ret(_hi)?|fret\d+)")     # symex.Inputs.call_result / _hi / call_fresult
@@ -420,7 +430,7 @@ class Differ:
         ha, hb = _any(pa.ro_faults), _any(pb.ro_faults)
         neither = z3.Not(z3.Or(ha, hb))
         out = [(name, z3.And(neither, c)) for name, c in plain]
-        self.twins = [Twin(t.key, t.detail, z3.And(neither, t.cond)) for t in self.twins]
+        self.twins = [Twin(t.key, t.detail, z3.And(neither, t.cond), t.who) for t in self.twins]
         out.append(("a store into read-only memory (a crash on hardware) in one version only", ha != hb))
         both = z3.And(ha, hb)
         na, nb = _crash_calls(pa.ro_faults), _crash_calls(pb.ro_faults)
@@ -430,7 +440,7 @@ class Differ:
             n = len(self.twins)
             for name, c in self._event_parts(k, ea, eb):
                 out.append((f"{name} (before the read-only store crash)", z3.And(before, c)))
-            self.twins[n:] = [Twin(t.key, t.detail, z3.And(before, t.cond)) for t in self.twins[n:]]
+            self.twins[n:] = [Twin(t.key, t.detail, z3.And(before, t.cond), t.who) for t in self.twins[n:]]
         return out
 
     def _skip(self, k: int, ea, i: int, eb=None, y=None) -> tuple[bool, list[tuple[str, str, z3.BoolRef | None]]]:
@@ -613,6 +623,8 @@ class Differ:
         for i, w in (*ea.fdecl, *(eb.fdecl if eb.site is None else ())):
             decl[i] = max(decl.get(i, 0), w)
         own = {i for i, _ in self.sig.float_args}
+        t = ea.target
+        who = f"{t.as_long():#x}" if z3.is_bv_value(t) else f"the callee of call {k} (through a pointer)"
         out = []
         for i, name in enumerate(regs):
             xa, xb = ea.vraw[i], eb.vraw[i]
@@ -638,8 +650,9 @@ class Differ:
                 if not ea.fsig:
                     out.append((f"call {k} vector register {name} (low 8 bytes: an earlier call's result)", lo))
                 elif not _width(xa, 8).eq(_width(xb, 8)):
-                    self.twins.append(Twin("fargs", f"call {k}: the low 8 bytes of {name} are not compared (the "
-                                           "callee's signature declares no floating-point argument there)", lo))
+                    self.twins.append(Twin("fargs", f"call {k} (to {who}): the low 8 bytes of {name} are not "
+                                           "compared (the callee's signature declares no floating-point argument "
+                                           "there)", lo, who))
                 hi_a, hi_b = z3.Extract(127, 64, xa), z3.Extract(127, 64, xb)
                 if not hi_a.eq(hi_b):
                     by_b = eb.vby.get(i) if eb.vorigin[i] in (CLOBBER, FRESULT) else None
@@ -656,7 +669,7 @@ class Differ:
                 continue
             why = ("the callee's signature declares no floating-point argument there" if ea.fsig else
                    "the callee has no known signature, and the original leaves it as it was at entry")
-            self.twins.append(Twin("fargs", f"call {k}: {name} is not compared ({why})", xa != xb))
+            self.twins.append(Twin("fargs", f"call {k} (to {who}): {name} is not compared ({why})", xa != xb, who))
         return out
 
     def _flag_parts(self, where: str, fa: tuple, fb: tuple) -> None:
@@ -874,7 +887,8 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
           rodata: list[tuple[int, bytes]] | None = None,
           timeout_ms: int | None = None, loop_bound: int = DEFAULT_LOOP_BOUND,
           readonly: list[tuple[int, int]] | None = None, rlimit: int = MAIN_RLIMIT,
-          site_sigs: dict[int, Signature] | None = None) -> Result:
+          site_sigs: dict[int, Signature] | None = None, call_refusal=None,
+          images: list[tuple[int, int]] | None = None) -> Result:
     """PROVEN, BOUNDED (loops: proven for inputs within the loop bound), COUNTEREXAMPLE, UNKNOWN,
     UNSUPPORTED, or LOOP (only with loop_bound=0).
 
@@ -882,6 +896,9 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     recovered C} (Part B item 2). The original's call at the same index is read the same way. The type is
     not trusted: what it leaves out (registers past its count, the bits above a narrow argument) is labelled
     (Result.relaxed) when the proof needs it, and it never narrows the callee's result.
+
+    call_refusal: direct call target -> why a call to it can't be modelled, or None (verify.Pair: functions
+    that return twice, callees that break the calling convention): such a call makes the verdict UNSUPPORTED.
 
     readonly: [lo, hi) ranges where a store crashes (read-only data and code); default: the rodata ranges.
     rlimit: the final query's work budget in z3 resource units (UNKNOWN when used up). timeout_ms: the
@@ -895,20 +912,21 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     the verdict names the K used."""
     clear_caches()              # each proof builds its terms in the same order, whatever came before
     try:
-        return _check(arch, a, b, sig, callee_sigs, rodata, timeout_ms, loop_bound, readonly, rlimit, site_sigs)
+        return _check(arch, a, b, sig, callee_sigs, rodata, timeout_ms, loop_bound, readonly, rlimit, site_sigs,
+                      call_refusal, images)
     finally:
         clear_caches()
 
 
 def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, rodata, timeout_ms: int | None,
-           loop_bound: int, readonly, rlimit: int, site_sigs=None) -> Result:
+           loop_bound: int, readonly, rlimit: int, site_sigs=None, call_refusal=None, images=None) -> Result:
     t0 = time.monotonic()
     if float_refused(sig):
         return Result(UNSUPPORTED, "the prototype has floating-point or vector values the prover does not model "
                       "(vector types, long double, a float on the stack, or float parts that are not known)",
                       seconds=0.0)
     inputs = Inputs(arch, rodata or [], readonly=readonly)
-    assume = assumptions(arch, inputs)
+    assume = assumptions(arch, inputs, images)
     # The bounds are tried bottom-up (1, 2, 4, ..., loop_bound) and the first one that is too big ends the
     # search. Path counts only grow with K: a path either finishes within K, and then exists unchanged at
     # every larger K, or is cut and continues there. So a bound above a too-big one is too big as well and
@@ -922,9 +940,9 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     for k in reversed(rungs):
         two = sig.ret_bytes > 8 and not sig.sret
         ex_a = Executor(Program(arch, a.code, a.base), inputs, "A", callee_sigs, assume=assume, loop_bound=k,
-                        ret_two_regs=two)
+                        ret_two_regs=two, call_refusal=call_refusal)
         ex_b = Executor(Program(arch, b.code, b.base), inputs, "B", callee_sigs, assume=assume, loop_bound=k,
-                        ret_two_regs=two, site_sigs=site_sigs)
+                        ret_two_regs=two, site_sigs=site_sigs, call_refusal=call_refusal)
         try:
             try:
                 paths_a = ex_a.run()
@@ -1005,6 +1023,18 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     if res == z3.unsat:
         extra = {}
         verdict, reason, bound = PROVEN, "", None
+        if ex_b.cuts and not ex_a.cuts:
+            # BOUNDED leaves out the inputs on which either version loops past K. When the original has no loop
+            # there at all, those are inputs only the recovered C's own loop picks out, and the bound would hide
+            # whatever it does on them: no claim (main review 5, F3). (With a loop in both, an input past K in
+            # either is outside the claim, as the label says.)
+            longer, long_backstop = _feasible(assume, ex_b.cuts, timeout_ms)
+            backstop = backstop or long_backstop
+            if longer:
+                return Result(UNKNOWN, f"only the recovered C loops (past the loop bound K={k} on some inputs, where "
+                              "the original has no loop), so a bounded proof would leave out exactly the inputs "
+                              "its loop picks out", paths=(len(paths_a), len(paths_b)),
+                              seconds=time.monotonic() - t0, backstop=backstop)
         if cuts:
             reach, cut_backstop = _feasible(assume, cuts, timeout_ms)
             backstop = backstop or cut_backstop
@@ -1063,9 +1093,9 @@ def _relaxation_labels(arch: Arch, sig: Signature) -> dict[str, str]:
         "clobber": ("a register the original left untouched across earlier calls holds nothing the next callee "
                     "reads, as the C calling convention says (wrong if the compiler kept a value there across "
                     "those calls, as GCC's -fipa-ra does)"),
-        "fargs": ("callees read no vector register as a floating-point argument unless their signature declares "
-                  "a float or double there (a callee with no known signature: none the original leaves as it was "
-                  "at entry, unless it holds this function's own floating-point parameter)"),
+        "fargs": ("{who} {verb} no vector register ({regs}) as a floating-point argument unless {whose} signature "
+                  "declares a float or double there (a callee with no known signature: none the original leaves as "
+                  "it was at entry, unless it holds this function's own floating-point parameter)"),
         "fret": ("callers read no floating-point value from this function's vector result registers ("
                  + ("XMM0-1" if arch.name == "x86_64" else "v0-v3") + "): it is declared void"),
         "fpflags": ("callees, and this function's callers, don't read the floating-point exception flags ("
@@ -1108,6 +1138,12 @@ def _relaxations(assume: list[z3.BoolRef], twins: list[tuple[list[z3.BoolRef], l
         return [], [], backstop
     used = keys if len(keys) == 1 else [k for k in keys if needed({k})]
     text = _relaxation_labels(arch, sig)
+    if "fargs" in used:
+        who = sorted({t.who for _, ts in twins for t in ts if t.key == "fargs" and t.who})
+        one = len(who) == 1
+        text["fargs"] = text["fargs"].format(
+            who=("the callee " if one else "the callees ") + ", ".join(who) if who else "callees",
+            verb="reads" if one else "read", whose="its" if one else "their", regs=", ".join(arch.vector_arg_regs))
     detail = list(dict.fromkeys(t.detail for _, ts in twins for t in ts if t.key in used))
     return [text[k] for k in used], detail, backstop
 
@@ -1317,10 +1353,13 @@ def _friendly_model(s: z3.Solver, arch: Arch, inputs: Inputs, sig: Signature | N
     regs = [r for r in arch.arg_regs if r.lower() in named]
     low = [z3.ULT(named[r.lower()], 1 << 47) for r in regs]
     narrow = [z3.ULT(named[r.lower()], 1 << 32) for r, n in zip(regs, sig.arg_bytes if sig else []) if n <= 4]
+    # The stack where replay puts it, if the difference shows there too (A2 allows any stack outside the images).
+    usual = [z3.UGE(inputs.sp0, STACK_LO), z3.ULT(inputs.sp0, STACK_HI)]
     s.set("rlimit", FRIENDLY_RLIMIT)
     try:
         tries = ([*low, *narrow, *keep], [*low, *keep], keep) if keep else ()
-        for prefs in (*tries, [*low, *narrow], low):
+        plain = (*tries, [*low, *narrow], low)
+        for prefs in (*([*usual, *p] for p in plain), *plain):
             if not prefs:
                 continue
             s.push()

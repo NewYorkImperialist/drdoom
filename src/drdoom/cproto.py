@@ -194,10 +194,17 @@ def _is_vector(param: str) -> bool:
                                                or "vector_size" in param or "_Complex" in t)
 
 
+# Floating-point type names: C's, clang's extensions, and Ghidra's (floatN is N bytes: float2 half, float10
+# x87 extended, float16 binary128; longdouble). Signature review 9 F4: a name missing here hides a float from
+# make_plan's gate on Ghidra's prototype and from the callee check.
+FLOAT_NAMES = frozenset({"float", "double", "_Float16", "_Float32", "_Float64", "_Float128", "_Float32x",
+                         "_Float64x", "_Float128x", "__bf16", "__fp16", "__float128", "__float80", "__ibm128",
+                         "float2", "float4", "float8", "float10", "float16", "longdouble"})
+
+
 def _is_float(param: str) -> bool:
     t = _ATTRIBUTE.sub(" ", param)
-    return not any(c in t for c in "*[(") and bool({"float", "double", "float10", "longdouble"}
-                                                   & set(_IDENT.findall(t)))
+    return not any(c in t for c in "*[(") and bool(FLOAT_NAMES & set(_IDENT.findall(t)))
 
 
 def _scalar_float(param: str) -> bool:

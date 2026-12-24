@@ -512,8 +512,13 @@ def test_sandbox_check_names_bubblewrap(monkeypatch, platform_name, pm, hint):
     monkeypatch.setattr(sandbox, "pick", lambda: sandbox.NONE)
     monkeypatch.setattr(dsetup.sys, "platform", platform_name)
     monkeypatch.setattr(dsetup, "package_manager", lambda: pm)
+    monkeypatch.setattr(dsetup, "_bwrap_installed", lambda: False)
+    monkeypatch.setattr(dsetup, "_sandbox_probe_tool", lambda: "/usr/bin/clang")
     c = dsetup.check_sandbox()
-    assert not c.ok and not c.optional and c.hint == hint and "user namespaces" in c.note
+    assert not c.ok and not c.optional and c.hint == hint and "won't compile" in c.note
+    monkeypatch.setattr(dsetup, "_bwrap_installed", lambda: True)
+    monkeypatch.setattr(dsetup, "_userns_blocked_by_apparmor", lambda: False)
+    assert "user namespaces" in dsetup.check_sandbox().note
     monkeypatch.setattr(sandbox, "pick", lambda: "bwrap")
     assert dsetup.check_sandbox().ok
 
@@ -549,6 +554,7 @@ def test_commands_name_how_to_run_drdoom(monkeypatch):
     assert dsetup.drdoom_command("setup") == f"uv run --project {project} --extra ghidra drdoom setup"
     assert dsetup.sync_command() == f"uv sync --project {project} --extra ghidra"
     monkeypatch.setattr(dsetup, "checkout_root", lambda: None)      # installed as a tool: on PATH
+    monkeypatch.setattr(dsetup, "_drdoom_on_path", lambda: True)
     assert dsetup.drdoom_command("setup", "--yes") == "drdoom setup --yes"
     assert "--extra ghidra" in dsetup.sync_command()
     monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", "/p dir")
@@ -605,7 +611,10 @@ def test_setup_shows_the_checks_before_offering_the_download(tmp_path, monkeypat
     mock_release(monkeypatch, zpath, f"SHA-256: {sha(zpath)}", calls)
     r = run(["setup"], input="n\n")
     assert r.exit_code == 1 and calls == []
-    assert r.output.index("JDK 21+") < r.output.index("Download ghidra_12.9_PUBLIC_20261201.zip")
+    prompt = r.output.index("Download ghidra_12.9_PUBLIC_20261201.zip")
+    # Every check is listed before the question, the Ghidra row and the last row included.
+    for row in ("Python >= 3.12", "JDK 21+", "✗ Ghidra", "Compiler sandbox", "z3 command"):
+        assert r.output.index(row) < prompt, row
     assert r.output.index("Download ghidra_") < r.output.index("Missing 1 thing")
     # After a download, the Ghidra line is shown again with the result.
     r = run(["setup"], input="y\n")
@@ -656,6 +665,7 @@ def test_sandbox_hint_on_macos_says_failed_when_sandbox_exec_is_there(monkeypatc
     monkeypatch.delenv(sandbox.OPT_OUT_ENV, raising=False)
     monkeypatch.setattr(sandbox, "pick", lambda: sandbox.NONE)
     monkeypatch.setattr(dsetup.sys, "platform", "darwin")
+    monkeypatch.setattr(dsetup, "_sandbox_probe_tool", lambda: "/opt/homebrew/opt/llvm/bin/clang")
     present = tmp_path / "sandbox-exec"
     present.write_text("")
     monkeypatch.setattr(dsetup, "SANDBOX_EXEC_PATH", str(present))
@@ -679,3 +689,130 @@ def test_jdk_check_names_apples_java_stub(monkeypatch):
     assert c.detail == "no JDK is installed (/usr/bin/java is Apple's stub, not a JDK)"
     monkeypatch.setenv("JAVA_HOME", "/nowhere")
     assert "JAVA_HOME: /nowhere/bin/java did not run" in dsetup.check_java().detail
+
+
+# -- a Ghidra path the user set that isn't Ghidra -------------------------------------------------------
+
+
+def _before(text: str, first: str, second: str) -> bool:
+    return first in text and second in text and text.index(first) < text.index(second)
+
+
+@pytest.mark.parametrize("make, says", [
+    (lambda p: p / "no such dir", "does not exist"),
+    (lambda p: (p / "not-ghidra").mkdir() or p / "not-ghidra", "is not a Ghidra folder")])
+def test_wrong_ghidra_install_dir_is_explained_after_the_checks(tmp_path, monkeypatch, fast_checks, make, says):
+    _no_plugin(monkeypatch)
+    monkeypatch.setattr(dsetup, "latest_release_asset", lambda: (_ for _ in ()).throw(AssertionError("looked up")))
+    bad = make(tmp_path)
+    monkeypatch.setenv("GHIDRA_INSTALL_DIR", str(bad))
+    r = run(["setup"], input="y\n")
+    assert r.exit_code == 1
+    msg = f"GHIDRA_INSTALL_DIR is set to {bad}, which {says}"
+    assert msg in r.stdout
+    assert _before(r.stdout, "z3 command", msg) and _before(r.stdout, msg, "Missing 1 thing")
+    tail = r.stdout.split(msg)[1].split("Missing 1 thing")[0]
+    # How to fix it: point it at Ghidra, or unset it and let setup offer the download.
+    assert "export GHIDRA_INSTALL_DIR=" in tail and "unset GHIDRA_INSTALL_DIR" in tail
+    assert dsetup.drdoom_command("setup") in tail and "Download" not in r.stdout
+
+
+def test_wrong_ghidra_flag_is_explained_after_the_checks(tmp_path, monkeypatch, fast_checks):
+    _no_plugin(monkeypatch)
+    bad = tmp_path / "typo"
+    r = run(["setup", "--ghidra", str(bad), "--yes"])
+    assert r.exit_code == 1 and "Download" not in r.stdout
+    msg = f"--ghidra {bad} does not exist"
+    assert _before(r.stdout, "z3 command", msg) and _before(r.stdout, msg, "Missing 1 thing")
+    assert "Ghidra/application.properties" in r.stdout.split(msg)[1]
+
+
+def test_wrong_ghidra_install_dir_is_reported_when_another_ghidra_is_used(tmp_path, monkeypatch, fast_checks):
+    good = make_ghidra(tmp_path / "good", "12.0").resolve()
+    config.save(config.Config(ghidra_dir=str(good)))
+    monkeypatch.setenv("GHIDRA_INSTALL_DIR", str(tmp_path / "typo"))
+    r = run(["setup"])
+    assert r.exit_code == 0, r.output
+    msg = f"GHIDRA_INSTALL_DIR is set to {tmp_path / 'typo'}, which does not exist"
+    assert msg in r.stdout and f"uses {good}" in r.stdout.split(msg)[1]
+    assert "unset GHIDRA_INSTALL_DIR" in r.stdout.split(msg)[1]
+
+
+def test_wrong_config_ghidra_dir_is_explained_and_the_download_offered_instead(tmp_path, monkeypatch,
+                                                                              fast_checks):
+    _no_plugin(monkeypatch)
+    zpath = fake_release_zip(tmp_path)
+    calls: list = []
+    mock_release(monkeypatch, zpath, f"SHA-256: {sha(zpath)}", calls)
+    bad = tmp_path / "moved-ghidra"
+    config.save(config.Config(ghidra_dir=str(bad)))
+    r = run(["setup"], input="n\n")
+    assert r.exit_code == 1 and calls == []
+    msg = f"ghidra_dir = {bad} in {config.config_path()} does not exist"
+    assert _before(r.stdout, "z3 command", msg) and _before(r.stdout, msg, "Download ghidra_")
+    between = r.stdout.split(msg)[1].split("Download ghidra_")[0]
+    assert str(config.config_path()) in r.stdout and dsetup.drdoom_command("setup", "--ghidra") in between
+    assert "instead?" in r.stdout.split("Download ghidra_")[1].splitlines()[0]
+    assert config.load().ghidra_dir == str(bad)                           # untouched
+    # Taking the download keeps the user's line, uses the download, and says how to save it.
+    r = run(["setup"], input="y\n")
+    assert r.exit_code == 0 and len(calls) == 1
+    assert config.load().ghidra_dir == str(bad) and "Kept ghidra_dir" in r.stdout
+
+
+def test_a_ghidra_an_earlier_setup_saved_that_is_gone_is_replaced_by_the_download(tmp_path, monkeypatch,
+                                                                                  fast_checks):
+    zpath = fake_release_zip(tmp_path)
+    calls: list = []
+    mock_release(monkeypatch, zpath, f"SHA-256: {sha(zpath)}", calls)
+    gone = tmp_path / "old-download"
+    config.save(config.Config(ghidra_dir=str(gone), ghidra_dir_saved_by_setup=str(gone)))
+    r = run(["setup"], input="y\n")
+    assert r.exit_code == 0 and len(calls) == 1
+    assert "an earlier drdoom setup saved it" in r.stdout
+    assert config.load().ghidra_dir == str(dsetup.managed_ghidra_root().resolve() / "ghidra_12.9_PUBLIC")
+
+
+# -- the commands setup prints can be run as they are ----------------------------------------------------
+
+
+def test_drdoom_command_outside_a_checkout_follows_path(monkeypatch, tmp_path):
+    _no_plugin(monkeypatch)
+    monkeypatch.setattr(dsetup, "checkout_root", lambda: None)
+    bindir = tmp_path / "venv" / "bin"
+    bindir.mkdir(parents=True)
+    script = bindir / "drdoom"
+    script.write_text("#!/bin/sh\n")
+    monkeypatch.setattr(dsetup.sys, "executable", str(bindir / "python"))
+    monkeypatch.setattr(dsetup.sys, "argv", [str(script), "setup"])
+    monkeypatch.setattr(dsetup.shutil, "which", lambda name: str(script) if name == "drdoom" else None)
+    assert dsetup.drdoom_command("setup") == "drdoom setup"           # on PATH: this very drdoom
+    monkeypatch.setattr(dsetup.shutil, "which", lambda name: None)
+    want = f"{shlex.quote(str(bindir / 'python'))} -m drdoom setup --yes"
+    assert dsetup.drdoom_command("setup", "--yes") == want           # not on PATH
+    other = tmp_path / "elsewhere" / "drdoom"
+    monkeypatch.setattr(dsetup.shutil, "which", lambda name: str(other) if name == "drdoom" else None)
+    monkeypatch.setattr(dsetup.sys, "argv", ["/usr/lib/python3/site-packages/drdoom/__main__.py"])
+    assert dsetup.drdoom_command("setup", "--yes") == want           # on PATH, but another drdoom
+
+
+def test_the_config_message_names_a_command_that_runs(tmp_path, monkeypatch, fast_checks):
+    _no_plugin(monkeypatch)
+    mine, env = make_ghidra(tmp_path / "mine", "11.0").resolve(), make_ghidra(tmp_path / "env", "12.0").resolve()
+    config.save(config.Config(ghidra_dir=str(mine)))
+    monkeypatch.setenv("GHIDRA_INSTALL_DIR", str(env))
+    r = run(["--quiet", "setup"])
+    assert r.exit_code == 0, r.output
+    assert dsetup.drdoom_command("setup", "--ghidra", str(env)) in r.stdout
+    assert "run drdoom setup" not in r.stdout
+
+
+def test_readme_lists_the_narrow_apparmor_fix_first():
+    text = (CHECKOUT / "README.md").read_text()
+    section = text.split("### Sandbox", 1)[1].split("\n## ", 1)[0]
+    flat = " ".join(section.split())
+    profile = flat.index("/usr/bin/bwrap")
+    sysctl = flat.index("kernel.apparmor_restrict_unprivileged_userns=0")
+    assert profile < sysctl
+    near = flat[max(0, sysctl - 250):sysctl + 250]
+    assert "system-wide" in near and "every program" in near

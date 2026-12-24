@@ -17,7 +17,9 @@ from tests.test_types_from_ir import U8_GOOD
 
 SRC = ("#include <stdint.h>\nuint8_t f(int a, int b) { return a + b; }\n"
        "typedef struct { long a, b; } P;\nlong h(P p, long c) { return p.a + p.b + c; }\n")
-H_C = "typedef struct { long a, b; } P;\nlong h(P p, long c) { return p.a + p.b + c; }\n"
+H_C = ("#include <stddef.h>\ntypedef struct { long a, b; } P;\n"
+       '_Static_assert(offsetof(P, a) == 0, "a");\n_Static_assert(offsetof(P, b) == 8, "b");\n'
+       "long h(P p, long c) { return p.a + p.b + c; }\n")
 
 
 @pytest.fixture(scope="module")

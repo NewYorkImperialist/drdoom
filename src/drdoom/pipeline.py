@@ -109,8 +109,10 @@ class FunctionReport:
     prototype: str = ""
     signature: dict | None = None     # declared widths, from clang's IR of the C (abi_facts), not the prototype text
     verdict: str = FAILED
-    label: str = ""                   # PROVEN_ASSUMING / BOUNDED_ASSUMING: e.g. "PROVEN (assumes return type int)"
-    assumes: list[str] = field(default_factory=list)   # the declared types such a verdict relies on
+    # PROVEN_ASSUMING / BOUNDED_ASSUMING: e.g. "PROVEN (assumes return type int)"; TESTED / UNKNOWN from random
+    # testing that left out values that differed: the verdict as shown, with what it assumes (verdict_text).
+    label: str = ""
+    assumes: list[str] = field(default_factory=list)   # the declared types (or, TESTED: the leniencies) relied on
     detail: str = ""
     attempts: int = 0                 # scribe answers received (1 + repairs)
     repairs: int = 0
@@ -221,20 +223,22 @@ def verdict_text(rep: FunctionReport) -> str:
         return f"BOUNDED ({inner})" if inner else BOUNDED
     if v == PROVEN_ASSUMING:
         return f"PROVEN (assumes {assumes})" if assumes else (rep.label or v)
+    # TESTED / UNKNOWN from random testing: what the comparison left out that differed (FuzzReport.assumes).
+    tail = f"; assumes {assumes}" if assumes else ""
     if v == TESTED:
         fz = rep.fuzz or {}
         if isinstance(fz.get("runs"), int) and isinstance(fz.get("conclusive"), int):
-            return f"TESTED (no proof; {fz['conclusive']}/{fz['runs']} random runs completed and agree)"
-        return "TESTED (no proof)"
+            return f"TESTED (no proof; {fz['conclusive']}/{fz['runs']} random runs completed and agree{tail})"
+        return f"TESTED (no proof{tail})"
     if v == UNKNOWN:
         fz = rep.fuzz or {}
         if fz.get("float_blind"):
-            return "UNKNOWN (floating-point values not compared)"
+            return f"UNKNOWN (floating-point values not compared{tail})"
         c, r = fz.get("conclusive"), fz.get("runs")
         if isinstance(c, int) and isinstance(r, int) and c > 0:
             need = fz.get("min_conclusive") if isinstance(fz.get("min_conclusive"), int) else verify.MIN_CONCLUSIVE
-            return f"UNKNOWN (too few test runs: {c}/{r} completed, {need} needed)"
-        return "UNKNOWN (not checked)"
+            return f"UNKNOWN (too few test runs: {c}/{r} completed, {need} needed{tail})"
+        return f"UNKNOWN (not checked{tail})"
     return v
 
 
@@ -567,6 +571,14 @@ def return_use_lookup(image: binfmt.Image, funcs: dict) -> Callable[[int], retus
         if entry not in cache:
             cache[entry] = retuse.return_use(image.arch, entry, ranges, noreturn=never_returns)
         return cache[entry]
+    cache2: dict[int, retuse.ReturnUse] = {}
+
+    def second(entry: int) -> retuse.ReturnUse:
+        """The same for the second result register (RDX / x1), which only a 9-16 byte result uses."""
+        if entry not in cache2:
+            cache2[entry] = retuse.return_use(image.arch, entry, ranges, noreturn=never_returns,
+                                              reg=image.arch.ret_reg2)
+        return cache2[entry]
     analysis: list = []
 
     def full_analysis() -> retuse.DemandAnalysis:
@@ -614,6 +626,7 @@ def return_use_lookup(image: binfmt.Image, funcs: dict) -> Callable[[int], retus
         return labels[(entry, width)]
 
     lookup.demand = demand                # type: ignore[attr-defined]
+    lookup.second = second                # type: ignore[attr-defined]
     lookup.return_label = return_label    # type: ignore[attr-defined]
     lookup.never_returns = never_returns  # type: ignore[attr-defined]
     return lookup
@@ -732,6 +745,22 @@ def _fenv_name(name: str | None) -> str | None:
         return None
     base = name.split("@")[0].lstrip("_")
     return base if base in FENV_FUNCTIONS else None
+_GHIDRA_ARRAY = re.compile(r"^\s*(?:undefined|byte|uchar|char)(\d*)\s*\[(\d+)\]\s*$")
+
+
+def _ghidra_ret_bytes(prototype: str) -> int:
+    """The return width of Ghidra's prototype of the original: its own `undefined1 [16]` form for a value
+    in two registers, else cproto's width (__int128, undefined16: 16). 0 when it can't be read."""
+    try:
+        ret = cproto.split_prototype(prototype)[0]
+    except cproto.PrototypeError:
+        return 0
+    m = _GHIDRA_ARRAY.match(ret)
+    if m:
+        return int(m.group(1) or 1) * int(m.group(2))
+    if re.match(r"^\s*(?:struct|union)\b", ret):
+        return 0                    # a size cproto doesn't know (it would say 16)
+    return cproto.type_bytes(ret, is_return=True) if ret else 0
 
 
 def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[str, int],
@@ -747,11 +776,18 @@ def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[st
     if fenv:
         reasons.append(f"calls {', '.join(fenv)}, which reads or sets the floating-point exception flags or mode "
                        "(the prover assumes the default mode and compares no flags, A12)")
+    # Calls that return twice, by name (the C's, or the original's callee): refused, as abi_facts refuses a
+    # call the IR marks returns_twice.
+    twice = sorted({n for n in [*(abi_facts.returns_twice_name(c.callee) for c in facts.calls),
+                                *map(abi_facts.returns_twice_name, pinned)] if n})
+    if twice:
+        reasons.append(abi_facts.RETURNS_TWICE_TEXT.format(who="the call to " + ", ".join(twice)))
     for c in facts.calls:
         s, why = abi_facts.signature(c, arch, abi)
         reasons += why
         if c.callee is not None and c.callee in pinned:
             sites.setdefault(pinned[c.callee], []).append(s)
+    wide_ret = bool(original_prototype) and _ghidra_ret_bytes(original_prototype) > 8
     if original_prototype:
         # Ghidra's view of the original machine code: a float there that the C doesn't have (a `void f(void)`
         # for a function returning double), or the reverse, would otherwise go unseen, since the prover compares
@@ -798,9 +834,14 @@ def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[st
     # The strict return: the whole first result register, and the whole of each vector register that carries
     # part of a float result (a function declared float may return a double). A function declared to return
     # no float has its vector result registers left out, as RDX / x1 past an 8-byte integer (A13; Ghidra's
-    # prototype of the original, when there is one, must agree: original_prototype above).
+    # prototype of the original, when there is one, must agree: original_prototype above). Both integer result
+    # registers when Ghidra's prototype of the original returns more than 8 bytes (signature review 9 F1): the
+    # C's narrower type is then trusted only by the relaxed pass, with its label.
     fret = tuple((i, 16) for i, _ in own.float_ret)
-    strict_sig = dataclasses.replace(own, ret_bytes=contract.strict_ret_bytes(own.ret_bytes), float_ret=fret)
+    strict_ret = contract.strict_ret_bytes(own.ret_bytes)
+    if wide_ret and not own.sret and strict_ret <= 8 and arch.ret_reg2:
+        strict_ret = 16
+    strict_sig = dataclasses.replace(own, ret_bytes=strict_ret, float_ret=fret)
     return Plan(sig, strict_sig, callees, strict, narrow, names, _ret_type_text(prototype),
                 list(dict.fromkeys(reasons)), nargs, narrow_ret, fnarrow)
 
@@ -1017,11 +1058,17 @@ def address_literal_problems(image: binfmt.Image, entry: int, code: bytes, c_sou
     when the original function's code has that constant as an absolute operand too and never computes it
     relative to its own address: then the original is no more movable than the C (a non-PIC binary)."""
     hits = binfmt.address_literals(c_source, image)
-    if not hits:
-        return []
     arch = image.arch
+    # arm64 code reaches every symbol relative to its own address (adrp), so an absolute constant in the
+    # recompiled code that is an address in the image is a number the C computed, however it wrote it (main
+    # review 5 F5: `0x2000 + 0x800 * 4`, a quotient, a shift); and a symbol reference there where the
+    # original has the same value as a plain number is the mirror case (red team R4). x86-64 recompiled code
+    # is not PIC, so its absolute constants include symbol references: only the C's own literals count there.
+    pic = arch.name == "aarch64"
+    if not hits and not pic:
+        return []
     in_image = [(lo, hi) for lo, hi in image.ranges()]
-    rec_abs, _ = retuse.placed_constants(arch, rec.base, rec.code)
+    rec_abs, rec_rel = retuse.placed_constants(arch, rec.base, rec.code)
     rec_addrs = sorted(c for c in rec_abs if c >= 0x1000 and any(lo <= c < hi for lo, hi in in_image))
     orig_abs, orig_rel = retuse.placed_constants(arch, entry, code)
     names = {}
@@ -1029,6 +1076,19 @@ def address_literal_problems(image: binfmt.Image, entry: int, code: bytes, c_sou
         names.setdefault(a, n)
     starts = sorted(names)
     problems, seen = [], set()
+    if pic:
+        hits = list(hits) + [(None, c, None) for c in rec_addrs if all(abs(c - v) >= NEAR for _, v, _ in hits)]
+        for c in sorted(rec_rel & orig_abs - orig_rel):
+            if c < 0x1000 or not any(lo <= c < hi for lo, hi in in_image):
+                continue
+            i = bisect.bisect_right(starts, c) - 1
+            sym = names[starts[i]] if i >= 0 else ""
+            where = (f"`{sym}`" if sym and starts[i] == c else f"`{sym}` + {c - starts[i]:#x}" if sym else "it")
+            problems.append(
+                f"the original compares or computes with {c:#x} as a plain number, but the C names "
+                f"{build._printable(where)[:80]} there, which is at that address only where the proof runs the "
+                f"binary (its link address). Write the number instead, as the original does.")
+            seen.add(c)
     for text, value, _ in hits:
         if value < 0x1000:
             continue                    # an ordinary small number, even where a symbol sits at it (address 0)
@@ -1042,8 +1102,9 @@ def address_literal_problems(image: binfmt.Image, entry: int, code: bytes, c_sou
         sym = names[starts[i]] if i >= 0 else ""
         where = (f"the address of `{sym}`" if sym and starts[i] == value else
                  f"`{sym}` + {value - starts[i]:#x}" if sym else "an address inside the original binary")
+        what = f"writes {build._printable(text)[:40]} = {value:#x}" if text is not None else f"computes {value:#x}"
         problems.append(
-            f"the C writes {build._printable(text)[:40]} = {value:#x}, which is {build._printable(where)[:80]} in the "
+            f"the C {what}, which is {build._printable(where)[:80]} in the "
             f"original binary, as a plain number. The proof runs the binary at its link address, so a literal "
             f"address could make the proof hold only there: once the binary is loaded at another address the "
             f"original's reference moves and the number does not. Use the symbol or global instead: declare the "
@@ -1125,6 +1186,20 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
                 f"byte(s) of the return register after calling this function (call sites: {sites}). "
                 f"The function returns a value: declare a return type of that width "
                 f"(4 bytes: int/uint32_t; 8 bytes: long/uint64_t/a pointer) and return it."], "proving")
+    second = getattr(ctx.return_use, "second", None)
+    reg2 = ctx.image.arch.ret_reg2
+    if second is not None and reg2 and plan.sig.ret_bytes <= 8 and not plan.sig.sret:
+        # Only the first result register is compared for a result of 8 bytes or less (signature review 9 F1):
+        # reject the type when callers in the original read the second one, where a 9-16 byte result's upper
+        # half comes back.
+        use = second(rep.entry)
+        if use.width:
+            sites = ", ".join(f"{a:#x}" for a in use.readers[:5])
+            return _reject(rep, rnd, [
+                f"the prototype returns {plan.sig.ret_bytes} byte(s), but callers in the original binary read "
+                f"{reg2} after calling this function (call sites: {sites}), where the second half of a 9-16 byte "
+                f"result comes back. The function returns more: declare a 16-byte return type (__int128, or a "
+                f"struct of two 8-byte fields) and return all of it."], "proving")
 
     phase("prove")
     if unsupported or plan.reasons:
@@ -1140,8 +1215,13 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
             return _reject(rep, rnd, [refuted], "accepting the proof")
     res, pair = proof.res, proof.pair
     if res.relaxed:                   # what equiv itself left out on a declaration's word: labelled like U3's
-        proof.assumes = proof.assumes + [a for a in res.relaxed if a not in proof.assumes]
-        proof.header = proof.header + [f"; ASSUMES (not checked): {ln}" for ln in res.relaxed_detail]
+        # equiv names a callee by its address ("fargs"): the C's name for it reads better.
+        def named(text: str) -> str:
+            return re.sub(r"0x[0-9a-f]+", lambda m: build._printable(plan.names.get(int(m.group(0), 16), m.group(0)))[:60],
+                          text)
+        relaxed = [named(a) for a in res.relaxed]
+        proof.assumes = proof.assumes + [a for a in relaxed if a not in proof.assumes]
+        proof.header = proof.header + [f"; ASSUMES (not checked): {named(ln)}" for ln in res.relaxed_detail]
     rep.prover = _prover_dict(res)
     if proof.full is not None:
         rep.prover["full_width"] = {"verdict": proof.full.verdict, "reason": proof.full.reason}
@@ -1210,13 +1290,18 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
     why = f"prover {res.verdict}" + (f" ({res.reason})" if res.reason else "")
     rep.counterexample = None
     agree = f"{fz.conclusive} of {fz.runs} random runs ran to completion and agree"
+    # Values the comparison left out that differed between the versions (verify.FuzzReport.assumes): the
+    # verdict rests on them as a labelled proof does, so it says so.
+    labels = f"; assumes {'; '.join(fz.assumes)}" if fz.assumes else ""
     if fz.enough:
-        rep.verdict, rep.detail = TESTED, f"{why}; {agree}"
+        rep.verdict, rep.detail = TESTED, f"{why}; {agree}{labels}"
     elif fz.float_blind:
-        rep.verdict, rep.detail = UNKNOWN, f"{why}; {agree}, but {fz.float_blind}"
+        rep.verdict, rep.detail = UNKNOWN, f"{why}; {agree}, but {fz.float_blind}{labels}"
     else:
         rep.verdict, rep.detail = UNKNOWN, (f"{why}; {agree}; at least {verify.MIN_CONCLUSIVE} are needed"
-                                            + inconclusive_text(fz.inconclusive))
+                                            + inconclusive_text(fz.inconclusive) + labels)
+    rep.assumes = list(fz.assumes)
+    rep.label = verdict_text(rep) if fz.assumes else ""
     return Check(True)
 
 
