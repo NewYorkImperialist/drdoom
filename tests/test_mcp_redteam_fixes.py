@@ -289,6 +289,15 @@ def test_a_symbol_named_like_drdoom_unnamed_code_goes_through_shown():
     assert any("FUN_1000" in t for t in texts)
 
 
+def test_a_symbol_named_like_an_import_stub_is_not_one():
+    from drdoom import noreturn
+    # 0x1000: ret, a function whose symbol says it is the stub for setjmp; 0x1010: f, which calls it.
+    code = b"\xc3" + b"\xcc" * 15 + b"\xe8" + (0x1000 - 0x1015).to_bytes(4, "little", signed=True)
+    a = noreturn.analyze(_image(code, {"stub for setjmp": (0, 1), "f": (0x10, 5)}))
+    assert a.import_of(0x1000) == ""
+    assert not a._regions[0x1000].label.startswith("stub for")
+
+
 # -- R4: the binary is read once: the sha256 is of the bytes loaded and analyzed -------------------------
 
 
