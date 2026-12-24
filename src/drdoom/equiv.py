@@ -141,7 +141,10 @@ Assumptions (part of the trusted base, recorded in every certificate):
       nothing but its declared arguments and the memory outside its stack window (not on its stack address,
       stale stack bytes or other registers); both versions return to their caller with the stack pointer and
       callee-saved registers restored and store nothing through the stack pointer into the caller's frame; no
-      pointer into the frame is passed on. Assumed: the other assumptions also hold at every recursive call
+      pointer into the frame is passed on. In such a proof A3 is stated only for the declared full-width
+      arguments the original reads (_self_a3): a self-call compares nothing else, so the recompiled side may
+      pass anything in the other registers and bits, and the claim must cover that state at depth (rd/recursion
+      review F1). Assumed: the other assumptions also hold at every recursive call
       (in particular, no pointer that wasn't computed from the stack pointer points into the frame of any
       activation, and no argument's value lies in a recursive call's stack window); what the comparison takes
       for granted without a label when both versions hold the same value (callees read no undeclared stack
@@ -1218,6 +1221,16 @@ def _calls_itself(arch: Arch, v: Version) -> bool:
     return False
 
 
+def _self_a3(arch: Arch, me: Signature) -> frozenset[str]:
+    """The argument registers A3 may be stated for in a proof that models self-calls (A15): the self
+    signature's declared full-width arguments. A self-call compares only the declared bits of the declared
+    arguments, so the recovered C can hand its own recursive call anything in every other register (a pointer
+    into the nested call's frame, say) and in the bits above a narrow argument. The claim proven at the top
+    must hold for such a state, so it can't assume A3 there. The original loses nothing: the dependence
+    query (D) shows its behaviour doesn't depend on those registers or bits."""
+    return frozenset(r for r, n in zip(arch.arg_regs, me.arg_bytes) if n >= arch.pointer_bytes)
+
+
 # Inputs that two activations of the original with equal declared arguments have in common: the memory outside
 # their frames, and what their callees return and leave there (A4).
 _COMMON = re.compile(r"mem0|call\d+_(ret|ret_hi|mem|frame_out|stack_args_out)|probe_.*")
@@ -1495,8 +1508,10 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         try:
             try:
                 paths_a = ex_a.run()
-                named = named_assumptions(arch, inputs, images,
-                                          original_reads(arch, inputs, paths_a, ex_a.cuts, a.base))
+                reads = original_reads(arch, inputs, paths_a, ex_a.cuts, a.base)
+                if me is not None and self_mode == "call":
+                    reads = reads & _self_a3(arch, me)
+                named = named_assumptions(arch, inputs, images, reads)
                 assume = [f for _, f in named]
                 ex_b = _Executor(Program(arch, b.code, b.base, b.parts), inputs, "B", callee_sigs, assume=assume,
                                  loop_bound=k, ret_two_regs=two, site_sigs=site_sigs, call_refusal=call_refusal,

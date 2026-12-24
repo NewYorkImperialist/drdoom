@@ -278,6 +278,30 @@ def test_recursion_that_writes_its_callers_frame_is_refused(target):
     assert r.verdict == UNSUPPORTED and "recursive" in r.reason, (r.verdict, r.reason)
 
 
+# rd/recursion review F1, after main's A3 change (A3 only for registers the original reads): the original reads
+# its second register (a volatile spill: a store's value) without depending on it, so A3 held for it at the top,
+# and the recompiled side handed its own recursive call a pointer into the nested frame there.
+SPILL = H + ("__attribute__((noinline)) int f(int n, long p) { volatile long sink = p; (void)sink;"
+             " if (n <= 0) return 7; return (f(n - 1, p) * 3) ^ n; }")
+SPILL_BAD = H + ("int f(int n, char *p) { volatile char here = 0; uintptr_t h = (uintptr_t)&here, q = (uintptr_t)p;"
+                 " if (q < h && h - q <= 32768) return 12345;"
+                 " if (n <= 0) return 7; return (f(n - 1, (char *)(h - 64)) * 3) ^ n; }")
+SPILL_GOOD = H + "int f(int n, long p) { if (n < 1) return 7; int r = f(n - 1, p); return (r * 3) ^ n; }"
+
+
+@pytest.mark.parametrize("target", ELF)
+def test_undeclared_register_gets_no_a3_in_a_recursion_proof(target):
+    """Prototype narrower than what the recompiled code reads (equiv.check's API; the pipeline declares p):
+    a register the self-call doesn't compare carries no assumption into the recursion (equiv._self_a3)."""
+    orig = original(SPILL, target)
+    r = prove(orig, "f", SPILL_BAD, INT1)
+    assert r.verdict not in OK, (r.verdict, r.reason)
+    assert prove(orig, "f", SPILL_BAD, S(4, [4, 8])).verdict not in OK
+    for sig in (INT1, S(4, [4, 8])):
+        r = prove(orig, "f", SPILL_GOOD, sig)
+        assert r.verdict == PROVEN, (sig, r.verdict, r.reason)
+
+
 def test_recursion_that_clobbers_a_callee_saved_register_is_refused():
     source = H + ("long f(long n) { if (!n) { __asm__ volatile(\"movq $1, %%r15\" :::); return 0; } "
                   "return (f(n - 1) * 3) ^ n; }")
