@@ -111,6 +111,27 @@ def test_refused_directives_are_seen_in_the_preprocessed_text(name, abi, monkeyp
         build.recompile(REFUSED_DIRECTIVES[name], "f", AARCH64, {}, abi=abi)
 
 
+# -- the ELF route checks the frontend's IR too: the object can't show inline assembly ----------------------
+
+PAST_THE_TEXT_CHECKS = {
+    "inline-asm": "int f(int a) { __asm__ volatile(\"nop\"); return a + 1; }\n",
+    "module-asm": '__asm__(".globl drdoom_x");\nint f(int a) { return a + 1; }\n',
+    "used": "static int g(int a) __attribute__((used));\nstatic int g(int a) { return a; }\n"
+            "int f(int a) { return a + 1; }\n",
+    "alias": "int f(int a) { return a + 1; }\nint g(int a) __attribute__((alias(\"f\")));\n",
+}
+
+
+@pytest.mark.parametrize("arch_name", ["x86_64", "aarch64"])
+@pytest.mark.parametrize("name", PAST_THE_TEXT_CHECKS)
+def test_elf_route_checks_the_frontend_ir(name, arch_name, monkeypatch):
+    # As if a text check had a gap (the preprocessed-text checks off): the IR check still refuses it.
+    from drdoom.arch import ARCHES
+    monkeypatch.setattr(build, "_check_preprocessed", lambda *a, **k: None)
+    with pytest.raises(build.BuildError, match="inline assembly|plain C doesn't make"):
+        build.recompile(PAST_THE_TEXT_CHECKS[name], "f", ARCHES[arch_name], {})
+
+
 def test_lone_carriage_return_is_refused(outside, tmp_path):
     # A lone \r ends a line for clang but not for a line-based text check: it hid an #include.
     src = f'int g(void) {{ return 1; }}\r#include "{outside}"\r' + OK
@@ -508,8 +529,9 @@ OBJECT_EFFECTS = {
 
 @pytest.mark.parametrize("src", OBJECT_EFFECTS.values(), ids=OBJECT_EFFECTS.keys())
 @pytest.mark.parametrize("arch_name", ["aarch64", "x86_64"])
-def test_what_attributes_make_is_refused_in_the_object(src, arch_name, no_attribute_text_check):
+def test_what_attributes_make_is_refused_in_the_object(src, arch_name, no_attribute_text_check, monkeypatch):
     from drdoom.arch import ARCHES
+    monkeypatch.setattr(build, "_check_ir", lambda ir: None)      # the object check on its own
     with pytest.raises(build.BuildError, match="compiled object"):
         build.recompile(src, "f", ARCHES[arch_name], {"ext": 0x1000})
 

@@ -516,6 +516,10 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
     else:
         cflags = frontend_flags(arch, abi)
         _check_preprocessed(cflags, src, c_source)
+        # The object can't show inline assembly (it is just instructions there): check the frontend's IR, at
+        # the cost of one more compile (frontend only: 50-100 ms with the sandbox). The object still comes
+        # from the C directly, so it is exactly what it was without the check.
+        _check_ir(_frontend_ir(cflags, src, work))
         data, _ = _produce(work, obj.name, lambda out: [*cflags, "-c", "-o", str(out), str(src)],
                            "compile recovered C", (src,), own=str(src))
         _check_object(data)
@@ -784,7 +788,20 @@ def _check_object(data: bytes) -> None:
                              "attributes)", "")
 
 
+def _frontend_ir(front: list[str], src: Path, work: Path, extra: tuple[str, ...] = (),
+                 what: str = "compile recovered C") -> str:
+    """clang's LLVM IR for `src`, before any pass: what the C asked for, inline assembly and attributes
+    included, before -O2 can drop any of it."""
+    data, _ = _produce(work, f"{src.stem}.frontend.ll", lambda out: [*front, "-Xclang", "-disable-llvm-passes",
+                       *extra, "-S", "-emit-llvm", "-o", str(out), str(src)], what, (src,), own=str(src))
+    return data.decode(errors="replace")
+
+
 def _check_ir(ir: str) -> None:
+    """No inline assembly, and nothing only an attribute makes, in the frontend's IR. Run on every route:
+    the object can't show inline assembly (it is just instructions there)."""
+    if _IR_ASM.search(ir):
+        raise BuildError("the compiled C contains inline assembly, which is not allowed", "")
     m = _IR_ATTRIBUTE.search(ir)
     if m:
         raise BuildError(f"the compiled C has {m.group(0).strip()[:40]!r}, which plain C doesn't make and is not "
@@ -813,12 +830,7 @@ def emit_ir(c_source: str, arch: Arch, abi: str = "", workdir: Path | None = Non
     _put(src, c_source.encode())
     front = frontend_flags(arch, abi)
     _check_preprocessed(front, src, c_source)
-    data, _ = _produce(work, f"{stem}.ll", lambda out: [*front, "-Xclang", "-disable-llvm-passes",
-                       "-fno-discard-value-names", "-S", "-emit-llvm", "-o", str(out), str(src)],
-                       "compile recovered C to LLVM IR", (src,), own=str(src))
-    ir = data.decode(errors="replace")
-    if _IR_ASM.search(ir):
-        raise BuildError("the compiled C contains inline assembly, which is not allowed", "")
+    ir = _frontend_ir(front, src, work, ("-fno-discard-value-names",), "compile recovered C to LLVM IR")
     _check_ir(ir)
     return ir
 
@@ -846,11 +858,7 @@ def _compile_apple_arm64(src: Path, obj: Path, work: Path, arch: Arch) -> str | 
     Returns why the code can't follow Apple's ABI, or None."""
     front = frontend_flags(arch, APPLE_ARM64)
     _check_preprocessed(front, src, _take(src).decode())
-    data, _ = _produce(work, f"{src.stem}.apple.ll", lambda out: [*front, "-Xclang", "-disable-llvm-passes",
-                       "-S", "-emit-llvm", "-o", str(out), str(src)], "compile recovered C", (src,), own=str(src))
-    ir = data.decode(errors="replace")
-    if _IR_ASM.search(ir):
-        raise BuildError("the compiled C contains inline assembly, which is not allowed", "")
+    ir = _frontend_ir(front, src, work)
     _check_ir(ir)
     problem = apple_abi_problem(ir)
     ll = work / f"{src.stem}.ll"
