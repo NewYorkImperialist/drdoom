@@ -586,10 +586,8 @@ def _sandbox_exec_present() -> bool:
 
 def _userns_blocked_by_apparmor() -> bool:
     """Ubuntu 23.10+ blocks the unprivileged user namespaces bubblewrap needs through AppArmor."""
-    try:
-        return Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").read_text().strip() == "1"
-    except OSError:
-        return False
+    from drdoom import sandbox
+    return sandbox._sysctl("kernel/apparmor_restrict_unprivileged_userns") == "1"
 
 
 def check_sandbox() -> Check:
@@ -625,7 +623,9 @@ def check_sandbox() -> Check:
                      "# give /usr/bin/bwrap an AppArmor profile that allows userns (README, Sandbox)\n"
                      f"# or, system-wide (turns this Ubuntu protection off for every program): {APPARMOR_FIX}",
                      note=NO_SANDBOX_EFFECT)
-    return Check(name, False, f"none works here: bubblewrap is installed but failed (tried: {tried})", "",
+    return Check(name, False, f"none works here: bubblewrap is installed but failed (tried: {tried})",
+                 "# bubblewrap is installed but does not work here; this shows why:\n"
+                 "bwrap --unshare-all --ro-bind / / true",
                  note="unprivileged user namespaces are probably disabled (README, Sandbox); " + NO_SANDBOX_EFFECT)
 
 

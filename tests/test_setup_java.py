@@ -112,7 +112,8 @@ def test_blocked_bubblewrap_is_not_reported_as_missing(monkeypatch):
     c = linux_sandbox(monkeypatch, "none", bwrap_installed=True, apparmor="1")
     assert not c.ok and "apt-get install" not in c.hint
     assert "AppArmor" in c.hint and "userns" in c.hint
-    assert "sysctl -w" not in c.hint          # the system-wide relaxation stays in the README
+    # The narrow fix comes first; the system-wide relaxation is only offered after it.
+    assert c.hint.index("userns") < c.hint.find("sysctl -w") or "sysctl -w" not in c.hint
 
 
 def test_broken_bubblewrap_without_apparmor_says_how_to_see_why(monkeypatch):
