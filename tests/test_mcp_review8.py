@@ -714,3 +714,31 @@ def test_the_refusal_says_how_to_reset_and_reset_works(x86, tmp_path):
     assert refused.is_error and "reset_attempts=true" in text(refused) and "this session" in text(refused)
     assert still.is_error                                   # paging the list resets nothing
     assert not after.is_error and after.structured_content["verdict"] == "PROVEN"
+
+
+# -- review: the probe also decides build errors with no diagnostic for the C ----------------------------
+
+
+@pytest.mark.parametrize("log, probe_fails, verdict, probed", [
+    ("compile recovered C failed", True, "SETUP_ERROR", True),
+    ("compile recovered C failed", False, "BUILD ERROR", True),
+    ("compile recovered C failed\nclamp.c:1:30: error: expected expression", True, "BUILD ERROR", False),
+    ("link recovered C failed\nld.lld: error: undefined symbol: helper", True, "BUILD ERROR", False),
+])
+def test_a_build_error_without_a_diagnostic_for_the_c_asks_the_probe(x86, tmp_path, monkeypatch, log, probe_fails,
+                                                                       verdict, probed):
+    from drdoom import pipeline
+    asked = []
+
+    def probe(self):
+        asked.append(1)
+        return "the probe failed too" if probe_fails else None
+    monkeypatch.setattr(pipeline, "check_candidate",
+                        lambda *a, **k: pipeline.Check(False, "build error", f"BUILD ERROR: {log}", build_log=log))
+    monkeypatch.setattr(mcp_server.Session, "probe_build", probe)
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        return await c.call_tool("drdoom_prove", clamp_args(x86, 1))
+    d = call(mcp_server.create_server(store(x86, tmp_path)), steps).structured_content
+    assert d["verdict"] == verdict and bool(asked) == probed

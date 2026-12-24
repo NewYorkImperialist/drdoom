@@ -911,6 +911,11 @@ _FILE_DIRECTIVE = re.compile(r"#\s*(?:include|include_next|import|embed|pragma)|
                              r"|\?\?=|%:")
 
 
+# A diagnostic about the candidate's own C (clang: `<file>.c:<line>:<col>: error: ...`, after build.filter_log
+# dropped other files' and their directories) or about its symbols (lld). A build error with neither says
+# nothing about the C, so the probe decides whether it is the machine.
+_C_DIAGNOSTIC = re.compile(r"^[^\s:][^:\n]*\.c:\d+(?::\d+)?: (?:fatal error|error|warning|note)"
+                           r"|^ld(?:64)?\.lld: error: |^>>> referenced by", re.M)
 # What a setup problem is checked against: C with nothing in it but the three headers recovered C may use.
 PROBE_C = ("#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n"
            "int drdoom_probe(int x) { return x; }\n")
@@ -929,13 +934,19 @@ def build_setup_problem(check: pipeline.Check, c_source: str,
     if check.done or check.kind != "build error":
         return None
     sandbox_failed = "no sandbox for the compiler is available" in check.feedback
-    if not sandbox_failed:
+    unexplained = probe is not None and not _C_DIAGNOSTIC.search(check.build_log or check.feedback)
+    if not sandbox_failed and not unexplained:
         if "opened a file other than itself" not in check.feedback:
             return None
         if _FILE_DIRECTIVE.search(_ALLOWED_INCLUDE.sub("", re.sub(r"\\[ \t\v\f]*\r?\n", "", c_source))):
             return None                     # the C itself asks for another file
     if probe is not None and probe() is None:
         return None                         # the probe C builds here: the failure is this C's
+    if unexplained and not sandbox_failed and "opened a file other than itself" not in check.feedback:
+        return ("drdoom cannot build C on this machine: the build failed without any message about your C, and a "
+                "C file that holds only the three allowed includes fails to build too. This is a setup problem, "
+                f"not a problem with your C. Stop and tell the user to run `{setup_command()}` in a terminal and "
+                "send what it prints.")
     if sandbox_failed:
         return compile_setup_problem() or (
             "drdoom cannot compile on this machine: the compiler sandbox failed while compiling, and it fails "
