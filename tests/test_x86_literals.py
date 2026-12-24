@@ -558,3 +558,27 @@ def test_x86_own_address_in_a_zero_extended_field_may_lie_up_to_4_gib():
 def test_twin_x86_own_address_in_a_zero_extended_field_stays_below_4_gib():
     rep, c = check(original(RET0, "x86_64-elf"), _own_address_shifted(32), "unsigned long f(void)")
     proven(rep, c)
+
+
+@pytest.mark.parametrize("target", ARM)
+def test_arm64_own_address_may_lie_past_4_gib_of_the_original(target):
+    """F2: C that names none of the original's symbols links anywhere: adrp's reach is measured from the
+    instruction, not from the original's lowest address."""
+    rep, c = check(original(RET0, target), _own_address_shifted(34), "unsigned long f(void)")
+    placed_elsewhere(rep, c)
+
+
+@pytest.mark.parametrize("target", ARM)
+def test_twin_arm64_own_address_stays_below_2_48(target):
+    rep, c = check(original(RET0, target), _own_address_shifted(48), "unsigned long f(void)")
+    proven(rep, c)
+
+
+@pytest.mark.parametrize("target", ARM)
+def test_twin_arm64_code_naming_an_original_symbol_stays_within_adrp_reach_of_it(target):
+    """adrp to the original's gv keeps the C's code within 4 GiB of gv, and adrp to its own table keeps the
+    table within 4 GiB of the code: the table is below 2**40 (the original is far below that)."""
+    src = GV + "unsigned long f(void) { return (unsigned long)gv[0]; }\n"
+    rep, c = check(original(src, target), _own_address_shifted(40, "extern int gv[4];\n"), "unsigned long f(void)",
+                   ["gv"])
+    proven(rep, c)

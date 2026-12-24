@@ -500,7 +500,9 @@ A proof is only as good as what it rests on. DrDoom assumes:
   aligned as the section requires, in user address space, wherever every relocation
   the linker applied to the C's object still fits (on x86-64 an R_X86_64_32 field
   below 4 GiB, an R_X86_64_32S field below 2 GiB, a rip-relative one within 2 GiB of
-  its instruction, a 64-bit one anywhere), and clear of the original's segments, of
+  its instruction, a 64-bit one anywhere; on arm64 an adrp within 4 GiB of its
+  instruction, a b or bl within 128 MiB, an adr or literal load within 1 MiB), and
+  clear of the original's segments, of
   the stack and of the C's other sections. DrDoom learns which values are addresses of
   the C's own objects by linking the C a third time with each section moved by its own
   distance (and keeping that link's relocations). C that matches the

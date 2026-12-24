@@ -27,8 +27,7 @@ address-literal check for the words of the C's own read-only data where the orig
 Known limits (README, "Known gaps"): one variable per output section, not per input section (lld merges
 .rodata, .rodata.cst* and .rodata.str* into one, so the distance between a string literal and a const table is
 fixed here though a real link may change it); an own address truncated to 16 bits or less looks like a
-number (the distances have their low 20 bits clear); arm64's reach is measured from the original's lowest
-address, not from the symbols the C references (a weaker claim, not a wrong one)."""
+number (the distances have their low 20 bits clear)."""
 
 from __future__ import annotations
 
@@ -96,6 +95,15 @@ _FIELDS: dict[str, tuple[str, int, int]] = {
     "X86_64_32S": ("abs", -2**31, 2**31 - 1),
     "X86_64_PC32": ("rel", -2**31, 2**31 - 1),
     "X86_64_PLT32": ("rel", -2**31, 2**31 - 1),
+    "AARCH64_ABS32": ("abs", -2**31, 2**32 - 1),
+    "AARCH64_PREL32": ("rel", -2**31, 2**32 - 1),
+    "AARCH64_ADR_PREL_PG_HI21": ("page", -2**32, 2**32 - 1),    # adrp: +-4 GiB of the instruction's page
+    "AARCH64_ADR_PREL_LO21": ("rel", -2**20, 2**20 - 1),        # adr
+    "AARCH64_LD_PREL_LO19": ("rel", -2**20, 2**20 - 1),         # ldr literal
+    "AARCH64_CONDBR19": ("rel", -2**20, 2**20 - 1),
+    "AARCH64_TSTBR14": ("rel", -2**15, 2**15 - 1),
+    "AARCH64_CALL26": ("rel", -2**27, 2**27 - 1),               # b, bl: +-128 MiB
+    "AARCH64_JUMP26": ("rel", -2**27, 2**27 - 1),
 }
 _PAGE = 0xFFF
 # Where user code is: x86-64's lower canonical half, arm64's 48-bit virtual addresses; from the first page.
@@ -460,11 +468,11 @@ class Placement:
         """A16: where a linker may put the C's own sections. Aligned as each section says; in user address
         space (from 0x1000; below 2**47 on x86-64, 2**48 on arm64); where every field of the relocations lld
         applied still fits (`fits_of`: on x86-64 an R_X86_64_32 below 4 GiB, an R_X86_64_32S below 2 GiB, a
-        rip-relative one within 2 GiB of its instruction); not overlapping each other, the original's segments,
-        or the stack window and the bytes above it (A2)."""
+        rip-relative one within 2 GiB of its instruction; on arm64 an adrp within 4 GiB of its instruction's
+        page, a b or bl within 128 MiB, an adr or literal load within 1 MiB); not overlapping each other, the
+        original's segments, or the stack window and the bytes above it (A2)."""
         out = []
         starts = []
-        lo_img = min((lo for lo, _ in images), default=0)
         top = _TOP[self.arch.name]
         for k, s in enumerate(self.layout.sections):
             n = f"{k}_{_ident(s.name)}"
@@ -472,10 +480,7 @@ class Placement:
             size = max(s.size, 1)
             starts.append((start, size))
             out.append((f"A16_{n}_align", (self.vars[k] & (max(s.align, 1) - 1)) == 0))
-            rng = [z3.UGE(start, _FLOOR), z3.ULE(start, top - size)]
-            if self.arch.name != "x86_64":
-                rng.append(z3.ULT(start - (lo_img - 2**32 + size) % 2**64, 2**33 - 2 * size))
-            out.append((f"A16_{n}_range", z3.And(*rng)))
+            out.append((f"A16_{n}_range", z3.And(z3.UGE(start, _FLOOR), z3.ULE(start, top - size))))
             for a, b in images:
                 out.append((f"A16_{n}_outside_{a:#x}", z3.Or(z3.ULE(start + size, a), z3.ULE(b, start))))
             out.append((f"A16_{n}_stack", z3.Or(z3.ULE(start + size, sp0 - stack_max), z3.ULE(sp0 + above, start))))
