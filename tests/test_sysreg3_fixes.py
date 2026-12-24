@@ -87,3 +87,28 @@ def test_verify_passes_the_platform(monkeypatch, target, apple):
     monkeypatch.setattr(verify.equiv, "check", lambda *a, **kw: seen.update(kw) or equiv.Result(PROVEN))
     _pair(img, "f", "long f(long x) { return x + 1; }", S(8, [8]), {}, ()).prove()
     assert seen.get("apple") is apple
+
+
+# ---- loops R1 (loops-redteam): a self-call through a function pointer got A4's naive "same target, same
+# arguments, same result" rule instead of A15. f(n) = n ? (*fp)(n - 1) : its own stack pointer, fp a read-only
+# pointer to f's entry, frames of 8 vs 24 bytes.
+
+def _pointer_recursion(frame: int, slot: int) -> bytes:
+    return bytes([0x48, 0x85, 0xFF, 0x75, 0x04, 0x48, 0x89, 0xE0, 0xC3,       # test rdi; jnz; mov rax, rsp; ret
+                  0x48, 0x83, 0xEC, frame, 0x48, 0x8D, 0x7F, 0xFF,             # sub rsp, frame; lea rdi, [rdi-1]
+                  0xFF, 0x14, 0x25]) + slot.to_bytes(4, "little") + bytes([0x48, 0x83, 0xC4, frame, 0xC3])
+
+
+@pytest.mark.parametrize("frames", [(8, 24), (8, 8)], ids=["different-frames", "same-code"])
+def test_self_call_through_a_pointer_is_not_proven(frames):
+    a, b = (_pointer_recursion(f, G) for f in frames)
+    r = check(X86_64, a, b, S(8, [8]), rodata=[(G, (0x100000).to_bytes(8, "little"))])
+    assert r.verdict == UNSUPPORTED, (r.verdict, r.reason)
+
+
+def test_call_through_a_pointer_to_another_function_still_proves():
+    a, b = (_pointer_recursion(f, G) for f in (8, 24))
+    a = a.replace(b"\x48\x89\xE0", b"\x31\xC0\x90")         # mov rax, rsp -> xor eax, eax; nop
+    b = b.replace(b"\x48\x89\xE0", b"\x31\xC0\x90")
+    r = check(X86_64, a, b, S(8, [8]), rodata=[(G, (0x300000).to_bytes(8, "little"))])
+    assert r.verdict == PROVEN, (r.verdict, r.reason)

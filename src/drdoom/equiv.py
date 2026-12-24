@@ -157,7 +157,8 @@ Assumptions (part of the trusted base, recorded in every certificate):
       argument or x8 where it wouldn't be compared, and leave their result in the result register) also holds
       at depth, where the two values may differ; and neither version runs out of stack (the proof says nothing
       about how deep the stack gets). A function that calls itself in one version only has those calls executed
-      instead, up to the loop bound.
+      instead, up to the loop bound. A call that reaches either version's entry other than as a direct call
+      (through a function pointer, say) is refused.
   A16. The recompiled C's own sections (its code, constants, string literals, jump tables and variables: one
       per output section of its link) may be anywhere a linker can put them, and the claim holds for every such
       placement (drdoom/placement.py; variables own<k>_<section>_shift, the distance from drdoom's address for
@@ -1234,8 +1235,9 @@ def _crash_calls(faults) -> z3.BitVecRef:
 
 def _calls_itself(arch: Arch, v: Version) -> bool:
     """Whether the code has a direct call to its own entry (a linear sweep). This only chooses how self-calls
-    are proven; every choice is sound whatever the answer (a self-call it missed in both versions is compared
-    by target, as before, and so differs)."""
+    are proven. A call the sweep misses (through a pointer that symbolic execution resolves to either
+    version's entry, or a call from one version to the other's entry) is refused after the run (Executor.called,
+    loops-redteam R1): as an ordinary callee it would get A4's rule, which is unsound for a self-call."""
     program, addr = Program(arch, v.code, v.base), v.base
     while program.contains(addr):
         try:
@@ -1644,6 +1646,14 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             break                       # the query would be too big for the solver: unroll less
         chosen = (k, ex_a, ex_b, paths_a, paths_b, named)
     k, ex_a, ex_b, paths_a, paths_b, named = chosen
+    if (ex_a.called | ex_b.called) & {a.base, b.base}:
+        # A call that reaches either version's entry (through a function pointer, a jump table, a register
+        # loaded from data) but was not found by _calls_itself's sweep, or reaches the other version's entry:
+        # taken for an ordinary callee it would get A4's "same arguments, same result", the rule A15 replaces
+        # because it is unsound for a self-call (loops-redteam R1).
+        return Result(UNSUPPORTED, "the function calls itself other than by a direct call to its own entry (through "
+                      "a pointer, say); the recursion rule (A15) covers direct self-calls only",
+                      seconds=time.monotonic() - t0)
     assume = [f for _, f in named]
     names = [n for n, _ in named]
     cuts = ex_a.cuts + ex_b.cuts

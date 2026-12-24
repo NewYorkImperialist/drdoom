@@ -747,6 +747,8 @@ cases named above (a floating-point value the prover doesn't model, such as a ve
 `long double`, a struct returned through a
 hidden pointer, a frame the two versions lay out differently), that covers:
 
+- a function that calls itself other than by a direct call (through a function pointer, say):
+  the recursion rule covers direct self-calls only;
 - a call to a function that can return twice (`setjmp`, `sigsetjmp`, `vfork`, `getcontext`):
   its second return, after a `longjmp`, is a path the prover doesn't model;
 - a call or jump to a part of a function rather than a function: GCC's `f.cold` parts (code

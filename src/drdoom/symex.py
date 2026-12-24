@@ -1162,6 +1162,7 @@ class Executor:
         if self_sig is not None and self_mode == "call":
             self.callee_sigs = {**self.callee_sigs, self.self_target: self_sig}
         self.self_calls = 0             # self-calls modelled as call events
+        self.called: set[int] = set()   # constant targets of the other calls (equiv: a self-call it missed)
         self.writes_above = False       # a store through the stack pointer at or above its entry value
         self.abi_breaks: list[tuple[list, z3.BoolRef]] = []   # (path condition, "doesn't return as called")
         self.site_sigs = site_sigs or {}
@@ -2137,6 +2138,8 @@ class Executor:
         myself = self._is_self(t)
         if myself:
             t = target = z3.BitVecVal(self.self_target, 64)     # both versions: "a call of the original"
+        elif z3.is_bv_value(t):
+            self.called.add(t.as_long())
         noreturn = noreturn_tail or self._ends_here(t, jump=False)
         csig = self._callee_sig(t)
         site = site if csig is None else None
