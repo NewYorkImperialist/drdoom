@@ -226,3 +226,30 @@ def test_signed_search_giving_up_answers_signed():
     b = f"{st}; sub sp, sp, #64; str x30, [sp, #16]; add sp, sp, #64; {TAIL}"
     r = check(AARCH64, a64_asm(a), a64_asm(b), S(8, [8, 8, 8, 8]), {G: S(4, [])})
     assert r.verdict == UNSUPPORTED and "pointer authentication" in r.reason, (r.verdict, r.reason)
+
+
+# ------------------------------------------------- decode-check-review2 G3: cmpxchg writes its destination back
+
+CMPXCHG = "mov rcx, rdi; mov eax, esi; cmpxchg ecx, edx; mov rax, rcx; ret"
+
+
+def test_failing_cmpxchg_r32_clears_the_upper_half():
+    """The CPU writes the destination back when the comparison fails, so a 32-bit one is zero-extended (Rosetta:
+    rcx 0x100000005 -> 0x5); SLEIGH left RCX's upper half."""
+    cpu = "mov eax, edi; cmp edi, esi; cmove eax, edx; ret"
+    sig = S(8, [8, 4, 4])
+    assert check(X86_64, x86_asm(CMPXCHG), x86_asm(cpu), sig).verdict == PROVEN
+    kept = "mov rax, rdi; cmp edi, esi; jne 1f; mov eax, edx; 1: ret"         # the upper half kept
+    assert check(X86_64, x86_asm(CMPXCHG), x86_asm(kept), sig).verdict == COUNTEREXAMPLE
+
+
+@pytest.mark.parametrize("code", ["cmpxchg dword ptr [rdi], edx", "lock cmpxchg qword ptr [rdi + 8], rdx",
+                                  "lock cmpxchg8b qword ptr [rdi]", "cmpxchg16b xmmword ptr [rdi]",
+                                  "cmpxchg byte ptr [rdi], dl"])
+def test_failing_cmpxchg_to_memory_writes_it_back(code):
+    """A failing cmpxchg to memory still writes it (its old value): a fault where the memory is read-only."""
+    from pypcode import OpCode as OP
+    from drdoom.symex import Program
+    ops = Program(X86_64, x86_asm(code), 0x1000).insn(0x1000).ops
+    branch = next(i for i, o in enumerate(ops) if o.opcode == OP.CBRANCH)
+    assert any(o.opcode == OP.STORE for o in ops[:branch]), ops

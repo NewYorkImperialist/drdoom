@@ -16,6 +16,8 @@ P-code of these instructions:
   x86-64  SHR/SHRD by a count in a register or 1      OF: the top bit of the source (SHR) or whether the sign
                                                       changed (SHRD) for a count of 1, unchanged for 0,
                                                       undefined above; SLEIGH swaps the two arms (liftfuzz)
+  x86-64  CMPXCHG, CMPXCHG8B/16B that fail            the destination written back: a 32-bit register's bits
+                                                      63:32 cleared, memory stored to (decode-check-review2 G3)
   AArch64 RMIF                                         refused: SLEIGH copies the old N into Z (liftfuzz)
   AArch64 LSE atomics (LD<op>, ST<op>, SWP, CAS, CASP) refused: SLEIGH keeps bits 63:32 of a W register
                                                       the old value goes to (LDADD w, CASB) and compares whole
@@ -170,6 +172,8 @@ def patch(arch_name: str, mnem: str, body: str, ops: list, registers: dict) -> l
             return _bit_scan(ops, m)
         if m in ("shr", "shrd"):
             return _shift_of(ops, registers)
+        if m.split(".")[0] in ("cmpxchg", "cmpxchg8b", "cmpxchg16b"):
+            return _cmpxchg(ops)
         return _float_x86(m, b, ops, registers)
     return ops
 
@@ -439,6 +443,29 @@ def _lzcnt(ops: list, registers: dict) -> list:
             fixed = True
         out.append(o)
     return out if fixed else ops
+
+
+def _cmpxchg(ops: list) -> list:
+    """The CPU writes cmpxchg's destination back when the comparison fails (Intel SDM), which SLEIGH leaves
+    out: a 32-bit register then has bits 63:32 cleared, and memory is written with its old value (a fault
+    where it is read-only). Added before the branch on the comparison, where the destination still holds its
+    old value: the arm where it succeeds writes the destination again (decode-check-review2 G3)."""
+    k = next((i for i, o in enumerate(ops) if o.opcode == OP.CBRANCH and o.inputs[0].space.name == "const"), None)
+    if k is None:
+        return ops
+    load = next((o for o in ops[:k] if o.opcode == OP.LOAD), None)
+    if load is not None:
+        st = [o for o in ops[k + 1:] if o.opcode == OP.STORE]
+        if len(st) != 1 or not _same(st[0].inputs[1], load.inputs[1]):
+            return ops
+        return [*ops[:k], Op(OP.STORE, (st[0].inputs[0], st[0].inputs[1], load.output), None), *ops[k:]]
+    first = ops[0] if ops else None
+    if first is None or first.opcode != OP.COPY or first.inputs[0].space.name != "register":
+        return ops
+    d = first.inputs[0]
+    if d.size != 4:
+        return ops                      # 8, 16 and 64 bits: writing the old value back changes nothing
+    return [*ops[:k], Op(OP.INT_ZEXT, (d,), Varnode(d.space, d.offset, 8)), *ops[k:]]
 
 
 def _const(v: int, size: int) -> Varnode:
