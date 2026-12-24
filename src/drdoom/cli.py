@@ -221,6 +221,9 @@ def _make_analyzer(cfg: _config.Config, out: Output):
                      "(or set GHIDRA_INSTALL_DIR)")
     if not decompile.pyghidra_available():
         raise _Abort(f"pyghidra is not installed: run `{_setup.sync_command()}`")
+    problem = _setup.disk_space_problem(_setup.ghidra_work_folders())
+    if problem:
+        raise _Abort(problem)
     return partial(decompile.analyze, ghidra_dir=found.path,
                    project_dir=_config.ghidra_project_root())
 

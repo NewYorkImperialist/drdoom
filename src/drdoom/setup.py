@@ -390,6 +390,82 @@ def check_java(minimum: int = JAVA_MIN) -> Check:
     return Check(name, False, detail, hint, note="Ghidra needs it")
 
 
+# -- disk space --------------------------------------------------------------------
+
+
+MIN_FREE_BYTES = 2_000_000_000   # about 2 GB: Ghidra's projects and temporary files; on a full disk Ghidra fails
+                                 # with an error that doesn't say why
+DISK_HINT = ("# free some space on that disk, or put drdoom's folders on another one:\n"
+             "export DRDOOM_GHIDRA_PROJECTS=/path/on/another/disk/ghidra-projects   # Ghidra's projects\n"
+             "export TMPDIR=/path/on/another/disk/tmp                                # temporary files")
+
+
+def _disk(path: Path) -> tuple[int, int]:
+    """(device, free bytes) of the disk that holds `path`."""
+    return path.stat().st_dev, shutil.disk_usage(path).free
+
+
+def _nearest_existing(path: Path) -> Path:
+    for p in (path, *path.parents):
+        if p.exists():
+            return p
+    return path
+
+
+def _gb(n: int) -> str:
+    return f"{n / 1e9:.1f} GB"
+
+
+def _free_space(paths) -> list[tuple[Path, int]]:
+    """(folder, free bytes) for each disk the folders are on, in order; a folder that doesn't exist yet is
+    measured at its nearest parent that does. Folders that can't be measured are left out."""
+    seen: set[int] = set()
+    out = []
+    for p in paths:
+        p = Path(p).expanduser()
+        try:
+            dev, free = _disk(_nearest_existing(p))
+        except OSError:
+            continue
+        if dev not in seen:
+            seen.add(dev)
+            out.append((p, free))
+    return out
+
+
+def disk_space_problem(paths, minimum: int = MIN_FREE_BYTES) -> str | None:
+    """What to tell the user when a disk holding one of `paths` has less than `minimum` bytes free, else None.
+    Run before Ghidra analysis (with ghidra_work_folders()) and by drdoom setup."""
+    low = [f"{p} has {_gb(free)} free" for p, free in _free_space(paths) if free < minimum]
+    if not low:
+        return None
+    return (f"not enough free disk space for Ghidra: {'; '.join(low)}. Ghidra needs about {minimum / 1e9:g} GB "
+            "there for its projects and temporary files, and on a full disk it fails with an error that doesn't "
+            "say why. Free some space on that disk, or set DRDOOM_GHIDRA_PROJECTS (Ghidra's projects) or TMPDIR "
+            "(temporary files) to a folder on another disk.")
+
+
+def ghidra_work_folders() -> list[Path]:
+    """The folders Ghidra analysis writes to: drdoom's Ghidra project folder and the temp folder."""
+    folders = []
+    try:
+        folders.append(_config.ghidra_project_root())
+    except (OSError, RuntimeError, ValueError):
+        pass          # analysis reports that itself
+    folders.append(Path(tempfile.gettempdir()))
+    return folders
+
+
+def check_disk_space() -> Check:
+    """Room for Ghidra's projects, temporary files and a Ghidra download (drdoom's home)."""
+    folders = [*ghidra_work_folders(), _config.home()]
+    problem = disk_space_problem(folders)
+    if problem:
+        return Check("Disk space", False, problem, DISK_HINT)
+    measured = _free_space(folders)
+    return Check("Disk space", True, ", ".join(f"{_gb(free)} free in {p}" for p, free in measured) or "not measured")
+
+
 # -- Ghidra ------------------------------------------------------------------------
 
 
@@ -904,6 +980,7 @@ def run_checks(ghidra_arg: str | None, cfg: _config.Config) -> tuple[list[Check]
     checks.append(check_java(ghidra_java_min(found.path)))
     checks.append(check_ghidra(found))
     checks += sandbox_checks()
+    checks.append(check_disk_space())
     checks.append(check_credentials())
     checks.append(check_z3_cli())
     return checks, found
