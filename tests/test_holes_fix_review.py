@@ -138,11 +138,14 @@ def test_h3_twin_is_proven(target):
 
 
 def test_h3_trusted_signature_keeps_its_stack_slots():
-    """A callee whose own proof bounds what it reads (trusted): only its declared slots are compared."""
+    """A callee whose own proof bounds what it reads (trusted): only its declared slots are compared. Here g
+    really reads a seventh, stack, argument that the trusted signature leaves out; its code contradicts the
+    signature, so the call is refused (convention_breaks sees the read of the caller's frame) rather than
+    proven on a signature that is wrong."""
     orig, rec, _ = h3_pair("x86_64-elf", "regs")
     img = original(orig, "x86_64-elf")
     r = prove(img, "f", rec, S(8, [8, 8]), {img.symbols["g"]: S(8, [8] * 6, trusted=True)}, ["g"])
-    assert r.verdict == PROVEN, (r.verdict, r.reason)
+    assert r.verdict == "UNSUPPORTED" and "reads the caller's stack frame" in r.reason, (r.verdict, r.reason)
 
 
 VS = ("__attribute__((noinline)) long vs(long n, ...) { __builtin_va_list ap; __builtin_va_start(ap, n);"

@@ -132,9 +132,10 @@ BV_BAD = BV_DECL + "long f(long x) { struct Big s = { x, x + 1, x + 3 }; return 
 def test_struct_copied_to_the_stack_for_a_declared_callee():
     """A direct callee whose signature is not trusted gets the stored stack slots past its declared ones
     compared too (review H3). The original leaves its last argument register unset, so they are left out
-    with the label "stack" (only a struct passed in memory puts arguments there). A trusted signature (the
-    callee's own proof bounds what it reads) keeps only its declared slots."""
+    with the label "stack" (only a struct passed in memory puts arguments there). A trusted signature that
+    leaves out the struct gb really reads from the stack is contradicted by gb's code: the call is refused
+    (convention_breaks), never proven on the wrong signature."""
     r = run("x86_64-elf", BV_A, BV_BAD, S(8, [8]), {"gb": S(8, [8])})
     assert r.verdict != PROVEN or any("stack" in x for x in r.relaxed), (r.verdict, r.reason, r.relaxed)
     r = run("x86_64-elf", BV_A, BV_BAD, S(8, [8]), {"gb": S(8, [8], trusted=True)})
-    assert r.verdict == PROVEN and r.relaxed == [], (r.verdict, r.reason, r.relaxed)
+    assert r.verdict == "UNSUPPORTED" and "reads the caller's stack frame" in r.reason, (r.verdict, r.reason)

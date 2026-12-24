@@ -112,9 +112,16 @@ def lifted(word: int):
     res = z3.Concat(paths[0].regs["x1"], paths[0].regs["x0"])
     q0 = inp.regs["q0"].offset
     q = [[inp.reg_byte(q0 + 0x20 * r + i) for i in range(16)] for r in (0, 1)]
+    # A register the executor read whole has one entry symbol, and its bytes are slices of it: substitute
+    # the whole symbol then (a slice can't be substituted).
+    whole = [e.arg(0) if z3.is_app_of(e, z3.Z3_OP_EXTRACT) and e.arg(0).size() == 128 else None
+             for e in (q[0][0], q[1][0])]
 
     def run(a: int, b: int) -> int:
-        subs = [(q[r][i], z3.BitVecVal((v >> 8 * i) & 0xFF, 8)) for r, v in ((0, a), (1, b)) for i in range(16)]
+        subs = [(whole[r], z3.BitVecVal(v, 128)) if whole[r] is not None else None for r, v in ((0, a), (1, b))]
+        subs = [x for x in subs if x is not None]
+        subs += [(q[r][i], z3.BitVecVal((v >> 8 * i) & 0xFF, 8)) for r, v in ((0, a), (1, b)) if whole[r] is None
+                 for i in range(16)]
         e = z3.simplify(z3.substitute(res, *subs))
         assert z3.is_bv_value(e), e
         return e.as_long()
