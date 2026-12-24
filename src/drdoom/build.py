@@ -593,7 +593,37 @@ def _clean_source(c_source: str) -> str:
     if m:
         raise BuildError(f"the C uses {m.group(0)!r} (a pragma), which is not allowed; recovered C needs no "
                          "pragmas (remove the word from comments too)", "")
+    bad = _refused_directive(scribe._directive_text(c_source))
+    if bad:
+        raise BuildError(bad, "")
     return c_source
+
+
+# Directives that open a file (#import, #include_next, #embed) or put the C's text into the object (#ident,
+# #sccs: a .comment string). scribe.check refuses them; the build does too, in the raw text (scribe's lexer)
+# and in what clang's -E run says it did (`_check_preprocessed`: -dI prints every #include, #import and
+# #include_next it ran, -dE every #embed, and #ident and #sccs come out as #ident).
+_REFUSED_DIRECTIVE = re.compile(r"^[ \t\v\f]*+#[ \t\v\f]*+(ident|sccs|import|embed|include_next)\b", re.M)
+
+
+def _refused_directive(text: str) -> str | None:
+    m = _REFUSED_DIRECTIVE.search(text)
+    if m:
+        return (f"the C uses #{m.group(1)}, which is not allowed (recovered C needs only #include of the four "
+                "allowed headers, #define, #undef and #if/#ifdef/#ifndef/#elif/#else/#endif)")
+    return None
+
+
+@functools.lru_cache(maxsize=None)
+def _embed_flags(cc: str) -> tuple[str, ...]:
+    """`-Xclang -dE` (print each #embed in -E output) if this clang has it (19 and later, as #embed itself;
+    in an older one `#embed` is a syntax error). Asked without the sandbox: the query reads no input."""
+    try:
+        p = subprocess.run([cc, "-Xclang", "-dE", "-E", "-x", "c", "-"], capture_output=True, text=True,
+                           timeout=30, stdin=subprocess.DEVNULL, env=sandbox.CHILD_ENV)
+    except (OSError, subprocess.SubprocessError):
+        return ()
+    return ("-Xclang", "-dE") if p.returncode == 0 else ()
 
 
 @functools.lru_cache(maxsize=None)
@@ -679,7 +709,8 @@ def _check_preprocessed(cflags: list[str], src: Path, c_source: str) -> None:
     step = Path(tempfile.mkdtemp(prefix=f"{src.stem}.pp-", dir=src.parent))
     try:
         deps_file = step / f"{src.stem}.pp.d"
-        pre = _run([*cflags, "-E", "-P", "-MD", "-MF", str(deps_file), "-MT", "drdoom", str(src)],
+        pre = _run([*cflags, "-E", "-P", "-dI", *_embed_flags(cflags[0]), "-MD", "-MF", str(deps_file),
+                    "-MT", "drdoom", str(src)],
                    "preprocess recovered C", own=str(src), timeout=PREPROCESS_TIMEOUT_S, workdir=step,
                    read=(src,))
         try:
@@ -689,6 +720,9 @@ def _check_preprocessed(cflags: list[str], src: Path, c_source: str) -> None:
     finally:
         shutil.rmtree(step, ignore_errors=True)
     _check_opened_files(cflags[0], src, deps, step)
+    bad = _refused_directive(pre)
+    if bad:
+        raise BuildError(bad.replace("the C uses", "after preprocessing, the C uses", 1), "")
     # Include probes are evaluated by the preprocessor and vanish from its output: check the raw text too.
     m = _PP_FORBIDDEN.search(pre) or _PROBE.search(c_source.replace("\\\n", ""))
     if m:

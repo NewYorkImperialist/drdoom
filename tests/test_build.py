@@ -69,12 +69,46 @@ def _clang_major() -> int:
     lambda p: f'#define P "{p}"\n#include P\n' + OK,                             # include through a macro
     lambda p: f'static const unsigned char b[] = {{\n#embed "{p}"\n}};\n' + OK,   # #embed (C23)
 ], ids=["absolute", "comment_in_string", "macro", "embed"])
-def test_including_a_file_outside_is_refused(outside, tmp_path, make, text_checks_only, request):
-    if "embed" in request.node.callspec.id and _clang_major() < 19:
-        pytest.skip("this clang predates #embed (clang 19): `#embed` is just a syntax error here, no file is read")
+def test_including_a_file_outside_is_refused(outside, tmp_path, make, text_checks_only, request, monkeypatch):
+    if "embed" in request.node.callspec.id:
+        if _clang_major() < 19:
+            pytest.skip("this clang predates #embed (clang 19): `#embed` is just a syntax error here, no file is read")
+        monkeypatch.setattr(build, "_refused_directive", lambda text: None)   # the opened-files check on its own
     with pytest.raises(build.BuildError, match="opened a file") as e:
         build.recompile(make(outside), "f", AARCH64, {}, workdir=tmp_path / "work")
     assert "secret" not in str(e.value) and "42" not in e.value.log
+
+
+# -- directives scribe refuses, refused by the build too (red team: spike/patches/burn/attr-redteam.md) -----
+
+REFUSED_DIRECTIVES = {
+    "ident": '#ident "x"\n' + OK,
+    "sccs": '#sccs "x"\n' + OK,
+    "import": "#import <stdint.h>\n" + OK,
+    "include_next": "#include_next <stdint.h>\n" + OK,
+    "embed": "static const unsigned char b[] = {\n#embed __FILE__ limit(4)\n};\n" + OK,
+    "digraph": '%:ident "x"\n' + OK,
+    "comment": "#/* */import <stdint.h>\n" + OK,
+    "splice": "#emb\\\ned __FILE__\n" + OK,
+}
+
+
+@pytest.mark.parametrize("name", REFUSED_DIRECTIVES)
+def test_refused_directives_are_refused_by_the_build(name):
+    # Each compiles (the file it opens is the C itself or an allowed header), so only the name check stops it.
+    with pytest.raises(build.BuildError, match=r"uses #(ident|sccs|import|embed|include_next), which is not"):
+        build.recompile(REFUSED_DIRECTIVES[name], "f", AARCH64, {})
+
+
+@pytest.mark.parametrize("name", ["ident", "sccs", "import", "include_next", "embed"])
+@pytest.mark.parametrize("abi", ["", "apple-arm64"])
+def test_refused_directives_are_seen_in_the_preprocessed_text(name, abi, monkeypatch):
+    # The second look: what clang's -E run says it ran (-dI, -dE), with the raw-text check off.
+    if name == "embed" and _clang_major() < 19:
+        pytest.skip("this clang predates #embed (clang 19)")
+    monkeypatch.setattr(build, "_clean_source", lambda s: s)
+    with pytest.raises(build.BuildError, match=rf"after preprocessing, the C uses #{'ident' if name == 'sccs' else name}"):
+        build.recompile(REFUSED_DIRECTIVES[name], "f", AARCH64, {}, abi=abi)
 
 
 def test_lone_carriage_return_is_refused(outside, tmp_path):
