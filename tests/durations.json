@@ -17,6 +17,7 @@
  "tests/test_outparams.py": 200,
  "tests/test_pipeline.py": 114,
  "tests/test_prover.py": 119,
+ "tests/test_recursion.py": 1800,
  "tests/test_replay_fixes.py": 394,
  "tests/test_replay_holes.py": 550,
  "tests/test_replay_labels.py": 152,
