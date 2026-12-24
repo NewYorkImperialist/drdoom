@@ -53,6 +53,9 @@ X86_CASES = {
     "hlt": ("hlt", "hlt"),
     "invd": ("invd", "invd"),
     "fwait": ("fwait", "no effect"),
+    "lar": ("lar eax, edi", "lar"),                           # Ghidra: eax = edi & 0xffff00, ZF = 1
+    "lar-mem": ("lar eax, word ptr [rsi]", "lar"),
+    "rdsspd": ("rdsspd eax", "register operand"),             # Ghidra: NOP EAX
 }
 
 
@@ -60,6 +63,12 @@ X86_CASES = {
 def test_x86_system_state_is_not_proven(pre, why):
     r = check(X86_64, x86_asm(f"{pre}; {PLUS1_X86}"), x86_asm(PLUS1_X86))
     assert r.verdict == UNSUPPORTED and why in r.reason, (r.verdict, r.reason)
+
+
+def test_x86_lar_flag_is_not_proven():
+    """lar of a null selector clears ZF on hardware; Ghidra's ZF = 1 made this PROVEN equal to `return 1`."""
+    r = check(X86_64, x86_asm("xor eax, eax; lar ecx, edi; setz al; ret"), x86_asm("mov eax, 1; ret"))
+    assert r.verdict == UNSUPPORTED and "lar" in r.reason, (r.verdict, r.reason)
 
 
 A64_CASES = {

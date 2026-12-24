@@ -26,8 +26,8 @@ P-code of these instructions:
   AArch64 SQDMULL/SQDMLAL/SQDMLSL, SQ(R)DMULH by element
                                                       refused: lifted without saturation (and any other
                                                       saturating instruction not lifted as a CALLOTHER)
-  x86-64  HLT, WBINVD, INVD; AArch64 MTE (STG, LDG, IRG, ...) and pointer authentication of other registers
-          than the return address (PACIA, AUTDA, XPACI, BRAA, LDRAA, ...)
+  x86-64  HLT, WBINVD, INVD, LAR, NOP with a register operand (rdsspd); AArch64 MTE (STG, LDG, IRG, ...)
+          and pointer authentication of other registers than the return address (PACIA, AUTDA, XPACI, ...)
                                                       refused: lifted to no effect or without the tag or
                                                       signature; and so is any instruction lifted to no effect
                                                       that is not a known no-op (_NO_EFFECT)
@@ -192,10 +192,17 @@ _NO_EFFECT = {
 _A64_NOP_HINTS = frozenset({"0x6", "0x10", "0x11", "0x12", "0x13", "0x14", "0x16"})
 _EFFECTS = frozenset({OP.STORE, OP.BRANCH, OP.CBRANCH, OP.BRANCHIND, OP.CALL, OP.CALLIND, OP.CALLOTHER, OP.RETURN})
 
-# x86-64: halt, and cache invalidation (wbinvd and wbnoinvd disassemble as WBINVD), which trap in user mode.
+# x86-64: halt, and cache invalidation (wbinvd and wbnoinvd disassemble as WBINVD), which trap in user mode;
+# lar, which Ghidra lifts as a mask of the selector's own bits and ZF = 1 (the CPU reads the access rights from
+# the GDT or LDT descriptor the selector names, and clears ZF, leaving the destination alone, for a bad one).
 _X86_MACHINE = {"hlt": "halts the processor (a fault in user mode)",
                 "wbinvd": "writes back and invalidates the caches (a fault in user mode)",
-                "invd": "invalidates the caches (a fault in user mode)"}
+                "invd": "invalidates the caches (a fault in user mode)",
+                "lar": "loads a segment descriptor's access rights from the descriptor tables"}
+# x86-64 NOPs with a register operand: the reserved-NOP space (0f 18-1f with mod = 3) newer cores assign
+# instructions in; Ghidra disassembles rdsspd (f3 0f 1e c8+r, the shadow-stack pointer into r32 when CET
+# shadow stacks are on) as one. Compilers pad only with the operand-free and memory forms.
+_X86_REGISTER_NOP = re.compile(r"[a-z][a-z0-9]*")
 # arm64 memory tagging (MTE): tags and tag checks are not modelled (Ghidra drops the tag stores and loads).
 _A64_MTE = frozenset({"irg", "gmi", "addg", "subg", "subp", "subps", "stg", "stzg", "st2g", "stz2g", "stgp", "ldg",
                       "ldgm", "stgm", "stzgm"})
@@ -214,6 +221,9 @@ def _machine_refusal(arch_name: str, m: str, b: str, ops: list) -> str | None:
     """Why an instruction is refused that SLEIGH lifts as less than it does, or None."""
     if arch_name == "x86_64" and m in _X86_MACHINE:
         return f"{m}: {_X86_MACHINE[m]}, which the prover does not model"
+    if arch_name == "x86_64" and m == "nop" and _X86_REGISTER_NOP.fullmatch(b):
+        return (f"nop {b}: a reserved NOP with a register operand, which some cores run as another instruction "
+                "(rdsspd reads the shadow-stack pointer)")
     if arch_name == "aarch64" and m in _A64_MTE:
         return f"{m} {b}: memory tagging (MTE), which the prover does not model (Ghidra drops the tags)"
     if arch_name == "aarch64" and _A64_PAC.fullmatch(m):
