@@ -254,6 +254,69 @@ def test_thread_local_is_refused_in_the_object(arch, case, tmp_path):
         build._check_object(obj.read_bytes())
 
 
+def _tls_object(arch, src_text: str, tmp_path, hide_symbols: bool = False) -> bytes:
+    """An ELF object of `src_text` with its thread-local sections renamed to their plain twins (so the section
+    check passes) and, with `hide_symbols`, its TLS symbols retyped as plain objects: what is left of the
+    thread-local storage for the check under test to find."""
+    import lief
+    src = tmp_path / "t.c"
+    src.write_text(src_text)
+    obj = tmp_path / "t.o"
+    subprocess.run([build.clang(), f"--target={arch.clang_target_elf}", *build.COMMON_CFLAGS, "-fno-pic", "-c",
+                    "-o", str(obj), str(src)], check=True)
+    elf = lief.ELF.parse(str(obj))
+    for sec in elf.sections:
+        if sec.name in (".tdata", ".tbss"):
+            sec.name = {".tdata": ".data", ".tbss": ".bss"}[sec.name]
+    if hide_symbols:
+        for sym in elf.symbols:
+            if sym.type == lief.ELF.Symbol.TYPE.TLS:
+                sym.type = lief.ELF.Symbol.TYPE.OBJECT
+    out = tmp_path / "t2.o"
+    elf.write(str(out))
+    data = out.read_bytes()
+    again = lief.ELF.parse(data)
+    assert not {sec.name for sec in again.sections} & {".tdata", ".tbss"}
+    return data
+
+
+@pytest.mark.parametrize("arch", [X86_64, AARCH64], ids=lambda a: a.name)
+def test_tls_relocations_are_refused_on_their_own(arch, tmp_path):
+    """No TLS section or symbol left, only the relocations (local-exec for t, initial-exec for counter)."""
+    data = _tls_object(arch, "static __thread long t;\nextern __thread long counter;\n"
+                             "long f(long x) { t += x; return t + counter; }\n", tmp_path, hide_symbols=True)
+    import lief
+    elf = lief.ELF.parse(data)                      # kept: lief's iterators don't hold the binary alive
+    assert not any(s.type == lief.ELF.Symbol.TYPE.TLS for s in elf.symbols)
+    with pytest.raises(build.BuildError, match="thread-local storage relocation"):
+        build._check_object(data)
+
+
+@pytest.mark.parametrize("arch", [X86_64, AARCH64], ids=lambda a: a.name)
+def test_tls_symbols_are_refused_on_their_own(arch, tmp_path):
+    """A thread-local variable no code uses: a TLS symbol and nothing else (no relocation)."""
+    data = _tls_object(arch, "__thread long t = 3;\nlong f(long x) { return x; }\n", tmp_path)
+    import lief
+    elf = lief.ELF.parse(data)
+    assert not any(build._TLS_RELOCATION.search(str(r.type)) for r in elf.relocations)
+    with pytest.raises(build.BuildError, match="compiled object has a thread-local variable"):
+        build._check_object(data)
+
+
+def test_tls_relocation_names():
+    """Every TLS relocation type lief names on x86-64 and arm64 matches, and the ordinary ones don't."""
+    import lief
+    names = [n for n in dir(lief.ELF.Relocation.TYPE) if n.startswith(("X86_64_", "AARCH64_"))]
+    tls = [n for n in names if any(k in n for k in ("TLS", "TPOFF", "TPREL", "DTPMOD", "DTPOFF"))]
+    assert {"X86_64_TPOFF32", "X86_64_GOTTPOFF", "X86_64_TLSGD", "X86_64_TLSLD", "X86_64_DTPOFF32",
+            "X86_64_GOTPC32_TLSDESC", "AARCH64_TLSLE_ADD_TPREL_HI12", "AARCH64_TLSIE_ADR_GOTTPREL_PAGE21",
+            "AARCH64_TLSDESC_CALL", "AARCH64_TLSGD_ADR_PAGE21"} <= set(tls)
+    assert all(build._TLS_RELOCATION.search(n) for n in tls)
+    for plain in ("X86_64_PC32", "X86_64_PLT32", "X86_64_32S", "X86_64_64", "AARCH64_CALL26", "AARCH64_JUMP26",
+                  "AARCH64_ADR_PREL_PG_HI21", "AARCH64_ADD_ABS_LO12_NC", "AARCH64_LDST64_ABS_LO12_NC"):
+        assert plain in names and not build._TLS_RELOCATION.search(plain), plain
+
+
 @pytest.mark.parametrize("target", list(TARGETS))
 def test_private_thread_local_is_not_proven(target, tmp_path):
     """The red team's reproducer (p/tlsrun.py): PROVEN on both ELF routes before (the Apple route gave a
