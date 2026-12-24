@@ -2062,32 +2062,95 @@ USEROPS = {
 _CALLEE_SAVED_GPR = {"aarch64": tuple(f"x{i}" for i in range(19, 29)),
                      "x86_64": ("RBX", "RBP", "R12", "R13", "R14", "R15")}
 SCAN_INSNS = 64                     # instructions scanned from a callee's entry
+# Bytes below sp that the ABI keeps from signal handlers: SysV x86-64's red zone (GCC saves callee-saved registers
+# there in leaf functions). AAPCS64 promises none on Linux, so none is assumed for aarch64.
+_RED_ZONE = {"x86_64": 128}
 
 
 def convention_breaks(arch: Arch, code: bytes, base: int, regs: dict | None = None,
                        stack_args: bool | None = None) -> list[str]:
     """What a callee's code does, from its entry up to its first branch, call or return, that a function
     following the C calling convention never does (main review 5, F6; LLVM's machine outliner makes such
-    fragments: OUTLINED_FUNCTION_N): writes a callee-saved register it has not saved to memory first, or
-    writes the caller's frame (memory at or above its entry stack pointer, past the return address on x86-64),
-    or reads it when it takes no stack arguments. stack_args: whether the callee's signature declares stack
-    arguments (None: no signature). Those live in the caller's frame and belong to the callee, so with
-    stack_args nothing there counts; with None only writes do. The prover models every callee as a C function,
-    so a call to such code is refused. Straight-line code only: a fragment with a branch before the break is
-    not seen (no worse than before)."""
+    fragments: OUTLINED_FUNCTION_N): loses the entry value of a callee-saved register (changes it while no
+    stack slot of its own frame holds that value, or returns with it changed), or writes the caller's frame
+    (memory at or above its entry stack pointer, past the return address on x86-64), or reads it when it takes
+    no stack arguments. stack_args: whether the callee's signature declares stack arguments (None: no
+    signature). Those live in the caller's frame and belong to the callee, so with stack_args nothing there
+    counts; with None only writes do. The prover models every callee as a C function, so a call to such code is
+    refused. Straight-line code only: a fragment with a branch before the break is not seen (no worse than
+    before).
+
+    Saves are followed by value, not by instruction pattern, so x86 push/pop, arm64 stp/ldp (pre-index, post-index
+    and offset forms), str/ldr and mov to a stack slot all count. Each stack slot (an sp offset) remembers which
+    register's entry value it holds; a later store over it, or sp moving above it (past the red zone), forgets
+    it; a store through an sp-derived address whose offset is not known forgets every slot. A load from a slot
+    brings the value back, so `pop` into another register moves the entry value there and does not restore the
+    register it came from. At a call, slots below sp are forgotten (the callee may write them); at a return,
+    every callee-saved register must hold its own entry value."""
     regs = regs or register_table(arch)
     prog = Program(arch, code, base)
     sp = regs[arch.sp]
     saved_names = _CALLEE_SAVED_GPR.get(arch.name, ())
     csaved = {n: regs[n] for n in saved_names if n in regs}
     floor = 8 if arch.call_pushes_return else 0      # x86-64: [rsp] holds the return address
-    delta = 0                                         # sp - entry sp, while it is known
-    saved: set[str] = set()
+    red = _RED_ZONE.get(arch.name, 0)
+
+    def key(vn):
+        return (vn.space.name, vn.offset, vn.size)
+
+    sp_key = key(sp)
+    # Facts about varnodes (register facts persist across instructions, unique ones are dropped after each):
+    off: dict = {sp_key: 0}          # varnode key -> the sp offset (from entry sp) it holds
+    wild: set = set()                 # varnode keys holding an sp-derived value whose offset is not known
+    entry: dict = {key(r): n for n, r in csaved.items()}   # varnode key -> callee-saved register whose entry value it holds
+    consts: dict = {}                 # varnode key -> the constant it holds (arm64 `add sp, sp, #16` goes through one)
+    # sp offset -> (size, entry-value register or None, sp offset or None, wild): what a stack slot holds
+    slots: dict = {}
+    escaped = False                   # an sp-derived value was stored where it is not followed: loads may return one
+    ever_saved: set[str] = set()
     out: list[str] = []
 
-    def overl(vn, r) -> bool:
-        return vn is not None and vn.space.name == "register" and vn.offset < r.offset + r.size \
-            and r.offset < vn.offset + vn.size
+    def overlap(k1, k2) -> bool:
+        return k1[0] == k2[0] and k1[1] < k2[1] + k2[2] and k2[1] < k1[1] + k1[2]
+
+    def forget(k):
+        for d in (off, entry, consts):
+            for kk in [kk for kk in d if overlap(kk, k)]:
+                del d[kk]
+        for kk in [kk for kk in wild if overlap(kk, k)]:
+            wild.discard(kk)
+
+    def off_of(vn):
+        return None if vn is None or vn.space.name == "const" else off.get(key(vn))
+
+    def is_sp(vn) -> bool:             # holds an sp-derived value (offset known or not)
+        return vn is not None and vn.space.name != "const" and (key(vn) in off or key(vn) in wild)
+
+    def const(vn):
+        if vn.space.name != "const":
+            return consts.get(key(vn))
+        return vn.offset if vn.offset < 1 << 63 else vn.offset - (1 << 64)
+
+    def kill_slots(lo, hi):
+        for a in [a for a, s in slots.items() if a < hi and lo < a + s[0]]:
+            del slots[a]
+
+    def held(n) -> bool:               # n's entry value is still somewhere it can be restored from
+        if entry.get(key(csaved[n])) == n:
+            return True
+        return any(t == n and a + s <= 0 for a, (s, t, _, _) in slots.items())
+
+    def check(at, returning=False):
+        for n, r in csaved.items():
+            if returning:
+                if entry.get(key(r)) != n:
+                    out.append(f"returns with callee-saved {n} changed, at {at:#x} ({prog.disasm(at)})")
+                    return
+            elif not held(n):
+                why = ("while no stack slot holds its entry value (its saved copy was overwritten or freed)"
+                       if n in ever_saved else "without saving it")
+                out.append(f"changes callee-saved {n} {why}, at {at:#x} ({prog.disasm(at)})")
+                return
 
     addr = base
     for _ in range(SCAN_INSNS):
@@ -2097,55 +2160,89 @@ def convention_breaks(arch: Arch, code: bytes, base: int, regs: dict | None = No
             insn = prog.insn(addr)
         except Unsupported:
             break
-        spoff: dict = {}                              # unique/register varnode key -> sp offset it holds
-        new_delta = delta
-
-        def off_of(vn):
-            if vn is None:
-                return None
-            if overl(vn, sp) and vn.offset == sp.offset and vn.size == sp.size:
-                return delta
-            return spoff.get((vn.space.name, vn.offset, vn.size))
-
-        stop = False
+        stop = returning = False
         for op in insn.ops:
             o, ins, out_vn = op.opcode, op.inputs, op.output
             if o in (OP.BRANCH, OP.CBRANCH, OP.BRANCHIND, OP.CALL, OP.CALLIND, OP.RETURN):
+                if o in (OP.CALL, OP.CALLIND):    # the callee may write anything below sp
+                    kill_slots(-(1 << 64), off[sp_key])
+                returning = o == OP.RETURN
                 stop = True
                 break
-            if o in (OP.COPY, OP.INT_ADD, OP.INT_SUB) and out_vn is not None:
-                base_off = off_of(ins[0])
-                val = None
-                if o == OP.COPY:
-                    val = base_off
-                elif base_off is not None and ins[1].space.name == "const":
-                    c = ins[1].offset if ins[1].offset < 1 << 63 else ins[1].offset - (1 << 64)
-                    val = base_off + c if o == OP.INT_ADD else base_off - c
-                if out_vn.space.name == "register" and out_vn.offset == sp.offset and out_vn.size == sp.size:
-                    new_delta = val if val is not None else None
-                    delta = new_delta if new_delta is not None else delta
-                    if val is None:
-                        stop = True
-                        break
-                    continue
-                if val is not None:
-                    spoff[(out_vn.space.name, out_vn.offset, out_vn.size)] = val
-            if o in (OP.STORE, OP.LOAD):
+            v_off, v_wild, v_entry, v_const = None, False, None, None    # what the op's output holds
+            if o == OP.COPY:
+                v_off, v_entry, v_const = off_of(ins[0]), entry.get(key(ins[0])), const(ins[0])
+                v_wild = is_sp(ins[0]) and v_off is None
+            elif o in (OP.INT_ADD, OP.INT_SUB) and any(is_sp(i) for i in ins):
+                b, c = off_of(ins[0]), const(ins[1])
+                if o == OP.INT_ADD and b is None:        # x86 [rsp + 8] lifts as INT_ADD 0x8, RSP
+                    b, c = off_of(ins[1]), const(ins[0])
+                if b is not None and c is not None:
+                    v_off = b + c if o == OP.INT_ADD else b - c
+                else:
+                    v_wild = True
+            elif o == OP.LOAD:
                 a = off_of(ins[1])
-                if a is not None and a >= floor and not stack_args and (o == OP.STORE or stack_args is False):
-                    out.append(f"{'writes' if o == OP.STORE else 'reads'} the caller's stack frame (sp{a:+d} at "
-                               f"entry) at {addr:#x} ({prog.disasm(addr)})")
-                if o == OP.STORE:
-                    for n, r in csaved.items():
-                        if overl(ins[2], r):
-                            saved.add(n)
+                if a is not None and a >= floor and stack_args is False:
+                    out.append(f"reads the caller's stack frame (sp{a:+d} at entry) at {addr:#x} ({prog.disasm(addr)})")
+                s = slots.get(a) if a is not None else None
+                if s is not None and s[0] == out_vn.size:
+                    v_entry, v_off, v_wild = s[1], s[2], s[3]
+                elif escaped or any((y[2] is not None or y[3]) and (
+                        a is None and is_sp(ins[1]) or a is not None and x < a + out_vn.size and a < x + y[0])
+                        for x, y in slots.items()):
+                    v_wild = True                       # may read back an sp-derived value
+            elif o == OP.STORE:
+                a, val = off_of(ins[1]), ins[2]
+                if a is not None:
+                    if a >= floor and not stack_args:
+                        out.append(f"writes the caller's stack frame (sp{a:+d} at entry) at {addr:#x} "
+                                   f"({prog.disasm(addr)})")
+                    kill_slots(a, a + val.size)
+                    t = entry.get(key(val))
+                    if t is not None and val.size != csaved[t].size:
+                        t = None
+                    if t is not None or is_sp(val):
+                        slots[a] = (val.size, t, off_of(val), is_sp(val) and off_of(val) is None)
+                    if t is not None:
+                        ever_saved.add(t)
+                else:
+                    if is_sp(ins[1]) or escaped:          # may land on any slot
+                        slots.clear()
+                    if is_sp(val):
+                        escaped = True
+            elif any(is_sp(i) for i in ins):
+                v_wild = True
+                if o == OP.CALLOTHER and out_vn is None:  # a user op with an sp-derived operand may write memory
+                    slots.clear()
+                    escaped = True
             if out_vn is not None:
-                for n, r in csaved.items():
-                    if overl(out_vn, r) and n not in saved:
-                        out.append(f"changes callee-saved {n} without saving it, at {addr:#x} ({prog.disasm(addr)})")
-                        saved.add(n)          # report once
+                k = key(out_vn)
+                if out_vn.space.name == "register" and overlap(k, sp_key):
+                    if k != sp_key or v_off is None:
+                        stop = True                       # sp no longer known: stop following the frame
+                        break
+                    off[sp_key] = v_off
+                    continue
+                forget(k)
+                if v_off is not None:
+                    off[k] = v_off
+                elif v_wild:
+                    wild.add(k)
+                if v_entry is not None:
+                    entry[k] = v_entry
+                if v_const is not None:
+                    consts[k] = v_const
+        if not out:
+            kill_slots(-(1 << 64), off[sp_key] - red)     # freed: sp moved above them (past the red zone)
+            check(addr, returning)
         if stop or out:
             break
+        for d in (off, entry, consts):
+            for kk in [kk for kk in d if kk[0] == "unique"]:
+                del d[kk]
+        for kk in [kk for kk in wild if kk[0] == "unique"]:
+            wild.discard(kk)
         addr += insn.length
     return out
 
