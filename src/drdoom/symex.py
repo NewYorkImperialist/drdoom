@@ -160,6 +160,54 @@ def readable_at_entry(arch: Arch, regs: dict[str, RegRef]) -> frozenset[int]:
     return frozenset(out)
 
 
+# Registers code may write (Executor.write; in borrowed_state any other write counts as a use): the machine
+# state the prover models. SLEIGH lifts writes of system state as plain register writes too (x86 segment
+# registers by mov, pop or lfs/lgs/lss, XCR0 by xsetbv, CR0 and DRn by mov, clts or lmsw, IF by cli/sti, AC by
+# clac/stac, TF, NT, ID, VIF, VIP, IOPL and RF by popfq, SSP by incssp/rstorssp). Taken as ordinary registers,
+# code that traps or changes the machine for everything after it would prove equal to code that does neither.
+_WRITABLE = {
+    "aarch64": (*(f"x{i}" for i in range(31)), "sp", "pc", "NG", "ZR", "CY", "OV",
+                *(f"z{i}" for i in range(32)), *(f"p{i}" for i in range(16))),
+    "x86_64": ("RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "RSP", *(f"R{i}" for i in range(8, 16)), "RIP",
+               "CF", "PF", "AF", "ZF", "SF", "OF", "DF", *(f"ZMM{i}" for i in range(32)), *(f"K{i}" for i in range(8))),
+}
+# SLEIGH's own temporaries: registers its instruction semantics use for intermediate values. Lifting every
+# instruction the prover tests lift, and clang's output for the repository's C, writes tmpCY..tmpZR, TMPD1
+# (TMPZ1) and xmmTmp1/2 only; the rest are declared by the same specifications for the same purpose. Reading
+# one before writing it is refused (readable_at_entry), so a value can only pass through them.
+_SCRATCH = {
+    "aarch64": ("shift_carry", "tmpCY", "tmpOV", "tmpNG", "tmpZR", "glob_mask32", "glob_mask64", "VecMemAddr",
+                "VectorSelem", "VecRegAddr", "tmp_ldWn", "tmp_ldXn", "tmp_stWn", "tmp_stXn",
+                *(f"TMPZ{i}" for i in range(1, 7))),
+    "x86_64": ("xmmTmp1", "xmmTmp2", "BCST64", "ZmmResult", "ZmmMask"),
+}
+
+
+def writable_registers(arch: Arch, regs: dict[str, RegRef]) -> frozenset[int]:
+    """Register-space byte offsets code may write (_WRITABLE, _SCRATCH)."""
+    out = set()
+    for n in (*_WRITABLE.get(arch.name, ()), *_SCRATCH.get(arch.name, ())):
+        if n in regs:
+            vn = regs[n]
+            out.update(range(vn.offset, vn.offset + vn.size))
+    return frozenset(out)
+
+
+def _register_name(regs: dict[str, RegRef], offset: int, size: int, byte: int) -> str:
+    """The register written at (offset, size), or the smallest one holding `byte`."""
+    exact = [n for n, r in regs.items() if (r.offset, r.size) == (offset, size)]
+    if exact:
+        return sorted(exact)[0]
+    names = sorted((r.size, n) for n, r in regs.items() if r.offset <= byte < r.offset + r.size)
+    return names[0][1] if names else f"register byte {byte:#x}"
+
+
+def system_write(regs: dict[str, RegRef], writable: frozenset[int], offset: int, size: int) -> str | None:
+    """The register a write to (offset, size) changes that code may not write (writable_registers), or None."""
+    bad = next((b for b in range(offset, offset + size) if b not in writable), None)
+    return None if bad is None else _register_name(regs, offset, size, bad)
+
+
 class Inputs:
     """Symbolic inputs shared by both versions: entry registers, initial memory, callee results."""
 
@@ -991,6 +1039,8 @@ class Executor:
         self.tag = tag
         self.regs = inputs.regs
         self._entry_readable = readable_at_entry(self.arch, self.regs)
+        self._writable = writable_registers(self.arch, self.regs)
+        self._write_ok: set[tuple[int, int]] = set()       # (offset, size) already checked against _writable
         self.callee_sigs = callee_sigs or {}
         self.self_sig, self.self_mode = self_sig, self_mode
         self.self_target = program.base if self_target is None else self_target
@@ -1046,6 +1096,11 @@ class Executor:
         assert value.size() == vn.size * 8, (value.size(), vn.size)
         space = self._space(vn)
         if space == "register":
+            if (vn.offset, vn.size) not in self._write_ok:
+                bad = system_write(self.regs, self._writable, vn.offset, vn.size)
+                if bad is not None:
+                    raise Unsupported(f"writes {bad}, a system register the prover does not model")
+                self._write_ok.add((vn.offset, vn.size))
             target = st.regs
         elif space == "unique":
             target = st.uniq
@@ -2677,8 +2732,9 @@ def borrowed_state(arch: Arch, programs: list[Program], addr: int, variadic: boo
     branch condition, a call argument, a value stored outside its frame, the result in the first `ret_bytes`
     bytes of the return register), uses a callee-saved register's entry value other than to save it, changes
     one without saving it or returns with it changed, reads memory below its entry stack pointer it did not
-    write (its caller's red zone), writes its caller's frame (unless `stack_args`: arguments live there), or
-    returns with its stack pointer moved. `ret_bytes`: the jumping function's result width; a target that
+    write (its caller's red zone), writes its caller's frame (unless `stack_args`: arguments live there),
+    returns with its stack pointer moved, or writes a register outside writable_registers (system state).
+    `ret_bytes`: the jumping function's result width; a target that
     returns with the caller's RAX there untouched hands the jumper's own value back (arm64 returns in x0, an
     argument register, which the prover compares: only a result computed from leftovers counts there). `variadic`: AL holds the vector argument count. `nargs`:
     the argument registers past this many hold leftovers too (a signature the prover may compare by).
@@ -2689,6 +2745,7 @@ def borrowed_state(arch: Arch, programs: list[Program], addr: int, variadic: boo
     with the stack pointer where it was); an indirect jump through a constant slot (a PLT entry) is a tail
     call to one."""
     regs = register_table(arch)
+    writable = writable_registers(arch, regs)
     names = {(r.offset, r.size): n for n, r in regs.items()}
     x86 = arch.name == "x86_64"
     sp = regs[arch.sp]
@@ -2792,6 +2849,10 @@ def borrowed_state(arch: Arch, programs: list[Program], addr: int, variadic: boo
                         uses.append(f"stores {what(t)} to memory, {where(pc)}")
                     return
                 if vn.space.name != "register":
+                    return
+                bad = system_write(regs, writable, vn.offset, vn.size)
+                if bad is not None:
+                    uses.append(f"writes {bad}, a system register the prover does not model, {where(pc)}")
                     return
                 lo, hi = vn.offset, vn.offset + vn.size
                 for k in [k for k in spr if k[0] < hi and lo < k[0] + k[1]]:

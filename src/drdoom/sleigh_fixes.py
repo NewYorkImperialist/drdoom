@@ -26,6 +26,11 @@ P-code of these instructions:
   AArch64 SQDMULL/SQDMLAL/SQDMLSL, SQ(R)DMULH by element
                                                       refused: lifted without saturation (and any other
                                                       saturating instruction not lifted as a CALLOTHER)
+  x86-64  HLT, WBINVD, INVD; AArch64 MTE (STG, LDG, IRG, ...) and pointer authentication of other registers
+          than the return address (PACIA, AUTDA, XPACI, BRAA, LDRAA, ...)
+                                                      refused: lifted to no effect or without the tag or
+                                                      signature; and so is any instruction lifted to no effect
+                                                      that is not a known no-op (_NO_EFFECT)
 
 Instructions are matched by mnemonic and operands from the disassembler, and the rewrite then checks
 that the P-code has the shape these notes describe. If the shape differs (a future SLEIGH that fixed
@@ -140,6 +145,9 @@ def _op(o, opcode=None, inputs=None, output=...):
 def patch(arch_name: str, mnem: str, body: str, ops: list, registers: dict) -> list:
     """The corrected P-code for one instruction (its ops after IMARK), or ops unchanged."""
     m, b = mnem.lower(), body.lower().replace(" ", "")
+    why = _machine_refusal(arch_name, m, b, ops)
+    if why is not None:
+        return _refuse(why)
     if arch_name == "aarch64":
         if m in ("ldrsb", "ldrsh", "ldursb", "ldursh", "ldtrsb", "ldtrsh") and b.startswith("w"):
             return _signed_load_w(ops)
@@ -164,6 +172,58 @@ def patch(arch_name: str, mnem: str, body: str, ops: list, registers: dict) -> l
             return _shift_of(ops, registers)
         return _float_x86(m, b, ops, registers)
     return ops
+
+
+# ---- instructions Ghidra lifts to no effect (or to a plain load, store or branch) that are not what they look like
+
+# Instructions with no effect on the state the prover models: on these the empty P-code is right.
+_NO_EFFECT = {
+    # prefetches disassemble as NOP or PREFETCHW/PREFETCHWT1; fences only order memory for other threads
+    "x86_64": frozenset({"nop", "endbr64", "endbr32", "pause", "lfence", "mfence", "sfence", "prefetchw",
+                         "prefetchwt1"}),
+    # bti: a landing pad; pac/aut with the SP or zero modifier and xpaclri sign, check and strip the return
+    # address in x30 (paired in the prologue and epilogue, and retaa/retab as a plain ret, the model is a
+    # machine without pointer authentication, on which these hints are no-ops too)
+    "aarch64": frozenset({"nop", "bti", "paciasp", "pacibsp", "autiasp", "autibsp", "paciaz", "pacibz", "autiaz",
+                          "autibz", "xpaclri"}),
+}
+# arm64 HINT immediates that are no-ops for the prover: dgh, esb, psb csync, tsb csync, gcsb dsync, csdb, clrbhb
+# (chkfeat, 0x28, writes x16 on a core with the feature; unallocated hints may mean something on a newer core).
+_A64_NOP_HINTS = frozenset({"0x6", "0x10", "0x11", "0x12", "0x13", "0x14", "0x16"})
+_EFFECTS = frozenset({OP.STORE, OP.BRANCH, OP.CBRANCH, OP.BRANCHIND, OP.CALL, OP.CALLIND, OP.CALLOTHER, OP.RETURN})
+
+# x86-64: halt, and cache invalidation (wbinvd and wbnoinvd disassemble as WBINVD), which trap in user mode.
+_X86_MACHINE = {"hlt": "halts the processor (a fault in user mode)",
+                "wbinvd": "writes back and invalidates the caches (a fault in user mode)",
+                "invd": "invalidates the caches (a fault in user mode)"}
+# arm64 memory tagging (MTE): tags and tag checks are not modelled (Ghidra drops the tag stores and loads).
+_A64_MTE = frozenset({"irg", "gmi", "addg", "subg", "subp", "subps", "stg", "stzg", "st2g", "stz2g", "stgp", "ldg",
+                      "ldgm", "stgm", "stzgm"})
+# arm64 pointer authentication on other registers than x30 (arm64e data and function pointers): Ghidra lifts
+# signing and stripping as no-ops and the authenticating loads and branches as plain ones, but a signed pointer
+# is another value than the plain one, and authentication fails (and faults) on a pointer that was not signed.
+_A64_PAC = re.compile(r"(pac|aut)(i|d)(a|b|za|zb)|pac(i|d)?(a|b)1716|aut(i|d)?(a|b)1716|pacga|xpac(i|d)|"
+                      r"ldra(a|b)|bl?ra(a|b)z?|eret(aa|ab)")
+
+
+def _no_effect(ops: list) -> bool:
+    return all(o.opcode not in _EFFECTS and (o.output is None or o.output.space.name == "unique") for o in ops)
+
+
+def _machine_refusal(arch_name: str, m: str, b: str, ops: list) -> str | None:
+    """Why an instruction is refused that SLEIGH lifts as less than it does, or None."""
+    if arch_name == "x86_64" and m in _X86_MACHINE:
+        return f"{m}: {_X86_MACHINE[m]}, which the prover does not model"
+    if arch_name == "aarch64" and m in _A64_MTE:
+        return f"{m} {b}: memory tagging (MTE), which the prover does not model (Ghidra drops the tags)"
+    if arch_name == "aarch64" and _A64_PAC.fullmatch(m):
+        return (f"{m} {b}: pointer authentication of a pointer other than the return address, which the prover "
+                "does not model (Ghidra lifts it without the signature)")
+    if arch_name == "aarch64" and m == "hint" and b in _A64_NOP_HINTS:
+        return None
+    if _no_effect(ops) and m not in _NO_EFFECT.get(arch_name, ()):
+        return f"{m} {b}: Ghidra lifts this instruction to no effect, but it is not a no-op"
+    return None
 
 
 # The LSE atomics (ARMv8.1): load-op-store, swap, compare-and-swap, with acquire/release and byte/halfword forms.
