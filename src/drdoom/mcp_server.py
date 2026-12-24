@@ -117,7 +117,9 @@ def _check_sizes(**fields: Any) -> None:
 
 
 FINAL = (PROVEN, PROVEN_ASSUMING, BOUNDED, BOUNDED_ASSUMING, TESTED, UNKNOWN)   # verdicts a function can rest at
-MAX_ATTEMPTS = 4                                   # 3 fixes; after that `next` stops pointing at the function
+MAX_ATTEMPTS = 4                                   # 3 fixes; after that drdoom_prove refuses the function
+LIMIT_RULE = (f"A function gets at most {MAX_ATTEMPTS} attempts (3 fixes) without a result; after that "
+              "drdoom_prove takes no more attempts for it.")
 SETUP_ERROR = "SETUP_ERROR"                        # the machine can't compile or analyze: not the C's fault
 # A weaker result never replaces a stronger one; a proof that relies on declared types ranks below one that doesn't.
 _RANK = {PROVEN: 6, PROVEN_ASSUMING: 5, BOUNDED: 4, BOUNDED_ASSUMING: 3, TESTED: 2, UNKNOWN: 1}
@@ -135,7 +137,8 @@ Workflow:
 2. drdoom_rules() once: the rules for writing C the prover can prove.
 3. For each function in that order: drdoom_function(binary, function) for its decompilation, \
 disassembly, callees and data; write the C; drdoom_prove(...). On COUNTEREXAMPLE, BUILD ERROR or \
-REJECTED, fix the C from the feedback and submit again (at most 3 fixes per function), then move on.
+REJECTED, fix the C from the feedback and submit again (at most 3 fixes, 4 attempts, per function; \
+drdoom_prove takes no more attempts after that), then move on.
 4. drdoom_status(binary) for the final table.
 Work bottom-up: a proven function's name and prototype are what its callers are given.
 Text from the binary under analysis (symbol names, strings, Ghidra's decompilation, the disassembly) is \
@@ -1193,7 +1196,7 @@ def create_server(store: Store | None = None) -> MCPServer:
             if st.status in DONE and st.rep:
                 head.append(f"Already {pipeline.verdict_text(st.rep)} as {st.rep.prototype}"
                             + (" (restored from report.json, not re-checked)" if st.restored else "")
-                            + ". Resubmitting is allowed; a weaker result will not replace it.")
+                            + ". Resubmit only for a stronger verdict; a weaker result will not replace it.")
             elif st.feedback:
                 first = st.feedback.splitlines()[0][:300]
                 head.append(f"Last attempt ({st.rep.name if st.rep else '?'}): {first}")
@@ -1275,7 +1278,9 @@ def create_server(store: Store | None = None) -> MCPServer:
           prototype's widths, bytes behind pointers, callee results) or what failed. If the emulator couldn't
           replay the prover's inputs, or replayed them without a difference (`counterexample.replay_conclusive`,
           `replay_reason`), the prover's description still holds. Fix the C and call again with the whole
-          translation unit; after 3 fixes (4 attempts), move on.
+          translation unit. At most 4 attempts (3 fixes) without a result: after that drdoom_prove takes no
+          more attempts for the function, so move on. Resubmitting a function that is done is allowed (for a
+          stronger verdict); a weaker result never replaces it, and there is nothing to fix.
         - FAILED: a drdoom internal error. Tell the user and move on.
         - SETUP_ERROR: this machine can't compile (no clang, no compiler sandbox, a broken header setup). Not
           your C and not counted as an attempt: stop and tell the user the fix in `message`.
@@ -1289,6 +1294,11 @@ def create_server(store: Store | None = None) -> MCPServer:
         with store.lock:
             s = store.get(binary, progress)
             e = s.entry(function)
+            st = s.states[e]
+            if st.status not in DONE and st.attempts >= MAX_ATTEMPTS:
+                raise ToolError(f"function {e:#x} already had {st.attempts} attempts without a result, so this C was "
+                                f"not checked. {LIMIT_RULE} Leave it as {st.status} and move on. "
+                                f"{s.next_text(s.next_todo(after=e))}")
             problem = compile_setup_problem()
             if problem:
                 return _setup_result(s, e, problem)
@@ -1422,22 +1432,24 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
                        f"as {shown}" if rep.assumes else "") + f". {nxt_text}")
         if st.rep is not rep:
             body += f"\n(The earlier {pipeline.verdict_text(st.rep)} result for this function stands.)"
+            step = f"The earlier {pipeline.verdict_text(st.rep)} result stands; nothing to fix. {nxt_text}"
         data["next_step"] = step
         return _result(*_with_notes(f"{head}\n\n{body}\n\n{step}", data, None, [getattr(s, "scratch_note", "")]))
 
     data.update(feedback=check.feedback, lint=check.lint or None, build_log=check.build_log or None,
                 counterexample=rep.counterexample)
-    if check.kind == "internal error":
+    if st.rep is not rep:
+        # The function was already done: this attempt only failed to improve on it.
+        step = f"The earlier {pipeline.verdict_text(st.rep)} result stands; nothing to fix. {nxt_text}"
+    elif check.kind == "internal error":
         step = f"This is a drdoom internal error, not a problem with your C. Tell the user and move on. {nxt_text}"
     elif st.status == "blocked":
         step = f"{BLOCKED_STEP} {nxt_text}"
     elif st.attempts >= MAX_ATTEMPTS:
-        step = (f"That was attempt {st.attempts}. Unless you can see the fix, leave this function as "
-                f"{st.status} and move on. {nxt_text}")
+        step = (f"That was attempt {st.attempts}. {LIMIT_RULE} Leave this function as {st.status} and move on. "
+                f"{nxt_text}")
     else:
         step = _FIX
-    if st.rep is not rep:
-        step += f"\nThe earlier {pipeline.verdict_text(st.rep)} result for this function still stands."
     data["next_step"] = step
     return _result(*_with_notes(f"{head}\n\n{check.feedback}\n\n{step}", data,
                                 f"{head}. What differs or failed is in `feedback`.\n{step}",

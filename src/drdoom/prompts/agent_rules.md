@@ -28,7 +28,7 @@
 - BUILD ERROR: clang or the linker rejected the C. An undefined symbol usually means a call or global that is not in the lists you were given, or a global missing from `globals`.
 - REJECTED: drdoom's checks found a rule violation before compiling (a forbidden header, builtin or `volatile`, the word `pragma` anywhere, comments included, a callee name that is not listed, a global address that is not listed, a prototype that does not match `name` or the definition).
 
-Submit the complete corrected translation unit again, never a diff, and keep the parts that were already right. After 3 fixes (4 attempts), leave the function as it is and move on.
+Submit the complete corrected translation unit again, never a diff, and keep the parts that were already right. After 3 fixes (4 attempts), leave the function as it is and move on: drdoom_prove takes no more attempts for it. A function that is done needs no more attempts; resubmit it only for a stronger verdict (a weaker result never replaces it).
 
 If the disassembly calls an address that is not listed under `<callees>`, the function can't be proven yet: no C can pass while that call is missing. Submit your best C once, with the missing call explained in `notes`. Expect BUILD ERROR or REJECTED, don't retry, and report it to the user.
 

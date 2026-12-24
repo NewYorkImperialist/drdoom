@@ -270,3 +270,38 @@ def test_render_request_groups_callees_by_whether_they_are_recovered():
     assert "parse_header" in rec and "FUN_3000" in guess
     begin, end = t.index("BEGIN-BINARY-DATA-0123456789ab\n"), t.rindex("END-BINARY-DATA-0123456789ab")
     assert begin < t.index(RECOVERED) < t.index(GUESSED) < end
+
+
+# -- MCP 7: resubmissions after a result, and one attempt limit -------------------------------------------
+
+
+def clamp_args(x86, which):
+    return {"binary": str(x86.path), "function": "clamp", "name": "clamp", "prototype": prototype("clamp"),
+            "c_source": c_of("clamp", which)}
+
+
+def test_a_worse_resubmission_after_a_result_has_nothing_to_fix(x86, tmp_path):
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        await c.call_tool("drdoom_prove", clamp_args(x86, 1))
+        return await c.call_tool("drdoom_prove", clamp_args(x86, 2))
+    d = call(mcp_server.create_server(store(x86, tmp_path)), steps).structured_content
+    assert d["verdict"] == "COUNTEREXAMPLE" and d["status"] == "proven"
+    assert d["next_step"].startswith("The earlier PROVEN result stands; nothing to fix.")
+    assert mcp_server._FIX not in d["next_step"]
+
+
+def test_no_fifth_attempt_and_the_rule_is_said_the_same_everywhere(x86, tmp_path):
+    bad = {**clamp_args(x86, 1), "c_source": "int clamp(int v, int a, int b) { return v + ; }"}
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        rs = [await c.call_tool("drdoom_prove", bad) for _ in range(mcp_server.MAX_ATTEMPTS)]
+        return rs, await c.call_tool("drdoom_prove", clamp_args(x86, 1))
+    rs, fifth = call_lenient(mcp_server.create_server(store(x86, tmp_path)), steps)
+    assert "drdoom_prove takes no more attempts" in rs[-1].structured_content["next_step"]
+    assert fifth.is_error and "4 attempts" in text(fifth) and "not checked" in text(fifth)
+    from pathlib import Path
+    root = Path(__file__).parent.parent
+    for doc in (root / "skills" / "prove" / "SKILL.md", root / "src" / "drdoom" / "prompts" / "agent_rules.md"):
+        assert "drdoom_prove takes no more attempts" in doc.read_text(), doc

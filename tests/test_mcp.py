@@ -210,7 +210,7 @@ def test_a_failed_retry_does_not_replace_a_proof_and_results_survive_a_restart(x
     again = call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
     assert again.structured_content["verdict"] == "COUNTEREXAMPLE"
     assert again.structured_content["status"] == "proven"
-    assert "earlier PROVEN result for this function still stands" in text(again)
+    assert "earlier PROVEN result stands; nothing to fix" in text(again)
     assert (out / "clamp.smt2").exists()
 
     # A new server (new process, same out_dir) picks the proof up from report.json.
