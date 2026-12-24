@@ -2019,10 +2019,13 @@ def _logic_of(smt2: str) -> str:
 def check_pairs(text: str, rlimit: int = MAIN_RLIMIT, timeout_ms: int | None = None) -> tuple[int, list[str]]:
     """Re-check a per-pair certificate: each block in a fresh solver with the shared prelude. Returns (blocks
     checked: one per pair, or per part and cover of a pair proven part by part; the ones not unsat, each named
-    with its answer, and anything wrong with the file's shape). The shape is checked as spike/recheck does:
-    the header's path-pair count equals the number of distinct pairs, numbered 0..n-1; each pair has either one
-    whole block, or part blocks numbered 0..m-1 and exactly one cover block, whose (not (or ...)) names m parts
-    (a missing part or cover block could otherwise go unnoticed: every block left may still be unsat)."""
+    with its answer, and anything wrong with the file's shape). The shape checked: the header's path-pair
+    count equals the number of distinct pairs, numbered 0..n-1; each pair has either one whole block, or part
+    blocks numbered 0..m-1 and exactly one cover block, whose (not (or ...)) names m parts.
+    This does not tie the blocks to the main query: a file whose blocks are unsat but are not the main
+    query's pairs (or whose part blocks are not the pair's parts) passes here. spike/recheck does tie them,
+    with its link query (main AND NOT (shared AND some block)) and by comparing the prelude with the main
+    certificate's declarations and assumptions; that, not this, is what shows the file covers the query."""
     pat = r"^; (pair (\d+)(?: part (\d+)|( covered by its parts))?)\n\(push 1\)\n(.*?)\n\(check-sat\)\n\(pop 1\)$"
     matches = list(re.finditer(pat, text, re.S | re.M))
     head = text[:matches[0].start()] if matches else text
