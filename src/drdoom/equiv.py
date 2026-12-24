@@ -1922,9 +1922,10 @@ def _per_pair(assume: list[z3.BoolRef], pairs: list[z3.BoolRef], query: list[z3.
     """assume AND (pairs[0] OR ...), asked one pair at a time: unsat iff every pair is unsat. Each pair gets a
     fresh solver (z3's incremental mode can be far slower on hard bit-vector queries, spike/rd18), and all
     pairs together get one more budget of rlimit units, spent in order, so the outcome is reproducible.
-    A pair with several compared parts (_pair_parts) is first asked whole with at most its share of what is
-    left (left // pairs not yet asked); if that doesn't decide it, it is asked one part at a time, with the
-    rest (one disjunction of many large terms can cost z3 far more than its parts asked alone: the x86-64
+    A pair with several compared parts (_pair_parts) is first asked whole with at most half its share of what
+    is left (left // pairs not yet asked // 2, so its parts keep a real budget: with a single pair, the whole
+    ask repeats the main query that just ran out); if that doesn't decide it, it is asked one part at a time,
+    with the rest (one disjunction of many large terms can cost z3 far more than its parts asked alone: the x86-64
     tree walk, 3e9 units whole against 0.17e9 for its parts; spike/patches/burn/recursion-budget.md).
     pairs may be normalised; a model is only trusted if it satisfies the original query (else that pair is
     asked again in its original form for a counterexample, and the pair is never counted as proven)."""
@@ -1945,7 +1946,7 @@ def _per_pair(assume: list[z3.BoolRef], pairs: list[z3.BoolRef], query: list[z3.
             undecided += len(pairs) - i
             break
         parts = _pair_parts(d)
-        r, s, bs = ask(assume, d, left // (len(pairs) - i) if len(parts) > 1 else None)
+        r, s, bs = ask(assume, d, left // (len(pairs) - i) // 2 if len(parts) > 1 else None)
         if r == z3.unknown and not bs and len(parts) > 1:
             # Too hard whole: each compared part on its own. Unsat only if every part is.
             for p in parts:

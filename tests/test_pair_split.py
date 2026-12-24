@@ -166,3 +166,47 @@ def test_check_pairs_catches_a_satisfiable_part():
     text = equiv.pairs_certificate(s.to_smt2(), [z3.ULT(x, 100)], [d], "toy", parted={0: 2})
     n, bad = equiv.check_pairs(text)
     assert n == 3 and len(bad) == 1 and "pair 0 part 1" in bad[0], bad
+
+
+# x86-64: lea eax, [rdi+rdi]; ret   vs   add edi, edi; mov eax, edi; ret  (one path each: a single path pair)
+DOUBLE_A = bytes.fromhex("8d043f" "c3")
+DOUBLE_B = bytes.fromhex("01ff" "89f8" "c3")
+
+
+def _double():
+    from drdoom.arch import X86_64
+    return equiv.check(X86_64, equiv.Version(DOUBLE_A, 0x100000, "original"),
+                       equiv.Version(DOUBLE_B, equiv.RECOMPILED_BASE, "recompiled"), S(4, [4]))
+
+
+def test_a_single_path_pair_is_split_into_its_parts(monkeypatch):
+    """A query with one path pair, never split by pair, is split into its compared parts when the whole query
+    runs out of budget. The whole pair is re-asked first with at most half the split budget, so the parts
+    keep a real budget of their own."""
+    caps = {}
+    real_budget = equiv.budget
+
+    def budget(s, rlimit, backstop_ms=None):
+        caps[id(s)] = rlimit
+        return real_budget(s, rlimit, backstop_ms)
+    asked = []
+    real_pair = equiv._pair_check
+
+    def pair_check(s):
+        f = s.assertions()[-1]
+        whole = len(equiv._pair_parts(f)) > 1
+        asked.append((whole, caps[id(s)]))
+        return z3.unknown if whole else real_pair(s)
+    monkeypatch.setattr(equiv, "budget", budget)
+    monkeypatch.setattr(equiv, "_main_check", lambda s: z3.unknown)
+    monkeypatch.setattr(equiv, "_pair_check", pair_check)
+    r = _double()
+    assert r.verdict == PROVEN, (r.verdict, r.reason)
+    assert r.paths == (1, 1) or r.paths == [1, 1], r.paths
+    assert asked[0][0] and asked[0][1] <= equiv.MAIN_RLIMIT // 2, asked[:2]
+    assert len(asked) > 2 and not any(w for w, _ in asked[1:]), asked
+    assert asked[1][1] >= equiv.MAIN_RLIMIT // 2, asked[:2]       # the first part: what the whole ask left
+    assert "; 1 path pairs" in r.pairs_smt2 and "; pair 0 part 1\n" in r.pairs_smt2
+    assert "; pair 0 covered by its parts\n" in r.pairs_smt2
+    checked, bad = equiv.check_pairs(r.pairs_smt2)
+    assert checked == len(asked) and not bad, bad          # every part, plus the cover block
