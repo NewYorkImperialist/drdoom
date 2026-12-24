@@ -115,6 +115,32 @@ def register_table(arch: Arch) -> dict[str, RegRef]:
     return {name: RegRef(vn.offset, vn.size) for name, vn in ctx.registers.items()}
 
 
+# Registers that are not inputs (Arch.seeded) but may be read before they are written, as one value shared
+# by both versions for the whole run: constants of the thread or the machine. Any other register read before
+# it is written (a counter like cntvct_el0, an id like midr_el1, nzcv as a whole) is refused: one shared
+# value, unchanged across calls, would make the two versions agree where the hardware does not.
+CONSTANT_REGS = {
+    "aarch64": ("tpidr_el0", "tpidrro_el0", "dczid_el0", "cntfrq_el0", "fpcr"),
+    "x86_64": ("FS_OFFSET", "GS_OFFSET", "CS", "DS", "ES", "FS", "GS", "SS"),
+}
+# Families of ordinary registers read at entry (the caller's values): vector and floating-point registers.
+_VECTOR_FAMILIES = {"aarch64": re.compile(r"q\d+"), "x86_64": re.compile(r"ZMM\d+")}
+
+
+def readable_at_entry(arch: Arch, regs: dict[str, RegRef]) -> frozenset[int]:
+    """Register-space byte offsets the executor may read before writing them (Inputs.reg_byte)."""
+    names = [*arch.seeded, *arch.flags, *CONSTANT_REGS.get(arch.name, ())]
+    fam = _VECTOR_FAMILIES.get(arch.name)
+    if fam is not None:
+        names += [n for n in regs if fam.fullmatch(n)]
+    out = set()
+    for n in names:
+        if n in regs:
+            vn = regs[n]
+            out.update(range(vn.offset, vn.offset + vn.size))
+    return frozenset(out)
+
+
 class Inputs:
     """Symbolic inputs shared by both versions: entry registers, initial memory, callee results."""
 
@@ -198,8 +224,11 @@ class Inputs:
 
 
 
-# Lowest entry stack pointer (assumption A2; equiv.STACK_LO).
+# Where replay places the stack (equiv.STACK_LO), and where counterexamples prefer it. Not an assumption any
+# more: A2 allows any aligned stack pointer outside the images (main review 5, F4).
 STACK_FLOOR = 0x7000_0000_0000
+# Bytes above the entry stack pointer A2 keeps clear of the images too: the caller's frame, stack arguments.
+STACK_ABOVE = 0x10000
 
 
 def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -506,6 +535,9 @@ class CallEvent:
     # this call, that result variable). A callee that returns nothing may leave the register unchanged instead
     # (interprocedural register allocation): equiv.Differ's "result" label.
     ret_pre: tuple = ()
+    # The vector argument registers at the call (Arch.vector_arg_regs, 16 bytes each): a callee whose signature
+    # is wrong may read a float argument there (review replay-6 E8; equiv.Differ._vector_arg_twins).
+    vraw: tuple = ()
 
 
 ENTRY, CLOBBER, CLOBBER2, RESULT2, SET = "entry", "clobber", "clobber2", "result2", "set"
@@ -794,7 +826,8 @@ class Executor:
                  callee_sigs: dict[int, Signature] | None = None,
                  max_paths: int = 256, max_steps: int = 20000,
                  assume: list[z3.BoolRef] | None = None, loop_bound: int = 0, ret_two_regs: bool = False,
-                 site_sigs: dict[int, Signature] | None = None):
+                 site_sigs: dict[int, Signature] | None = None,
+                 call_refusal: "Callable[[int], str | None] | None" = None):
         """loop_bound K: each path may enter an instruction at most K+1 times. A path that would go past
         that is cut (its condition goes to `cuts`, and the proof leaves those inputs out). K = 0 means
         loop-free only: the first back edge raises LoopFound.
@@ -819,8 +852,12 @@ class Executor:
         self.inputs = inputs
         self.tag = tag
         self.regs = inputs.regs
+        self._entry_readable = readable_at_entry(self.arch, self.regs)
         self.callee_sigs = callee_sigs or {}
         self.site_sigs = site_sigs or {}
+        # A direct call target -> why the prover can't model a call to it (None: it can): a function that
+        # returns twice (setjmp), a callee that breaks the calling convention (verify.Pair.call_refusal).
+        self.call_refusal = call_refusal
         self.max_paths = max_paths
         self.max_steps = max_steps
         self._undefined = 0             # undefined values made so far (sleigh_fixes.UNDEFINED)
@@ -834,7 +871,7 @@ class Executor:
         if space == "const":
             return z3.BitVecVal(vn.offset, vn.size * 8)
         if space == "register":
-            parts = [st.regs[o] if o in st.regs else self.inputs.reg_byte(o)
+            parts = [st.regs[o] if o in st.regs else self._entry_byte(o)
                      for o in range(vn.offset, vn.offset + vn.size)]
             return join_bytes(parts)
         if space == "unique":
@@ -847,6 +884,14 @@ class Executor:
         if space == "ram":
             return st.mem.load(z3.BitVecVal(vn.offset, 64), vn.size)
         raise Unsupported(f"varnode in space {space}")
+
+    def _entry_byte(self, o: int) -> z3.BitVecRef:
+        if o not in self._entry_readable:
+            names = sorted((r.size, n) for n, r in self.regs.items() if r.offset <= o < r.offset + r.size)
+            what = names[0][1] if names else f"register byte {o:#x}"
+            raise Unsupported(f"reads {what}, a system register the prover does not model (a counter, an id or "
+                              "a status register: one value shared by both versions would hide a difference)")
+        return self.inputs.reg_byte(o)
 
     def write(self, st: State, vn, value: z3.BitVecRef) -> None:
         value = simplify(value)
@@ -1372,7 +1417,8 @@ class Executor:
                                    frame_stored_only=stored, reg_origin=origin, clobbered_by=clobbered_by,
                                    site=site, raw=raw, al=al, stack_at=simplify(at), sret_ptr=x8,
                                    sret_declared=x8_declared, sret_origin=x8_origin, stack_bytes=stack_bytes,
-                                   stack_last=stack_last, stack_full=stack_full, sret_by=x8_by, sig=csig))
+                                   stack_last=stack_last, stack_full=stack_full, sret_by=x8_by, sig=csig,
+                                   vraw=self._vector_args(st)))
         if frame is None:
             # The ABI gives the callee its stack-argument slots, and it may overwrite them (review F2-3): the
             # declared ones get what the callee left. Undeclared slots keep their values (an assumption: compiled
@@ -1447,12 +1493,17 @@ class Executor:
                     tail: bool = False, site: Signature | None = None) -> None:
         """Refuse calls the prover can't compare soundly (shared by calls, indirect calls and tail calls).
 
+        - A direct call that call_refusal refuses (setjmp-like, or a callee breaking the convention).
         - A callee with floating-point or vector values (SOUNDNESS-AUDIT F5).
         - At a tail call, a pointer into this function's own frame in any argument (registers at full
           width, stack slots): the frame is gone once the callee runs. (At other calls, _frame_pointers
           handles such arguments with the frame model.)
         - A pointer into this function's own frame stored to memory outside the frame (e.g. a global): the
           callee would reach the frame without being passed a pointer to it (review R3)."""
+        if self.call_refusal is not None and z3.is_bv_value(t):
+            why = self.call_refusal(t.as_long())
+            if why:
+                raise Unsupported(f"call {k} to {t.as_long():#x}: {why}")
         callee = self.callee_sigs.get(t.as_long()) if z3.is_bv_value(t) else None
         if callee is not None and callee.has_float:
             raise Unsupported(f"call to {t.as_long():#x} passes or returns floating-point values, "
@@ -1689,10 +1740,10 @@ class Executor:
                 st.ro_faults.append((z3.BoolVal(True), len(st.events)))
             return
         base, off = _split(addr)
-        if base is not None and base == self._sp_base and ranges[-1][1] + 2**32 < STACK_FLOOR:
+        if base is not None and base == self._sp_base:
             off = off - 2**64 if off >= 2**63 else off
-            if abs(off) < 2**32:        # sp + small constant: above every range (assumption A2)
-                return
+            if -self.inputs.stack_max <= off and off + n <= STACK_ABOVE:
+                return                  # in the stack window or just above it: no image there (assumption A2)
         hit = simplify(z3.Or(*[z3.ULT(addr - start, size) for start, size in spans]))
         if not z3.is_false(hit):
             st.ro_faults.append((hit, len(st.events)))
@@ -1779,8 +1830,12 @@ class Executor:
         x8, x8_declared, x8_origin, x8_by = self._sret_ptr(st, csig)
         st.events.append(CallEvent(t, args, st.mem, tail=True, reg_origin=origin, clobbered_by=clobbered_by,
                                    sret_ptr=x8, sret_declared=x8_declared, sret_origin=x8_origin, sret_by=x8_by,
-                                   sig=csig))
+                                   sig=csig, vraw=self._vector_args(st)))
         return self._exit(st, "tailcall", None)
+
+    def _vector_args(self, st: State) -> tuple:
+        """CallEvent.vraw: each vector argument register's 16 bytes at a call."""
+        return tuple(simplify(z3.Extract(127, 0, self.reg(st, n))) for n in self.arch.vector_arg_regs)
 
 
 # --------------------------------------------------------------------------- op tables
@@ -1928,3 +1983,96 @@ USEROPS = {
     "psubusw": _psubusw,                         # x86 SSE2
     "pshuflw": _pshuflw,                         # x86 SSE2
 }
+
+
+# --------------------------------------------------------------------------- callees that break the convention
+
+_CALLEE_SAVED_GPR = {"aarch64": tuple(f"x{i}" for i in range(19, 29)),
+                     "x86_64": ("RBX", "RBP", "R12", "R13", "R14", "R15")}
+SCAN_INSNS = 64                     # instructions scanned from a callee's entry
+
+
+def convention_breaks(arch: Arch, code: bytes, base: int, regs: dict | None = None,
+                       stack_args: bool | None = None) -> list[str]:
+    """What a callee's code does, from its entry up to its first branch, call or return, that a function
+    following the C calling convention never does (main review 5, F6; LLVM's machine outliner makes such
+    fragments: OUTLINED_FUNCTION_N): writes a callee-saved register it has not saved to memory first, or
+    writes the caller's frame (memory at or above its entry stack pointer, past the return address on x86-64),
+    or reads it when it takes no stack arguments. stack_args: whether the callee's signature declares stack
+    arguments (None: no signature). Those live in the caller's frame and belong to the callee, so with
+    stack_args nothing there counts; with None only writes do. The prover models every callee as a C function,
+    so a call to such code is refused. Straight-line code only: a fragment with a branch before the break is
+    not seen (no worse than before)."""
+    regs = regs or register_table(arch)
+    prog = Program(arch, code, base)
+    sp = regs[arch.sp]
+    saved_names = _CALLEE_SAVED_GPR.get(arch.name, ())
+    csaved = {n: regs[n] for n in saved_names if n in regs}
+    floor = 8 if arch.call_pushes_return else 0      # x86-64: [rsp] holds the return address
+    delta = 0                                         # sp - entry sp, while it is known
+    saved: set[str] = set()
+    out: list[str] = []
+
+    def overl(vn, r) -> bool:
+        return vn is not None and vn.space.name == "register" and vn.offset < r.offset + r.size \
+            and r.offset < vn.offset + vn.size
+
+    addr = base
+    for _ in range(SCAN_INSNS):
+        if not prog.contains(addr):
+            break
+        try:
+            insn = prog.insn(addr)
+        except Unsupported:
+            break
+        spoff: dict = {}                              # unique/register varnode key -> sp offset it holds
+        new_delta = delta
+
+        def off_of(vn):
+            if vn is None:
+                return None
+            if overl(vn, sp) and vn.offset == sp.offset and vn.size == sp.size:
+                return delta
+            return spoff.get((vn.space.name, vn.offset, vn.size))
+
+        stop = False
+        for op in insn.ops:
+            o, ins, out_vn = op.opcode, op.inputs, op.output
+            if o in (OP.BRANCH, OP.CBRANCH, OP.BRANCHIND, OP.CALL, OP.CALLIND, OP.RETURN):
+                stop = True
+                break
+            if o in (OP.COPY, OP.INT_ADD, OP.INT_SUB) and out_vn is not None:
+                base_off = off_of(ins[0])
+                val = None
+                if o == OP.COPY:
+                    val = base_off
+                elif base_off is not None and ins[1].space.name == "const":
+                    c = ins[1].offset if ins[1].offset < 1 << 63 else ins[1].offset - (1 << 64)
+                    val = base_off + c if o == OP.INT_ADD else base_off - c
+                if out_vn.space.name == "register" and out_vn.offset == sp.offset and out_vn.size == sp.size:
+                    new_delta = val if val is not None else None
+                    delta = new_delta if new_delta is not None else delta
+                    if val is None:
+                        stop = True
+                        break
+                    continue
+                if val is not None:
+                    spoff[(out_vn.space.name, out_vn.offset, out_vn.size)] = val
+            if o in (OP.STORE, OP.LOAD):
+                a = off_of(ins[1])
+                if a is not None and a >= floor and not stack_args and (o == OP.STORE or stack_args is False):
+                    out.append(f"{'writes' if o == OP.STORE else 'reads'} the caller's stack frame (sp{a:+d} at "
+                               f"entry) at {addr:#x} ({prog.disasm(addr)})")
+                if o == OP.STORE:
+                    for n, r in csaved.items():
+                        if overl(ins[2], r):
+                            saved.add(n)
+            if out_vn is not None:
+                for n, r in csaved.items():
+                    if overl(out_vn, r) and n not in saved:
+                        out.append(f"changes callee-saved {n} without saving it, at {addr:#x} ({prog.disasm(addr)})")
+                        saved.add(n)          # report once
+        if stop or out:
+            break
+        addr += insn.length
+    return out

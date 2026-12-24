@@ -334,7 +334,11 @@ match:
 
 - the return value: the whole return register. If the two differ only in bits the declared
   return type leaves unused, the proof is repeated at that width and the verdict is labelled,
-  e.g. PROVEN (assumes return type int);
+  e.g. PROVEN (assumes return type int). The second result register (RDX, x1) is compared when
+  the C declares a 9-16 byte result, or when Ghidra's prototype of the original does (then a
+  narrower C type is at best labelled). A type of 8 bytes or less is sent back for repair when
+  callers in the binary read the second register after the call. With neither, a result that
+  is wider than the C declares goes unseen in the second register;
 - the sequence of calls: each call's target and arguments, and the memory visible
   to the callee at the time of the call (including the function's own stack frame,
   once a callee may reach it). Arguments are compared whole: every argument
@@ -391,9 +395,12 @@ A proof is only as good as what it rests on. DrDoom assumes:
   number would be right only at that address, so DrDoom sends such C back before
   proving it and asks for the symbol instead (unless the original function uses the
   same absolute address itself).
-- The stack pointer is ABI-aligned on entry, and the stack frame does not overlap
-  the binary's own memory. DrDoom takes the frame to be the 64 KiB below the entry
-  stack pointer.
+- The stack pointer is ABI-aligned on entry, and that is all that is assumed of where
+  it is: the 64 KiB below it (the function's frame, as DrDoom takes it) and the 64 KiB
+  above it (the caller's frame and stack arguments) don't wrap around either end of
+  the address space and overlap no segment of the original binary or of the
+  recompiled code. Any other address is allowed (arm64 macOS stacks near 0x16f...,
+  Linux ones near 0xffff..., a thread stack on the heap).
 - Pointer arguments do not point into the callee's own stack frame, or (on x86-64)
   at the return address its call pushed. The same holds for every address the
   function did not compute from its own stack pointer: pointers loaded from memory
