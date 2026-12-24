@@ -1,0 +1,91 @@
+"""Counterexamples the emulator can run (replayable.py, spike/replayable-cx/REPORT.md).
+
+Each pair is run twice: with the preference switched off (the model as before) and on. Switched off, the
+x86-64 counterexample does not replay; switched on it does. The verdict must be the same both times.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from drdoom import equiv, replayable
+from drdoom.symex import Signature
+
+from .helpers import _pair, original
+
+STRUCTS = "struct T { int a, b, c; }; struct S { struct T *t; };\n"
+
+# name: (original, recovered, signature). Every difference is behind a pointer loaded from memory, which
+# nothing kept the solver from placing at a non-canonical address.
+UNREPLAYED = {
+    "field": (STRUCTS + "int f(struct S *s) { return s->t->a; }",
+              STRUCTS + "int f(struct S *s) { return s->t->b; }", Signature(4, [8])),
+    "guarded": (STRUCTS + "int f(struct S *s) { if (!s || !s->t) return -2; return s->t->c > 0; }",
+                STRUCTS + "int f(struct S *s) { if (!s || !s->t) return -2; return s->t->c >= 0; }",
+                Signature(4, [8])),
+    "chain": ("int f(int ***p) { return ***p; }", "int f(int ***p) { return ***p + 1; }", Signature(4, [8])),
+}
+
+# The difference itself needs an address the preference rules out: the counterexample must survive.
+NEEDS_BAD_ADDRESS = {
+    "upper half": ("int f(int *p) { if ((long)p < 0) return *p; return 0; }",
+                   "int f(int *p) { if ((long)p < 0) return *p + 1; return 0; }"),
+    "unaligned": ("int f(int *p) { if ((long)p & 1) return *p; return 0; }",
+                  "int f(int *p) { if ((long)p & 1) return *p + 1; return 0; }"),
+    "near null": ("int f(int *p) { if ((unsigned long)p < 64) return *p; return 0; }",
+                  "int f(int *p) { if ((unsigned long)p < 64) return *p + 1; return 0; }"),
+}
+
+
+def _off(monkeypatch):
+    monkeypatch.setattr(replayable, "prefer", lambda s, model, *a, **k: model)
+
+
+@pytest.mark.parametrize("name", UNREPLAYED)
+def test_counterexample_now_replays(name, monkeypatch):
+    a, b, sig = UNREPLAYED[name]
+    pair = _pair(original(a, "x86_64-elf"), "f", b, sig, {}, [])
+    new = pair.prove()
+    with monkeypatch.context() as m:
+        _off(m)
+        old = pair.prove()
+    assert old.verdict == new.verdict == equiv.COUNTEREXAMPLE
+    assert not pair.replay(old.counterexample), "the old model replays: this pair no longer shows anything"
+    assert pair.replay(new.counterexample), pair.replay_report(new.counterexample).reason
+
+
+@pytest.mark.parametrize("name", NEEDS_BAD_ADDRESS)
+def test_counterexample_survives_an_unwanted_address(name):
+    a, b = NEEDS_BAD_ADDRESS[name]
+    pair = _pair(original(a, "x86_64-elf"), "f", b, Signature(4, [8]), {}, [])
+    res = pair.prove()
+    assert res.verdict == equiv.COUNTEREXAMPLE
+    p = res.counterexample.regs["RDI"]
+    assert {"upper half": p >> 63 == 1, "unaligned": p & 1 == 1, "near null": p < 64}[name], hex(p)
+
+
+def test_no_budget_keeps_the_model(monkeypatch):
+    """A preference that runs out of work changes nothing."""
+    a, b, sig = UNREPLAYED["field"]
+    pair = _pair(original(a, "x86_64-elf"), "f", b, sig, {}, [])
+    with monkeypatch.context() as m:
+        _off(m)
+        old = pair.prove()
+    monkeypatch.setattr(replayable, "TOTAL_RLIMIT", 0)
+    new = pair.prove()
+    assert new.verdict == equiv.COUNTEREXAMPLE and new.counterexample.regs == old.counterexample.regs
+
+
+@pytest.mark.parametrize("target", ["x86_64-elf", "aarch64-elf"])
+def test_verdict_and_pointers(target):
+    """On both architectures: same verdict, and the pointer argument and the pointer it leads to are ordinary."""
+    a, b, sig = UNREPLAYED["field"]
+    pair = _pair(original(a, target), "f", b, sig, {}, [])
+    res = pair.prove()
+    cx = res.counterexample
+    assert res.verdict == equiv.COUNTEREXAMPLE
+    s = cx.regs["RDI" if target == "x86_64-elf" else "x0"]
+    t = int.from_bytes(bytes(cx.mem[s + i] for i in range(8)), "little")
+    for p in (s, t):
+        assert 0x10000 <= p < 1 << 47 and p % 4 == 0, (hex(s), hex(t))
+    assert pair.replay(cx)
