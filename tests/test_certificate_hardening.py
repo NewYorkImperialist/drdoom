@@ -8,6 +8,7 @@ a cut loop into PROVEN; and drdoom's own lemma re-check missing blocks that rech
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import importlib.util
 import re
@@ -735,3 +736,13 @@ def test_placement_variable_outside_a16_fails_recheck(tmp_path, placed_switch):
     probs = _problems(recheck.check_set(main, _opts()))
     assert any("assume_A2_extra" in p for p in probs), probs
 
+
+def test_placed_certificate_rechecks_with_cvc5(tmp_path, placed_switch):
+    """F4: the own table is a constant array, which cvc5 reads only with arrays-exp."""
+    if not recheck.cvc5_available():
+        pytest.skip("cvc5 is not installed")
+    o = _opts()
+    o = dataclasses.replace(o, use_cvc5=True)
+    results = recheck.check_set(_write(placed_switch, tmp_path), o)
+    assert all(x.ok for x in results), [(x.path.name, x.problems, [(c.solver, c.error, c.unreadable)
+                                                                    for c in x.checks]) for x in results]
