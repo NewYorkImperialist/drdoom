@@ -632,3 +632,25 @@ def test_own_string_sharing_an_output_section_with_an_aligned_table_is_not_16_al
                         "unsigned long f(long x) { return k[x & 1] + ((unsigned long)\"hello\" & 15); }\n",
                    "unsigned long f(long x)")
     not_certified(rep, c)
+
+
+NAMES = "const char *const names[2] = {\"hello\", \"world\"};\nlong f(void) { return 0; }\n"
+NAMES_REC = "extern const char *const names[2];\nlong f(void) { return names[0] == \"hello\"; }\n"
+
+
+@pytest.mark.parametrize("target", ["x86_64-elf", "aarch64-elf", "aarch64-macho"])
+def test_string_literal_whose_address_is_compared_is_in_no_mergeable_section(monkeypatch, target):
+    """G2: a linker merges equal string literals across objects (SHF_MERGE), so the C's "hello" could be the
+    original's, and A16 says the C's sections overlap nothing. drdoom's object keeps such a literal (whose
+    address the C compares) out of mergeable sections, so in any link of it the two are apart."""
+    import lief
+    seen = []
+    real = build._check_object
+    monkeypatch.setattr(build, "_check_object", lambda data: (seen.append(data), real(data))[1])
+    img = original(NAMES, target)
+    build.recompile(NAMES_REC, "f", img.arch, {"names": img.symbols["names"]}, base=build.recompile_base(img),
+                    abi=contract.abi_of(img))
+    obj = lief.ELF.parse(seen[-1])
+    F = lief.ELF.Section.FLAGS
+    merged = [s.name for s in obj.sections if s.size and s.flags & F.ALLOC.value and s.flags & F.MERGE.value]
+    assert not merged, merged

@@ -544,7 +544,7 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
         ir = _frontend_ir(cflags, src, work, ("-fno-discard-value-names",))
         _check_ir(ir)
         ll = work / f"{src.stem}.ll"
-        _put(ll, ir.encode())
+        _put(ll, significant_addresses(ir).encode())
         data, _ = _produce(work, obj.name, lambda out: [*cflags, "-Wno-unused-command-line-argument", "-c",
                                                         "-o", str(out), str(ll)],
                            "compile recovered C", (ll,), own=str(src))
@@ -1035,6 +1035,23 @@ def _frontend_ir(front: list[str], src: Path, work: Path, extra: tuple[str, ...]
     return data.decode(errors="replace")
 
 
+# `unnamed_addr` on a global's definition: the frontend's mark that its address is not significant. Only the
+# leading keywords, before the type and initializer (so a string's bytes can't match).
+_GLOBAL_UNNAMED = re.compile(r"^(@(?:\"[^\"\n]*\"|[-\w.$]+)\s*=\s*(?:\w+\s+)*?)unnamed_addr\s+", re.M)
+
+
+def significant_addresses(ir: str) -> str:
+    """The frontend's IR with no global marked `unnamed_addr`. clang marks every string literal so (C lets
+    equal literals share storage), and LLVM puts such globals in mergeable sections (SHF_MERGE), which a
+    linker merges with equal bytes of other objects: the C's "hello" may then be the original's, though A16
+    says the C's sections overlap nothing (red team of A16, round 2, G2). Without the mark, -O2 (GlobalOpt)
+    marks again only the globals whose address nothing in the code observes (never compared, never
+    escaping), so a merge can't change what the code does; the others go to sections no linker merges. The
+    compiler's own constant pools (.rodata.cst*, whose addresses the C never sees) stay mergeable. The
+    claim is about this build of the C, where equal literals are apart."""
+    return _GLOBAL_UNNAMED.sub(r"\1", ir)
+
+
 def _check_ir(ir: str) -> None:
     """No inline assembly, and nothing only an attribute makes, in the frontend's IR. Run on every route:
     the object can't show inline assembly (it is just instructions there)."""
@@ -1104,7 +1121,7 @@ def _compile_apple_arm64(src: Path, obj: Path, work: Path, arch: Arch) -> tuple[
     _check_ir(ir)
     problem = apple_abi_problem(ir)
     ll = work / f"{src.stem}.ll"
-    _put(ll, retarget_ir(ir, elf_target(arch)).encode())
+    _put(ll, significant_addresses(retarget_ir(ir, elf_target(arch))).encode())
     data, _ = _produce(work, obj.name, lambda out: [
         clang(), f"--target={arch.clang_target_elf}", *COMMON_CFLAGS, *RECOMPILE_CFLAGS, "-ffixed-x18",
         "-mno-outline-atomics", "-Wno-unused-command-line-argument", "-fno-color-diagnostics",
