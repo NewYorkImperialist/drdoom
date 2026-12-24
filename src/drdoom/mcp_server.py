@@ -832,12 +832,21 @@ def unlisted_targets(f: DecompiledFunction, callees: list) -> list[int]:
 
 
 def callee_hint(check: pipeline.Check, callees: list) -> str:
-    """For each refused callee name, the closest listed one."""
-    names = [c.name for c in callees]
+    """For each refused callee name, the closest listed one. The hint is outside the binary-data markers, so
+    a listed name (the binary's text) is given only as scribe.shown_name shows it, else by its address."""
+    by_name = {c.name: c.address for c in callees}
     hints = []
     for n in missing_callee_names(check):
-        close = difflib.get_close_matches(n, names, n=1, cutoff=0.6)
-        hints.append(f"`{n[:60]}` is not a listed callee name" + (f"; did you mean `{close[0]}`?" if close else "."))
+        # The refused name may be a copy of the binary's text too (one <callees> shows cleaned or cut short).
+        given = f"`{n}`" if shown_name(n, 0) == n else "A callees_used name that is long or has unusual characters"
+        close = difflib.get_close_matches(n, list(by_name), n=1, cutoff=0.6)
+        if not close:
+            hints.append(f"{given} is not a listed callee name.")
+            continue
+        addr = by_name[close[0]]
+        mean = (f"`{close[0]}`" if shown_name(close[0], addr) == close[0] else
+                f"the callee at {addr:#x} (its name is under <callees>)")
+        hints.append(f"{given} is not a listed callee name; did you mean {mean}?")
     if not hints:
         return ""
     return " " + " ".join(hints) + " Use the names exactly as <callees> gives them."
