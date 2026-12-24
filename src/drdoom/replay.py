@@ -117,6 +117,20 @@ class FrameView:
     defined: frozenset[int] = frozenset()     # bytes this function (or an earlier callee) set before the call
 
 
+STACK_RUN_SLOTS = 16            # undeclared stack-argument slots read at a call (the prover's MAX_STACK_RUN: 128)
+STACK_RUN_GAP = 3               # most empty slots in a row in the run (as symex.STACK_RUN_GAP)
+
+
+@dataclass(frozen=True)
+class StackArgs:
+    """The undeclared stack-argument slots at one call (symex.CallEvent.stack_bytes): slot i is the 8 bytes at
+    the first stack-argument address + 8 * i, from the first slot the callee's signature does not declare."""
+    stored: dict[int, int]      # slot -> mask of the bytes this version stored there since entry (the run)
+    mem: dict[int, int]         # slot -> its 8 bytes as the callee would load them, for every slot read
+    last: str                   # where the last argument register's value comes from (ENTRY, SET...)
+    full: bool                  # the signature makes the callee take stack arguments (symex stack_full)
+
+
 @dataclass
 class Run:
     """Everything observable about one concrete execution."""
@@ -163,6 +177,17 @@ class Run:
     refused: str | None = None
     # The system instruction the run stopped at (machine_reason, LIMIT_MACHINE), and why.
     machine: str | None = None
+    # x86: the direction flag at each call (call index: 0 or 1) and at the exit (None: not read). The ABI requires
+    # it clear at both; the prover compares it (equiv: "direction flag (DF) at the exit", "call k direction flag").
+    df_calls: dict[int, int] = field(default_factory=dict)
+    df_exit: int | None = None
+    # x86: the float control state that outlives the function (fp_state: MXCSR's and the x87 control word's control
+    # bits, the x87 stack top) at each call and at the exit. The prover refuses code that changes it (red team T2).
+    fp_calls: dict[int, tuple[int, int, int]] = field(default_factory=dict)
+    fp_exit: tuple[int, int, int] | None = None
+    # Of each call no trusted signature describes (none, a variadic one, one its own proof doesn't bound): the
+    # stack slots past the declared ones, as the prover's A11 takes them (StackArgs; red team T4).
+    stack_args: dict[int, "StackArgs"] = field(default_factory=dict)
     # Of each call to a callee with no Signature, or with a variadic one: where each argument register's value
     # comes from, one (kind, index of the call that left it) per register of Arch.arg_regs, kind as
     # symex.CallEvent.reg_origin (ENTRY / CLOBBER / CLOBBER2 / RESULT2 / SET). compare() leaves out what
@@ -276,6 +301,18 @@ SRET_KEY, CHAIN_KEY = 1000, 1001
 # x86 MXCSR at every run's start: all exceptions masked, round to nearest (the float plan's assumption A8;
 # Unicorn starts it at 0). arm64 FPCR's default, 0, is already right.
 MXCSR_DEFAULT = 0x1F80
+FPCW_DEFAULT = 0x037F           # x87 control word at a function's entry (SysV ABI: extended precision, all masked)
+_MXCSR_CONTROL = 0xFFC0         # MXCSR without its exception flags (bits 0-5)
+_FPCW_CONTROL = 0x1F3F          # the x87 control word's masks, precision and rounding control
+_FP_STATE = ("MXCSR", "x87 control word", "x87 stack top")
+
+
+def fp_state(mu) -> tuple[int, int, int]:
+    """x86: (MXCSR control bits, x87 control word, x87 stack top): what a caller or callee sees of the float
+    control state. Not the exception flags (the prover's A8 doesn't model them), nor the tag word (Unicorn's is
+    not the hardware's): a value left on the x87 stack moves the top."""
+    return (mu.reg_read(X86.UC_X86_REG_MXCSR) & _MXCSR_CONTROL, mu.reg_read(X86.UC_X86_REG_FPCW) & _FPCW_CONTROL,
+            (mu.reg_read(X86.UC_X86_REG_FPSW) >> 11) & 7)
 
 
 def _reg_ids(arch: Arch) -> dict[str, int]:
@@ -412,8 +449,10 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             readonly: list[tuple[int, int]] = (), count_visits: bool = False,
             floats: FloatLayout | None = None, side: str = "original",
             never_returns: Callable[[int], bool] | None = None, max_calls: int | None = None,
-            refused: Callable[[int, bool], str | None] | None = None) -> Run:
+            refused: Callable[[int, bool], str | None] | None = None, stack_slots: bool = True) -> Run:
     """Run one function on a scenario.
+
+    stack_slots: stack arguments go in 8-byte slots (not Apple arm64, which packs them): Run.stack_args is read.
 
     never_returns(address): the callee at address never returns (the prover's answer, noreturn.PathEnds, from
     the original): the run stops at a call to it.
@@ -833,6 +872,12 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             v = float_value(vec)
             mu_.reg_write(rid, v)
             vset[n] = (v, n < 2)                # xmm0/xmm1 (v0/v1) may be the callee's float result
+        if not x86:
+            # AAPCS64: a callee keeps only d8-d15, the low halves of q8-q15: the upper halves are junk after the
+            # call, different in each version, as the prover's (red team T3).
+            for n in _A64_SAVED_VECTORS:
+                rid = _vector_id(arch, n)
+                mu_.reg_write(rid, (mu_.reg_read(rid) & MASK64) | (junk_rng.getrandbits(64) << 64))
         sp = mu_.reg_read(ids[arch.sp])
         lo = max(sp - BELOW_SP_JUNK, win_lo)
         if lo < sp:
@@ -842,6 +887,48 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             defined.difference_update(range(lo, sp))
             for b in range(lo, sp):
                 cur[b] = k[0]
+
+    def stack_args(mu_, sig, at: int, last: int) -> StackArgs:
+        """StackArgs at a call whose stack arguments start at `at` (below the entry stack pointer); last: the
+        last argument register's value. As symex._stack_run: the run of slots this function stored to from
+        the first undeclared one, up to STACK_RUN_GAP empty slots in a row, ending below the entry stack
+        pointer (nothing above it is an argument)."""
+        nregs = len(arch.arg_regs)
+        first = max(0, len(sig.arg_bytes) - nregs) if sig is not None else 0
+        end = min(first + STACK_RUN_SLOTS, max(first, (sp0 - at) // 8))
+        lo = at + 8 * first
+        try:
+            blob = bytes(mu_.mem_read(lo, 8 * (end - first)))
+        except uc.UcError:
+            blob = None
+        stored, mem, empty, gap = {}, {}, 0, False
+        for slot in range(first, end):
+            word = mask = 0
+            for i in range(8):
+                b = at + 8 * slot + i
+                if cur.get(b) is None:          # never set: what a load gets (on_read seeds it)
+                    v = sc.mem(b) & 0xFF
+                elif blob is not None:
+                    v = blob[b - lo]
+                else:
+                    try:
+                        v = mu_.mem_read(b, 1)[0]
+                    except uc.UcError:
+                        v = 0
+                word |= v << (8 * i)
+                if b in writes:
+                    mask |= 0xFF << (8 * i)
+            mem[slot] = word
+            if gap:
+                continue
+            if mask:
+                stored[slot], empty = mask, 0
+            else:
+                empty += 1
+                gap = empty > STACK_RUN_GAP
+        fixed = sig is not None and not sig.variadic
+        full_sig = sig is not None and (len(sig.arg_bytes) > nregs if fixed else len(sig.arg_bytes) >= nregs)
+        return StackArgs(stored, mem, origin(arch.arg_regs[-1], last)[0], full_sig)
 
     def junk_of(table: dict, kk: int) -> int:
         v = table.get(side, {}).get(kk)
@@ -921,6 +1008,11 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
 
     def on_callee(mu_, address, size, user):
         fetch_failed[0] = None
+        if signed and any(v == address and not stripped for _, v, _, stripped in signed):
+            # Control went to a return address that was signed and never checked (on_pac): on hardware with the
+            # keys on that address is another number, and the return faults.
+            stop_machine(mu_, f"a return to {address:#x} with the return address still signed: {PAC_RETURN}")
+            return
         if address == ret_target:               # returned (emu_start stops here too)
             mu_.emu_stop()
             return
@@ -968,6 +1060,9 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 # this argument (UNSET; compare() trusts an original that leaves one unset).
                 args += (UNSET if not meaningful and last is not None and v == last & m else v,)
         kk = k[0]
+        if x86:
+            run.df_calls[kk] = (mu_.reg_read(X86.UC_X86_REG_EFLAGS) >> _X86_FLAGS["DF"]) & 1
+            run.fp_calls[kk] = fp_state(mu_)
         sp_now = mu_.reg_read(ids[arch.sp])
         back = mu_.reg_read(ids[arch.link_reg]) if arch.name == "aarch64" else \
             int.from_bytes(mu_.mem_read(sp_now, 8), "little")
@@ -980,6 +1075,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         run.seen.append(dict(own))
         nstack = max(0, len(sig.arg_bytes) - len(arch.arg_regs)) if sig is not None else 0
         args_at = sp_now + (8 if arch.call_pushes_return else 0)
+        if stack_slots and (sig is None or sig.variadic or not sig.trusted) and args_at < sp0:
+            run.stack_args[kk] = stack_args(mu_, sig, args_at, full[len(arch.arg_regs) - 1])
         frame_writes(mu_, kk, sig, full, args_at, nstack)
         if never_returns is not None and never_returns(address):
             run.noreturn = True
@@ -1077,11 +1174,39 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     def on_machine(mu_, address, size, user):
         stop_machine(mu_, machine_at[address])
 
+    def on_pac(mu_, address, size, user):
+        """Return-address signing (arm64 pac-ret) as hardware with the keys on runs it, before it runs: a sign
+        notes [key, x30, modifier, stripped], a check (aut*, retaa / retab) needs one with its key and modifier
+        for x30 and uses it up, and a strip (xpaclri) marks those of x30 stripped. A failed check stops the run
+        (LIMIT_MACHINE), and so does a return to an address signed and not stripped (on_callee): the emulator runs
+        all of them as no-ops (red team merge-4 F4). The emulator's x30 is the same number signed or not, so a
+        value stands for every copy of it: a strip keeps the signature, for a signed copy saved before it (clang's
+        `str x30; xpaclri; ...; ldr x30; autiasp`), and the check after it passes. That leaves some unpaired code
+        running (the prover refuses it, pipeline.machine_refusal); paired code never stops."""
+        m = pac_at[address]
+        what, key, by_sp = _PAC_RET[m]
+        x30 = mu_.reg_read(ids["x30"])
+        mod = mu_.reg_read(ids[arch.sp]) if by_sp else 0
+        if what == "sign":
+            signed.append([key, x30, mod, False])
+        elif what == "strip":
+            for s in signed:
+                s[3] = s[3] or s[1] == x30
+        else:
+            hit = next((s for s in signed if s[:3] == [key, x30, mod]), None)
+            if hit is None:
+                stop_machine(mu_, f"{m} at {address:#x}: {PAC_RETURN}")
+            else:
+                signed.remove(hit)
+
     # Decoded from each code range's start (_code_facts): the system instructions, where the run stops
-    # (LIMIT_MACHINE), and the calls, where it notes the target (`called`). Only the calls `called` can change
-    # the answer for are hooked: an indirect call, or a direct one to code `refused` answers differently for a
-    # call and a jump. Only those instructions run a hook, so a run costs no more per instruction.
+    # (LIMIT_MACHINE), return-address signing (on_pac), and the calls, where it notes the target (`called`).
+    # Only the calls `called` can change the answer for are hooked: an indirect call, or a direct one to code
+    # `refused` answers differently for a call and a jump. Only those instructions run a hook, so a run costs no
+    # more per instruction.
     machine_at: dict[int, str] = {}
+    pac_at: dict[int, str] = {}
+    signed: list[list] = []                     # [key, x30, modifier, stripped] of each signature not checked yet
     for lo, hi in code:
         try:
             body = bytes(mu.mem_read(lo, hi - lo))
@@ -1091,6 +1216,9 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         for a, why in facts.machine:
             machine_at[a] = why
             mu.hook_add(uc.UC_HOOK_CODE, on_machine, begin=a, end=a)
+        for a, m in facts.pac:
+            pac_at[a] = m
+            mu.hook_add(uc.UC_HOOK_CODE, on_pac, begin=a, end=a)
         if refused is None:
             continue
         for a, t in facts.calls:
@@ -1123,6 +1251,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         mu.reg_write(_vector_id(arch, n), val & (2**128 - 1))
     if x86:
         mu.reg_write(X86.UC_X86_REG_MXCSR, MXCSR_DEFAULT)
+        mu.reg_write(X86.UC_X86_REG_FPCW, FPCW_DEFAULT)
     flags = _A64_FLAGS if arch.name == "aarch64" else _X86_FLAGS
     fl = sum(((sc.regs.get(n, 0) & 1) << bit) for n, bit in flags.items())
     mu.reg_write(A64.UC_ARM64_REG_NZCV if arch.name == "aarch64" else X86.UC_X86_REG_EFLAGS, fl | (0 if arch.name == "aarch64" else 2))
@@ -1168,6 +1297,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             mu.emu_start(start, ret_target, count=max_insns if steps_left[0] is None else max(steps_left[0], 1))
             if exception[0] is not None:        # stopped by on_intr: the exception, as with no hook
                 raise uc.UcError(uc.UC_ERR_EXCEPTION)
+            if signed and mu.reg_read(pc_id) == ret_target:
+                on_callee(mu, ret_target, 0, None)  # emu_start stopped before the hook: a signed return?
             e = None
             break
         except uc.UcError as err:
@@ -1234,6 +1365,9 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         run.error = f"did not return within {max_insns} instructions (stopped at {pc:#x})"
         run.out_of_steps = True
     run.regs = {n: mu.reg_read(ids[n]) for n in set(arch.callee_saved) | {arch.ret_reg, arch.ret_reg2} if n in ids}
+    if x86:
+        run.df_exit = (mu.reg_read(X86.UC_X86_REG_EFLAGS) >> _X86_FLAGS["DF"]) & 1
+        run.fp_exit = fp_state(mu)
     vnums = set(range(4)) | (set(_A64_SAVED_VECTORS) if not x86 else set())
     if floats is not None:
         vnums |= {r for r, _ in floats.ret}
@@ -1624,6 +1758,30 @@ _X86_MACHINE = {
 # An operand naming a segment, control or debug register (mov to or from one, push / pop of one). A segment
 # override in a memory operand (`FS:[0x28]`, the stack protector) is not one.
 _X86_SYSTEM_OPERAND = re.compile(r"(CS|DS|ES|SS|FS|GS|CR\d+|DR\d+)")
+# Instructions that machines run differently, the emulator being one of them (red team merge-4 F4): the prover
+# refuses them all (sleigh_fixes._machine_refusal, symex._PAC_NO), and testing on one machine says nothing about
+# the others. x86: the reserved NOPs with a register operand (0f 18-1f, mod = 3), which Ghidra disassembles as
+# `NOP EAX` and compilers never pad with: newer cores give them meanings (rdsspd). arm64: memory tagging, and
+# pointer authentication of other pointers than the return address (as sleigh_fixes' _A64_MTE and _A64_PAC).
+RESERVED_NOP = ("a reserved NOP with a register operand: the emulator runs it as a NOP, a core with CET shadow "
+                "stacks on as rdsspd (it reads the shadow-stack pointer)")
+MTE = "memory tagging (MTE): the emulator keeps no tags; with MTE on, the tags are stored and checked"
+PAC = ("pointer authentication: the emulator runs it with the keys off, as no-ops; with the keys on (Linux on a "
+       "PAuth core, Apple arm64e) a signed pointer is another value and a failed check traps")
+PAC_RETURN = ("return-address signing that does not pair up: the emulator runs it with the keys off, as no-ops; "
+              "with the keys on (Linux on a PAuth core, Apple arm64e) the check traps or the return goes to a "
+              "signed address and faults")
+ONE_MACHINE = frozenset({RESERVED_NOP, MTE, PAC, PAC_RETURN})
+_X86_REGISTER = re.compile(r"[A-Z][A-Z0-9]*")
+_A64_MTE = frozenset({"irg", "gmi", "addg", "subg", "subp", "subps", "stg", "stzg", "st2g", "stz2g", "stgp", "ldg",
+                      "ldgm", "stgm", "stzgm"})
+_A64_PAC = re.compile(r"(pac|aut)(i|d)(a|b|za|zb)|pac(i|d)?(a|b)1716|aut(i|d)?(a|b)1716|pacga|xpac(i|d)|"
+                      r"ldra(a|b)|bl?ra(a|b)z?|eret(aa|ab)")
+# Return-address signing (pac-ret), which the prover models when it pairs up (symex._PAC_SIGN) and execute checks
+# as it runs: mnemonic -> (what it does, key, whether the modifier is sp (else 0)).
+_PAC_RET = {**{m: ("sign", m[4], m.endswith("sp")) for m in ("paciasp", "pacibsp", "paciaz", "pacibz")},
+            **{m: ("check", m[4], m.endswith("sp")) for m in ("autiasp", "autibsp", "autiaz", "autibz")},
+            "retaa": ("check", "a", True), "retab": ("check", "b", True), "xpaclri": ("strip", "", False)}
 _A64_MACHINE = {"svc": _SYSCALL, "hvc": _PRIVILEGED, "smc": _PRIVILEGED, "eret": _PRIVILEGED,
                 "tlbi": _PRIVILEGED, "tlbip": _PRIVILEGED, "at": _PRIVILEGED, "sys": _PRIVILEGED,
                 "sysl": _PRIVILEGED, "sysp": _PRIVILEGED}
@@ -1644,9 +1802,11 @@ def machine_reason(arch_name: str, mnem: str, body: str) -> str | None:
         why = _X86_MACHINE.get(mnem.upper())
         if why is None and any(_X86_SYSTEM_OPERAND.fullmatch(o.upper()) for o in ops):
             why = _PRIVILEGED
+        if why is None and mnem.upper() == "NOP" and len(ops) == 1 and _X86_REGISTER.fullmatch(ops[0].upper()):
+            why = RESERVED_NOP
         return why
     m = mnem.lower()
-    why = _A64_MACHINE.get(m)
+    why = _A64_MACHINE.get(m) or (MTE if m in _A64_MTE else PAC if _A64_PAC.fullmatch(m) else None)
     if why is None and m == "mrs" and len(ops) == 2 and ops[1].lower() not in _A64_USER_READS:
         r = ops[1].lower()
         why = _MACHINE_VALUE if r.endswith("_el0") or r.startswith(("sreg(", "id_", "midr", "mpidr", "revidr")) \
@@ -1663,22 +1823,24 @@ class _CodeFacts:
     """What execute hooks in a range of code, decoded from its start (_code_facts)."""
     machine: tuple[tuple[int, str], ...]        # (address, "<instruction> at <address>: <why>"), machine_reason
     calls: tuple[tuple[int, int | None], ...]   # (address, target of a direct call or None) of each call
+    pac: tuple[tuple[int, str], ...] = ()       # (address, mnemonic) of each return-address signing (_PAC_RET)
 
 
 _CODE_FACTS: dict[tuple[str, int, bytes, bool], _CodeFacts] = {}
 
 
 def _code_facts(arch_name: str, sleigh: str, addr: int, code: bytes, resync: bool) -> _CodeFacts:
-    """The system instructions (machine_reason) and calls (x86 CALL, arm64 bl / blr) in `code` at `addr`,
-    decoded one instruction after another from its start (cached by the bytes). At a byte that doesn't decode,
-    resync goes on at the next byte (arm64: word), else the rest is left out."""
+    """The system instructions (machine_reason), calls (x86 CALL, arm64 bl / blr) and return-address signing
+    (arm64 _PAC_RET) in `code` at `addr`, decoded one instruction after another from its start (cached by the
+    bytes). At a byte that doesn't decode, resync goes on at the next byte (arm64: word), else the rest is left
+    out."""
     key = (sleigh, addr, code, resync)
     hit = _CODE_FACTS.get(key)
     if hit is not None:
         return hit
     ctx = _pcode_context(sleigh)
     step = 1 if arch_name == "x86_64" else 4
-    machine, calls, off = [], [], 0
+    machine, calls, pac, off = [], [], [], 0
     while off < len(code):
         try:
             (ins,) = ctx.disassemble(code, addr + off, offset=off, max_instructions=1).instructions
@@ -1697,8 +1859,10 @@ def _code_facts(arch_name: str, sleigh: str, addr: int, code: bytes, resync: boo
         m = ins.mnem.lower()
         if m == "call" if arch_name == "x86_64" else m in ("bl", "blr"):
             calls.append((a, _direct_target(arch_name, code[off:off + n], a + n)))
+        if arch_name == "aarch64" and m in _PAC_RET:
+            pac.append((a, m))
         off += n
-    hit = _CODE_FACTS[key] = _CodeFacts(tuple(machine), tuple(calls))
+    hit = _CODE_FACTS[key] = _CodeFacts(tuple(machine), tuple(calls), tuple(pac))
     if len(_CODE_FACTS) > 1 << 12:
         _CODE_FACTS.clear()
     return hit
@@ -1820,6 +1984,22 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
                 va, vb = a.vregs.get(r, 0) & MASK64, b.vregs.get(r, 0) & MASK64
                 if va != vb:
                     diffs.append(f"callee-saved d{r}: {va:#x} vs {vb:#x}")
+        # x86: the direction flag the caller gets back (after a tail call, what the callee left: clear).
+        if a.df_exit is not None and b.df_exit is not None and a.df_exit != b.df_exit:
+            diffs.append(f"direction flag (DF) at the exit: original {a.df_exit}, recovered {b.df_exit}")
+        diffs += _fp_diffs("at the exit", a.fp_exit, b.fp_exit)
+    if not faulted:
+        for kk in range(min(len(a.events), len(b.events))):
+            da, db = a.df_calls.get(kk), b.df_calls.get(kk)
+            if da is not None and db is not None and da != db:
+                diffs.append(f"call {kk} direction flag (DF): original {da}, recovered {db}")
+                break
+        for kk in range(min(len(a.events), len(b.events))):
+            fd = _fp_diffs("", a.fp_calls.get(kk), b.fp_calls.get(kk))
+            if fd:
+                diffs += [f"call {kk} {d}" for d in fd]
+                break
+        diffs += _stack_arg_diffs(arch, sig, a, b)[:1]
     ea, eb = _events_skipped(sig, a, b, _events_by_place(a), _events_by_place(b))
     if _events_unset_like(ea, eb) != ea:
         diffs.append(f"calls: original {[(hex(t), args) for t, args in a.events]}, "
@@ -1839,6 +2019,45 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
     return diffs
 
 
+def _stack_arg_diffs(arch: Arch, sig: Signature, a: Run, b: Run, left_out: list | None = None) -> list[str]:
+    """Undeclared stack arguments that differ (equiv.Differ._stack_parts): at each call both versions make to the
+    same callee, the slots the original stored (StackArgs.stored), compared at those bytes with what the
+    rewrite's callee would load from the same slots. Compared outright when the call can have stack arguments
+    by its registers alone (the original sets its last argument register, or passes its own last parameter
+    there) or by the callee's signature; otherwise likely the original's locals: left out, and appended to
+    left_out (skips_that_mattered: SKIP_STACK). Not when both versions' callee saw the frame (compared there).
+    `a` is the original."""
+    nregs = len(arch.arg_regs)
+    out = []
+    for kk in range(min(len(a.events), len(b.events))):
+        sa, sb = a.stack_args.get(kk), b.stack_args.get(kk)
+        if sa is None or sb is None or a.events[kk][0] != b.events[kk][0] or (kk in a.frames and kk in b.frames):
+            continue
+        full = sa.full or sb.full or sa.last == SET or \
+            (sa.last == ENTRY and (sig.variadic or len(sig.arg_bytes) >= nregs))
+        for slot, mask in sorted(sa.stored.items()):
+            if slot not in sb.mem:
+                continue
+            va, vb = sa.mem[slot] & mask, sb.mem[slot] & mask
+            if va == vb:
+                continue
+            if full:
+                out.append(f"call {kk} stack argument {slot} (undeclared): original {va:#x}, recovered {vb:#x}")
+            elif left_out is not None:
+                left_out.append(SKIP_STACK)
+            break
+    return out
+
+
+def _fp_diffs(where: str, a: tuple | None, b: tuple | None) -> list[str]:
+    """The parts of two fp_state values that differ, worded "<part> <where>: original .., recovered ..".
+    """
+    if a is None or b is None:
+        return []
+    return [f"{what}{' ' + where if where else ''}: original {x:#x}, recovered {y:#x}"
+            for what, x, y in zip(_FP_STATE, a, b) if x != y]
+
+
 SKIPPED = ("not compared",)
 
 
@@ -1847,7 +2066,8 @@ SKIPPED = ("not compared",)
 # a float argument the original never set, and the bits of NaN results.
 SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_UNSET, SKIP_NAN = "clobber", "ret2", "entry", "unset", "nan"
 SKIP_VARARGS = "varargs"
-SKIP_ORDER = (SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_VARARGS, SKIP_UNSET, SKIP_NAN)
+SKIP_STACK = "stack"
+SKIP_ORDER = (SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_VARARGS, SKIP_STACK, SKIP_UNSET, SKIP_NAN)
 
 
 def _skip_reason(sig: Signature, i: int, o: tuple[str, int | None], ob: tuple[str, int | None] | None
@@ -1933,6 +2153,9 @@ def skips_that_mattered(arch: Arch, sig: Signature, a: Run, b: Run, floats: Floa
             if va != vb and _same_float(va, vb, n):
                 out.add(SKIP_NAN)
     ea, eb = _events_skipped(sig, a, b, _events_by_place(a), _events_by_place(b), out)
+    left_out: list[str] = []
+    _stack_arg_diffs(arch, sig, a, b, left_out)
+    out.update(left_out)
     for (_, aa), (_, ab) in zip(ea, eb):
         if UNSET in aa and len(aa) == len(ab) and any(x == UNSET and y != UNSET for x, y in zip(aa, ab)):
             out.add(SKIP_UNSET)

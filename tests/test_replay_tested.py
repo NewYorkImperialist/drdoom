@@ -1,0 +1,222 @@
+"""Wrong TESTED verdicts from state random testing did not compare (TESTED red team, spike/patches/burn/
+tested-redteam.md). Each original differs from the recovered C on hardware; the prover says so (COUNTEREXAMPLE)
+or refuses, but an instruction it leaves UNSUPPORTED (pmaddwd, a NEON op) let random testing stand in, and
+random testing agreed on every run.
+
+T1: the x86 direction flag, at the exit and at each call (the ABI requires it clear at both; equiv compares it).
+T2: x86 float control state that outlives the function: MXCSR, the x87 control word, the x87 stack.
+T3: arm64 callees keep only the low halves of q8-q15.
+T4: stack arguments only the original passes (the prover's A11 run of slots above the stack pointer).
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from rich.console import Console
+
+from drdoom import equiv, pipeline
+from drdoom.persona import Output
+from drdoom.symex import Signature
+from tests.fakes import FakeScribe, answer, fake_analyze
+from tests.helpers import _pair, original
+
+OPTIONS = pipeline.Options(timeout_ms=60000, fuzz_proven=20, fuzz_tested=60, max_repairs=0)
+X = ".intel_syntax noprefix\\n"
+INC = "int f(int x) { return x + 1; }\n"
+LINC = "long f(long x) { return x + 1; }\n"
+PMADDWD = "pmaddwd xmm2, xmm3\\n"          # a vector CALLOTHER the prover leaves UNSUPPORTED
+
+
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("DRDOOM_HOME", str(tmp_path / "home"))
+
+
+def asm_fn(name: str, body: str) -> str:
+    """A C file holding one ELF function written in assembly (body: lines joined by \\n escapes)."""
+    return (f'__asm__(".globl {name}\\n.type {name},%function\\n.p2align 4\\n{name}:\\n{body}'
+            f'.size {name}, .-{name}\\n");\n')
+
+
+def verdict(target: str, orig_src: str, rec_c: str, tmp_path: Path, calls: dict | None = None) -> dict:
+    """The pipeline's report.json entry for `f`: the original built from orig_src, the scribe answering rec_c."""
+    img = original(orig_src, target)
+    out = tmp_path / "out"
+    con = Console(record=True, width=200, color_system=None)
+    scribe = FakeScribe({"f": [answer("f", rec_c, callees_used=(calls or {}).get("f", []))]})
+    pipeline.run(img.path, out, scribe, Output("quiet", console=con, err_console=con),
+                 analyze=fake_analyze(img, ["f"], calls=calls or {}, data={}), options=OPTIONS)
+    (f,) = [fn for fn in json.loads((out / "report.json").read_text())["functions"] if fn["orig_name"] == "f"]
+    return f
+
+
+def fuzz(target: str, orig_src: str, rec_c: str, sig: Signature, callees=(), runs: int = 60,
+         callee_sigs: dict[str, Signature] | None = None):
+    """(the prover's result, the fuzz report) for `f`; callee_sigs: by name."""
+    img = original(orig_src, target)
+    sigs = {img.symbols[n]: s for n, s in (callee_sigs or {}).items()}
+    pair = _pair(img, "f", rec_c, sig, sigs, list(callees))
+    return pair.prove(), pair.fuzz(runs)
+
+
+# ------------------------------------------------------------------------------------------- T1
+
+G = "__attribute__((noinline)) int g(int x) { return x * 3; }\n"
+G_C = "int g(int);\nint f(int x) { return g(x) + 1; }\n"
+T1 = {   # (original, recovered C, callees, the difference random testing reports)
+    "exit": (asm_fn("f", X + PMADDWD + "std\\nlea eax, [rdi+1]\\nret\\n"), INC, (),
+             "direction flag (DF) at the exit"),
+    "call": (G + asm_fn("f", X + "push rbx\\n" + PMADDWD + "std\\ncall g\\ncld\\npop rbx\\ninc eax\\nret\\n"), G_C,
+             ("g",), "call 0 direction flag (DF)"),
+}
+T1_CLEARED = asm_fn("f", X + PMADDWD + "std\\ncld\\nlea eax, [rdi+1]\\nret\\n")
+
+
+@pytest.mark.parametrize("case", sorted(T1))
+def test_t1_the_direction_flag_is_compared(case):
+    src, rec, callees, diff = T1[case]
+    res, rep = fuzz("x86_64-elf", src, rec, Signature(4, [4]), callees)
+    assert res.verdict == equiv.UNSUPPORTED, (res.verdict, res.reason)
+    assert not rep.ok and any(diff in d for d in rep.failure), rep.to_dict()
+
+
+def test_t1_a_direction_flag_cleared_again_is_no_difference():
+    res, rep = fuzz("x86_64-elf", T1_CLEARED, INC, Signature(4, [4]))
+    assert rep.ok and rep.enough, rep.to_dict()
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("case", sorted(T1))
+def test_t1_a_direction_flag_left_set_is_not_tested(tmp_path, case):
+    src, rec, callees, _ = T1[case]
+    f = verdict("x86_64-elf", src, rec, tmp_path, calls={"f": list(callees)} if callees else None)
+    assert f["verdict"] != pipeline.TESTED, (f["verdict"], f["detail"])
+
+
+# ------------------------------------------------------------------------------------------- T2
+# x86 float control state that outlives the function: MXCSR (SSE rounding, masks, flush-to-zero), the x87 control
+# word and the x87 stack (TOP). The prover refuses each; random testing now compares them at the exit and at each
+# call (their control bits: the exception flags are left out, as the prover's A8 leaves them).
+T2 = {
+    "ldmxcsr": (X + "push 0x7F80\\nldmxcsr [rsp]\\nadd rsp, 8\\nlea eax, [rdi+1]\\nret\\n", "MXCSR"),
+    "fldcw": (X + "push 0x0C7F\\nfldcw [rsp]\\nadd rsp, 8\\nlea eax, [rdi+1]\\nret\\n", "x87 control word"),
+    "fld1-left": (X + "fld1\\nlea eax, [rdi+1]\\nret\\n", "x87 stack"),
+    "fxrstor": (X + "push rbp\\nmov rbp, rsp\\nsub rsp, 1024\\nand rsp, -64\\nfxsave [rsp]\\n"
+                "mov dword ptr [rsp+24], 0x7F80\\nfxrstor [rsp]\\nmov rsp, rbp\\npop rbp\\nlea eax, [rdi+1]\\nret\\n",
+                "MXCSR"),
+    "ldmxcsr-at-a-call": (X + "push rbx\\npush 0x7F80\\nldmxcsr [rsp]\\nadd rsp, 8\\ncall g\\npush 0x1F80\\n"
+                          "ldmxcsr [rsp]\\nadd rsp, 8\\npop rbx\\ninc eax\\nret\\n", "call 0 MXCSR"),
+}
+T2_RESTORED = {  # changed and put back: no difference (and an x87 push popped again)
+    "ldmxcsr": X + "push 0x7F80\\nldmxcsr [rsp]\\nmov dword ptr [rsp], 0x1F80\\nldmxcsr [rsp]\\nadd rsp, 8\\n"
+                   "lea eax, [rdi+1]\\nret\\n",
+    "fld1-fstp": X + "fld1\\nfstp st(0)\\nlea eax, [rdi+1]\\nret\\n",
+}
+
+
+@pytest.mark.parametrize("case", sorted(T2))
+def test_t2_float_control_state_is_compared(case):
+    body, diff = T2[case]
+    call = "call" in case
+    src = (G if call else "") + asm_fn("f", body)
+    res, rep = fuzz("x86_64-elf", src, G_C if call else INC, Signature(4, [4]), ("g",) if call else ())
+    assert res.verdict == equiv.UNSUPPORTED, (res.verdict, res.reason)
+    assert not rep.ok and any(diff in d for d in rep.failure), rep.to_dict()
+
+
+@pytest.mark.parametrize("case", sorted(T2_RESTORED))
+def test_t2_float_control_state_put_back_is_no_difference(case):
+    res, rep = fuzz("x86_64-elf", asm_fn("f", T2_RESTORED[case]), INC, Signature(4, [4]))
+    assert rep.ok and rep.enough, rep.to_dict()
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("case", ["ldmxcsr", "fldcw", "fld1-left"])
+def test_t2_float_control_state_left_changed_is_not_tested(tmp_path, case):
+    f = verdict("x86_64-elf", asm_fn("f", T2[case][0]), INC, tmp_path)
+    assert f["verdict"] != pipeline.TESTED, (f["verdict"], f["detail"])
+
+
+# ------------------------------------------------------------------------------------------- T3
+# arm64: AAPCS64 makes a callee keep only d8-d15, the low halves of q8-q15. A callee stub kept the whole of them,
+# so an original that parks a value in the upper half of v8 across a call agreed with C that keeps it properly.
+G64 = "__attribute__((noinline)) long g(long x) { return x * 3; }\n"
+Q8_C = "long g(long);\nlong f(long x) { g(x); return x; }\n"
+NEON = "urecpe v2.4s, v3.4s\\n"             # a NEON op the prover leaves UNSUPPORTED
+
+
+def q8_body(lane: str) -> str:
+    return (NEON + "stp x29, x30, [sp, #-32]!\\nstr d8, [sp, #16]\\n" + f"mov v8.d[{lane}], x0\\nbl g\\n"
+            f"mov x0, v8.d[{lane}]\\n" + "ldr d8, [sp, #16]\\nldp x29, x30, [sp], #32\\nret\\n")
+
+
+def test_t3_the_upper_half_of_q8_does_not_survive_a_call():
+    res, rep = fuzz("aarch64-elf", G64 + asm_fn("f", q8_body("1")), Q8_C, Signature(8, [8]), ("g",))
+    assert res.verdict == equiv.UNSUPPORTED, (res.verdict, res.reason)
+    assert not rep.ok and any("return value" in d for d in rep.failure), rep.to_dict()
+
+
+def test_t3_the_lower_half_of_q8_does():
+    res, rep = fuzz("aarch64-elf", G64 + asm_fn("f", q8_body("0")), Q8_C, Signature(8, [8]), ("g",))
+    assert rep.ok and rep.enough, rep.to_dict()
+
+
+@pytest.mark.slow
+def test_t3_a_value_kept_in_the_upper_half_of_q8_is_not_tested(tmp_path):
+    f = verdict("aarch64-elf", G64 + asm_fn("f", q8_body("1")), Q8_C, tmp_path, calls={"f": ["g"]})
+    assert f["verdict"] != pipeline.TESTED, (f["verdict"], f["detail"])
+
+
+# ------------------------------------------------------------------------------------------- T4
+# Stack arguments only the original passes: the callee's signature (merged from the C's own calls) gave none, so
+# neither version's were read. Now random testing compares the run of slots the original stored above the stack
+# pointer at a call no trusted signature describes, as the prover does (assumption A11, equiv._stack_parts).
+V = ("#include <stdarg.h>\n__attribute__((noinline)) long v(int n, ...) { va_list ap; va_start(ap, n); long s = 0;"
+     " for (int i = 0; i < n; i++) s = s * 31 + va_arg(ap, long); va_end(ap); return s; }\n")
+UNDECIDED = {"x86_64-elf": '__asm__ volatile("pmaddwd %%xmm3, %%xmm2" ::: "xmm2");',
+             "aarch64-elf": '__asm__ volatile("urecpe v2.4s, v3.4s" ::: "v2");'}
+# The original passes eight values to v; the C only those that go in the argument registers (x86 5, arm64 7).
+# Not as tail calls: a tail jump to v is refused (its prologue spills the argument registers).
+T4_C = {"x86_64-elf": "long v(int n, ...);\nlong f(long a) { return v(8, a, a, a, a, a) - 1; }\n",
+        "aarch64-elf": "long v(int n, ...);\nlong f(long a) { return v(8, a, a, a, a, a, a, a + 1) - 1; }\n"}
+V_SIG = {"v": Signature(8, [4], variadic=True)}
+T4_SAME = "long v(int n, ...);\nlong f(long a) { return v(8, a, a, a, a, a, a, a + 1, a + 2) - 1; }\n"
+
+
+def t4_original(target: str) -> str:
+    return V + "long f(long a) { " + UNDECIDED[target] + " return v(8, a, a, a, a, a, a, a + 1, a + 2) - 1; }\n"
+
+
+@pytest.mark.parametrize("target", sorted(T4_C))
+def test_t4_stack_arguments_only_the_original_passes_are_compared(target):
+    res, rep = fuzz(target, t4_original(target), T4_C[target], Signature(8, [8]), ("v",), callee_sigs=V_SIG)
+    assert res.verdict == equiv.UNSUPPORTED, (res.verdict, res.reason)
+    assert not rep.ok and any("stack argument" in d for d in rep.failure), rep.to_dict()
+
+
+@pytest.mark.parametrize("target", sorted(T4_C))
+def test_t4_the_same_stack_arguments_are_no_difference(target):
+    res, rep = fuzz(target, t4_original(target), T4_SAME, Signature(8, [8]), ("v",), callee_sigs=V_SIG)
+    assert rep.ok and rep.enough, rep.to_dict()
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("target", sorted(T4_C))
+def test_t4_c_that_drops_variadic_stack_arguments_is_not_tested(tmp_path, target):
+    f = verdict(target, t4_original(target), T4_C[target], tmp_path, calls={"f": ["v"]})
+    assert f["verdict"] != pipeline.TESTED, (f["verdict"], f["detail"])
+
+
+# Where the original leaves its last argument register unset, a slot it stored above the stack pointer is likely a
+# local: left out, as the prover leaves it, and the verdict says so when the versions differ there (label "stack").
+LOCAL = (G64 + asm_fn("f", X + "push rbx\\nsub rsp, 16\\nmov qword ptr [rsp], 5\\nmov rbx, rdi\\n" + PMADDWD
+                      + "call g\\nmov rax, rbx\\nadd rsp, 16\\npop rbx\\nret\\n"))
+
+
+def test_t4_a_local_above_the_stack_pointer_is_left_out_with_a_label():
+    res, rep = fuzz("x86_64-elf", LOCAL, Q8_C, Signature(8, [8]), ("g",))
+    assert rep.ok and rep.enough and "stack" in rep.skipped, rep.to_dict()
+    assert any("callees read no stack argument" in a for a in rep.assumes), rep.assumes

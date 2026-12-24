@@ -540,7 +540,9 @@ class Pair:
         targets = self.callees | set(callees)
         kw = dict(protect=self.code_ranges, fixed=self.fixed, readonly=self.readonly, count_visits=count_visits,
                   floats=self.floats, never_returns=self.ends.stops_at if self.ends else None,
-                  refused=self.target_refusal)
+                  refused=self.target_refusal,
+                  # Apple arm64 packs stack arguments (float_layout says random testing doesn't read them).
+                  stack_slots=contract.abi_of(self.original) != contract.APPLE_ARM64)
         if any(self.recursive):
             kw.update(max_insns=RECURSIVE_STEPS, max_calls=RECURSIVE_CALLS)
         ra = replay.execute(self.arch, self.segments, self.entry, sc, callees, targets, **kw)
@@ -634,13 +636,16 @@ class Pair:
                 f"floating-point value, and the two versions leave different values there")
 
     def system_instruction(self) -> str:
-        """The first system instruction in the original's code (its main part, then its cold parts), decoded
-        from each start, and why ("" when none): random testing can't test one even when no run reaches it, and
-        the prover refuses it (replay.LIMIT_MACHINE, red team merge-3 F1)."""
-        for addr, code in ((self.entry, self.code), *self.parts):
+        """The first system instruction in either version's code (the original's main part and cold parts,
+        then the recompiled C's), decoded from each start, with whose it is and why ("" when none): random
+        testing can't test one even when no run reaches it, and the prover refuses it (replay.LIMIT_MACHINE, red
+        team merge-3 F1). The C's own counts too: a guarded `__rdtsc()` no random run reaches."""
+        for side, addr, code in (("the original", self.entry, self.code),
+                                 *(("the original", a, c) for a, c in self.parts),
+                                 ("the recovered C", self.rec.base, self.rec.code)):
             why = replay.machine_instruction(self.arch, addr, code)
             if why:
-                return why
+                return f"{side}: {why}"
         return ""
 
     @property
@@ -678,7 +683,7 @@ class Pair:
         the rest."""
         text = equiv._relaxation_labels(self.arch, self.sig)
         return {**{k: text[k] for k in (replay.SKIP_CLOBBER, replay.SKIP_RET2, replay.SKIP_ENTRY,
-                                        replay.SKIP_VARARGS)}, **SKIP_LABELS}
+                                        replay.SKIP_VARARGS, replay.SKIP_STACK)}, **SKIP_LABELS}
 
     def fuzz(self, runs: int = 200, seed: str | None = None) -> FuzzReport:
         rng = random.Random(seed or f"{self.arch.name}:{self.entry:#x}")

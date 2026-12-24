@@ -316,7 +316,13 @@ and its own CPU's ids, so random testing never stands in for a proof of machine
 state: a function whose original makes a system call, runs a privileged
 instruction (`mov cr0`, `cli`, `wrmsr`, `msr daifset`...) or reads a machine id,
 counter or random number (`cpuid`, `rdtsc`, `mrs midr_el1`...) is UNKNOWN, and a
-run that reaches such an instruction stops there and counts for nothing.
+run that reaches such an instruction stops there and counts for nothing. The same
+goes for instructions that machines run differently, Unicorn being one of them:
+it runs pointer authentication with the keys off, keeps no memory tags and has
+no shadow stack. Return-address signing that doesn't pair up (`autiasp` of an
+unsigned address, `pacibsp` and then `ret`), pointer authentication of other
+pointers (`pacia`, `blraa`...), memory tagging (`stg`, `irg`...) and reserved
+NOPs with a register operand (`rdsspd`) make a function UNKNOWN.
 
 **Counterexample.** If the solver or the fuzzer finds an input where the two
 versions differ, DrDoom records that input and replays it on both versions to
