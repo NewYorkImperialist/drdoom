@@ -2104,7 +2104,9 @@ _X86_ONLY_CLAUSES = (", nor, on x86-64, at the return address the call pushed", 
                      "anything else in AL, doesn't read AL.",
                      "MXCSR = 0x1F80 on x86-64; ", "the first NaN operand quieted, else the default NaN, on x86-64 "
                      "SSE; ", " and under Rosetta 2 (x86-64)", ", or the whole of XMM i at an x86-64 variadic call "
-                     "when AL > i (compared; where AL <= i, left out with the label \"varargs\")", "XMM0-7 / ", "XMM0-1 / ", "XMM0-1, ")
+                     "when AL > i (compared; where AL <= i, left out with the label \"varargs\")", "XMM0-7 / ", "XMM0-1 / ", "XMM0-1, ",
+                     ", on x86-64 the direction flag and AL at a callee with no signature or call-site type, and DF at "
+                     "its exits", " (x86-64: and DF clear)", "at each self-call DF is clear (x86-64), ")
 # Text in A13 and A14 that applies only to arm64, left out of x86-64 certificates.
 _ARM64_ONLY_CLAUSES = (" (and arm64's saturation flag QC, which saturating NEON integer ops set)", "; FPCR = 0 on arm64, so default-NaN and alternate handling are off", "; the first signalling "
                        "then the first quiet NaN on arm64", "on an Apple M1 (arm64) and ", " / v0-v7", " / v0-v3",

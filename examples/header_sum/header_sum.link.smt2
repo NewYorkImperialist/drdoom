@@ -73,8 +73,7 @@
 (define-fun drdoom_leaf_960 () (_ BitVec 64) (bvand drdoom_leaf_492 #x000000000000000f))
 (define-fun drdoom_leaf_972 () (_ BitVec 8) (select mem0 #x00000000000006ef))
 (define-fun drdoom_leaf_1006 () (_ BitVec 8) (select mem0 drdoom_leaf_724))
-(define-fun drdoom_leaf_1309 () (_ BitVec 8) (select mem0 drdoom_leaf_422))
-(define-fun drdoom_leaf_1410 () (_ BitVec 8) (select mem0 (bvadd drdoom_leaf_724 #x0000000000000005)))
+(define-fun drdoom_leaf_1311 () (_ BitVec 8) (select mem0 drdoom_leaf_422))
 (define-fun drdoom_leaf_3713 () (_ BitVec 8) (select mem0 (bvadd drdoom_leaf_724 #x0000000000000001)))
 (define-fun drdoom_leaf_3714 () (_ BitVec 8) (select mem0 (bvadd drdoom_leaf_724 #x0000000000000002)))
 (define-fun drdoom_leaf_3715 () (_ BitVec 8) (select mem0 (bvadd drdoom_leaf_724 #x0000000000000003)))
@@ -82,25 +81,26 @@
 (define-fun drdoom_leaf_3717 () (_ BitVec 8) (select mem0 (bvadd drdoom_leaf_724 #x0000000000000006)))
 (define-fun drdoom_leaf_3718 () (_ BitVec 8) (select mem0 (bvadd drdoom_leaf_724 #x0000000000000007)))
 (define-fun drdoom_leaf_3719 () (_ BitVec 8) (bvxor drdoom_leaf_3717 drdoom_leaf_3718))
+(define-fun drdoom_leaf_3720 () (_ BitVec 8) (select mem0 (bvadd drdoom_leaf_724 #x0000000000000005)))
 ; instance: mask of leaf 960
 (assert (let ((leaf_0 drdoom_leaf_492)) (= (bvand (bvand leaf_0 #x000000000000000f) #xfffffffffffffff0)
    #x0000000000000000)))
 ; instance: rule 0 (concat)
 (assert (let ((x0 #x00) (x1 (let ((a!1 (bvadd (bvadd ((_ zero_extend 16) drdoom_leaf_1006)
-                         (bvmul #x010000 ((_ zero_extend 16) drdoom_leaf_1410)))
-                  (bvmul #x000003 ((_ zero_extend 16) drdoom_leaf_3713)))))
+                         (bvmul #x000003 ((_ zero_extend 16) drdoom_leaf_3713)))
+                  (bvmul #x000005 ((_ zero_extend 16) drdoom_leaf_3714)))))
 (let ((a!2 (bvadd (bvadd a!1
-                         (bvmul #x000005 ((_ zero_extend 16) drdoom_leaf_3714)))
-                  (bvmul #x000007 ((_ zero_extend 16) drdoom_leaf_3715)))))
-  (bvadd a!2 ((_ zero_extend 16) drdoom_leaf_3719))))) (y0 #x00000000) (y1 (let ((a!1 (bvadd (bvadd ((_ zero_extend 24) drdoom_leaf_1006)
-                         (bvmul #x00010000
-                                ((_ zero_extend 24) drdoom_leaf_1410)))
-                  (bvmul #x00000003 ((_ zero_extend 24) drdoom_leaf_3713)))))
+                         (bvmul #x000007 ((_ zero_extend 16) drdoom_leaf_3715)))
+                  ((_ zero_extend 16) drdoom_leaf_3719))))
+  (bvadd a!2 (bvmul #x010000 ((_ zero_extend 16) drdoom_leaf_3720)))))) (y0 #x00000000) (y1 (let ((a!1 (bvadd (bvadd ((_ zero_extend 24) drdoom_leaf_1006)
+                         (bvmul #x00000003
+                                ((_ zero_extend 24) drdoom_leaf_3713)))
+                  (bvmul #x00000005 ((_ zero_extend 24) drdoom_leaf_3714)))))
 (let ((a!2 (bvadd (bvadd a!1
-                         (bvmul #x00000005
-                                ((_ zero_extend 24) drdoom_leaf_3714)))
-                  (bvmul #x00000007 ((_ zero_extend 24) drdoom_leaf_3715)))))
-  (bvadd a!2 ((_ zero_extend 24) drdoom_leaf_3719)))))) (let ((a!1 (not (= (concat x0 x1) (bvadd (bvmul y0 #x01000000) y1)))))
+                         (bvmul #x00000007
+                                ((_ zero_extend 24) drdoom_leaf_3715)))
+                  ((_ zero_extend 24) drdoom_leaf_3719))))
+  (bvadd a!2 (bvmul #x00010000 ((_ zero_extend 24) drdoom_leaf_3720))))))) (let ((a!1 (not (= (concat x0 x1) (bvadd (bvmul y0 #x01000000) y1)))))
   (not (and (= x0 ((_ extract 7 0) y0))
             (= x1 ((_ extract 23 0) y1))
             (bvult y1 #x01000000)
@@ -108,47 +108,43 @@
 ; instance: node 15 (concat, rule 0) link 0
 (assert (let () (= #x00 ((_ extract 7 0) #x00000000))))
 ; instance: node 15 (concat, rule 0) link 1
-(assert (let ((leaf_0 drdoom_leaf_1410) (leaf_1 drdoom_leaf_1006) (leaf_2 drdoom_leaf_3713) (leaf_3 drdoom_leaf_3714) (leaf_4 drdoom_leaf_3715) (leaf_5 drdoom_leaf_3719)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 16) leaf_1)
-                         (bvmul #x010000 ((_ zero_extend 16) leaf_0)))
-                  (bvmul #x000003 ((_ zero_extend 16) leaf_2))))
-      (a!3 (bvadd (bvadd ((_ zero_extend 24) leaf_1)
-                         (bvmul #x00010000 ((_ zero_extend 24) leaf_0)))
-                  (bvmul #x00000003 ((_ zero_extend 24) leaf_2)))))
-(let ((a!2 (bvadd (bvadd a!1 (bvmul #x000005 ((_ zero_extend 16) leaf_3)))
-                  (bvmul #x000007 ((_ zero_extend 16) leaf_4))))
-      (a!4 (bvadd (bvadd a!3 (bvmul #x00000005 ((_ zero_extend 24) leaf_3)))
-                  (bvmul #x00000007 ((_ zero_extend 24) leaf_4)))))
-  (= (bvadd a!2 ((_ zero_extend 16) leaf_5))
-     ((_ extract 23 0) (bvadd a!4 ((_ zero_extend 24) leaf_5))))))))
-; instance: node 15 (concat, rule 0) bound 1
-(assert (let ((leaf_0 drdoom_leaf_1410) (leaf_1 drdoom_leaf_1006) (leaf_2 drdoom_leaf_3713) (leaf_3 drdoom_leaf_3714) (leaf_4 drdoom_leaf_3715) (leaf_5 drdoom_leaf_3719)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 24) leaf_1)
-                         (bvmul #x00010000 ((_ zero_extend 24) leaf_0)))
-                  (bvmul #x00000003 ((_ zero_extend 24) leaf_2)))))
-(let ((a!2 (bvadd (bvadd a!1 (bvmul #x00000005 ((_ zero_extend 24) leaf_3)))
-                  (bvmul #x00000007 ((_ zero_extend 24) leaf_4)))))
-  (bvult (bvadd a!2 ((_ zero_extend 24) leaf_5)) #x01000000)))))
-; instance: node 15 (concat, rule 0) recombine
-(assert (let ((leaf_0 drdoom_leaf_1410) (leaf_1 drdoom_leaf_1006) (leaf_2 drdoom_leaf_3713) (leaf_3 drdoom_leaf_3714) (leaf_4 drdoom_leaf_3715) (leaf_5 drdoom_leaf_3719)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 24) leaf_1)
-                         (bvmul #x00010000 ((_ zero_extend 24) leaf_0)))
-                  (bvmul #x00000003 ((_ zero_extend 24) leaf_2)))))
-(let ((a!2 (bvadd (bvadd a!1 (bvmul #x00000005 ((_ zero_extend 24) leaf_3)))
-                  (bvmul #x00000007 ((_ zero_extend 24) leaf_4)))))
-  (= (bvadd (bvmul #x00000000 #x01000000)
-            (bvadd a!2 ((_ zero_extend 24) leaf_5)))
-     (bvadd a!2 ((_ zero_extend 24) leaf_5)))))))
-; instance: node 16 (bvor)
-(assert (let ((leaf_0 drdoom_leaf_1410) (leaf_1 drdoom_leaf_1006) (leaf_2 drdoom_leaf_3713) (leaf_3 drdoom_leaf_3714) (leaf_4 drdoom_leaf_3715) (leaf_5 drdoom_leaf_3719)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 16) leaf_1)
+(assert (let ((leaf_0 drdoom_leaf_3720) (leaf_1 drdoom_leaf_1006) (leaf_2 drdoom_leaf_3713) (leaf_3 drdoom_leaf_3714) (leaf_4 drdoom_leaf_3715) (leaf_5 drdoom_leaf_3719)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 16) leaf_1)
                          (bvmul #x000003 ((_ zero_extend 16) leaf_2)))
                   (bvmul #x000005 ((_ zero_extend 16) leaf_3))))
-      (a!3 (bvadd (bvadd ((_ zero_extend 16) leaf_1)
-                         (bvmul #x010000 ((_ zero_extend 16) leaf_0)))
-                  (bvmul #x000003 ((_ zero_extend 16) leaf_2)))))
+      (a!3 (bvadd (bvadd ((_ zero_extend 24) leaf_1)
+                         (bvmul #x00000003 ((_ zero_extend 24) leaf_2)))
+                  (bvmul #x00000005 ((_ zero_extend 24) leaf_3)))))
 (let ((a!2 (bvadd (bvadd a!1 (bvmul #x000007 ((_ zero_extend 16) leaf_4)))
                   ((_ zero_extend 16) leaf_5)))
-      (a!4 (bvadd (bvadd a!3 (bvmul #x000005 ((_ zero_extend 16) leaf_3)))
-                  (bvmul #x000007 ((_ zero_extend 16) leaf_4)))))
+      (a!4 (bvadd (bvadd a!3 (bvmul #x00000007 ((_ zero_extend 24) leaf_4)))
+                  ((_ zero_extend 24) leaf_5))))
+(let ((a!5 ((_ extract 23 0)
+             (bvadd a!4 (bvmul #x00010000 ((_ zero_extend 24) leaf_0))))))
+  (= (bvadd a!2 (bvmul #x010000 ((_ zero_extend 16) leaf_0))) a!5))))))
+; instance: node 15 (concat, rule 0) bound 1
+(assert (let ((leaf_0 drdoom_leaf_3720) (leaf_1 drdoom_leaf_1006) (leaf_2 drdoom_leaf_3713) (leaf_3 drdoom_leaf_3714) (leaf_4 drdoom_leaf_3715) (leaf_5 drdoom_leaf_3719)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 24) leaf_1)
+                         (bvmul #x00000003 ((_ zero_extend 24) leaf_2)))
+                  (bvmul #x00000005 ((_ zero_extend 24) leaf_3)))))
+(let ((a!2 (bvadd (bvadd a!1 (bvmul #x00000007 ((_ zero_extend 24) leaf_4)))
+                  ((_ zero_extend 24) leaf_5))))
+  (bvult (bvadd a!2 (bvmul #x00010000 ((_ zero_extend 24) leaf_0))) #x01000000)))))
+; instance: node 15 (concat, rule 0) recombine
+(assert (let ((leaf_0 drdoom_leaf_3720) (leaf_1 drdoom_leaf_1006) (leaf_2 drdoom_leaf_3713) (leaf_3 drdoom_leaf_3714) (leaf_4 drdoom_leaf_3715) (leaf_5 drdoom_leaf_3719)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 24) leaf_1)
+                         (bvmul #x00000003 ((_ zero_extend 24) leaf_2)))
+                  (bvmul #x00000005 ((_ zero_extend 24) leaf_3)))))
+(let ((a!2 (bvadd (bvadd a!1 (bvmul #x00000007 ((_ zero_extend 24) leaf_4)))
+                  ((_ zero_extend 24) leaf_5))))
+(let ((a!3 (bvadd (bvmul #x00000000 #x01000000)
+                  (bvadd a!2 (bvmul #x00010000 ((_ zero_extend 24) leaf_0))))))
+  (= a!3 (bvadd a!2 (bvmul #x00010000 ((_ zero_extend 24) leaf_0)))))))))
+; instance: node 16 (bvor)
+(assert (let ((leaf_0 drdoom_leaf_3720) (leaf_1 drdoom_leaf_1006) (leaf_2 drdoom_leaf_3713) (leaf_3 drdoom_leaf_3714) (leaf_4 drdoom_leaf_3715) (leaf_5 drdoom_leaf_3719)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 16) leaf_1)
+                         (bvmul #x000003 ((_ zero_extend 16) leaf_2)))
+                  (bvmul #x000005 ((_ zero_extend 16) leaf_3)))))
+(let ((a!2 (bvadd (bvadd a!1 (bvmul #x000007 ((_ zero_extend 16) leaf_4)))
+                  ((_ zero_extend 16) leaf_5))))
   (= (bvor (bvmul #x010000 ((_ zero_extend 16) leaf_0)) a!2)
-     (bvadd a!4 ((_ zero_extend 16) leaf_5)))))))
+     (bvadd a!2 (bvmul #x010000 ((_ zero_extend 16) leaf_0))))))))
 ; instance: node 17 (bvadd)
 (assert (let ((leaf_0 drdoom_leaf_1006) (leaf_1 drdoom_leaf_3713) (leaf_2 drdoom_leaf_3714) (leaf_3 drdoom_leaf_3715) (leaf_4 drdoom_leaf_3719)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 16) leaf_0)
                          (bvmul #x000003 ((_ zero_extend 16) leaf_1)))
@@ -278,16 +274,19 @@
 ; instance: node 366 (distinct)
 (assert (let ((leaf_0 drdoom_leaf_702)) (= (distinct leaf_0 leaf_0) false)))
 ; instance: node 379 (distinct)
-(assert (let ((leaf_0 drdoom_leaf_1006) (leaf_1 drdoom_leaf_3713) (leaf_2 drdoom_leaf_3714) (leaf_3 drdoom_leaf_3715) (leaf_4 drdoom_leaf_3716) (leaf_5 drdoom_leaf_3719) (leaf_6 drdoom_leaf_1410)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 56) leaf_0)
-                         (bvmul #x0000000000010000 ((_ zero_extend 56) leaf_6)))
-                  (bvmul #x0000000000000003 ((_ zero_extend 56) leaf_1)))))
+(assert (let ((leaf_0 drdoom_leaf_1006) (leaf_1 drdoom_leaf_3713) (leaf_2 drdoom_leaf_3714) (leaf_3 drdoom_leaf_3715) (leaf_4 drdoom_leaf_3716) (leaf_5 drdoom_leaf_3719) (leaf_6 drdoom_leaf_3720)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 56) leaf_0)
+                         (bvmul #x0000000000000003 ((_ zero_extend 56) leaf_1)))
+                  (bvmul #x0000000000000005 ((_ zero_extend 56) leaf_2)))))
 (let ((a!2 (bvadd (bvadd a!1
-                         (bvmul #x0000000000000005 ((_ zero_extend 56) leaf_2)))
-                  (bvmul #x0000000000000007 ((_ zero_extend 56) leaf_3)))))
-(let ((a!3 (bvadd (bvadd a!2
-                         (bvmul #x0000000000000100 ((_ zero_extend 56) leaf_4)))
-                  ((_ zero_extend 56) leaf_5))))
-  (= (distinct a!3 a!3) false))))))
+                         (bvmul #x0000000000000007 ((_ zero_extend 56) leaf_3)))
+                  (bvmul #x0000000000000100 ((_ zero_extend 56) leaf_4)))))
+(let ((a!3 (distinct (bvadd (bvadd a!2 ((_ zero_extend 56) leaf_5))
+                            (bvmul #x0000000000010000
+                                   ((_ zero_extend 56) leaf_6)))
+                     (bvadd (bvadd a!2 ((_ zero_extend 56) leaf_5))
+                            (bvmul #x0000000000010000
+                                   ((_ zero_extend 56) leaf_6))))))
+  (= a!3 false))))))
 ; instance: node 380 (distinct)
 (assert (let ((leaf_0 drdoom_leaf_306)) (= (distinct leaf_0 leaf_0) false)))
 ; instance: rule 5 (concat)
@@ -319,13 +318,11 @@
 ; instance: node 415 (distinct)
 (assert (let ((leaf_0 drdoom_leaf_700)) (= (distinct leaf_0 leaf_0) false)))
 ; instance: node 457 (bvadd)
-(assert (let ((leaf_0 drdoom_leaf_1006) (leaf_1 drdoom_leaf_3713) (leaf_2 drdoom_leaf_3714) (leaf_3 drdoom_leaf_3715) (leaf_4 drdoom_leaf_3716) (leaf_5 drdoom_leaf_3719) (leaf_6 drdoom_leaf_1410)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 24) leaf_0)
-                         (bvmul #x00010000 ((_ zero_extend 24) leaf_6)))
-                  (bvmul #x00000003 ((_ zero_extend 24) leaf_1)))))
-(let ((a!2 (bvadd (bvadd a!1 (bvmul #x00000005 ((_ zero_extend 24) leaf_2)))
-                  (bvmul #x00000007 ((_ zero_extend 24) leaf_3)))))
-(let ((a!3 (bvadd (bvadd a!2 (bvmul #x00000100 ((_ zero_extend 24) leaf_4)))
-                  ((_ zero_extend 24) leaf_5))))
+(assert (let ((leaf_0 drdoom_leaf_1006) (leaf_1 drdoom_leaf_3713) (leaf_2 drdoom_leaf_3714) (leaf_3 drdoom_leaf_3715) (leaf_4 drdoom_leaf_3716) (leaf_5 drdoom_leaf_3719) (leaf_6 drdoom_leaf_3720)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 24) leaf_0)
+                         (bvmul #x00000003 ((_ zero_extend 24) leaf_1)))
+                  (bvmul #x00000005 ((_ zero_extend 24) leaf_2)))))
+(let ((a!2 (bvadd (bvadd a!1 (bvmul #x00000007 ((_ zero_extend 24) leaf_3)))
+                  (bvmul #x00000100 ((_ zero_extend 24) leaf_4)))))
   (= (bvadd ((_ zero_extend 24) leaf_0)
             (bvmul #x00000003 ((_ zero_extend 24) leaf_1))
             (bvmul #x00000005 ((_ zero_extend 24) leaf_2))
@@ -333,30 +330,30 @@
             (bvmul #x00000100 ((_ zero_extend 24) leaf_4))
             ((_ zero_extend 24) leaf_5)
             (bvmul #x00010000 ((_ zero_extend 24) leaf_6)))
-     a!3))))))
+     (bvadd (bvadd a!2 ((_ zero_extend 24) leaf_5))
+            (bvmul #x00010000 ((_ zero_extend 24) leaf_6))))))))
 ; instance: rule 6 (concat)
 (assert (let ((x0 #x00000000) (x1 (let ((a!1 (bvadd (bvadd ((_ zero_extend 24) drdoom_leaf_1006)
-                         (bvmul #x00010000
-                                ((_ zero_extend 24) drdoom_leaf_1410)))
-                  (bvmul #x00000003 ((_ zero_extend 24) drdoom_leaf_3713)))))
+                         (bvmul #x00000003
+                                ((_ zero_extend 24) drdoom_leaf_3713)))
+                  (bvmul #x00000005 ((_ zero_extend 24) drdoom_leaf_3714)))))
 (let ((a!2 (bvadd (bvadd a!1
-                         (bvmul #x00000005
-                                ((_ zero_extend 24) drdoom_leaf_3714)))
-                  (bvmul #x00000007 ((_ zero_extend 24) drdoom_leaf_3715)))))
-  (bvadd (bvadd a!2 (bvmul #x00000100 ((_ zero_extend 24) drdoom_leaf_3716)))
-         ((_ zero_extend 24) drdoom_leaf_3719))))) (y0 #x0000000000000000) (y1 (let ((a!1 (bvadd (bvadd ((_ zero_extend 56) drdoom_leaf_1006)
-                         (bvmul #x0000000000010000
-                                ((_ zero_extend 56) drdoom_leaf_1410)))
-                  (bvmul #x0000000000000003
-                         ((_ zero_extend 56) drdoom_leaf_3713)))))
+                         (bvmul #x00000007
+                                ((_ zero_extend 24) drdoom_leaf_3715)))
+                  (bvmul #x00000100 ((_ zero_extend 24) drdoom_leaf_3716)))))
+  (bvadd (bvadd a!2 ((_ zero_extend 24) drdoom_leaf_3719))
+         (bvmul #x00010000 ((_ zero_extend 24) drdoom_leaf_3720)))))) (y0 #x0000000000000000) (y1 (let ((a!1 (bvadd (bvadd ((_ zero_extend 56) drdoom_leaf_1006)
+                         (bvmul #x0000000000000003
+                                ((_ zero_extend 56) drdoom_leaf_3713)))
+                  (bvmul #x0000000000000005
+                         ((_ zero_extend 56) drdoom_leaf_3714)))))
 (let ((a!2 (bvadd (bvadd a!1
-                         (bvmul #x0000000000000005
-                                ((_ zero_extend 56) drdoom_leaf_3714)))
-                  (bvmul #x0000000000000007
-                         ((_ zero_extend 56) drdoom_leaf_3715)))))
-  (bvadd (bvadd a!2
-                (bvmul #x0000000000000100 ((_ zero_extend 56) drdoom_leaf_3716)))
-         ((_ zero_extend 56) drdoom_leaf_3719)))))) (let ((a!1 (not (= (concat x0 x1) (bvadd (bvmul y0 #x0000000100000000) y1)))))
+                         (bvmul #x0000000000000007
+                                ((_ zero_extend 56) drdoom_leaf_3715)))
+                  (bvmul #x0000000000000100
+                         ((_ zero_extend 56) drdoom_leaf_3716)))))
+  (bvadd (bvadd a!2 ((_ zero_extend 56) drdoom_leaf_3719))
+         (bvmul #x0000000000010000 ((_ zero_extend 56) drdoom_leaf_3720))))))) (let ((a!1 (not (= (concat x0 x1) (bvadd (bvmul y0 #x0000000100000000) y1)))))
   (not (and (= x0 ((_ extract 31 0) y0))
             (= x1 ((_ extract 31 0) y1))
             (bvult y1 #x0000000100000000)
@@ -364,45 +361,46 @@
 ; instance: node 643 (concat, rule 6) link 0
 (assert (let () (= #x00000000 ((_ extract 31 0) #x0000000000000000))))
 ; instance: node 643 (concat, rule 6) link 1
-(assert (let ((leaf_0 drdoom_leaf_1006) (leaf_1 drdoom_leaf_3713) (leaf_2 drdoom_leaf_3714) (leaf_3 drdoom_leaf_3715) (leaf_4 drdoom_leaf_3716) (leaf_5 drdoom_leaf_3719) (leaf_6 drdoom_leaf_1410)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 24) leaf_0)
-                         (bvmul #x00010000 ((_ zero_extend 24) leaf_6)))
-                  (bvmul #x00000003 ((_ zero_extend 24) leaf_1))))
-      (a!4 (bvadd (bvadd ((_ zero_extend 56) leaf_0)
-                         (bvmul #x0000000000010000 ((_ zero_extend 56) leaf_6)))
-                  (bvmul #x0000000000000003 ((_ zero_extend 56) leaf_1)))))
-(let ((a!2 (bvadd (bvadd a!1 (bvmul #x00000005 ((_ zero_extend 24) leaf_2)))
-                  (bvmul #x00000007 ((_ zero_extend 24) leaf_3))))
-      (a!5 (bvadd (bvadd a!4
-                         (bvmul #x0000000000000005 ((_ zero_extend 56) leaf_2)))
-                  (bvmul #x0000000000000007 ((_ zero_extend 56) leaf_3)))))
-(let ((a!3 (bvadd (bvadd a!2 (bvmul #x00000100 ((_ zero_extend 24) leaf_4)))
-                  ((_ zero_extend 24) leaf_5)))
-      (a!6 (bvadd (bvadd a!5
-                         (bvmul #x0000000000000100 ((_ zero_extend 56) leaf_4)))
-                  ((_ zero_extend 56) leaf_5))))
-  (= a!3 ((_ extract 31 0) a!6)))))))
+(assert (let ((leaf_0 drdoom_leaf_1006) (leaf_1 drdoom_leaf_3713) (leaf_2 drdoom_leaf_3714) (leaf_3 drdoom_leaf_3715) (leaf_4 drdoom_leaf_3716) (leaf_5 drdoom_leaf_3719) (leaf_6 drdoom_leaf_3720)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 24) leaf_0)
+                         (bvmul #x00000003 ((_ zero_extend 24) leaf_1)))
+                  (bvmul #x00000005 ((_ zero_extend 24) leaf_2))))
+      (a!3 (bvadd (bvadd ((_ zero_extend 56) leaf_0)
+                         (bvmul #x0000000000000003 ((_ zero_extend 56) leaf_1)))
+                  (bvmul #x0000000000000005 ((_ zero_extend 56) leaf_2)))))
+(let ((a!2 (bvadd (bvadd a!1 (bvmul #x00000007 ((_ zero_extend 24) leaf_3)))
+                  (bvmul #x00000100 ((_ zero_extend 24) leaf_4))))
+      (a!4 (bvadd (bvadd a!3
+                         (bvmul #x0000000000000007 ((_ zero_extend 56) leaf_3)))
+                  (bvmul #x0000000000000100 ((_ zero_extend 56) leaf_4)))))
+(let ((a!5 ((_ extract 31 0)
+             (bvadd (bvadd a!4 ((_ zero_extend 56) leaf_5))
+                    (bvmul #x0000000000010000 ((_ zero_extend 56) leaf_6))))))
+  (= (bvadd (bvadd a!2 ((_ zero_extend 24) leaf_5))
+            (bvmul #x00010000 ((_ zero_extend 24) leaf_6)))
+     a!5))))))
 ; instance: node 643 (concat, rule 6) bound 1
-(assert (let ((leaf_0 drdoom_leaf_1006) (leaf_1 drdoom_leaf_3713) (leaf_2 drdoom_leaf_3714) (leaf_3 drdoom_leaf_3715) (leaf_4 drdoom_leaf_3716) (leaf_5 drdoom_leaf_3719) (leaf_6 drdoom_leaf_1410)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 56) leaf_0)
-                         (bvmul #x0000000000010000 ((_ zero_extend 56) leaf_6)))
-                  (bvmul #x0000000000000003 ((_ zero_extend 56) leaf_1)))))
+(assert (let ((leaf_0 drdoom_leaf_1006) (leaf_1 drdoom_leaf_3713) (leaf_2 drdoom_leaf_3714) (leaf_3 drdoom_leaf_3715) (leaf_4 drdoom_leaf_3716) (leaf_5 drdoom_leaf_3719) (leaf_6 drdoom_leaf_3720)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 56) leaf_0)
+                         (bvmul #x0000000000000003 ((_ zero_extend 56) leaf_1)))
+                  (bvmul #x0000000000000005 ((_ zero_extend 56) leaf_2)))))
 (let ((a!2 (bvadd (bvadd a!1
-                         (bvmul #x0000000000000005 ((_ zero_extend 56) leaf_2)))
-                  (bvmul #x0000000000000007 ((_ zero_extend 56) leaf_3)))))
-(let ((a!3 (bvadd (bvadd a!2
-                         (bvmul #x0000000000000100 ((_ zero_extend 56) leaf_4)))
-                  ((_ zero_extend 56) leaf_5))))
-  (bvult a!3 #x0000000100000000))))))
+                         (bvmul #x0000000000000007 ((_ zero_extend 56) leaf_3)))
+                  (bvmul #x0000000000000100 ((_ zero_extend 56) leaf_4)))))
+  (bvult (bvadd (bvadd a!2 ((_ zero_extend 56) leaf_5))
+                (bvmul #x0000000000010000 ((_ zero_extend 56) leaf_6)))
+         #x0000000100000000)))))
 ; instance: node 643 (concat, rule 6) recombine
-(assert (let ((leaf_0 drdoom_leaf_1006) (leaf_1 drdoom_leaf_3713) (leaf_2 drdoom_leaf_3714) (leaf_3 drdoom_leaf_3715) (leaf_4 drdoom_leaf_3716) (leaf_5 drdoom_leaf_3719) (leaf_6 drdoom_leaf_1410)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 56) leaf_0)
-                         (bvmul #x0000000000010000 ((_ zero_extend 56) leaf_6)))
-                  (bvmul #x0000000000000003 ((_ zero_extend 56) leaf_1)))))
+(assert (let ((leaf_0 drdoom_leaf_1006) (leaf_1 drdoom_leaf_3713) (leaf_2 drdoom_leaf_3714) (leaf_3 drdoom_leaf_3715) (leaf_4 drdoom_leaf_3716) (leaf_5 drdoom_leaf_3719) (leaf_6 drdoom_leaf_3720)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 56) leaf_0)
+                         (bvmul #x0000000000000003 ((_ zero_extend 56) leaf_1)))
+                  (bvmul #x0000000000000005 ((_ zero_extend 56) leaf_2)))))
 (let ((a!2 (bvadd (bvadd a!1
-                         (bvmul #x0000000000000005 ((_ zero_extend 56) leaf_2)))
-                  (bvmul #x0000000000000007 ((_ zero_extend 56) leaf_3)))))
-(let ((a!3 (bvadd (bvadd a!2
-                         (bvmul #x0000000000000100 ((_ zero_extend 56) leaf_4)))
-                  ((_ zero_extend 56) leaf_5))))
-  (= (bvadd (bvmul #x0000000000000000 #x0000000100000000) a!3) a!3))))))
+                         (bvmul #x0000000000000007 ((_ zero_extend 56) leaf_3)))
+                  (bvmul #x0000000000000100 ((_ zero_extend 56) leaf_4)))))
+(let ((a!3 (bvadd (bvmul #x0000000000000000 #x0000000100000000)
+                  (bvadd (bvadd a!2 ((_ zero_extend 56) leaf_5))
+                         (bvmul #x0000000000010000 ((_ zero_extend 56) leaf_6))))))
+  (= a!3
+     (bvadd (bvadd a!2 ((_ zero_extend 56) leaf_5))
+            (bvmul #x0000000000010000 ((_ zero_extend 56) leaf_6)))))))))
 ; instance: rule 7 (concat)
 (assert (let ((x0 #x000000) (x1 drdoom_leaf_1006) (y0 #x00000000) (y1 ((_ zero_extend 24) drdoom_leaf_1006))) (let ((a!1 (not (= (concat x0 x1) (bvadd (bvmul y0 #x00000100) y1)))))
   (not (and (= x0 ((_ extract 23 0) y0))
@@ -419,7 +417,7 @@
 (assert (let ((leaf_0 drdoom_leaf_1006)) (= (bvadd (bvmul #x00000000 #x00000100) ((_ zero_extend 24) leaf_0))
    ((_ zero_extend 24) leaf_0))))
 ; instance: rule 8 (concat)
-(assert (let ((x0 #x00) (x1 drdoom_leaf_1410) (x2 #x0000) (y0 #x00000000) (y1 ((_ zero_extend 24) drdoom_leaf_1410)) (y2 #x00000000)) (let ((a!1 (= (concat (concat x0 x1) x2)
+(assert (let ((x0 #x00) (x1 drdoom_leaf_3720) (x2 #x0000) (y0 #x00000000) (y1 ((_ zero_extend 24) drdoom_leaf_3720)) (y2 #x00000000)) (let ((a!1 (= (concat (concat x0 x1) x2)
               (bvadd (bvadd (bvmul y0 #x01000000) (bvmul y1 #x00010000)) y2))))
   (not (and (= x0 ((_ extract 7 0) y0))
             (= x1 ((_ extract 7 0) y1))
@@ -430,15 +428,15 @@
 ; instance: node 794 (concat, rule 8) link 0
 (assert (let () (= #x00 ((_ extract 7 0) #x00000000))))
 ; instance: node 794 (concat, rule 8) link 1
-(assert (let ((leaf_0 drdoom_leaf_1410)) (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
+(assert (let ((leaf_0 drdoom_leaf_3720)) (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
 ; instance: node 794 (concat, rule 8) bound 1
-(assert (let ((leaf_0 drdoom_leaf_1410)) (bvult ((_ zero_extend 24) leaf_0) #x00000100)))
+(assert (let ((leaf_0 drdoom_leaf_3720)) (bvult ((_ zero_extend 24) leaf_0) #x00000100)))
 ; instance: node 794 (concat, rule 8) link 2
 (assert (let () (= #x0000 ((_ extract 15 0) #x00000000))))
 ; instance: node 794 (concat, rule 8) bound 2
 (assert (let () (bvult #x00000000 #x00010000)))
 ; instance: node 794 (concat, rule 8) recombine
-(assert (let ((leaf_0 drdoom_leaf_1410)) (let ((a!1 (bvadd (bvadd (bvmul #x00000000 #x01000000)
+(assert (let ((leaf_0 drdoom_leaf_3720)) (let ((a!1 (bvadd (bvadd (bvmul #x00000000 #x01000000)
                          (bvmul ((_ zero_extend 24) leaf_0) #x00010000))
                   #x00000000)))
   (= a!1 (bvmul #x00010000 ((_ zero_extend 24) leaf_0))))))
@@ -547,125 +545,125 @@
             (bvult y1 #x00000100)
             (bvult y2 #x00000004)
             (not a!1))))))
-; instance: node 1246 (concat, rule 9) link 0
+; instance: node 1248 (concat, rule 9) link 0
 (assert (let () (= #b0000000000000000000000 ((_ extract 21 0) #x00000000))))
-; instance: node 1246 (concat, rule 9) link 1
+; instance: node 1248 (concat, rule 9) link 1
 (assert (let ((leaf_0 drdoom_leaf_3714)) (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
-; instance: node 1246 (concat, rule 9) bound 1
+; instance: node 1248 (concat, rule 9) bound 1
 (assert (let ((leaf_0 drdoom_leaf_3714)) (bvult ((_ zero_extend 24) leaf_0) #x00000100)))
-; instance: node 1246 (concat, rule 9) link 2
+; instance: node 1248 (concat, rule 9) link 2
 (assert (let () (= #b00 ((_ extract 1 0) #x00000000))))
-; instance: node 1246 (concat, rule 9) bound 2
+; instance: node 1248 (concat, rule 9) bound 2
 (assert (let () (bvult #x00000000 #x00000004)))
-; instance: node 1246 (concat, rule 9) recombine
+; instance: node 1248 (concat, rule 9) recombine
 (assert (let ((leaf_0 drdoom_leaf_3714)) (let ((a!1 (bvadd (bvadd (bvmul #x00000000 #x00000400)
                          (bvmul ((_ zero_extend 24) leaf_0) #x00000004))
                   #x00000000)))
   (= a!1 (bvmul #x00000004 ((_ zero_extend 24) leaf_0))))))
-; instance: node 1280 (distinct)
+; instance: node 1282 (distinct)
 (assert (let ((leaf_0 drdoom_leaf_656)) (= (distinct leaf_0 leaf_0) false)))
-; instance: node 1287 (distinct)
-(assert (let ((leaf_0 drdoom_leaf_1309)) (= (distinct leaf_0 leaf_0) false)))
+; instance: node 1289 (distinct)
+(assert (let ((leaf_0 drdoom_leaf_1311)) (= (distinct leaf_0 leaf_0) false)))
 ; instance: rule 4 (concat)
 (assert (let ((x0 #x0000) (x1 drdoom_leaf_3713) (y0 #x000000) (y1 ((_ zero_extend 16) drdoom_leaf_3713))) (let ((a!1 (not (= (concat x0 x1) (bvadd (bvmul y0 #x000100) y1)))))
   (not (and (= x0 ((_ extract 15 0) y0))
             (= x1 ((_ extract 7 0) y1))
             (bvult y1 #x000100)
             a!1)))))
-; instance: node 1290 (concat, rule 4) link 0
+; instance: node 1292 (concat, rule 4) link 0
 (assert (let () (= #x0000 ((_ extract 15 0) #x000000))))
-; instance: node 1290 (concat, rule 4) link 1
+; instance: node 1292 (concat, rule 4) link 1
 (assert (let ((leaf_0 drdoom_leaf_3713)) (= leaf_0 ((_ extract 7 0) ((_ zero_extend 16) leaf_0)))))
-; instance: node 1290 (concat, rule 4) bound 1
+; instance: node 1292 (concat, rule 4) bound 1
 (assert (let ((leaf_0 drdoom_leaf_3713)) (bvult ((_ zero_extend 16) leaf_0) #x000100)))
-; instance: node 1290 (concat, rule 4) recombine
+; instance: node 1292 (concat, rule 4) recombine
 (assert (let ((leaf_0 drdoom_leaf_3713)) (= (bvadd (bvmul #x000000 #x000100) ((_ zero_extend 16) leaf_0))
    ((_ zero_extend 16) leaf_0))))
 ; instance: rule 6 (concat)
 (assert (let ((x0 #x00000000) (x1 (let ((a!1 (bvadd (bvadd ((_ zero_extend 24) drdoom_leaf_1006)
-                         (bvmul #x00010000
-                                ((_ zero_extend 24) drdoom_leaf_1410)))
-                  (bvmul #x00000003 ((_ zero_extend 24) drdoom_leaf_3713)))))
+                         (bvmul #x00000003
+                                ((_ zero_extend 24) drdoom_leaf_3713)))
+                  (bvmul #x00000005 ((_ zero_extend 24) drdoom_leaf_3714)))))
 (let ((a!2 (bvadd (bvadd a!1
-                         (bvmul #x00000005
-                                ((_ zero_extend 24) drdoom_leaf_3714)))
-                  (bvmul #x00000007 ((_ zero_extend 24) drdoom_leaf_3715)))))
-  (bvadd (bvadd a!2 (bvmul #x00000100 ((_ zero_extend 24) drdoom_leaf_3716)))
-         ((_ zero_extend 24) drdoom_leaf_3719))))) (y0 #x0000000000000000) (y1 (let ((a!1 (bvadd (bvadd ((_ zero_extend 56) drdoom_leaf_1006)
-                         (bvmul #x0000000000010000
-                                ((_ zero_extend 56) drdoom_leaf_1410)))
-                  (bvmul #x0000000000000003
-                         ((_ zero_extend 56) drdoom_leaf_3713)))))
+                         (bvmul #x00000007
+                                ((_ zero_extend 24) drdoom_leaf_3715)))
+                  (bvmul #x00000100 ((_ zero_extend 24) drdoom_leaf_3716)))))
+  (bvadd (bvadd a!2 ((_ zero_extend 24) drdoom_leaf_3719))
+         (bvmul #x00010000 ((_ zero_extend 24) drdoom_leaf_3720)))))) (y0 #x0000000000000000) (y1 (let ((a!1 (bvadd (bvadd ((_ zero_extend 56) drdoom_leaf_1006)
+                         (bvmul #x0000000000000003
+                                ((_ zero_extend 56) drdoom_leaf_3713)))
+                  (bvmul #x0000000000000005
+                         ((_ zero_extend 56) drdoom_leaf_3714)))))
 (let ((a!2 (bvadd (bvadd a!1
-                         (bvmul #x0000000000000005
-                                ((_ zero_extend 56) drdoom_leaf_3714)))
-                  (bvmul #x0000000000000007
-                         ((_ zero_extend 56) drdoom_leaf_3715)))))
-  (bvadd (bvadd a!2
-                (bvmul #x0000000000000100 ((_ zero_extend 56) drdoom_leaf_3716)))
-         ((_ zero_extend 56) drdoom_leaf_3719)))))) (let ((a!1 (not (= (concat x0 x1) (bvadd (bvmul y0 #x0000000100000000) y1)))))
+                         (bvmul #x0000000000000007
+                                ((_ zero_extend 56) drdoom_leaf_3715)))
+                  (bvmul #x0000000000000100
+                         ((_ zero_extend 56) drdoom_leaf_3716)))))
+  (bvadd (bvadd a!2 ((_ zero_extend 56) drdoom_leaf_3719))
+         (bvmul #x0000000000010000 ((_ zero_extend 56) drdoom_leaf_3720))))))) (let ((a!1 (not (= (concat x0 x1) (bvadd (bvmul y0 #x0000000100000000) y1)))))
   (not (and (= x0 ((_ extract 31 0) y0))
             (= x1 ((_ extract 31 0) y1))
             (bvult y1 #x0000000100000000)
             a!1)))))
-; instance: node 1303 (concat, rule 6) link 0
+; instance: node 1305 (concat, rule 6) link 0
 (assert (let () (= #x00000000 ((_ extract 31 0) #x0000000000000000))))
-; instance: node 1303 (concat, rule 6) link 1
-(assert (let ((leaf_0 drdoom_leaf_1410) (leaf_1 drdoom_leaf_1006) (leaf_2 drdoom_leaf_3713) (leaf_3 drdoom_leaf_3714) (leaf_4 drdoom_leaf_3715) (leaf_5 drdoom_leaf_3719) (leaf_6 drdoom_leaf_3716)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 24) leaf_1)
-                         (bvmul #x00010000 ((_ zero_extend 24) leaf_0)))
-                  (bvmul #x00000003 ((_ zero_extend 24) leaf_2))))
-      (a!4 (bvadd (bvadd ((_ zero_extend 56) leaf_1)
-                         (bvmul #x0000000000010000 ((_ zero_extend 56) leaf_0)))
-                  (bvmul #x0000000000000003 ((_ zero_extend 56) leaf_2)))))
-(let ((a!2 (bvadd (bvadd a!1 (bvmul #x00000005 ((_ zero_extend 24) leaf_3)))
-                  (bvmul #x00000007 ((_ zero_extend 24) leaf_4))))
-      (a!5 (bvadd (bvadd a!4
-                         (bvmul #x0000000000000005 ((_ zero_extend 56) leaf_3)))
-                  (bvmul #x0000000000000007 ((_ zero_extend 56) leaf_4)))))
-(let ((a!3 (bvadd (bvadd a!2 (bvmul #x00000100 ((_ zero_extend 24) leaf_6)))
-                  ((_ zero_extend 24) leaf_5)))
-      (a!6 (bvadd (bvadd a!5
-                         (bvmul #x0000000000000100 ((_ zero_extend 56) leaf_6)))
-                  ((_ zero_extend 56) leaf_5))))
-  (= a!3 ((_ extract 31 0) a!6)))))))
-; instance: node 1303 (concat, rule 6) bound 1
-(assert (let ((leaf_0 drdoom_leaf_1410) (leaf_1 drdoom_leaf_1006) (leaf_2 drdoom_leaf_3713) (leaf_3 drdoom_leaf_3714) (leaf_4 drdoom_leaf_3715) (leaf_5 drdoom_leaf_3719) (leaf_6 drdoom_leaf_3716)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 56) leaf_1)
-                         (bvmul #x0000000000010000 ((_ zero_extend 56) leaf_0)))
-                  (bvmul #x0000000000000003 ((_ zero_extend 56) leaf_2)))))
+; instance: node 1305 (concat, rule 6) link 1
+(assert (let ((leaf_0 drdoom_leaf_3720) (leaf_1 drdoom_leaf_1006) (leaf_2 drdoom_leaf_3713) (leaf_3 drdoom_leaf_3714) (leaf_4 drdoom_leaf_3715) (leaf_5 drdoom_leaf_3719) (leaf_6 drdoom_leaf_3716)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 24) leaf_1)
+                         (bvmul #x00000003 ((_ zero_extend 24) leaf_2)))
+                  (bvmul #x00000005 ((_ zero_extend 24) leaf_3))))
+      (a!3 (bvadd (bvadd ((_ zero_extend 56) leaf_1)
+                         (bvmul #x0000000000000003 ((_ zero_extend 56) leaf_2)))
+                  (bvmul #x0000000000000005 ((_ zero_extend 56) leaf_3)))))
+(let ((a!2 (bvadd (bvadd a!1 (bvmul #x00000007 ((_ zero_extend 24) leaf_4)))
+                  (bvmul #x00000100 ((_ zero_extend 24) leaf_6))))
+      (a!4 (bvadd (bvadd a!3
+                         (bvmul #x0000000000000007 ((_ zero_extend 56) leaf_4)))
+                  (bvmul #x0000000000000100 ((_ zero_extend 56) leaf_6)))))
+(let ((a!5 ((_ extract 31 0)
+             (bvadd (bvadd a!4 ((_ zero_extend 56) leaf_5))
+                    (bvmul #x0000000000010000 ((_ zero_extend 56) leaf_0))))))
+  (= (bvadd (bvadd a!2 ((_ zero_extend 24) leaf_5))
+            (bvmul #x00010000 ((_ zero_extend 24) leaf_0)))
+     a!5))))))
+; instance: node 1305 (concat, rule 6) bound 1
+(assert (let ((leaf_0 drdoom_leaf_3720) (leaf_1 drdoom_leaf_1006) (leaf_2 drdoom_leaf_3713) (leaf_3 drdoom_leaf_3714) (leaf_4 drdoom_leaf_3715) (leaf_5 drdoom_leaf_3719) (leaf_6 drdoom_leaf_3716)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 56) leaf_1)
+                         (bvmul #x0000000000000003 ((_ zero_extend 56) leaf_2)))
+                  (bvmul #x0000000000000005 ((_ zero_extend 56) leaf_3)))))
 (let ((a!2 (bvadd (bvadd a!1
-                         (bvmul #x0000000000000005 ((_ zero_extend 56) leaf_3)))
-                  (bvmul #x0000000000000007 ((_ zero_extend 56) leaf_4)))))
-(let ((a!3 (bvadd (bvadd a!2
-                         (bvmul #x0000000000000100 ((_ zero_extend 56) leaf_6)))
-                  ((_ zero_extend 56) leaf_5))))
-  (bvult a!3 #x0000000100000000))))))
-; instance: node 1303 (concat, rule 6) recombine
-(assert (let ((leaf_0 drdoom_leaf_1410) (leaf_1 drdoom_leaf_1006) (leaf_2 drdoom_leaf_3713) (leaf_3 drdoom_leaf_3714) (leaf_4 drdoom_leaf_3715) (leaf_5 drdoom_leaf_3719) (leaf_6 drdoom_leaf_3716)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 56) leaf_1)
-                         (bvmul #x0000000000010000 ((_ zero_extend 56) leaf_0)))
-                  (bvmul #x0000000000000003 ((_ zero_extend 56) leaf_2)))))
+                         (bvmul #x0000000000000007 ((_ zero_extend 56) leaf_4)))
+                  (bvmul #x0000000000000100 ((_ zero_extend 56) leaf_6)))))
+  (bvult (bvadd (bvadd a!2 ((_ zero_extend 56) leaf_5))
+                (bvmul #x0000000000010000 ((_ zero_extend 56) leaf_0)))
+         #x0000000100000000)))))
+; instance: node 1305 (concat, rule 6) recombine
+(assert (let ((leaf_0 drdoom_leaf_3720) (leaf_1 drdoom_leaf_1006) (leaf_2 drdoom_leaf_3713) (leaf_3 drdoom_leaf_3714) (leaf_4 drdoom_leaf_3715) (leaf_5 drdoom_leaf_3719) (leaf_6 drdoom_leaf_3716)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 56) leaf_1)
+                         (bvmul #x0000000000000003 ((_ zero_extend 56) leaf_2)))
+                  (bvmul #x0000000000000005 ((_ zero_extend 56) leaf_3)))))
 (let ((a!2 (bvadd (bvadd a!1
-                         (bvmul #x0000000000000005 ((_ zero_extend 56) leaf_3)))
-                  (bvmul #x0000000000000007 ((_ zero_extend 56) leaf_4)))))
-(let ((a!3 (bvadd (bvadd a!2
-                         (bvmul #x0000000000000100 ((_ zero_extend 56) leaf_6)))
-                  ((_ zero_extend 56) leaf_5))))
-  (= (bvadd (bvmul #x0000000000000000 #x0000000100000000) a!3) a!3))))))
+                         (bvmul #x0000000000000007 ((_ zero_extend 56) leaf_4)))
+                  (bvmul #x0000000000000100 ((_ zero_extend 56) leaf_6)))))
+(let ((a!3 (bvadd (bvmul #x0000000000000000 #x0000000100000000)
+                  (bvadd (bvadd a!2 ((_ zero_extend 56) leaf_5))
+                         (bvmul #x0000000000010000 ((_ zero_extend 56) leaf_0))))))
+  (= a!3
+     (bvadd (bvadd a!2 ((_ zero_extend 56) leaf_5))
+            (bvmul #x0000000000010000 ((_ zero_extend 56) leaf_0)))))))))
 ; instance: rule 4 (concat)
 (assert (let ((x0 #x0000) (x1 drdoom_leaf_1006) (y0 #x000000) (y1 ((_ zero_extend 16) drdoom_leaf_1006))) (let ((a!1 (not (= (concat x0 x1) (bvadd (bvmul y0 #x000100) y1)))))
   (not (and (= x0 ((_ extract 15 0) y0))
             (= x1 ((_ extract 7 0) y1))
             (bvult y1 #x000100)
             a!1)))))
-; instance: node 1316 (concat, rule 4) link 0
+; instance: node 1318 (concat, rule 4) link 0
 (assert (let () (= #x0000 ((_ extract 15 0) #x000000))))
-; instance: node 1316 (concat, rule 4) link 1
+; instance: node 1318 (concat, rule 4) link 1
 (assert (let ((leaf_0 drdoom_leaf_1006)) (= leaf_0 ((_ extract 7 0) ((_ zero_extend 16) leaf_0)))))
-; instance: node 1316 (concat, rule 4) bound 1
+; instance: node 1318 (concat, rule 4) bound 1
 (assert (let ((leaf_0 drdoom_leaf_1006)) (bvult ((_ zero_extend 16) leaf_0) #x000100)))
-; instance: node 1316 (concat, rule 4) recombine
+; instance: node 1318 (concat, rule 4) recombine
 (assert (let ((leaf_0 drdoom_leaf_1006)) (= (bvadd (bvmul #x000000 #x000100) ((_ zero_extend 16) leaf_0))
    ((_ zero_extend 16) leaf_0))))
-; instance: node 1317 (distinct)
+; instance: node 1319 (distinct)
 (assert (let ((leaf_0 drdoom_leaf_607)) (= (distinct leaf_0 leaf_0) false)))
 ; instance: rule 4 (concat)
 (assert (let ((x0 #x0000) (x1 drdoom_leaf_3714) (y0 #x000000) (y1 ((_ zero_extend 16) drdoom_leaf_3714))) (let ((a!1 (not (= (concat x0 x1) (bvadd (bvmul y0 #x000100) y1)))))
@@ -673,49 +671,51 @@
             (= x1 ((_ extract 7 0) y1))
             (bvult y1 #x000100)
             a!1)))))
-; instance: node 1329 (concat, rule 4) link 0
+; instance: node 1331 (concat, rule 4) link 0
 (assert (let () (= #x0000 ((_ extract 15 0) #x000000))))
-; instance: node 1329 (concat, rule 4) link 1
+; instance: node 1331 (concat, rule 4) link 1
 (assert (let ((leaf_0 drdoom_leaf_3714)) (= leaf_0 ((_ extract 7 0) ((_ zero_extend 16) leaf_0)))))
-; instance: node 1329 (concat, rule 4) bound 1
+; instance: node 1331 (concat, rule 4) bound 1
 (assert (let ((leaf_0 drdoom_leaf_3714)) (bvult ((_ zero_extend 16) leaf_0) #x000100)))
-; instance: node 1329 (concat, rule 4) recombine
+; instance: node 1331 (concat, rule 4) recombine
 (assert (let ((leaf_0 drdoom_leaf_3714)) (= (bvadd (bvmul #x000000 #x000100) ((_ zero_extend 16) leaf_0))
    ((_ zero_extend 16) leaf_0))))
-; instance: node 1331 (distinct)
+; instance: node 1333 (distinct)
 (assert (let ((leaf_0 drdoom_leaf_701)) (= (distinct leaf_0 leaf_0) false)))
 ; instance: node 1334 (bvadd)
-(assert (let ((leaf_0 drdoom_leaf_1410) (leaf_1 drdoom_leaf_1006) (leaf_2 drdoom_leaf_3713) (leaf_3 drdoom_leaf_3714) (leaf_4 drdoom_leaf_3715) (leaf_5 drdoom_leaf_3719) (leaf_6 drdoom_leaf_3716)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 24) leaf_1)
-                         (bvmul #x00010000 ((_ zero_extend 24) leaf_0)))
-                  (bvmul #x00000003 ((_ zero_extend 24) leaf_2)))))
-(let ((a!2 (bvadd (bvadd a!1 (bvmul #x00000005 ((_ zero_extend 24) leaf_3)))
-                  (bvmul #x00000007 ((_ zero_extend 24) leaf_4)))))
-(let ((a!3 (bvadd (bvadd a!2 (bvmul #x00000100 ((_ zero_extend 24) leaf_6)))
-                  ((_ zero_extend 24) leaf_5))))
-  (= (bvadd (bvadd a!2 ((_ zero_extend 24) leaf_5))
-            (bvmul #x00000100 ((_ zero_extend 24) leaf_6)))
-     a!3))))))
+(assert (let ((leaf_0 drdoom_leaf_3720) (leaf_1 drdoom_leaf_1006) (leaf_2 drdoom_leaf_3713) (leaf_3 drdoom_leaf_3714) (leaf_4 drdoom_leaf_3715) (leaf_5 drdoom_leaf_3719) (leaf_6 drdoom_leaf_3716)) (let ((a!1 (bvadd (bvadd ((_ zero_extend 24) leaf_1)
+                         (bvmul #x00000003 ((_ zero_extend 24) leaf_2)))
+                  (bvmul #x00000005 ((_ zero_extend 24) leaf_3)))))
+(let ((a!2 (bvadd (bvadd a!1 (bvmul #x00000007 ((_ zero_extend 24) leaf_4)))
+                  ((_ zero_extend 24) leaf_5)))
+      (a!4 (bvadd (bvadd a!1 (bvmul #x00000007 ((_ zero_extend 24) leaf_4)))
+                  (bvmul #x00000100 ((_ zero_extend 24) leaf_6)))))
+(let ((a!3 (bvadd (bvadd a!2 (bvmul #x00010000 ((_ zero_extend 24) leaf_0)))
+                  (bvmul #x00000100 ((_ zero_extend 24) leaf_6)))))
+  (= a!3
+     (bvadd (bvadd a!4 ((_ zero_extend 24) leaf_5))
+            (bvmul #x00010000 ((_ zero_extend 24) leaf_0)))))))))
 ; instance: rule 10 (concat)
-(assert (let ((x0 drdoom_leaf_1410) (x1 #x0000) (y0 ((_ zero_extend 16) drdoom_leaf_1410)) (y1 #x000000)) (let ((a!1 (not (= (concat x0 x1) (bvadd (bvmul y0 #x010000) y1)))))
+(assert (let ((x0 drdoom_leaf_3720) (x1 #x0000) (y0 ((_ zero_extend 16) drdoom_leaf_3720)) (y1 #x000000)) (let ((a!1 (not (= (concat x0 x1) (bvadd (bvmul y0 #x010000) y1)))))
   (not (and (= x0 ((_ extract 7 0) y0))
             (= x1 ((_ extract 15 0) y1))
             (bvult y1 #x010000)
             a!1)))))
 ; instance: node 1341 (concat, rule 10) link 0
-(assert (let ((leaf_0 drdoom_leaf_1410)) (= leaf_0 ((_ extract 7 0) ((_ zero_extend 16) leaf_0)))))
+(assert (let ((leaf_0 drdoom_leaf_3720)) (= leaf_0 ((_ extract 7 0) ((_ zero_extend 16) leaf_0)))))
 ; instance: node 1341 (concat, rule 10) link 1
 (assert (let () (= #x0000 ((_ extract 15 0) #x000000))))
 ; instance: node 1341 (concat, rule 10) bound 1
 (assert (let () (bvult #x000000 #x010000)))
 ; instance: node 1341 (concat, rule 10) recombine
-(assert (let ((leaf_0 drdoom_leaf_1410)) (= (bvadd (bvmul ((_ zero_extend 16) leaf_0) #x010000) #x000000)
+(assert (let ((leaf_0 drdoom_leaf_3720)) (= (bvadd (bvmul ((_ zero_extend 16) leaf_0) #x010000) #x000000)
    (bvmul #x010000 ((_ zero_extend 16) leaf_0)))))
-; instance: node 1428 (bvadd)
-(assert (let ((leaf_0 drdoom_leaf_724)) (= (bvadd #x0000000000000005 leaf_0) (bvadd leaf_0 #x0000000000000005))))
-; instance: node 1432 (bvadd)
-(assert (let ((leaf_0 drdoom_leaf_724)) (= (bvadd #x0000000000000001 leaf_0) (bvadd leaf_0 #x0000000000000001))))
-; instance: node 1798 (distinct)
+; instance: node 1342 (distinct)
 (assert (let ((leaf_0 drdoom_leaf_506)) (= (distinct leaf_0 leaf_0) false)))
+; instance: node 1429 (bvadd)
+(assert (let ((leaf_0 drdoom_leaf_724)) (= (bvadd #x0000000000000005 leaf_0) (bvadd leaf_0 #x0000000000000005))))
+; instance: node 1433 (bvadd)
+(assert (let ((leaf_0 drdoom_leaf_724)) (= (bvadd #x0000000000000001 leaf_0) (bvadd leaf_0 #x0000000000000001))))
 ; instance: node 2031 (distinct)
 (assert (let ((leaf_0 drdoom_leaf_284)) (= (distinct leaf_0 leaf_0) false)))
 ; instance: node 2036 (distinct)

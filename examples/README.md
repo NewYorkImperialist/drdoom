@@ -80,9 +80,8 @@ clang's own headers on the machine that built the examples.
   to 8 characters. Paths that go past the
   bound are left out of the query, and the file header says so.
 - **clamp-counterexample.** The same `clamp` with a planted off-by-one (`<=` where the original
-  has `<`). z3 says `sat`. The input in `verdict.json` is `value = low = -32766` (`0xffff8002`),
-  `high = -32768` (`0xffff8000`): the original returns `high` (`0xffff8000`), the recovered
-  C returns `low` (`0xffff8002`). DrDoom
+  has `<`). z3 says `sat`. The input in `verdict.json` is `value = low = 10`, `high = 0`: the
+  original returns `high` (`0`), the recovered C returns `low` (`10`). DrDoom
   replayed that input on both versions in the Unicorn emulator and saw the same difference.
   In a real run this input goes back to the model for repair.
 

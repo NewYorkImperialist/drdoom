@@ -12,8 +12,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x857 (= (bvand (bvand leaf_0 (_ bv15 64)) (_ bv18446744073709551600 64)) (_ bv0 64))))
-(not $x857)))
+ (let (($x850 (= (bvand (bvand leaf_0 (_ bv15 64)) (_ bv18446744073709551600 64)) (_ bv0 64))))
+(not $x850)))
 (check-sat)
 (pop 1)
 ; lemma: rule 0 (concat)
@@ -30,9 +30,9 @@
 (assert
  (bvult y1 (_ bv16777216 32)))
 (assert
- (let ((?x3095 (concat x0 x1)))
-(let (($x6342 (= ?x3095 (bvadd (bvmul y0 (_ bv16777216 32)) y1))))
-(not $x6342))))
+ (let ((?x6375 (concat x0 x1)))
+(let (($x3092 (= ?x6375 (bvadd (bvmul y0 (_ bv16777216 32)) y1))))
+(not $x3092))))
 (check-sat)
 (pop 1)
 ; lemma: node 15 (concat, rule 0) link 0
@@ -40,97 +40,92 @@
 ; benchmark generated from python API
 (assert
  (let ((?x989 ((_ extract 7 0) (_ bv0 32))))
-(let (($x3087 (= (_ bv0 8) ?x989)))
-(not $x3087))))
+(let (($x6343 (= (_ bv0 8) ?x989)))
+(not $x6343))))
 (check-sat)
 (pop 1)
 ; lemma: node 15 (concat, rule 0) link 1
 (push 1)
 ; benchmark generated from python API
+(declare-fun leaf_0 () (_ BitVec 8))
 (declare-fun leaf_5 () (_ BitVec 8))
 (declare-fun leaf_4 () (_ BitVec 8))
 (declare-fun leaf_3 () (_ BitVec 8))
 (declare-fun leaf_2 () (_ BitVec 8))
-(declare-fun leaf_0 () (_ BitVec 8))
 (declare-fun leaf_1 () (_ BitVec 8))
 (assert
- (let ((?x250 ((_ zero_extend 24) leaf_5)))
-(let ((?x241 (bvadd (bvadd ((_ zero_extend 24) leaf_1) (bvmul (_ bv65536 32) ((_ zero_extend 24) leaf_0))) (bvmul (_ bv3 32) ((_ zero_extend 24) leaf_2)))))
-(let ((?x243 (bvadd (bvadd ?x241 (bvmul (_ bv5 32) ((_ zero_extend 24) leaf_3))) (bvmul (_ bv7 32) ((_ zero_extend 24) leaf_4)))))
-(let ((?x233 (bvadd ?x243 ?x250)))
-(let ((?x236 ((_ zero_extend 16) leaf_5)))
-(let ((?x237 ((_ zero_extend 16) leaf_4)))
-(let ((?x238 (bvmul (_ bv7 24) ?x237)))
-(let ((?x231 ((_ zero_extend 16) leaf_3)))
-(let ((?x229 (bvmul (_ bv5 24) ?x231)))
-(let ((?x225 ((_ zero_extend 16) leaf_2)))
-(let ((?x227 (bvmul (_ bv3 24) ?x225)))
-(let ((?x1362 (bvadd (bvadd ((_ zero_extend 16) leaf_1) (bvmul (_ bv65536 24) ((_ zero_extend 16) leaf_0))) ?x227)))
-(let ((?x1368 (bvadd (bvadd (bvadd ?x1362 ?x229) ?x238) ?x236)))
-(let (($x1370 (= ?x1368 ((_ extract 23 0) ?x233))))
-(not $x1370))))))))))))))))
+ (let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let ((?x251 (bvmul (_ bv65536 32) ?x250)))
+(let ((?x252 ((_ zero_extend 24) leaf_5)))
+(let ((?x241 (bvadd (bvadd ((_ zero_extend 24) leaf_1) (bvmul (_ bv3 32) ((_ zero_extend 24) leaf_2))) (bvmul (_ bv5 32) ((_ zero_extend 24) leaf_3)))))
+(let ((?x242 (bvadd ?x241 (bvmul (_ bv7 32) ((_ zero_extend 24) leaf_4)))))
+(let ((?x233 (bvadd (bvadd ?x242 ?x252) ?x251)))
+(let ((?x236 ((_ zero_extend 16) leaf_0)))
+(let ((?x237 (bvmul (_ bv65536 24) ?x236)))
+(let ((?x1361 (bvadd (bvadd ((_ zero_extend 16) leaf_1) (bvmul (_ bv3 24) ((_ zero_extend 16) leaf_2))) (bvmul (_ bv5 24) ((_ zero_extend 16) leaf_3)))))
+(let ((?x1365 (bvadd (bvadd ?x1361 (bvmul (_ bv7 24) ((_ zero_extend 16) leaf_4))) ((_ zero_extend 16) leaf_5))))
+(let ((?x1367 (bvadd ?x1365 ?x237)))
+(let (($x1369 (= ?x1367 ((_ extract 23 0) ?x233))))
+(not $x1369))))))))))))))
 (check-sat)
 (pop 1)
 ; lemma: node 15 (concat, rule 0) bound 1
 (push 1)
 ; benchmark generated from python API
+(declare-fun leaf_0 () (_ BitVec 8))
 (declare-fun leaf_5 () (_ BitVec 8))
 (declare-fun leaf_4 () (_ BitVec 8))
 (declare-fun leaf_3 () (_ BitVec 8))
 (declare-fun leaf_2 () (_ BitVec 8))
-(declare-fun leaf_0 () (_ BitVec 8))
 (declare-fun leaf_1 () (_ BitVec 8))
 (assert
- (let ((?x250 ((_ zero_extend 24) leaf_5)))
-(let ((?x241 (bvadd (bvadd ((_ zero_extend 24) leaf_1) (bvmul (_ bv65536 32) ((_ zero_extend 24) leaf_0))) (bvmul (_ bv3 32) ((_ zero_extend 24) leaf_2)))))
-(let ((?x243 (bvadd (bvadd ?x241 (bvmul (_ bv5 32) ((_ zero_extend 24) leaf_3))) (bvmul (_ bv7 32) ((_ zero_extend 24) leaf_4)))))
-(let ((?x233 (bvadd ?x243 ?x250)))
-(let (($x1372 (bvult ?x233 (_ bv16777216 32))))
-(not $x1372)))))))
+ (let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let ((?x251 (bvmul (_ bv65536 32) ?x250)))
+(let ((?x252 ((_ zero_extend 24) leaf_5)))
+(let ((?x241 (bvadd (bvadd ((_ zero_extend 24) leaf_1) (bvmul (_ bv3 32) ((_ zero_extend 24) leaf_2))) (bvmul (_ bv5 32) ((_ zero_extend 24) leaf_3)))))
+(let ((?x242 (bvadd ?x241 (bvmul (_ bv7 32) ((_ zero_extend 24) leaf_4)))))
+(let ((?x233 (bvadd (bvadd ?x242 ?x252) ?x251)))
+(let (($x1371 (bvult ?x233 (_ bv16777216 32))))
+(not $x1371)))))))))
 (check-sat)
 (pop 1)
 ; lemma: node 15 (concat, rule 0) recombine
 (push 1)
 ; benchmark generated from python API
+(declare-fun leaf_0 () (_ BitVec 8))
 (declare-fun leaf_5 () (_ BitVec 8))
 (declare-fun leaf_4 () (_ BitVec 8))
 (declare-fun leaf_3 () (_ BitVec 8))
 (declare-fun leaf_2 () (_ BitVec 8))
-(declare-fun leaf_0 () (_ BitVec 8))
 (declare-fun leaf_1 () (_ BitVec 8))
 (assert
- (let ((?x250 ((_ zero_extend 24) leaf_5)))
-(let ((?x241 (bvadd (bvadd ((_ zero_extend 24) leaf_1) (bvmul (_ bv65536 32) ((_ zero_extend 24) leaf_0))) (bvmul (_ bv3 32) ((_ zero_extend 24) leaf_2)))))
-(let ((?x243 (bvadd (bvadd ?x241 (bvmul (_ bv5 32) ((_ zero_extend 24) leaf_3))) (bvmul (_ bv7 32) ((_ zero_extend 24) leaf_4)))))
-(let ((?x233 (bvadd ?x243 ?x250)))
-(let (($x1376 (= (bvadd (bvmul (_ bv0 32) (_ bv16777216 32)) ?x233) ?x233)))
-(not $x1376)))))))
+ (let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let ((?x251 (bvmul (_ bv65536 32) ?x250)))
+(let ((?x252 ((_ zero_extend 24) leaf_5)))
+(let ((?x241 (bvadd (bvadd ((_ zero_extend 24) leaf_1) (bvmul (_ bv3 32) ((_ zero_extend 24) leaf_2))) (bvmul (_ bv5 32) ((_ zero_extend 24) leaf_3)))))
+(let ((?x242 (bvadd ?x241 (bvmul (_ bv7 32) ((_ zero_extend 24) leaf_4)))))
+(let ((?x233 (bvadd (bvadd ?x242 ?x252) ?x251)))
+(let (($x1375 (= (bvadd (bvmul (_ bv0 32) (_ bv16777216 32)) ?x233) ?x233)))
+(not $x1375)))))))))
 (check-sat)
 (pop 1)
 ; lemma: node 16 (bvor)
 (push 1)
 ; benchmark generated from python API
+(declare-fun leaf_0 () (_ BitVec 8))
 (declare-fun leaf_5 () (_ BitVec 8))
 (declare-fun leaf_4 () (_ BitVec 8))
 (declare-fun leaf_3 () (_ BitVec 8))
 (declare-fun leaf_2 () (_ BitVec 8))
-(declare-fun leaf_0 () (_ BitVec 8))
 (declare-fun leaf_1 () (_ BitVec 8))
 (assert
- (let ((?x236 ((_ zero_extend 16) leaf_5)))
-(let ((?x237 ((_ zero_extend 16) leaf_4)))
-(let ((?x238 (bvmul (_ bv7 24) ?x237)))
-(let ((?x231 ((_ zero_extend 16) leaf_3)))
-(let ((?x229 (bvmul (_ bv5 24) ?x231)))
-(let ((?x225 ((_ zero_extend 16) leaf_2)))
-(let ((?x227 (bvmul (_ bv3 24) ?x225)))
-(let ((?x1362 (bvadd (bvadd ((_ zero_extend 16) leaf_1) (bvmul (_ bv65536 24) ((_ zero_extend 16) leaf_0))) ?x227)))
-(let ((?x1368 (bvadd (bvadd (bvadd ?x1362 ?x229) ?x238) ?x236)))
-(let ((?x3062 (bvadd (bvadd (bvadd (bvadd ((_ zero_extend 16) leaf_1) ?x227) ?x229) ?x238) ?x236)))
-(let ((?x1354 ((_ zero_extend 16) leaf_0)))
-(let ((?x1356 (bvmul (_ bv65536 24) ?x1354)))
-(let (($x3057 (= (bvor ?x1356 ?x3062) ?x1368)))
-(not $x3057)))))))))))))))
+ (let ((?x236 ((_ zero_extend 16) leaf_0)))
+(let ((?x237 (bvmul (_ bv65536 24) ?x236)))
+(let ((?x1361 (bvadd (bvadd ((_ zero_extend 16) leaf_1) (bvmul (_ bv3 24) ((_ zero_extend 16) leaf_2))) (bvmul (_ bv5 24) ((_ zero_extend 16) leaf_3)))))
+(let ((?x1365 (bvadd (bvadd ?x1361 (bvmul (_ bv7 24) ((_ zero_extend 16) leaf_4))) ((_ zero_extend 16) leaf_5))))
+(let ((?x1367 (bvadd ?x1365 ?x237)))
+(let (($x1379 (= (bvor ?x237 ?x1365) ?x1367)))
+(not $x1379))))))))
 (check-sat)
 (pop 1)
 ; lemma: node 17 (bvadd)
@@ -142,14 +137,14 @@
 (declare-fun leaf_1 () (_ BitVec 8))
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x237 ((_ zero_extend 16) leaf_4)))
-(let ((?x5973 (bvadd (bvadd ((_ zero_extend 16) leaf_0) (bvmul (_ bv3 24) ((_ zero_extend 16) leaf_1))) (bvmul (_ bv5 24) ((_ zero_extend 16) leaf_2)))))
-(let ((?x225 ((_ zero_extend 16) leaf_2)))
-(let ((?x1358 ((_ zero_extend 16) leaf_1)))
-(let ((?x1354 ((_ zero_extend 16) leaf_0)))
-(let ((?x13160 (bvadd ?x1354 ?x1358 ?x225 (bvneg ((_ zero_extend 16) leaf_3)) ?x237 (bvmul (_ bv8 24) ((_ zero_extend 16) leaf_3)) (bvmul (_ bv4 24) ?x225) (bvmul (_ bv2 24) ?x1358))))
-(let (($x9765 (= ?x13160 (bvadd (bvadd ?x5973 (bvmul (_ bv7 24) ((_ zero_extend 16) leaf_3))) ?x237))))
-(not $x9765)))))))))
+ (let ((?x231 ((_ zero_extend 16) leaf_4)))
+(let ((?x6055 (bvadd (bvadd ((_ zero_extend 16) leaf_0) (bvmul (_ bv3 24) ((_ zero_extend 16) leaf_1))) (bvmul (_ bv5 24) ((_ zero_extend 16) leaf_2)))))
+(let ((?x1353 ((_ zero_extend 16) leaf_2)))
+(let ((?x1357 ((_ zero_extend 16) leaf_1)))
+(let ((?x236 ((_ zero_extend 16) leaf_0)))
+(let ((?x8484 (bvadd ?x236 ?x1357 ?x1353 (bvneg ((_ zero_extend 16) leaf_3)) ?x231 (bvmul (_ bv8 24) ((_ zero_extend 16) leaf_3)) (bvmul (_ bv4 24) ?x1353) (bvmul (_ bv2 24) ?x1357))))
+(let (($x13170 (= ?x8484 (bvadd (bvadd ?x6055 (bvmul (_ bv7 24) ((_ zero_extend 16) leaf_3))) ?x231))))
+(not $x13170)))))))))
 (check-sat)
 (pop 1)
 ; lemma: rule 1 (concat)
@@ -172,17 +167,17 @@
 (assert
  (bvult y2 (_ bv2 24)))
 (assert
- (let ((?x9710 (concat x0 x1 x2)))
-(let (($x9672 (= ?x9710 (bvadd (bvadd (bvmul y0 (_ bv512 24)) (bvmul y1 (_ bv2 24))) y2))))
-(not $x9672))))
+ (let ((?x5911 (concat x0 x1 x2)))
+(let (($x9702 (= ?x5911 (bvadd (bvadd (bvmul y0 (_ bv512 24)) (bvmul y1 (_ bv2 24))) y2))))
+(not $x9702))))
 (check-sat)
 (pop 1)
 ; lemma: node 22 (concat, rule 1) link 0
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x9663 (= (_ bv0 15) ((_ extract 14 0) (_ bv0 24)))))
-(not $x9663)))
+ (let (($x5839 (= (_ bv0 15) ((_ extract 14 0) (_ bv0 24)))))
+(not $x5839)))
 (check-sat)
 (pop 1)
 ; lemma: node 22 (concat, rule 1) link 1
@@ -190,8 +185,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let (($x13115 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 16) leaf_0)))))
-(not $x13115)))
+ (let (($x3840 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 16) leaf_0)))))
+(not $x3840)))
 (check-sat)
 (pop 1)
 ; lemma: node 22 (concat, rule 1) bound 1
@@ -199,25 +194,25 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x1354 ((_ zero_extend 16) leaf_0)))
-(let (($x13112 (bvult ?x1354 (_ bv256 24))))
-(not $x13112))))
+ (let ((?x236 ((_ zero_extend 16) leaf_0)))
+(let (($x5775 (bvult ?x236 (_ bv256 24))))
+(not $x5775))))
 (check-sat)
 (pop 1)
 ; lemma: node 22 (concat, rule 1) link 2
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x9618 (= (_ bv0 1) ((_ extract 0 0) (_ bv0 24)))))
-(not $x9618)))
+ (let (($x9664 (= (_ bv0 1) ((_ extract 0 0) (_ bv0 24)))))
+(not $x9664)))
 (check-sat)
 (pop 1)
 ; lemma: node 22 (concat, rule 1) bound 2
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x13155 (bvult (_ bv0 24) (_ bv2 24))))
-(not $x13155)))
+ (let (($x5794 (bvult (_ bv0 24) (_ bv2 24))))
+(not $x5794)))
 (check-sat)
 (pop 1)
 ; lemma: node 22 (concat, rule 1) recombine
@@ -225,9 +220,9 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x12064 (bvadd (bvadd (bvmul (_ bv0 24) (_ bv512 24)) (bvmul ((_ zero_extend 16) leaf_0) (_ bv2 24))) (_ bv0 24))))
-(let (($x13113 (= ?x12064 (bvmul (_ bv2 24) ((_ zero_extend 16) leaf_0)))))
-(not $x13113))))
+ (let ((?x12719 (bvadd (bvadd (bvmul (_ bv0 24) (_ bv512 24)) (bvmul ((_ zero_extend 16) leaf_0) (_ bv2 24))) (_ bv0 24))))
+(let (($x12720 (= ?x12719 (bvmul (_ bv2 24) ((_ zero_extend 16) leaf_0)))))
+(not $x12720))))
 (check-sat)
 (pop 1)
 ; lemma: rule 2 (concat)
@@ -250,17 +245,17 @@
 (assert
  (bvult y2 (_ bv4 24)))
 (assert
- (let ((?x13124 (concat x0 x1 x2)))
-(let (($x13139 (= ?x13124 (bvadd (bvadd (bvmul y0 (_ bv1024 24)) (bvmul y1 (_ bv4 24))) y2))))
-(not $x13139))))
+ (let ((?x12722 (concat x0 x1 x2)))
+(let (($x12728 (= ?x12722 (bvadd (bvadd (bvmul y0 (_ bv1024 24)) (bvmul y1 (_ bv4 24))) y2))))
+(not $x12728))))
 (check-sat)
 (pop 1)
 ; lemma: node 26 (concat, rule 2) link 0
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x3750 (= (_ bv0 14) ((_ extract 13 0) (_ bv0 24)))))
-(not $x3750)))
+ (let (($x12724 (= (_ bv0 14) ((_ extract 13 0) (_ bv0 24)))))
+(not $x12724)))
 (check-sat)
 (pop 1)
 ; lemma: node 26 (concat, rule 2) link 1
@@ -268,8 +263,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let (($x13115 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 16) leaf_0)))))
-(not $x13115)))
+ (let (($x3840 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 16) leaf_0)))))
+(not $x3840)))
 (check-sat)
 (pop 1)
 ; lemma: node 26 (concat, rule 2) bound 1
@@ -277,25 +272,25 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x1354 ((_ zero_extend 16) leaf_0)))
-(let (($x13112 (bvult ?x1354 (_ bv256 24))))
-(not $x13112))))
+ (let ((?x236 ((_ zero_extend 16) leaf_0)))
+(let (($x5775 (bvult ?x236 (_ bv256 24))))
+(not $x5775))))
 (check-sat)
 (pop 1)
 ; lemma: node 26 (concat, rule 2) link 2
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x11507 (= (_ bv0 2) ((_ extract 1 0) (_ bv0 24)))))
-(not $x11507)))
+ (let (($x12729 (= (_ bv0 2) ((_ extract 1 0) (_ bv0 24)))))
+(not $x12729)))
 (check-sat)
 (pop 1)
 ; lemma: node 26 (concat, rule 2) bound 2
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x13149 (bvult (_ bv0 24) (_ bv4 24))))
-(not $x13149)))
+ (let (($x12730 (bvult (_ bv0 24) (_ bv4 24))))
+(not $x12730)))
 (check-sat)
 (pop 1)
 ; lemma: node 26 (concat, rule 2) recombine
@@ -303,9 +298,9 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x5262 (bvadd (bvadd (bvmul (_ bv0 24) (_ bv1024 24)) (bvmul ((_ zero_extend 16) leaf_0) (_ bv4 24))) (_ bv0 24))))
-(let (($x13132 (= ?x5262 (bvmul (_ bv4 24) ((_ zero_extend 16) leaf_0)))))
-(not $x13132))))
+ (let ((?x9632 (bvadd (bvadd (bvmul (_ bv0 24) (_ bv1024 24)) (bvmul ((_ zero_extend 16) leaf_0) (_ bv4 24))) (_ bv0 24))))
+(let (($x9619 (= ?x9632 (bvmul (_ bv4 24) ((_ zero_extend 16) leaf_0)))))
+(not $x9619))))
 (check-sat)
 (pop 1)
 ; lemma: node 31 (distinct)
@@ -313,8 +308,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1378 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1378)))
+ (let (($x1377 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x1377)))
 (check-sat)
 (pop 1)
 ; lemma: rule 3 (concat)
@@ -337,17 +332,17 @@
 (assert
  (bvult y2 (_ bv8 24)))
 (assert
- (let ((?x11513 (concat x0 x1 x2)))
-(let (($x11517 (= ?x11513 (bvadd (bvadd (bvmul y0 (_ bv2048 24)) (bvmul y1 (_ bv8 24))) y2))))
-(not $x11517))))
+ (let ((?x13159 (concat x0 x1 x2)))
+(let (($x13099 (= ?x13159 (bvadd (bvadd (bvmul y0 (_ bv2048 24)) (bvmul y1 (_ bv8 24))) y2))))
+(not $x13099))))
 (check-sat)
 (pop 1)
 ; lemma: node 33 (concat, rule 3) link 0
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x3776 (= (_ bv0 13) ((_ extract 12 0) (_ bv0 24)))))
-(not $x3776)))
+ (let (($x9620 (= (_ bv0 13) ((_ extract 12 0) (_ bv0 24)))))
+(not $x9620)))
 (check-sat)
 (pop 1)
 ; lemma: node 33 (concat, rule 3) link 1
@@ -355,8 +350,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let (($x13115 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 16) leaf_0)))))
-(not $x13115)))
+ (let (($x3840 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 16) leaf_0)))))
+(not $x3840)))
 (check-sat)
 (pop 1)
 ; lemma: node 33 (concat, rule 3) bound 1
@@ -364,25 +359,25 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x1354 ((_ zero_extend 16) leaf_0)))
-(let (($x13112 (bvult ?x1354 (_ bv256 24))))
-(not $x13112))))
+ (let ((?x236 ((_ zero_extend 16) leaf_0)))
+(let (($x5775 (bvult ?x236 (_ bv256 24))))
+(not $x5775))))
 (check-sat)
 (pop 1)
 ; lemma: node 33 (concat, rule 3) link 2
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x3777 (= (_ bv0 3) ((_ extract 2 0) (_ bv0 24)))))
-(not $x3777)))
+ (let (($x13098 (= (_ bv0 3) ((_ extract 2 0) (_ bv0 24)))))
+(not $x13098)))
 (check-sat)
 (pop 1)
 ; lemma: node 33 (concat, rule 3) bound 2
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x11766 (bvult (_ bv0 24) (_ bv8 24))))
-(not $x11766)))
+ (let (($x13109 (bvult (_ bv0 24) (_ bv8 24))))
+(not $x13109)))
 (check-sat)
 (pop 1)
 ; lemma: node 33 (concat, rule 3) recombine
@@ -390,9 +385,9 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x11508 (bvadd (bvadd (bvmul (_ bv0 24) (_ bv2048 24)) (bvmul ((_ zero_extend 16) leaf_0) (_ bv8 24))) (_ bv0 24))))
-(let (($x13118 (= ?x11508 (bvmul (_ bv8 24) ((_ zero_extend 16) leaf_0)))))
-(not $x13118))))
+ (let ((?x12738 (bvadd (bvadd (bvmul (_ bv0 24) (_ bv2048 24)) (bvmul ((_ zero_extend 16) leaf_0) (_ bv8 24))) (_ bv0 24))))
+(let (($x12715 (= ?x12738 (bvmul (_ bv8 24) ((_ zero_extend 16) leaf_0)))))
+(not $x12715))))
 (check-sat)
 (pop 1)
 ; lemma: rule 4 (concat)
@@ -409,17 +404,17 @@
 (assert
  (bvult y1 (_ bv256 24)))
 (assert
- (let ((?x9747 (concat x0 x1)))
-(let (($x9751 (= ?x9747 (bvadd (bvmul y0 (_ bv256 24)) y1))))
-(not $x9751))))
+ (let ((?x13111 (concat x0 x1)))
+(let (($x5326 (= ?x13111 (bvadd (bvmul y0 (_ bv256 24)) y1))))
+(not $x5326))))
 (check-sat)
 (pop 1)
 ; lemma: node 37 (concat, rule 4) link 0
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x5334 (= (_ bv0 16) ((_ extract 15 0) (_ bv0 24)))))
-(not $x5334)))
+ (let (($x13106 (= (_ bv0 16) ((_ extract 15 0) (_ bv0 24)))))
+(not $x13106)))
 (check-sat)
 (pop 1)
 ; lemma: node 37 (concat, rule 4) link 1
@@ -427,8 +422,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let (($x13115 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 16) leaf_0)))))
-(not $x13115)))
+ (let (($x3840 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 16) leaf_0)))))
+(not $x3840)))
 (check-sat)
 (pop 1)
 ; lemma: node 37 (concat, rule 4) bound 1
@@ -436,9 +431,9 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x1354 ((_ zero_extend 16) leaf_0)))
-(let (($x13112 (bvult ?x1354 (_ bv256 24))))
-(not $x13112))))
+ (let ((?x236 ((_ zero_extend 16) leaf_0)))
+(let (($x5775 (bvult ?x236 (_ bv256 24))))
+(not $x5775))))
 (check-sat)
 (pop 1)
 ; lemma: node 37 (concat, rule 4) recombine
@@ -446,9 +441,9 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x1354 ((_ zero_extend 16) leaf_0)))
-(let (($x849 (= (bvadd (bvmul (_ bv0 24) (_ bv256 24)) ?x1354) ?x1354)))
-(not $x849))))
+ (let ((?x236 ((_ zero_extend 16) leaf_0)))
+(let (($x842 (= (bvadd (bvmul (_ bv0 24) (_ bv256 24)) ?x236) ?x236)))
+(not $x842))))
 (check-sat)
 (pop 1)
 ; lemma: node 39 (bvmul)
@@ -464,8 +459,8 @@
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x5334 (= (_ bv0 16) ((_ extract 15 0) (_ bv0 24)))))
-(not $x5334)))
+ (let (($x13106 (= (_ bv0 16) ((_ extract 15 0) (_ bv0 24)))))
+(not $x13106)))
 (check-sat)
 (pop 1)
 ; lemma: node 40 (concat, rule 4) link 1
@@ -473,8 +468,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let (($x13115 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 16) leaf_0)))))
-(not $x13115)))
+ (let (($x3840 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 16) leaf_0)))))
+(not $x3840)))
 (check-sat)
 (pop 1)
 ; lemma: node 40 (concat, rule 4) bound 1
@@ -482,9 +477,9 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x1354 ((_ zero_extend 16) leaf_0)))
-(let (($x13112 (bvult ?x1354 (_ bv256 24))))
-(not $x13112))))
+ (let ((?x236 ((_ zero_extend 16) leaf_0)))
+(let (($x5775 (bvult ?x236 (_ bv256 24))))
+(not $x5775))))
 (check-sat)
 (pop 1)
 ; lemma: node 40 (concat, rule 4) recombine
@@ -492,9 +487,9 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x1354 ((_ zero_extend 16) leaf_0)))
-(let (($x849 (= (bvadd (bvmul (_ bv0 24) (_ bv256 24)) ?x1354) ?x1354)))
-(not $x849))))
+ (let ((?x236 ((_ zero_extend 16) leaf_0)))
+(let (($x842 (= (bvadd (bvmul (_ bv0 24) (_ bv256 24)) ?x236) ?x236)))
+(not $x842))))
 (check-sat)
 (pop 1)
 ; lemma: node 363 (distinct)
@@ -502,8 +497,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1378 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1378)))
+ (let (($x1377 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x1377)))
 (check-sat)
 (pop 1)
 ; lemma: node 365 (distinct)
@@ -511,8 +506,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1378 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1378)))
+ (let (($x1377 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x1377)))
 (check-sat)
 (pop 1)
 ; lemma: node 366 (distinct)
@@ -520,27 +515,27 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1378 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1378)))
+ (let (($x1377 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x1377)))
 (check-sat)
 (pop 1)
 ; lemma: node 379 (distinct)
 (push 1)
 ; benchmark generated from python API
+(declare-fun leaf_6 () (_ BitVec 8))
 (declare-fun leaf_5 () (_ BitVec 8))
 (declare-fun leaf_4 () (_ BitVec 8))
 (declare-fun leaf_3 () (_ BitVec 8))
 (declare-fun leaf_2 () (_ BitVec 8))
 (declare-fun leaf_1 () (_ BitVec 8))
-(declare-fun leaf_6 () (_ BitVec 8))
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x9753 ((_ zero_extend 56) leaf_5)))
-(let ((?x8025 (bvadd (bvadd ((_ zero_extend 56) leaf_0) (bvmul (_ bv65536 64) ((_ zero_extend 56) leaf_6))) (bvmul (_ bv3 64) ((_ zero_extend 56) leaf_1)))))
-(let ((?x9761 (bvadd (bvadd ?x8025 (bvmul (_ bv5 64) ((_ zero_extend 56) leaf_2))) (bvmul (_ bv7 64) ((_ zero_extend 56) leaf_3)))))
-(let ((?x5949 (bvadd (bvadd ?x9761 (bvmul (_ bv256 64) ((_ zero_extend 56) leaf_4))) ?x9753)))
-(let (($x8019 (= (and (distinct ?x5949 ?x5949) true) false)))
-(not $x8019)))))))
+ (let ((?x13119 ((_ zero_extend 56) leaf_5)))
+(let ((?x3751 (bvadd (bvadd ((_ zero_extend 56) leaf_0) (bvmul (_ bv3 64) ((_ zero_extend 56) leaf_1))) (bvmul (_ bv5 64) ((_ zero_extend 56) leaf_2)))))
+(let ((?x11504 (bvadd (bvadd ?x3751 (bvmul (_ bv7 64) ((_ zero_extend 56) leaf_3))) (bvmul (_ bv256 64) ((_ zero_extend 56) leaf_4)))))
+(let ((?x5507 (bvadd (bvadd ?x11504 ?x13119) (bvmul (_ bv65536 64) ((_ zero_extend 56) leaf_6)))))
+(let (($x9801 (= (and (distinct ?x5507 ?x5507) true) false)))
+(not $x9801)))))))
 (check-sat)
 (pop 1)
 ; lemma: node 380 (distinct)
@@ -548,8 +543,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1378 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1378)))
+ (let (($x1377 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x1377)))
 (check-sat)
 (pop 1)
 ; lemma: rule 5 (concat)
@@ -572,17 +567,17 @@
 (assert
  (bvult y2 (_ bv2 32)))
 (assert
- (let ((?x9800 (concat x0 x1 x2)))
-(let (($x9759 (= ?x9800 (bvadd (bvadd (bvmul y0 (_ bv512 32)) (bvmul y1 (_ bv2 32))) y2))))
-(not $x9759))))
+ (let ((?x12736 (concat x0 x1 x2)))
+(let (($x9802 (= ?x12736 (bvadd (bvadd (bvmul y0 (_ bv512 32)) (bvmul y1 (_ bv2 32))) y2))))
+(not $x9802))))
 (check-sat)
 (pop 1)
 ; lemma: node 388 (concat, rule 5) link 0
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x3150 (= (_ bv0 23) ((_ extract 22 0) (_ bv0 32)))))
-(not $x3150)))
+ (let (($x11511 (= (_ bv0 23) ((_ extract 22 0) (_ bv0 32)))))
+(not $x11511)))
 (check-sat)
 (pop 1)
 ; lemma: node 388 (concat, rule 5) link 1
@@ -590,8 +585,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let (($x3047 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
-(not $x3047)))
+ (let (($x3778 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
+(not $x3778)))
 (check-sat)
 (pop 1)
 ; lemma: node 388 (concat, rule 5) bound 1
@@ -599,25 +594,25 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x247 ((_ zero_extend 24) leaf_0)))
-(let (($x5950 (bvult ?x247 (_ bv256 32))))
-(not $x5950))))
+ (let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let (($x8506 (bvult ?x250 (_ bv256 32))))
+(not $x8506))))
 (check-sat)
 (pop 1)
 ; lemma: node 388 (concat, rule 5) link 2
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x8488 (= (_ bv0 1) ((_ extract 0 0) (_ bv0 32)))))
-(not $x8488)))
+ (let (($x3759 (= (_ bv0 1) ((_ extract 0 0) (_ bv0 32)))))
+(not $x3759)))
 (check-sat)
 (pop 1)
 ; lemma: node 388 (concat, rule 5) bound 2
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x6037 (bvult (_ bv0 32) (_ bv2 32))))
-(not $x6037)))
+ (let (($x3760 (bvult (_ bv0 32) (_ bv2 32))))
+(not $x3760)))
 (check-sat)
 (pop 1)
 ; lemma: node 388 (concat, rule 5) recombine
@@ -625,9 +620,9 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x9472 (bvadd (bvadd (bvmul (_ bv0 32) (_ bv512 32)) (bvmul ((_ zero_extend 24) leaf_0) (_ bv2 32))) (_ bv0 32))))
-(let (($x9766 (= ?x9472 (bvmul (_ bv2 32) ((_ zero_extend 24) leaf_0)))))
-(not $x9766))))
+ (let ((?x5910 (bvadd (bvadd (bvmul (_ bv0 32) (_ bv512 32)) (bvmul ((_ zero_extend 24) leaf_0) (_ bv2 32))) (_ bv0 32))))
+(let (($x11767 (= ?x5910 (bvmul (_ bv2 32) ((_ zero_extend 24) leaf_0)))))
+(not $x11767))))
 (check-sat)
 (pop 1)
 ; lemma: node 413 (distinct)
@@ -635,8 +630,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1378 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1378)))
+ (let (($x1377 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x1377)))
 (check-sat)
 (pop 1)
 ; lemma: node 415 (distinct)
@@ -644,37 +639,38 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1378 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1378)))
+ (let (($x1377 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x1377)))
 (check-sat)
 (pop 1)
 ; lemma: node 457 (bvadd)
 (push 1)
 ; benchmark generated from python API
+(declare-fun leaf_6 () (_ BitVec 8))
 (declare-fun leaf_5 () (_ BitVec 8))
 (declare-fun leaf_4 () (_ BitVec 8))
 (declare-fun leaf_3 () (_ BitVec 8))
 (declare-fun leaf_2 () (_ BitVec 8))
 (declare-fun leaf_1 () (_ BitVec 8))
-(declare-fun leaf_6 () (_ BitVec 8))
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x250 ((_ zero_extend 24) leaf_5)))
-(let ((?x251 ((_ zero_extend 24) leaf_4)))
-(let ((?x9474 (bvmul (_ bv256 32) ?x251)))
-(let ((?x253 ((_ zero_extend 24) leaf_3)))
-(let ((?x4101 (bvmul (_ bv7 32) ?x253)))
-(let ((?x245 ((_ zero_extend 24) leaf_2)))
-(let ((?x1921 (bvmul (_ bv5 32) ?x245)))
+ (let ((?x9743 ((_ zero_extend 24) leaf_6)))
+(let ((?x11771 (bvmul (_ bv65536 32) ?x9743)))
+(let ((?x252 ((_ zero_extend 24) leaf_5)))
+(let ((?x253 ((_ zero_extend 24) leaf_4)))
+(let ((?x5919 (bvmul (_ bv256 32) ?x253)))
+(let ((?x245 ((_ zero_extend 24) leaf_3)))
+(let ((?x5927 (bvmul (_ bv7 32) ?x245)))
+(let ((?x247 ((_ zero_extend 24) leaf_2)))
+(let ((?x6155 (bvmul (_ bv5 32) ?x247)))
+(let ((?x5926 (bvadd (bvadd ((_ zero_extend 24) leaf_0) (bvmul (_ bv3 32) ((_ zero_extend 24) leaf_1))) ?x6155)))
+(let ((?x11770 (bvadd ?x5926 ?x5927)))
+(let ((?x9757 (bvadd (bvadd (bvadd ?x11770 ?x5919) ?x252) ?x11771)))
 (let ((?x239 ((_ zero_extend 24) leaf_1)))
-(let ((?x11987 (bvmul (_ bv3 32) ?x239)))
-(let ((?x11993 (bvadd (bvadd ((_ zero_extend 24) leaf_0) (bvmul (_ bv65536 32) ((_ zero_extend 24) leaf_6))) ?x11987)))
-(let ((?x11989 (bvadd (bvadd (bvadd (bvadd ?x11993 ?x1921) ?x4101) ?x9474) ?x250)))
-(let ((?x11986 ((_ zero_extend 24) leaf_6)))
-(let ((?x9473 (bvmul (_ bv65536 32) ?x11986)))
-(let ((?x247 ((_ zero_extend 24) leaf_0)))
-(let (($x11996 (= (bvadd ?x247 ?x11987 ?x1921 ?x4101 ?x9474 ?x250 ?x9473) ?x11989)))
-(not $x11996)))))))))))))))))
+(let ((?x9474 (bvmul (_ bv3 32) ?x239)))
+(let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let (($x1999 (= (bvadd ?x250 ?x9474 ?x6155 ?x5927 ?x5919 ?x252 ?x11771) ?x9757)))
+(not $x1999))))))))))))))))))
 (check-sat)
 (pop 1)
 ; lemma: rule 6 (concat)
@@ -691,85 +687,86 @@
 (assert
  (bvult y1 (_ bv4294967296 64)))
 (assert
- (let ((?x8513 (concat x0 x1)))
-(let (($x12007 (= ?x8513 (bvadd (bvmul y0 (_ bv4294967296 64)) y1))))
-(not $x12007))))
+ (let ((?x4111 (concat x0 x1)))
+(let (($x9770 (= ?x4111 (bvadd (bvmul y0 (_ bv4294967296 64)) y1))))
+(not $x9770))))
 (check-sat)
 (pop 1)
 ; lemma: node 643 (concat, rule 6) link 0
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x12012 (= (_ bv0 32) ((_ extract 31 0) (_ bv0 64)))))
-(not $x12012)))
+ (let (($x8515 (= (_ bv0 32) ((_ extract 31 0) (_ bv0 64)))))
+(not $x8515)))
 (check-sat)
 (pop 1)
 ; lemma: node 643 (concat, rule 6) link 1
 (push 1)
 ; benchmark generated from python API
+(declare-fun leaf_6 () (_ BitVec 8))
 (declare-fun leaf_5 () (_ BitVec 8))
 (declare-fun leaf_4 () (_ BitVec 8))
 (declare-fun leaf_3 () (_ BitVec 8))
 (declare-fun leaf_2 () (_ BitVec 8))
 (declare-fun leaf_1 () (_ BitVec 8))
-(declare-fun leaf_6 () (_ BitVec 8))
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x9753 ((_ zero_extend 56) leaf_5)))
-(let ((?x8025 (bvadd (bvadd ((_ zero_extend 56) leaf_0) (bvmul (_ bv65536 64) ((_ zero_extend 56) leaf_6))) (bvmul (_ bv3 64) ((_ zero_extend 56) leaf_1)))))
-(let ((?x9761 (bvadd (bvadd ?x8025 (bvmul (_ bv5 64) ((_ zero_extend 56) leaf_2))) (bvmul (_ bv7 64) ((_ zero_extend 56) leaf_3)))))
-(let ((?x5949 (bvadd (bvadd ?x9761 (bvmul (_ bv256 64) ((_ zero_extend 56) leaf_4))) ?x9753)))
-(let ((?x250 ((_ zero_extend 24) leaf_5)))
-(let ((?x251 ((_ zero_extend 24) leaf_4)))
-(let ((?x9474 (bvmul (_ bv256 32) ?x251)))
-(let ((?x253 ((_ zero_extend 24) leaf_3)))
-(let ((?x4101 (bvmul (_ bv7 32) ?x253)))
-(let ((?x245 ((_ zero_extend 24) leaf_2)))
-(let ((?x1921 (bvmul (_ bv5 32) ?x245)))
-(let ((?x239 ((_ zero_extend 24) leaf_1)))
-(let ((?x11987 (bvmul (_ bv3 32) ?x239)))
-(let ((?x11993 (bvadd (bvadd ((_ zero_extend 24) leaf_0) (bvmul (_ bv65536 32) ((_ zero_extend 24) leaf_6))) ?x11987)))
-(let ((?x11989 (bvadd (bvadd (bvadd (bvadd ?x11993 ?x1921) ?x4101) ?x9474) ?x250)))
-(let (($x3088 (= ?x11989 ((_ extract 31 0) ?x5949))))
-(not $x3088))))))))))))))))))
+ (let ((?x13119 ((_ zero_extend 56) leaf_5)))
+(let ((?x3751 (bvadd (bvadd ((_ zero_extend 56) leaf_0) (bvmul (_ bv3 64) ((_ zero_extend 56) leaf_1))) (bvmul (_ bv5 64) ((_ zero_extend 56) leaf_2)))))
+(let ((?x11504 (bvadd (bvadd ?x3751 (bvmul (_ bv7 64) ((_ zero_extend 56) leaf_3))) (bvmul (_ bv256 64) ((_ zero_extend 56) leaf_4)))))
+(let ((?x5507 (bvadd (bvadd ?x11504 ?x13119) (bvmul (_ bv65536 64) ((_ zero_extend 56) leaf_6)))))
+(let ((?x9743 ((_ zero_extend 24) leaf_6)))
+(let ((?x11771 (bvmul (_ bv65536 32) ?x9743)))
+(let ((?x252 ((_ zero_extend 24) leaf_5)))
+(let ((?x253 ((_ zero_extend 24) leaf_4)))
+(let ((?x5919 (bvmul (_ bv256 32) ?x253)))
+(let ((?x245 ((_ zero_extend 24) leaf_3)))
+(let ((?x5927 (bvmul (_ bv7 32) ?x245)))
+(let ((?x247 ((_ zero_extend 24) leaf_2)))
+(let ((?x6155 (bvmul (_ bv5 32) ?x247)))
+(let ((?x5926 (bvadd (bvadd ((_ zero_extend 24) leaf_0) (bvmul (_ bv3 32) ((_ zero_extend 24) leaf_1))) ?x6155)))
+(let ((?x11770 (bvadd ?x5926 ?x5927)))
+(let ((?x9757 (bvadd (bvadd (bvadd ?x11770 ?x5919) ?x252) ?x11771)))
+(let (($x11514 (= ?x9757 ((_ extract 31 0) ?x5507))))
+(not $x11514)))))))))))))))))))
 (check-sat)
 (pop 1)
 ; lemma: node 643 (concat, rule 6) bound 1
 (push 1)
 ; benchmark generated from python API
+(declare-fun leaf_6 () (_ BitVec 8))
 (declare-fun leaf_5 () (_ BitVec 8))
 (declare-fun leaf_4 () (_ BitVec 8))
 (declare-fun leaf_3 () (_ BitVec 8))
 (declare-fun leaf_2 () (_ BitVec 8))
 (declare-fun leaf_1 () (_ BitVec 8))
-(declare-fun leaf_6 () (_ BitVec 8))
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x9753 ((_ zero_extend 56) leaf_5)))
-(let ((?x8025 (bvadd (bvadd ((_ zero_extend 56) leaf_0) (bvmul (_ bv65536 64) ((_ zero_extend 56) leaf_6))) (bvmul (_ bv3 64) ((_ zero_extend 56) leaf_1)))))
-(let ((?x9761 (bvadd (bvadd ?x8025 (bvmul (_ bv5 64) ((_ zero_extend 56) leaf_2))) (bvmul (_ bv7 64) ((_ zero_extend 56) leaf_3)))))
-(let ((?x5949 (bvadd (bvadd ?x9761 (bvmul (_ bv256 64) ((_ zero_extend 56) leaf_4))) ?x9753)))
-(let (($x3070 (bvult ?x5949 (_ bv4294967296 64))))
-(not $x3070)))))))
+ (let ((?x13119 ((_ zero_extend 56) leaf_5)))
+(let ((?x3751 (bvadd (bvadd ((_ zero_extend 56) leaf_0) (bvmul (_ bv3 64) ((_ zero_extend 56) leaf_1))) (bvmul (_ bv5 64) ((_ zero_extend 56) leaf_2)))))
+(let ((?x11504 (bvadd (bvadd ?x3751 (bvmul (_ bv7 64) ((_ zero_extend 56) leaf_3))) (bvmul (_ bv256 64) ((_ zero_extend 56) leaf_4)))))
+(let ((?x5507 (bvadd (bvadd ?x11504 ?x13119) (bvmul (_ bv65536 64) ((_ zero_extend 56) leaf_6)))))
+(let (($x11515 (bvult ?x5507 (_ bv4294967296 64))))
+(not $x11515)))))))
 (check-sat)
 (pop 1)
 ; lemma: node 643 (concat, rule 6) recombine
 (push 1)
 ; benchmark generated from python API
+(declare-fun leaf_6 () (_ BitVec 8))
 (declare-fun leaf_5 () (_ BitVec 8))
 (declare-fun leaf_4 () (_ BitVec 8))
 (declare-fun leaf_3 () (_ BitVec 8))
 (declare-fun leaf_2 () (_ BitVec 8))
 (declare-fun leaf_1 () (_ BitVec 8))
-(declare-fun leaf_6 () (_ BitVec 8))
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x9753 ((_ zero_extend 56) leaf_5)))
-(let ((?x8025 (bvadd (bvadd ((_ zero_extend 56) leaf_0) (bvmul (_ bv65536 64) ((_ zero_extend 56) leaf_6))) (bvmul (_ bv3 64) ((_ zero_extend 56) leaf_1)))))
-(let ((?x9761 (bvadd (bvadd ?x8025 (bvmul (_ bv5 64) ((_ zero_extend 56) leaf_2))) (bvmul (_ bv7 64) ((_ zero_extend 56) leaf_3)))))
-(let ((?x5949 (bvadd (bvadd ?x9761 (bvmul (_ bv256 64) ((_ zero_extend 56) leaf_4))) ?x9753)))
-(let (($x3839 (= (bvadd (bvmul (_ bv0 64) (_ bv4294967296 64)) ?x5949) ?x5949)))
-(not $x3839)))))))
+ (let ((?x13119 ((_ zero_extend 56) leaf_5)))
+(let ((?x3751 (bvadd (bvadd ((_ zero_extend 56) leaf_0) (bvmul (_ bv3 64) ((_ zero_extend 56) leaf_1))) (bvmul (_ bv5 64) ((_ zero_extend 56) leaf_2)))))
+(let ((?x11504 (bvadd (bvadd ?x3751 (bvmul (_ bv7 64) ((_ zero_extend 56) leaf_3))) (bvmul (_ bv256 64) ((_ zero_extend 56) leaf_4)))))
+(let ((?x5507 (bvadd (bvadd ?x11504 ?x13119) (bvmul (_ bv65536 64) ((_ zero_extend 56) leaf_6)))))
+(let (($x6214 (= (bvadd (bvmul (_ bv0 64) (_ bv4294967296 64)) ?x5507) ?x5507)))
+(not $x6214)))))))
 (check-sat)
 (pop 1)
 ; lemma: rule 7 (concat)
@@ -786,17 +783,17 @@
 (assert
  (bvult y1 (_ bv256 32)))
 (assert
- (let ((?x5793 (concat x0 x1)))
-(let (($x8505 (= ?x5793 (bvadd (bvmul y0 (_ bv256 32)) y1))))
-(not $x8505))))
+ (let ((?x11429 (concat x0 x1)))
+(let (($x3769 (= ?x11429 (bvadd (bvmul y0 (_ bv256 32)) y1))))
+(not $x3769))))
 (check-sat)
 (pop 1)
 ; lemma: node 761 (concat, rule 7) link 0
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x5966 (= (_ bv0 24) ((_ extract 23 0) (_ bv0 32)))))
-(not $x5966)))
+ (let (($x11519 (= (_ bv0 24) ((_ extract 23 0) (_ bv0 32)))))
+(not $x11519)))
 (check-sat)
 (pop 1)
 ; lemma: node 761 (concat, rule 7) link 1
@@ -804,8 +801,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let (($x3047 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
-(not $x3047)))
+ (let (($x3778 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
+(not $x3778)))
 (check-sat)
 (pop 1)
 ; lemma: node 761 (concat, rule 7) bound 1
@@ -813,9 +810,9 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x247 ((_ zero_extend 24) leaf_0)))
-(let (($x5950 (bvult ?x247 (_ bv256 32))))
-(not $x5950))))
+ (let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let (($x8506 (bvult ?x250 (_ bv256 32))))
+(not $x8506))))
 (check-sat)
 (pop 1)
 ; lemma: node 761 (concat, rule 7) recombine
@@ -823,9 +820,9 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x247 ((_ zero_extend 24) leaf_0)))
-(let (($x6005 (= (bvadd (bvmul (_ bv0 32) (_ bv256 32)) ?x247) ?x247)))
-(not $x6005))))
+ (let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let (($x5951 (= (bvadd (bvmul (_ bv0 32) (_ bv256 32)) ?x250) ?x250)))
+(not $x5951))))
 (check-sat)
 (pop 1)
 ; lemma: rule 8 (concat)
@@ -848,9 +845,9 @@
 (assert
  (bvult y2 (_ bv65536 32)))
 (assert
- (let ((?x5974 (concat x0 x1 x2)))
-(let (($x6006 (= ?x5974 (bvadd (bvadd (bvmul y0 (_ bv16777216 32)) (bvmul y1 (_ bv65536 32))) y2))))
-(not $x6006))))
+ (let ((?x8489 (concat x0 x1 x2)))
+(let (($x2002 (= ?x8489 (bvadd (bvadd (bvmul y0 (_ bv16777216 32)) (bvmul y1 (_ bv65536 32))) y2))))
+(not $x2002))))
 (check-sat)
 (pop 1)
 ; lemma: node 794 (concat, rule 8) link 0
@@ -858,8 +855,8 @@
 ; benchmark generated from python API
 (assert
  (let ((?x989 ((_ extract 7 0) (_ bv0 32))))
-(let (($x3087 (= (_ bv0 8) ?x989)))
-(not $x3087))))
+(let (($x6343 (= (_ bv0 8) ?x989)))
+(not $x6343))))
 (check-sat)
 (pop 1)
 ; lemma: node 794 (concat, rule 8) link 1
@@ -867,8 +864,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let (($x3047 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
-(not $x3047)))
+ (let (($x3778 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
+(not $x3778)))
 (check-sat)
 (pop 1)
 ; lemma: node 794 (concat, rule 8) bound 1
@@ -876,25 +873,25 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x247 ((_ zero_extend 24) leaf_0)))
-(let (($x5950 (bvult ?x247 (_ bv256 32))))
-(not $x5950))))
+ (let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let (($x8506 (bvult ?x250 (_ bv256 32))))
+(not $x8506))))
 (check-sat)
 (pop 1)
 ; lemma: node 794 (concat, rule 8) link 2
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x8000 (= (_ bv0 16) ((_ extract 15 0) (_ bv0 32)))))
-(not $x8000)))
+ (let (($x11990 (= (_ bv0 16) ((_ extract 15 0) (_ bv0 32)))))
+(not $x11990)))
 (check-sat)
 (pop 1)
 ; lemma: node 794 (concat, rule 8) bound 2
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x11775 (bvult (_ bv0 32) (_ bv65536 32))))
-(not $x11775)))
+ (let (($x11993 (bvult (_ bv0 32) (_ bv65536 32))))
+(not $x11993)))
 (check-sat)
 (pop 1)
 ; lemma: node 794 (concat, rule 8) recombine
@@ -902,18 +899,18 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x247 ((_ zero_extend 24) leaf_0)))
-(let ((?x248 (bvmul (_ bv65536 32) ?x247)))
-(let (($x13162 (= (bvadd (bvadd (bvmul (_ bv0 32) (_ bv16777216 32)) (bvmul ?x247 (_ bv65536 32))) (_ bv0 32)) ?x248)))
-(not $x13162)))))
+ (let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let ((?x251 (bvmul (_ bv65536 32) ?x250)))
+(let (($x8009 (= (bvadd (bvadd (bvmul (_ bv0 32) (_ bv16777216 32)) (bvmul ?x250 (_ bv65536 32))) (_ bv0 32)) ?x251)))
+(not $x8009)))))
 (check-sat)
 (pop 1)
 ; lemma: node 812 (concat, rule 7) link 0
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x5966 (= (_ bv0 24) ((_ extract 23 0) (_ bv0 32)))))
-(not $x5966)))
+ (let (($x11519 (= (_ bv0 24) ((_ extract 23 0) (_ bv0 32)))))
+(not $x11519)))
 (check-sat)
 (pop 1)
 ; lemma: node 812 (concat, rule 7) link 1
@@ -921,8 +918,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let (($x3047 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
-(not $x3047)))
+ (let (($x3778 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
+(not $x3778)))
 (check-sat)
 (pop 1)
 ; lemma: node 812 (concat, rule 7) bound 1
@@ -930,9 +927,9 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x247 ((_ zero_extend 24) leaf_0)))
-(let (($x5950 (bvult ?x247 (_ bv256 32))))
-(not $x5950))))
+ (let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let (($x8506 (bvult ?x250 (_ bv256 32))))
+(not $x8506))))
 (check-sat)
 (pop 1)
 ; lemma: node 812 (concat, rule 7) recombine
@@ -940,9 +937,9 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x247 ((_ zero_extend 24) leaf_0)))
-(let (($x6005 (= (bvadd (bvmul (_ bv0 32) (_ bv256 32)) ?x247) ?x247)))
-(not $x6005))))
+ (let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let (($x5951 (= (bvadd (bvmul (_ bv0 32) (_ bv256 32)) ?x250) ?x250)))
+(not $x5951))))
 (check-sat)
 (pop 1)
 ; lemma: node 894 (bvadd)
@@ -950,8 +947,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x13170 (= (bvadd (_ bv7 64) leaf_0) (bvadd leaf_0 (_ bv7 64)))))
-(not $x13170)))
+ (let (($x11506 (= (bvadd (_ bv7 64) leaf_0) (bvadd leaf_0 (_ bv7 64)))))
+(not $x11506)))
 (check-sat)
 (pop 1)
 ; lemma: node 919 (distinct)
@@ -959,8 +956,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1378 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1378)))
+ (let (($x1377 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x1377)))
 (check-sat)
 (pop 1)
 ; lemma: node 920 (distinct)
@@ -968,8 +965,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1378 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1378)))
+ (let (($x1377 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x1377)))
 (check-sat)
 (pop 1)
 ; lemma: node 956 (bvadd)
@@ -977,8 +974,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x13164 (= (bvadd (_ bv6 64) leaf_0) (bvadd leaf_0 (_ bv6 64)))))
-(not $x13164)))
+ (let (($x11996 (= (bvadd (_ bv6 64) leaf_0) (bvadd leaf_0 (_ bv6 64)))))
+(not $x11996)))
 (check-sat)
 (pop 1)
 ; lemma: node 1024 (bvsub)
@@ -986,8 +983,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x12063 (= (bvsub leaf_0 (_ bv65539 64)) (bvadd leaf_0 (_ bv18446744073709486077 64)))))
-(not $x12063)))
+ (let (($x11999 (= (bvsub leaf_0 (_ bv65539 64)) (bvadd leaf_0 (_ bv18446744073709486077 64)))))
+(not $x11999)))
 (check-sat)
 (pop 1)
 ; lemma: node 1036 (bvadd)
@@ -995,8 +992,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x3055 (= (bvadd (_ bv4 64) leaf_0) (bvadd leaf_0 (_ bv4 64)))))
-(not $x3055)))
+ (let (($x11557 (= (bvadd (_ bv4 64) leaf_0) (bvadd leaf_0 (_ bv4 64)))))
+(not $x11557)))
 (check-sat)
 (pop 1)
 ; lemma: node 1039 (bvadd)
@@ -1004,8 +1001,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x11556 (= (bvadd (_ bv3 64) leaf_0) (bvadd leaf_0 (_ bv3 64)))))
-(not $x11556)))
+ (let (($x5263 (= (bvadd (_ bv3 64) leaf_0) (bvadd leaf_0 (_ bv3 64)))))
+(not $x5263)))
 (check-sat)
 (pop 1)
 ; lemma: node 1095 (bvsub)
@@ -1014,8 +1011,8 @@
 (declare-fun leaf_0 () (_ BitVec 64))
 (declare-fun leaf_1 () (_ BitVec 64))
 (assert
- (let (($x13171 (= (bvsub (bvadd leaf_0 (_ bv1 64)) (bvadd leaf_1 (_ bv18446744073709486077 64))) (bvadd (bvadd (bvneg leaf_1) leaf_0) (_ bv65540 64)))))
-(not $x13171)))
+ (let (($x8522 (= (bvsub (bvadd leaf_0 (_ bv1 64)) (bvadd leaf_1 (_ bv18446744073709486077 64))) (bvadd (bvadd (bvneg leaf_1) leaf_0) (_ bv65540 64)))))
+(not $x8522)))
 (check-sat)
 (pop 1)
 ; lemma: node 1115 (bvsub)
@@ -1023,16 +1020,16 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x13172 (= (bvsub leaf_0 (_ bv65536 64)) (bvadd leaf_0 (_ bv18446744073709486080 64)))))
-(not $x13172)))
+ (let (($x8523 (= (bvsub leaf_0 (_ bv65536 64)) (bvadd leaf_0 (_ bv18446744073709486080 64)))))
+(not $x8523)))
 (check-sat)
 (pop 1)
 ; lemma: node 1139 (concat, rule 7) link 0
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x5966 (= (_ bv0 24) ((_ extract 23 0) (_ bv0 32)))))
-(not $x5966)))
+ (let (($x11519 (= (_ bv0 24) ((_ extract 23 0) (_ bv0 32)))))
+(not $x11519)))
 (check-sat)
 (pop 1)
 ; lemma: node 1139 (concat, rule 7) link 1
@@ -1040,8 +1037,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let (($x3047 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
-(not $x3047)))
+ (let (($x3778 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
+(not $x3778)))
 (check-sat)
 (pop 1)
 ; lemma: node 1139 (concat, rule 7) bound 1
@@ -1049,9 +1046,9 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x247 ((_ zero_extend 24) leaf_0)))
-(let (($x5950 (bvult ?x247 (_ bv256 32))))
-(not $x5950))))
+ (let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let (($x8506 (bvult ?x250 (_ bv256 32))))
+(not $x8506))))
 (check-sat)
 (pop 1)
 ; lemma: node 1139 (concat, rule 7) recombine
@@ -1059,17 +1056,17 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x247 ((_ zero_extend 24) leaf_0)))
-(let (($x6005 (= (bvadd (bvmul (_ bv0 32) (_ bv256 32)) ?x247) ?x247)))
-(not $x6005))))
+ (let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let (($x5951 (= (bvadd (bvmul (_ bv0 32) (_ bv256 32)) ?x250) ?x250)))
+(not $x5951))))
 (check-sat)
 (pop 1)
 ; lemma: node 1146 (concat, rule 7) link 0
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x5966 (= (_ bv0 24) ((_ extract 23 0) (_ bv0 32)))))
-(not $x5966)))
+ (let (($x11519 (= (_ bv0 24) ((_ extract 23 0) (_ bv0 32)))))
+(not $x11519)))
 (check-sat)
 (pop 1)
 ; lemma: node 1146 (concat, rule 7) link 1
@@ -1077,8 +1074,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let (($x3047 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
-(not $x3047)))
+ (let (($x3778 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
+(not $x3778)))
 (check-sat)
 (pop 1)
 ; lemma: node 1146 (concat, rule 7) bound 1
@@ -1086,9 +1083,9 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x247 ((_ zero_extend 24) leaf_0)))
-(let (($x5950 (bvult ?x247 (_ bv256 32))))
-(not $x5950))))
+ (let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let (($x8506 (bvult ?x250 (_ bv256 32))))
+(not $x8506))))
 (check-sat)
 (pop 1)
 ; lemma: node 1146 (concat, rule 7) recombine
@@ -1096,17 +1093,17 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x247 ((_ zero_extend 24) leaf_0)))
-(let (($x6005 (= (bvadd (bvmul (_ bv0 32) (_ bv256 32)) ?x247) ?x247)))
-(not $x6005))))
+ (let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let (($x5951 (= (bvadd (bvmul (_ bv0 32) (_ bv256 32)) ?x250) ?x250)))
+(not $x5951))))
 (check-sat)
 (pop 1)
 ; lemma: node 1154 (concat, rule 7) link 0
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x5966 (= (_ bv0 24) ((_ extract 23 0) (_ bv0 32)))))
-(not $x5966)))
+ (let (($x11519 (= (_ bv0 24) ((_ extract 23 0) (_ bv0 32)))))
+(not $x11519)))
 (check-sat)
 (pop 1)
 ; lemma: node 1154 (concat, rule 7) link 1
@@ -1114,8 +1111,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let (($x3047 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
-(not $x3047)))
+ (let (($x3778 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
+(not $x3778)))
 (check-sat)
 (pop 1)
 ; lemma: node 1154 (concat, rule 7) bound 1
@@ -1123,9 +1120,9 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x247 ((_ zero_extend 24) leaf_0)))
-(let (($x5950 (bvult ?x247 (_ bv256 32))))
-(not $x5950))))
+ (let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let (($x8506 (bvult ?x250 (_ bv256 32))))
+(not $x8506))))
 (check-sat)
 (pop 1)
 ; lemma: node 1154 (concat, rule 7) recombine
@@ -1133,17 +1130,17 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x247 ((_ zero_extend 24) leaf_0)))
-(let (($x6005 (= (bvadd (bvmul (_ bv0 32) (_ bv256 32)) ?x247) ?x247)))
-(not $x6005))))
+ (let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let (($x5951 (= (bvadd (bvmul (_ bv0 32) (_ bv256 32)) ?x250) ?x250)))
+(not $x5951))))
 (check-sat)
 (pop 1)
 ; lemma: node 1161 (concat, rule 7) link 0
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x5966 (= (_ bv0 24) ((_ extract 23 0) (_ bv0 32)))))
-(not $x5966)))
+ (let (($x11519 (= (_ bv0 24) ((_ extract 23 0) (_ bv0 32)))))
+(not $x11519)))
 (check-sat)
 (pop 1)
 ; lemma: node 1161 (concat, rule 7) link 1
@@ -1151,8 +1148,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let (($x3047 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
-(not $x3047)))
+ (let (($x3778 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
+(not $x3778)))
 (check-sat)
 (pop 1)
 ; lemma: node 1161 (concat, rule 7) bound 1
@@ -1160,9 +1157,9 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x247 ((_ zero_extend 24) leaf_0)))
-(let (($x5950 (bvult ?x247 (_ bv256 32))))
-(not $x5950))))
+ (let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let (($x8506 (bvult ?x250 (_ bv256 32))))
+(not $x8506))))
 (check-sat)
 (pop 1)
 ; lemma: node 1161 (concat, rule 7) recombine
@@ -1170,9 +1167,9 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x247 ((_ zero_extend 24) leaf_0)))
-(let (($x6005 (= (bvadd (bvmul (_ bv0 32) (_ bv256 32)) ?x247) ?x247)))
-(not $x6005))))
+ (let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let (($x5951 (= (bvadd (bvmul (_ bv0 32) (_ bv256 32)) ?x250) ?x250)))
+(not $x5951))))
 (check-sat)
 (pop 1)
 ; lemma: node 1183 (bvadd)
@@ -1180,8 +1177,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x8531 (= (bvadd (_ bv2 64) leaf_0) (bvadd leaf_0 (_ bv2 64)))))
-(not $x8531)))
+ (let (($x12012 (= (bvadd (_ bv2 64) leaf_0) (bvadd leaf_0 (_ bv2 64)))))
+(not $x12012)))
 (check-sat)
 (pop 1)
 ; lemma: rule 9 (concat)
@@ -1204,301 +1201,305 @@
 (assert
  (bvult y2 (_ bv4 32)))
 (assert
- (let ((?x13182 (concat x0 x1 x2)))
-(let (($x9781 (= ?x13182 (bvadd (bvadd (bvmul y0 (_ bv1024 32)) (bvmul y1 (_ bv4 32))) y2))))
-(not $x9781))))
+ (let ((?x8004 (concat x0 x1 x2)))
+(let (($x7995 (= ?x8004 (bvadd (bvadd (bvmul y0 (_ bv1024 32)) (bvmul y1 (_ bv4 32))) y2))))
+(not $x7995))))
 (check-sat)
 (pop 1)
-; lemma: node 1246 (concat, rule 9) link 0
+; lemma: node 1248 (concat, rule 9) link 0
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x6046 (= (_ bv0 22) ((_ extract 21 0) (_ bv0 32)))))
-(not $x6046)))
+ (let (($x11776 (= (_ bv0 22) ((_ extract 21 0) (_ bv0 32)))))
+(not $x11776)))
 (check-sat)
 (pop 1)
-; lemma: node 1246 (concat, rule 9) link 1
-(push 1)
-; benchmark generated from python API
-(declare-fun leaf_0 () (_ BitVec 8))
-(assert
- (let (($x3047 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
-(not $x3047)))
-(check-sat)
-(pop 1)
-; lemma: node 1246 (concat, rule 9) bound 1
+; lemma: node 1248 (concat, rule 9) link 1
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x247 ((_ zero_extend 24) leaf_0)))
-(let (($x5950 (bvult ?x247 (_ bv256 32))))
-(not $x5950))))
+ (let (($x3778 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
+(not $x3778)))
 (check-sat)
 (pop 1)
-; lemma: node 1246 (concat, rule 9) link 2
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x8037 (= (_ bv0 2) ((_ extract 1 0) (_ bv0 32)))))
-(not $x8037)))
-(check-sat)
-(pop 1)
-; lemma: node 1246 (concat, rule 9) bound 2
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x9783 (bvult (_ bv0 32) (_ bv4 32))))
-(not $x9783)))
-(check-sat)
-(pop 1)
-; lemma: node 1246 (concat, rule 9) recombine
+; lemma: node 1248 (concat, rule 9) bound 1
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x6638 (bvadd (bvadd (bvmul (_ bv0 32) (_ bv1024 32)) (bvmul ((_ zero_extend 24) leaf_0) (_ bv4 32))) (_ bv0 32))))
-(let (($x6069 (= ?x6638 (bvmul (_ bv4 32) ((_ zero_extend 24) leaf_0)))))
-(not $x6069))))
+ (let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let (($x8506 (bvult ?x250 (_ bv256 32))))
+(not $x8506))))
 (check-sat)
 (pop 1)
-; lemma: node 1280 (distinct)
+; lemma: node 1248 (concat, rule 9) link 2
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x8001 (= (_ bv0 2) ((_ extract 1 0) (_ bv0 32)))))
+(not $x8001)))
+(check-sat)
+(pop 1)
+; lemma: node 1248 (concat, rule 9) bound 2
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x12907 (bvult (_ bv0 32) (_ bv4 32))))
+(not $x12907)))
+(check-sat)
+(pop 1)
+; lemma: node 1248 (concat, rule 9) recombine
+(push 1)
+; benchmark generated from python API
+(declare-fun leaf_0 () (_ BitVec 8))
+(assert
+ (let ((?x9480 (bvadd (bvadd (bvmul (_ bv0 32) (_ bv1024 32)) (bvmul ((_ zero_extend 24) leaf_0) (_ bv4 32))) (_ bv0 32))))
+(let (($x9481 (= ?x9480 (bvmul (_ bv4 32) ((_ zero_extend 24) leaf_0)))))
+(not $x9481))))
+(check-sat)
+(pop 1)
+; lemma: node 1282 (distinct)
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1378 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1378)))
+ (let (($x1377 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x1377)))
 (check-sat)
 (pop 1)
-; lemma: node 1287 (distinct)
+; lemma: node 1289 (distinct)
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let (($x8455 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x8455)))
+ (let (($x13166 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x13166)))
 (check-sat)
 (pop 1)
-; lemma: node 1290 (concat, rule 4) link 0
+; lemma: node 1292 (concat, rule 4) link 0
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x5334 (= (_ bv0 16) ((_ extract 15 0) (_ bv0 24)))))
-(not $x5334)))
+ (let (($x13106 (= (_ bv0 16) ((_ extract 15 0) (_ bv0 24)))))
+(not $x13106)))
 (check-sat)
 (pop 1)
-; lemma: node 1290 (concat, rule 4) link 1
+; lemma: node 1292 (concat, rule 4) link 1
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let (($x13115 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 16) leaf_0)))))
-(not $x13115)))
+ (let (($x3840 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 16) leaf_0)))))
+(not $x3840)))
 (check-sat)
 (pop 1)
-; lemma: node 1290 (concat, rule 4) bound 1
+; lemma: node 1292 (concat, rule 4) bound 1
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x1354 ((_ zero_extend 16) leaf_0)))
-(let (($x13112 (bvult ?x1354 (_ bv256 24))))
-(not $x13112))))
+ (let ((?x236 ((_ zero_extend 16) leaf_0)))
+(let (($x5775 (bvult ?x236 (_ bv256 24))))
+(not $x5775))))
 (check-sat)
 (pop 1)
-; lemma: node 1290 (concat, rule 4) recombine
+; lemma: node 1292 (concat, rule 4) recombine
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x1354 ((_ zero_extend 16) leaf_0)))
-(let (($x849 (= (bvadd (bvmul (_ bv0 24) (_ bv256 24)) ?x1354) ?x1354)))
-(not $x849))))
+ (let ((?x236 ((_ zero_extend 16) leaf_0)))
+(let (($x842 (= (bvadd (bvmul (_ bv0 24) (_ bv256 24)) ?x236) ?x236)))
+(not $x842))))
 (check-sat)
 (pop 1)
-; lemma: node 1303 (concat, rule 6) link 0
+; lemma: node 1305 (concat, rule 6) link 0
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x12012 (= (_ bv0 32) ((_ extract 31 0) (_ bv0 64)))))
-(not $x12012)))
+ (let (($x8515 (= (_ bv0 32) ((_ extract 31 0) (_ bv0 64)))))
+(not $x8515)))
 (check-sat)
 (pop 1)
-; lemma: node 1303 (concat, rule 6) link 1
+; lemma: node 1305 (concat, rule 6) link 1
 (push 1)
 ; benchmark generated from python API
+(declare-fun leaf_0 () (_ BitVec 8))
 (declare-fun leaf_5 () (_ BitVec 8))
 (declare-fun leaf_6 () (_ BitVec 8))
 (declare-fun leaf_4 () (_ BitVec 8))
 (declare-fun leaf_3 () (_ BitVec 8))
 (declare-fun leaf_2 () (_ BitVec 8))
-(declare-fun leaf_0 () (_ BitVec 8))
 (declare-fun leaf_1 () (_ BitVec 8))
 (assert
- (let ((?x9753 ((_ zero_extend 56) leaf_5)))
-(let ((?x8007 (bvadd (bvadd ((_ zero_extend 56) leaf_1) (bvmul (_ bv65536 64) ((_ zero_extend 56) leaf_0))) (bvmul (_ bv3 64) ((_ zero_extend 56) leaf_2)))))
-(let ((?x6029 (bvadd (bvadd ?x8007 (bvmul (_ bv5 64) ((_ zero_extend 56) leaf_3))) (bvmul (_ bv7 64) ((_ zero_extend 56) leaf_4)))))
-(let ((?x6318 (bvadd (bvadd ?x6029 (bvmul (_ bv256 64) ((_ zero_extend 56) leaf_6))) ?x9753)))
-(let ((?x250 ((_ zero_extend 24) leaf_5)))
-(let ((?x11986 ((_ zero_extend 24) leaf_6)))
-(let ((?x9479 (bvmul (_ bv256 32) ?x11986)))
-(let ((?x241 (bvadd (bvadd ((_ zero_extend 24) leaf_1) (bvmul (_ bv65536 32) ((_ zero_extend 24) leaf_0))) (bvmul (_ bv3 32) ((_ zero_extend 24) leaf_2)))))
-(let ((?x243 (bvadd (bvadd ?x241 (bvmul (_ bv5 32) ((_ zero_extend 24) leaf_3))) (bvmul (_ bv7 32) ((_ zero_extend 24) leaf_4)))))
-(let ((?x843 (bvadd (bvadd ?x243 ?x9479) ?x250)))
-(let (($x13179 (= ?x843 ((_ extract 31 0) ?x6318))))
-(not $x13179)))))))))))))
+ (let ((?x13119 ((_ zero_extend 56) leaf_5)))
+(let ((?x11997 (bvadd (bvadd ((_ zero_extend 56) leaf_1) (bvmul (_ bv3 64) ((_ zero_extend 56) leaf_2))) (bvmul (_ bv5 64) ((_ zero_extend 56) leaf_3)))))
+(let ((?x11513 (bvadd (bvadd ?x11997 (bvmul (_ bv7 64) ((_ zero_extend 56) leaf_4))) (bvmul (_ bv256 64) ((_ zero_extend 56) leaf_6)))))
+(let ((?x6310 (bvadd (bvadd ?x11513 ?x13119) (bvmul (_ bv65536 64) ((_ zero_extend 56) leaf_0)))))
+(let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let ((?x251 (bvmul (_ bv65536 32) ?x250)))
+(let ((?x252 ((_ zero_extend 24) leaf_5)))
+(let ((?x9743 ((_ zero_extend 24) leaf_6)))
+(let ((?x13165 (bvmul (_ bv256 32) ?x9743)))
+(let ((?x241 (bvadd (bvadd ((_ zero_extend 24) leaf_1) (bvmul (_ bv3 32) ((_ zero_extend 24) leaf_2))) (bvmul (_ bv5 32) ((_ zero_extend 24) leaf_3)))))
+(let ((?x242 (bvadd ?x241 (bvmul (_ bv7 32) ((_ zero_extend 24) leaf_4)))))
+(let ((?x12713 (bvadd (bvadd (bvadd ?x242 ?x13165) ?x252) ?x251)))
+(let (($x9782 (= ?x12713 ((_ extract 31 0) ?x6310))))
+(not $x9782)))))))))))))))
 (check-sat)
 (pop 1)
-; lemma: node 1303 (concat, rule 6) bound 1
+; lemma: node 1305 (concat, rule 6) bound 1
 (push 1)
 ; benchmark generated from python API
+(declare-fun leaf_0 () (_ BitVec 8))
 (declare-fun leaf_5 () (_ BitVec 8))
 (declare-fun leaf_6 () (_ BitVec 8))
 (declare-fun leaf_4 () (_ BitVec 8))
 (declare-fun leaf_3 () (_ BitVec 8))
 (declare-fun leaf_2 () (_ BitVec 8))
-(declare-fun leaf_0 () (_ BitVec 8))
 (declare-fun leaf_1 () (_ BitVec 8))
 (assert
- (let ((?x9753 ((_ zero_extend 56) leaf_5)))
-(let ((?x8007 (bvadd (bvadd ((_ zero_extend 56) leaf_1) (bvmul (_ bv65536 64) ((_ zero_extend 56) leaf_0))) (bvmul (_ bv3 64) ((_ zero_extend 56) leaf_2)))))
-(let ((?x6029 (bvadd (bvadd ?x8007 (bvmul (_ bv5 64) ((_ zero_extend 56) leaf_3))) (bvmul (_ bv7 64) ((_ zero_extend 56) leaf_4)))))
-(let ((?x6318 (bvadd (bvadd ?x6029 (bvmul (_ bv256 64) ((_ zero_extend 56) leaf_6))) ?x9753)))
-(let (($x8454 (bvult ?x6318 (_ bv4294967296 64))))
-(not $x8454)))))))
+ (let ((?x13119 ((_ zero_extend 56) leaf_5)))
+(let ((?x11997 (bvadd (bvadd ((_ zero_extend 56) leaf_1) (bvmul (_ bv3 64) ((_ zero_extend 56) leaf_2))) (bvmul (_ bv5 64) ((_ zero_extend 56) leaf_3)))))
+(let ((?x11513 (bvadd (bvadd ?x11997 (bvmul (_ bv7 64) ((_ zero_extend 56) leaf_4))) (bvmul (_ bv256 64) ((_ zero_extend 56) leaf_6)))))
+(let ((?x6310 (bvadd (bvadd ?x11513 ?x13119) (bvmul (_ bv65536 64) ((_ zero_extend 56) leaf_0)))))
+(let (($x9783 (bvult ?x6310 (_ bv4294967296 64))))
+(not $x9783)))))))
 (check-sat)
 (pop 1)
-; lemma: node 1303 (concat, rule 6) recombine
+; lemma: node 1305 (concat, rule 6) recombine
 (push 1)
 ; benchmark generated from python API
+(declare-fun leaf_0 () (_ BitVec 8))
 (declare-fun leaf_5 () (_ BitVec 8))
 (declare-fun leaf_6 () (_ BitVec 8))
 (declare-fun leaf_4 () (_ BitVec 8))
 (declare-fun leaf_3 () (_ BitVec 8))
 (declare-fun leaf_2 () (_ BitVec 8))
-(declare-fun leaf_0 () (_ BitVec 8))
 (declare-fun leaf_1 () (_ BitVec 8))
 (assert
- (let ((?x9753 ((_ zero_extend 56) leaf_5)))
-(let ((?x8007 (bvadd (bvadd ((_ zero_extend 56) leaf_1) (bvmul (_ bv65536 64) ((_ zero_extend 56) leaf_0))) (bvmul (_ bv3 64) ((_ zero_extend 56) leaf_2)))))
-(let ((?x6029 (bvadd (bvadd ?x8007 (bvmul (_ bv5 64) ((_ zero_extend 56) leaf_3))) (bvmul (_ bv7 64) ((_ zero_extend 56) leaf_4)))))
-(let ((?x6318 (bvadd (bvadd ?x6029 (bvmul (_ bv256 64) ((_ zero_extend 56) leaf_6))) ?x9753)))
-(let (($x3168 (= (bvadd (bvmul (_ bv0 64) (_ bv4294967296 64)) ?x6318) ?x6318)))
-(not $x3168)))))))
+ (let ((?x13119 ((_ zero_extend 56) leaf_5)))
+(let ((?x11997 (bvadd (bvadd ((_ zero_extend 56) leaf_1) (bvmul (_ bv3 64) ((_ zero_extend 56) leaf_2))) (bvmul (_ bv5 64) ((_ zero_extend 56) leaf_3)))))
+(let ((?x11513 (bvadd (bvadd ?x11997 (bvmul (_ bv7 64) ((_ zero_extend 56) leaf_4))) (bvmul (_ bv256 64) ((_ zero_extend 56) leaf_6)))))
+(let ((?x6310 (bvadd (bvadd ?x11513 ?x13119) (bvmul (_ bv65536 64) ((_ zero_extend 56) leaf_0)))))
+(let (($x12711 (= (bvadd (bvmul (_ bv0 64) (_ bv4294967296 64)) ?x6310) ?x6310)))
+(not $x12711)))))))
 (check-sat)
 (pop 1)
-; lemma: node 1316 (concat, rule 4) link 0
+; lemma: node 1318 (concat, rule 4) link 0
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x5334 (= (_ bv0 16) ((_ extract 15 0) (_ bv0 24)))))
-(not $x5334)))
+ (let (($x13106 (= (_ bv0 16) ((_ extract 15 0) (_ bv0 24)))))
+(not $x13106)))
 (check-sat)
 (pop 1)
-; lemma: node 1316 (concat, rule 4) link 1
-(push 1)
-; benchmark generated from python API
-(declare-fun leaf_0 () (_ BitVec 8))
-(assert
- (let (($x13115 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 16) leaf_0)))))
-(not $x13115)))
-(check-sat)
-(pop 1)
-; lemma: node 1316 (concat, rule 4) bound 1
+; lemma: node 1318 (concat, rule 4) link 1
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x1354 ((_ zero_extend 16) leaf_0)))
-(let (($x13112 (bvult ?x1354 (_ bv256 24))))
-(not $x13112))))
+ (let (($x3840 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 16) leaf_0)))))
+(not $x3840)))
 (check-sat)
 (pop 1)
-; lemma: node 1316 (concat, rule 4) recombine
+; lemma: node 1318 (concat, rule 4) bound 1
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x1354 ((_ zero_extend 16) leaf_0)))
-(let (($x849 (= (bvadd (bvmul (_ bv0 24) (_ bv256 24)) ?x1354) ?x1354)))
-(not $x849))))
+ (let ((?x236 ((_ zero_extend 16) leaf_0)))
+(let (($x5775 (bvult ?x236 (_ bv256 24))))
+(not $x5775))))
 (check-sat)
 (pop 1)
-; lemma: node 1317 (distinct)
+; lemma: node 1318 (concat, rule 4) recombine
+(push 1)
+; benchmark generated from python API
+(declare-fun leaf_0 () (_ BitVec 8))
+(assert
+ (let ((?x236 ((_ zero_extend 16) leaf_0)))
+(let (($x842 (= (bvadd (bvmul (_ bv0 24) (_ bv256 24)) ?x236) ?x236)))
+(not $x842))))
+(check-sat)
+(pop 1)
+; lemma: node 1319 (distinct)
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1378 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1378)))
+ (let (($x1377 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x1377)))
 (check-sat)
 (pop 1)
-; lemma: node 1329 (concat, rule 4) link 0
+; lemma: node 1331 (concat, rule 4) link 0
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x5334 (= (_ bv0 16) ((_ extract 15 0) (_ bv0 24)))))
-(not $x5334)))
+ (let (($x13106 (= (_ bv0 16) ((_ extract 15 0) (_ bv0 24)))))
+(not $x13106)))
 (check-sat)
 (pop 1)
-; lemma: node 1329 (concat, rule 4) link 1
-(push 1)
-; benchmark generated from python API
-(declare-fun leaf_0 () (_ BitVec 8))
-(assert
- (let (($x13115 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 16) leaf_0)))))
-(not $x13115)))
-(check-sat)
-(pop 1)
-; lemma: node 1329 (concat, rule 4) bound 1
+; lemma: node 1331 (concat, rule 4) link 1
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x1354 ((_ zero_extend 16) leaf_0)))
-(let (($x13112 (bvult ?x1354 (_ bv256 24))))
-(not $x13112))))
+ (let (($x3840 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 16) leaf_0)))))
+(not $x3840)))
 (check-sat)
 (pop 1)
-; lemma: node 1329 (concat, rule 4) recombine
+; lemma: node 1331 (concat, rule 4) bound 1
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x1354 ((_ zero_extend 16) leaf_0)))
-(let (($x849 (= (bvadd (bvmul (_ bv0 24) (_ bv256 24)) ?x1354) ?x1354)))
-(not $x849))))
+ (let ((?x236 ((_ zero_extend 16) leaf_0)))
+(let (($x5775 (bvult ?x236 (_ bv256 24))))
+(not $x5775))))
 (check-sat)
 (pop 1)
-; lemma: node 1331 (distinct)
+; lemma: node 1331 (concat, rule 4) recombine
+(push 1)
+; benchmark generated from python API
+(declare-fun leaf_0 () (_ BitVec 8))
+(assert
+ (let ((?x236 ((_ zero_extend 16) leaf_0)))
+(let (($x842 (= (bvadd (bvmul (_ bv0 24) (_ bv256 24)) ?x236) ?x236)))
+(not $x842))))
+(check-sat)
+(pop 1)
+; lemma: node 1333 (distinct)
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1378 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1378)))
+ (let (($x1377 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x1377)))
 (check-sat)
 (pop 1)
 ; lemma: node 1334 (bvadd)
 (push 1)
 ; benchmark generated from python API
+(declare-fun leaf_0 () (_ BitVec 8))
 (declare-fun leaf_5 () (_ BitVec 8))
 (declare-fun leaf_6 () (_ BitVec 8))
 (declare-fun leaf_4 () (_ BitVec 8))
 (declare-fun leaf_3 () (_ BitVec 8))
 (declare-fun leaf_2 () (_ BitVec 8))
-(declare-fun leaf_0 () (_ BitVec 8))
 (declare-fun leaf_1 () (_ BitVec 8))
 (assert
- (let ((?x250 ((_ zero_extend 24) leaf_5)))
-(let ((?x11986 ((_ zero_extend 24) leaf_6)))
-(let ((?x9479 (bvmul (_ bv256 32) ?x11986)))
-(let ((?x241 (bvadd (bvadd ((_ zero_extend 24) leaf_1) (bvmul (_ bv65536 32) ((_ zero_extend 24) leaf_0))) (bvmul (_ bv3 32) ((_ zero_extend 24) leaf_2)))))
-(let ((?x243 (bvadd (bvadd ?x241 (bvmul (_ bv5 32) ((_ zero_extend 24) leaf_3))) (bvmul (_ bv7 32) ((_ zero_extend 24) leaf_4)))))
-(let ((?x843 (bvadd (bvadd ?x243 ?x9479) ?x250)))
-(let (($x8029 (= (bvadd (bvadd ?x243 ?x250) ?x9479) ?x843)))
-(not $x8029)))))))))
+ (let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let ((?x251 (bvmul (_ bv65536 32) ?x250)))
+(let ((?x252 ((_ zero_extend 24) leaf_5)))
+(let ((?x9743 ((_ zero_extend 24) leaf_6)))
+(let ((?x13165 (bvmul (_ bv256 32) ?x9743)))
+(let ((?x241 (bvadd (bvadd ((_ zero_extend 24) leaf_1) (bvmul (_ bv3 32) ((_ zero_extend 24) leaf_2))) (bvmul (_ bv5 32) ((_ zero_extend 24) leaf_3)))))
+(let ((?x242 (bvadd ?x241 (bvmul (_ bv7 32) ((_ zero_extend 24) leaf_4)))))
+(let ((?x12713 (bvadd (bvadd (bvadd ?x242 ?x13165) ?x252) ?x251)))
+(let (($x9784 (= (bvadd (bvadd (bvadd ?x242 ?x252) ?x251) ?x13165) ?x12713)))
+(not $x9784)))))))))))
 (check-sat)
 (pop 1)
 ; lemma: rule 10 (concat)
@@ -1515,9 +1516,9 @@
 (assert
  (bvult y1 (_ bv65536 24)))
 (assert
- (let ((?x9497 (concat x0 x1)))
-(let (($x8466 (= ?x9497 (bvadd (bvmul y0 (_ bv65536 24)) y1))))
-(not $x8466))))
+ (let ((?x13179 (concat x0 x1)))
+(let (($x9498 (= ?x13179 (bvadd (bvmul y0 (_ bv65536 24)) y1))))
+(not $x9498))))
 (check-sat)
 (pop 1)
 ; lemma: node 1341 (concat, rule 10) link 0
@@ -1525,24 +1526,24 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let (($x13115 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 16) leaf_0)))))
-(not $x13115)))
+ (let (($x3840 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 16) leaf_0)))))
+(not $x3840)))
 (check-sat)
 (pop 1)
 ; lemma: node 1341 (concat, rule 10) link 1
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x5334 (= (_ bv0 16) ((_ extract 15 0) (_ bv0 24)))))
-(not $x5334)))
+ (let (($x13106 (= (_ bv0 16) ((_ extract 15 0) (_ bv0 24)))))
+(not $x13106)))
 (check-sat)
 (pop 1)
 ; lemma: node 1341 (concat, rule 10) bound 1
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x8472 (bvult (_ bv0 24) (_ bv65536 24))))
-(not $x8472)))
+ (let (($x13183 (bvult (_ bv0 24) (_ bv65536 24))))
+(not $x13183)))
 (check-sat)
 (pop 1)
 ; lemma: node 1341 (concat, rule 10) recombine
@@ -1550,39 +1551,39 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x1354 ((_ zero_extend 16) leaf_0)))
-(let ((?x1356 (bvmul (_ bv65536 24) ?x1354)))
-(let (($x6654 (= (bvadd (bvmul ?x1354 (_ bv65536 24)) (_ bv0 24)) ?x1356)))
-(not $x6654)))))
+ (let ((?x236 ((_ zero_extend 16) leaf_0)))
+(let ((?x237 (bvmul (_ bv65536 24) ?x236)))
+(let (($x12064 (= (bvadd (bvmul ?x236 (_ bv65536 24)) (_ bv0 24)) ?x237)))
+(not $x12064)))))
 (check-sat)
 (pop 1)
-; lemma: node 1428 (bvadd)
+; lemma: node 1342 (distinct)
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x13167 (= (bvadd (_ bv5 64) leaf_0) (bvadd leaf_0 (_ bv5 64)))))
-(not $x13167)))
+ (let (($x1377 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x1377)))
 (check-sat)
 (pop 1)
-; lemma: node 1432 (bvadd)
+; lemma: node 1429 (bvadd)
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let ((?x6014 (bvadd leaf_0 (_ bv1 64))))
-(let ((?x8463 (bvadd (_ bv1 64) leaf_0)))
-(let (($x8464 (= ?x8463 ?x6014)))
-(not $x8464)))))
+ (let (($x5982 (= (bvadd (_ bv5 64) leaf_0) (bvadd leaf_0 (_ bv5 64)))))
+(not $x5982)))
 (check-sat)
 (pop 1)
-; lemma: node 1798 (distinct)
+; lemma: node 1433 (bvadd)
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1378 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1378)))
+ (let ((?x10846 (bvadd leaf_0 (_ bv1 64))))
+(let ((?x3157 (bvadd (_ bv1 64) leaf_0)))
+(let (($x9500 (= ?x3157 ?x10846)))
+(not $x9500)))))
 (check-sat)
 (pop 1)
 ; lemma: node 2031 (distinct)
@@ -1590,8 +1591,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1378 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1378)))
+ (let (($x1377 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x1377)))
 (check-sat)
 (pop 1)
 ; lemma: node 2036 (distinct)
@@ -1599,8 +1600,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1378 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1378)))
+ (let (($x1377 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x1377)))
 (check-sat)
 (pop 1)
 ; lemma: node 2073 (distinct)
@@ -1608,8 +1609,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1378 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1378)))
+ (let (($x1377 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x1377)))
 (check-sat)
 (pop 1)
 ; lemma: node 2074 (distinct)
@@ -1617,8 +1618,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1378 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1378)))
+ (let (($x1377 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x1377)))
 (check-sat)
 (pop 1)
 ; lemma: node 2076 (bvmul)
@@ -1626,8 +1627,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let (($x9501 (= (bvmul (_ bv4294967295 32) ((_ zero_extend 24) leaf_0)) (bvneg ((_ zero_extend 24) leaf_0)))))
-(not $x9501)))
+ (let (($x3168 (= (bvmul (_ bv4294967295 32) ((_ zero_extend 24) leaf_0)) (bvneg ((_ zero_extend 24) leaf_0)))))
+(not $x3168)))
 (check-sat)
 (pop 1)
 ; lemma: node 3660 (bvadd)
@@ -1639,18 +1640,19 @@
 (declare-fun leaf_1 () (_ BitVec 8))
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x251 ((_ zero_extend 24) leaf_4)))
-(let ((?x253 ((_ zero_extend 24) leaf_3)))
-(let ((?x4101 (bvmul (_ bv7 32) ?x253)))
-(let ((?x245 ((_ zero_extend 24) leaf_2)))
-(let ((?x1921 (bvmul (_ bv5 32) ?x245)))
-(let ((?x8476 (bvadd (bvadd ((_ zero_extend 24) leaf_0) (bvmul (_ bv3 32) ((_ zero_extend 24) leaf_1))) ?x1921)))
-(let ((?x5408 (bvadd (bvadd ?x8476 ?x4101) ?x251)))
+ (let ((?x253 ((_ zero_extend 24) leaf_4)))
+(let ((?x245 ((_ zero_extend 24) leaf_3)))
+(let ((?x5927 (bvmul (_ bv7 32) ?x245)))
+(let ((?x247 ((_ zero_extend 24) leaf_2)))
+(let ((?x6155 (bvmul (_ bv5 32) ?x247)))
+(let ((?x5926 (bvadd (bvadd ((_ zero_extend 24) leaf_0) (bvmul (_ bv3 32) ((_ zero_extend 24) leaf_1))) ?x6155)))
+(let ((?x11770 (bvadd ?x5926 ?x5927)))
+(let ((?x6647 (bvadd ?x11770 ?x253)))
 (let ((?x239 ((_ zero_extend 24) leaf_1)))
-(let ((?x247 ((_ zero_extend 24) leaf_0)))
-(let ((?x6094 (bvadd ?x247 ?x239 ?x245 (bvneg ?x253) ?x251 (bvmul (_ bv8 32) ?x253) (bvmul (_ bv4 32) ?x245) (bvmul (_ bv2 32) ?x239))))
-(let (($x3950 (= ?x6094 ?x5408)))
-(not $x3950)))))))))))))
+(let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let ((?x6655 (bvadd ?x250 ?x239 ?x247 (bvneg ?x245) ?x253 (bvmul (_ bv8 32) ?x245) (bvmul (_ bv4 32) ?x247) (bvmul (_ bv2 32) ?x239))))
+(let (($x3164 (= ?x6655 ?x6647)))
+(not $x3164))))))))))))))
 (check-sat)
 (pop 1)
 ; lemma: rule 11 (concat)
@@ -1673,17 +1675,17 @@
 (assert
  (bvult y2 (_ bv8 32)))
 (assert
- (let ((?x12961 (concat x0 x1 x2)))
-(let (($x3159 (= ?x12961 (bvadd (bvadd (bvmul y0 (_ bv2048 32)) (bvmul y1 (_ bv8 32))) y2))))
-(not $x3159))))
+ (let ((?x12951 (concat x0 x1 x2)))
+(let (($x3951 (= ?x12951 (bvadd (bvadd (bvmul y0 (_ bv2048 32)) (bvmul y1 (_ bv8 32))) y2))))
+(not $x3951))))
 (check-sat)
 (pop 1)
 ; lemma: node 3678 (concat, rule 11) link 0
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x9506 (= (_ bv0 21) ((_ extract 20 0) (_ bv0 32)))))
-(not $x9506)))
+ (let (($x3158 (= (_ bv0 21) ((_ extract 20 0) (_ bv0 32)))))
+(not $x3158)))
 (check-sat)
 (pop 1)
 ; lemma: node 3678 (concat, rule 11) link 1
@@ -1691,8 +1693,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let (($x3047 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
-(not $x3047)))
+ (let (($x3778 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
+(not $x3778)))
 (check-sat)
 (pop 1)
 ; lemma: node 3678 (concat, rule 11) bound 1
@@ -1700,25 +1702,25 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x247 ((_ zero_extend 24) leaf_0)))
-(let (($x5950 (bvult ?x247 (_ bv256 32))))
-(not $x5950))))
+ (let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let (($x8506 (bvult ?x250 (_ bv256 32))))
+(not $x8506))))
 (check-sat)
 (pop 1)
 ; lemma: node 3678 (concat, rule 11) link 2
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x6589 (= (_ bv0 3) ((_ extract 2 0) (_ bv0 32)))))
-(not $x6589)))
+ (let (($x9506 (= (_ bv0 3) ((_ extract 2 0) (_ bv0 32)))))
+(not $x9506)))
 (check-sat)
 (pop 1)
 ; lemma: node 3678 (concat, rule 11) bound 2
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x6597 (bvult (_ bv0 32) (_ bv8 32))))
-(not $x6597)))
+ (let (($x9507 (bvult (_ bv0 32) (_ bv8 32))))
+(not $x9507)))
 (check-sat)
 (pop 1)
 ; lemma: node 3678 (concat, rule 11) recombine
@@ -1726,9 +1728,9 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x6557 (bvadd (bvadd (bvmul (_ bv0 32) (_ bv2048 32)) (bvmul ((_ zero_extend 24) leaf_0) (_ bv8 32))) (_ bv0 32))))
-(let (($x12994 (= ?x6557 (bvmul (_ bv8 32) ((_ zero_extend 24) leaf_0)))))
-(not $x12994))))
+ (let ((?x6542 (bvadd (bvadd (bvmul (_ bv0 32) (_ bv2048 32)) (bvmul ((_ zero_extend 24) leaf_0) (_ bv8 32))) (_ bv0 32))))
+(let (($x6559 (= ?x6542 (bvmul (_ bv8 32) ((_ zero_extend 24) leaf_0)))))
+(not $x6559))))
 (check-sat)
 (pop 1)
 ; lemma: node 3691 (distinct)
@@ -1736,8 +1738,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1378 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1378)))
+ (let (($x1377 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x1377)))
 (check-sat)
 (pop 1)
 ; lemma: rule 12 (extract)
@@ -1747,8 +1749,8 @@
 (assert
  (bvult x0 (_ bv16777216 32)))
 (assert
- (let (($x6534 (= ((_ extract 31 24) x0) (_ bv0 8))))
-(not $x6534)))
+ (let (($x12995 (= ((_ extract 31 24) x0) (_ bv0 8))))
+(not $x12995)))
 (check-sat)
 (pop 1)
 ; lemma: node 3699 (extract, rule 12) bound 0
@@ -1760,15 +1762,16 @@
 (declare-fun leaf_1 () (_ BitVec 8))
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x251 ((_ zero_extend 24) leaf_4)))
-(let ((?x253 ((_ zero_extend 24) leaf_3)))
-(let ((?x4101 (bvmul (_ bv7 32) ?x253)))
-(let ((?x245 ((_ zero_extend 24) leaf_2)))
-(let ((?x1921 (bvmul (_ bv5 32) ?x245)))
-(let ((?x8476 (bvadd (bvadd ((_ zero_extend 24) leaf_0) (bvmul (_ bv3 32) ((_ zero_extend 24) leaf_1))) ?x1921)))
-(let ((?x5408 (bvadd (bvadd ?x8476 ?x4101) ?x251)))
-(let (($x6085 (bvult ?x5408 (_ bv16777216 32))))
-(not $x6085))))))))))
+ (let ((?x253 ((_ zero_extend 24) leaf_4)))
+(let ((?x245 ((_ zero_extend 24) leaf_3)))
+(let ((?x5927 (bvmul (_ bv7 32) ?x245)))
+(let ((?x247 ((_ zero_extend 24) leaf_2)))
+(let ((?x6155 (bvmul (_ bv5 32) ?x247)))
+(let ((?x5926 (bvadd (bvadd ((_ zero_extend 24) leaf_0) (bvmul (_ bv3 32) ((_ zero_extend 24) leaf_1))) ?x6155)))
+(let ((?x11770 (bvadd ?x5926 ?x5927)))
+(let ((?x6647 (bvadd ?x11770 ?x253)))
+(let (($x3155 (bvult ?x6647 (_ bv16777216 32))))
+(not $x3155)))))))))))
 (check-sat)
 (pop 1)
 ; lemma: rule 13 (concat)
@@ -1791,8 +1794,8 @@
 (assert
  (bvult y2 (_ bv256 32)))
 (assert
- (let ((?x6237 (concat x0 x1 x2)))
-(let (($x6574 (= ?x6237 (bvadd (bvadd (bvmul y0 (_ bv65536 32)) (bvmul y1 (_ bv256 32))) y2))))
+ (let ((?x13146 (concat x0 x1 x2)))
+(let (($x6574 (= ?x13146 (bvadd (bvadd (bvmul y0 (_ bv65536 32)) (bvmul y1 (_ bv256 32))) y2))))
 (not $x6574))))
 (check-sat)
 (pop 1)
@@ -1800,8 +1803,8 @@
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x8000 (= (_ bv0 16) ((_ extract 15 0) (_ bv0 32)))))
-(not $x8000)))
+ (let (($x11990 (= (_ bv0 16) ((_ extract 15 0) (_ bv0 32)))))
+(not $x11990)))
 (check-sat)
 (pop 1)
 ; lemma: node 5191 (concat, rule 13) link 1
@@ -1809,8 +1812,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let (($x3047 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
-(not $x3047)))
+ (let (($x3778 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 24) leaf_0)))))
+(not $x3778)))
 (check-sat)
 (pop 1)
 ; lemma: node 5191 (concat, rule 13) bound 1
@@ -1818,9 +1821,9 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x247 ((_ zero_extend 24) leaf_0)))
-(let (($x5950 (bvult ?x247 (_ bv256 32))))
-(not $x5950))))
+ (let ((?x250 ((_ zero_extend 24) leaf_0)))
+(let (($x8506 (bvult ?x250 (_ bv256 32))))
+(not $x8506))))
 (check-sat)
 (pop 1)
 ; lemma: node 5191 (concat, rule 13) link 2
@@ -1828,16 +1831,16 @@
 ; benchmark generated from python API
 (assert
  (let ((?x989 ((_ extract 7 0) (_ bv0 32))))
-(let (($x3087 (= (_ bv0 8) ?x989)))
-(not $x3087))))
+(let (($x6343 (= (_ bv0 8) ?x989)))
+(not $x6343))))
 (check-sat)
 (pop 1)
 ; lemma: node 5191 (concat, rule 13) bound 2
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x6541 (bvult (_ bv0 32) (_ bv256 32))))
-(not $x6541)))
+ (let (($x12061 (bvult (_ bv0 32) (_ bv256 32))))
+(not $x12061)))
 (check-sat)
 (pop 1)
 ; lemma: node 5191 (concat, rule 13) recombine
@@ -1845,9 +1848,9 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let ((?x6510 (bvadd (bvadd (bvmul (_ bv0 32) (_ bv65536 32)) (bvmul ((_ zero_extend 24) leaf_0) (_ bv256 32))) (_ bv0 32))))
-(let (($x13016 (= ?x6510 (bvmul (_ bv256 32) ((_ zero_extend 24) leaf_0)))))
-(not $x13016))))
+ (let ((?x5248 (bvadd (bvadd (bvmul (_ bv0 32) (_ bv65536 32)) (bvmul ((_ zero_extend 24) leaf_0) (_ bv256 32))) (_ bv0 32))))
+(let (($x5249 (= ?x5248 (bvmul (_ bv256 32) ((_ zero_extend 24) leaf_0)))))
+(not $x5249))))
 (check-sat)
 (pop 1)
 ; lemma: node 5204 (distinct)
@@ -1855,8 +1858,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1378 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1378)))
+ (let (($x1377 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x1377)))
 (check-sat)
 (pop 1)
 ; lemma: node 5205 (distinct)
@@ -1864,8 +1867,8 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1378 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1378)))
+ (let (($x1377 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x1377)))
 (check-sat)
 (pop 1)
 ; lemma: node 5220 (distinct)
@@ -1873,7 +1876,7 @@
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1378 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1378)))
+ (let (($x1377 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x1377)))
 (check-sat)
 (pop 1)
