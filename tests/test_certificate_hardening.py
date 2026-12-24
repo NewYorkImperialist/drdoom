@@ -321,3 +321,82 @@ def test_old_lemma_files_still_check():
     assert n and not bad, bad
     h = recheck.parse_header((ROOT / "examples" / "clamp" / "clamp.smt2").read_text())
     assert h.format == 1 and h.normalised and h.sha_a is None
+
+
+# -- 6. a proof split one path pair, or one compared part, at a time ----------------------------------------
+
+
+def _split_proof(str_len_orig, parted: bool) -> equiv.Result:
+    """str_len's loop proof as if the whole query ran out of budget (and, if parted, every pair with several
+    compared parts too, so those are proven one part at a time)."""
+    real = equiv._pair_check
+
+    def pair_check(s):
+        if parted and len(equiv._pair_parts(s.assertions()[-1])) > 1:
+            return z3.unknown
+        return real(s)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(equiv, "_main_check", lambda s: z3.unknown)
+        mp.setattr(equiv, "_pair_check", pair_check)
+        r = _pair(str_len_orig, "str_len", H + STR_LEN, S(8, [8]), {}, []).prove()
+    assert r.verdict == BOUNDED and r.pairs_smt2, (r.verdict, r.reason)
+    return r
+
+
+@pytest.fixture(scope="module")
+def parted_proof(str_len_orig):
+    r = _split_proof(str_len_orig, parted=True)
+    assert re.search(r"^; pair \d+ part 1$", r.pairs_smt2, re.M), "no pair was proven part by part"
+    return r
+
+
+def _pairs_result(results):
+    return next(x for x in results if x.kind == "pairs")
+
+
+def test_split_certificate_rechecks(tmp_path, str_len_orig):
+    r = _split_proof(str_len_orig, parted=False)
+    assert " part 0\n" not in r.pairs_smt2
+    results = recheck.check_set(_write(r, tmp_path), _opts())
+    assert all(x.ok for x in results), [(x.path.name, x.problems) for x in results]
+
+
+def test_parted_certificate_rechecks(tmp_path, parted_proof):
+    """Pairs proven one compared part at a time: recheck runs every part and cover block, counts the pairs
+    by index against the header and links the blocks to the main query."""
+    results = recheck.check_set(_write(parted_proof, tmp_path), _opts())
+    assert all(x.ok for x in results), [(x.path.name, x.problems) for x in results]
+    pairs = _pairs_result(results)
+    names = [n for n, _, _ in pairs.checks[0].blocks]
+    assert any(n.endswith(" covered by its parts") for n in names), names
+    assert any(" part " in n for n in names) and len(names) > int(re.search(
+        r"^; (\d+) path pairs", parted_proof.pairs_smt2, re.M).group(1)), names
+
+
+def _drop_block(text: str, name: str) -> str:
+    out, n = re.subn(rf"^; {re.escape(name)}\n\(push 1\)\n.*?\n\(pop 1\)\n", "", text, count=1, flags=re.S | re.M)
+    assert n == 1, name
+    return out
+
+
+@pytest.mark.parametrize("which", ["first", "last"])
+def test_parted_certificate_without_a_part_fails_recheck(tmp_path, parted_proof, which):
+    text = parted_proof.pairs_smt2
+    i, m = max(((int(a), int(b)) for a, b in re.findall(r"^; pair (\d+) part (\d+)$", text, re.M)),
+               key=lambda t: t[1])
+    main = _write(parted_proof, tmp_path)
+    (tmp_path / "f.pairs.smt2").write_text(_drop_block(text, f"pair {i} part {0 if which == 'first' else m}"))
+    pairs = _pairs_result(recheck.check_set(main, _opts()))
+    assert not pairs.ok
+    want = "not numbered" if which == "first" else "cover block names"
+    assert any(want in p for p in pairs.problems), pairs.problems
+
+
+def test_parted_certificate_without_its_cover_block_fails_recheck(tmp_path, parted_proof):
+    text = parted_proof.pairs_smt2
+    i = re.search(r"^; pair (\d+) covered by its parts$", text, re.M).group(1)
+    main = _write(parted_proof, tmp_path)
+    (tmp_path / "f.pairs.smt2").write_text(_drop_block(text, f"pair {i} covered by its parts"))
+    pairs = _pairs_result(recheck.check_set(main, _opts()))
+    assert not pairs.ok
+    assert any(f"pair {i} is proven part by part but has 0" in p for p in pairs.problems), pairs.problems
