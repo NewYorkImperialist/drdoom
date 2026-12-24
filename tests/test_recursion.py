@@ -369,3 +369,83 @@ def test_same_recursion_at_different_stack_depths_is_not_proven():
         r = equiv.check(arch, equiv.Version(a, addr, "original"), equiv.Version(other, equiv.RECOMPILED_BASE, "copy"),
                         S(8, [8]))
         assert r.verdict == UNSUPPORTED and "stack address" in r.reason, (r.verdict, r.reason)
+
+
+# Review of the merge with main (x86-64 DF and AL, calls that never return, float results): hand-made code.
+from drdoom.arch import X86_64  # noqa: E402
+
+G = 0x200000
+
+
+def _self_call(c: bytes) -> bytes:
+    return c + b"\xe8" + ((0 - (len(c) + 5)) & 0xffffffff).to_bytes(4, "little")
+
+
+def _check(a: bytes, b: bytes, sig, **kw):
+    return equiv.check(X86_64, equiv.Version(a, 0x100000, "original"),
+                       equiv.Version(b, equiv.RECOMPILED_BASE, "recompiled"), sig, **kw)
+
+
+def test_recursion_that_returns_with_df_set_is_refused():
+    """n == 0 returns with DF set (std); after the nested call the original reads with lodsb, which DF steers."""
+    def code(tail: bytes) -> bytes:
+        c = bytes.fromhex("4885ff" "7504" "fd" "31c0" "c3" "4883ec08" "48ffcf")
+        return _self_call(c) + bytes.fromhex("4883c408") + tail
+
+    a = code(bytes.fromhex("31f6" "ac" "4889f0" "c3"))      # xor esi,esi; lodsb; mov rax,rsi; ret
+    b = code(bytes.fromhex("b801000000" "c3"))              # mov eax,1; ret
+    r = _check(a, b, S(8, [8]))
+    assert r.verdict == UNSUPPORTED and "direction flag" in r.reason, (r.verdict, r.reason)
+
+
+def test_recursion_that_calls_itself_with_df_set_is_refused():
+    """Both versions set DF before calling themselves: the nested call's entry state isn't one A5 covers."""
+    def code(base: bytes) -> bytes:
+        c = bytes.fromhex("4885ff" "75" + format(len(base), "02x")) + base + bytes.fromhex("4883ec08" "fd" "48ffcf")
+        return _self_call(c) + bytes.fromhex("fc" "4883c408" "c3")
+
+    r = _check(code(bytes.fromhex("31f6" "ac" "4889f0" "c3")), code(bytes.fromhex("b801000000" "c3")), S(8, [8]))
+    assert r.verdict == UNSUPPORTED and "direction flag" in r.reason, (r.verdict, r.reason)
+
+
+def test_recursion_whose_calls_get_df_from_an_undeclared_register_is_refused():
+    """At depth the original sets DF before calling g when rsi (not declared) is nonzero."""
+    def code(pre: bytes) -> bytes:
+        c = bytes.fromhex("4883ec08" "4885ff" "7519" "4885f6" "7401" "fd") + b"\x49\xbb" + G.to_bytes(8, "little")
+        c += bytes.fromhex("41ffd3" "fc" "4883c408" "c3") + pre + bytes.fromhex("48ffcf")
+        return _self_call(c) + bytes.fromhex("4883c408" "c3")
+
+    r = _check(code(bytes.fromhex("9090")), code(bytes.fromhex("31f6")), S(0, [8]), callee_sigs={G: S(0, [])})
+    assert r.verdict == UNSUPPORTED and "declared arguments" in r.reason, (r.verdict, r.reason)
+
+
+def test_recursion_that_passes_its_entry_al_to_an_unknown_callee_is_refused():
+    """The original passes its entry AL to g (no signature) at depth, and sets AL before calling itself."""
+    def code(set_al: bytes) -> bytes:
+        c = bytes.fromhex("4883ec08" "4885ff" "751e" "31f6" "31d2" "31c9" "4531c0" "4531c9")
+        c += b"\x49\xbb" + G.to_bytes(8, "little") + bytes.fromhex("41ffd3" "4883c408" "c3")
+        return _self_call(c + set_al + bytes.fromhex("48ffcf")) + bytes.fromhex("4883c408" "c3")
+
+    r = _check(code(bytes.fromhex("b001")), code(bytes.fromhex("31c0")), S(0, [8]))     # mov al,1 / xor eax,eax
+    assert r.verdict not in OK, (r.verdict, r.reason)
+
+
+def test_recursion_that_uses_a_float_result_is_proven():
+    """A callee's floating-point result is the same in two activations that call it alike (precision)."""
+    c = bytes.fromhex("4883ec08" "4885ff" "7517") + b"\x49\xbb" + G.to_bytes(8, "little")
+    c += bytes.fromhex("41ffd3" "f2480f2cc0" "4883c408" "c3" "48ffcf")       # cvttsd2si rax, xmm0
+    c = _self_call(c) + bytes.fromhex("4883c408" "c3")
+    g = S(0, [], has_float=True, float_exact=True, float_ret=((0, 8),))
+    r = _check(c, c, S(8, [8]), callee_sigs={G: g})
+    assert r.verdict == PROVEN, (r.verdict, r.reason)
+
+
+@pytest.mark.parametrize("target", ELF)
+def test_recursion_with_a_path_to_a_function_that_never_returns(target):
+    lib = "int g;\n__attribute__((noinline)) void fail(long x) { g = (int)x; __builtin_trap(); }\n"
+    f = "long f(long n) { if (n < 0) fail(n); if (!n) return 0; return f(n - 1) * 3 + 1; }\n"
+    orig = original(lib + f, target)
+    r = prove(orig, "f", "extern void fail(long);\n" + f, S(8, [8]),
+              callee_sigs={orig.symbols["fail"]: S(0, [8])}, pinned_names=["fail"])
+    assert r.verdict == PROVEN, (r.verdict, r.reason)
+    assert r.noreturn_facts

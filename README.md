@@ -177,7 +177,9 @@ result. This covers any recursion depth, so the verdict can be a full PROVEN. It
 is only valid if the original's behaviour depends on nothing but its declared
 arguments and ordinary memory, so DrDoom checks that for each proof (not on where
 its stack is, on leftover stack bytes or on other registers; callee-saved
-registers restored; nothing written into the caller's frame). If a check fails,
+registers restored, and on x86-64 the direction flag clear; nothing written into
+the caller's frame). A function with a floating-point parameter or result isn't
+proven this way. If a check fails,
 or the function passes a pointer to one of its locals to itself, there is no
 proof and the function is tested instead. The checks are saved as
 `<name>.recursion.smt2`.

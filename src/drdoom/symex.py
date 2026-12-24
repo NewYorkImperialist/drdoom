@@ -1683,6 +1683,11 @@ class Executor:
         if sig.variadic or sig.sret or sig.ret_bytes > 8 or len(sig.arg_bytes) > len(self.arch.arg_regs):
             raise Unsupported("recursive call of a function that is variadic, returns a struct or more than 8 "
                               "bytes, or takes arguments on the stack")
+        if any(n > 8 for n in sig.arg_bytes):
+            raise Unsupported("recursive call of a function with an argument wider than 8 bytes")
+        if self.arch.name == "x86_64" and self._feasible(st, self.reg(st, "DF") != 0):
+            # The claim is for entry states with DF clear (A5), so the nested call's must be one too.
+            raise Unsupported("recursive call with the direction flag possibly set")
         if sig.has_float:
             # The self-call model (A15) was written for integer arguments and results; the floats rules (A14)
             # at a self-call are not checked against it.
@@ -1712,12 +1717,16 @@ class Executor:
 
     def _note_abi_break(self, st: State, kind: str, regs: dict, target) -> None:
         """When this exit doesn't leave the callee-saved registers, the stack pointer and the return address as
-        it found them (equiv asks whether that can happen; the self-call model assumes it can't)."""
+        it found them, or (x86-64) leaves DF set (equiv asks whether that can happen; the self-call model
+        assumes it can't)."""
         sp0, sp, named = self.inputs.sp0, self.arch.sp, self.inputs.named
         bad = [regs[n] != named[n] for n in self.arch.callee_saved if n != sp]
         # arm64 d8-d15 (the low 8 bytes of q8-q15) too: after a self-call the model keeps them, as for any callee.
         bad += [regs[n] != z3.Extract(63, 0, self.inputs.vectors["q" + n[1:]])
                 for n in self.arch.vector_callee_saved]
+        if self.arch.name == "x86_64":
+            # The ABI requires DF clear at a return and a tail call; the self-call model keeps DF across the call.
+            bad.append(self.reg(st, "DF") != 0)
         pushed = self.arch.pointer_bytes if self.arch.call_pushes_return and kind == "return" else 0
         bad.append(regs[sp] != sp0 + pushed)
         if self.arch.link_reg:
@@ -2185,7 +2194,8 @@ class Executor:
     def _exit(self, st: State, kind: str, ret_target: z3.BitVecRef | None) -> PathResult:
         regs = self._observed_regs(st)
         target = None if ret_target is None else simplify(self._addr64(ret_target))
-        if self.self_sig is not None and self.self_mode == "call" and kind != "fault":
+        # A path that ends at a call that never returns never comes back to a self-call site: not checked.
+        if self.self_sig is not None and self.self_mode == "call" and kind not in ("fault", "noreturn"):
             self._note_abi_break(st, kind, regs, target)
         facts = self._handed_back_facts(st, kind, regs, target)
         vorigin = {}

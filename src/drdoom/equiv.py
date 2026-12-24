@@ -139,9 +139,13 @@ Assumptions (part of the trusted base, recorded in every certificate):
       original: the two must pass equal arguments there, and get one shared result (induction over the calls,
       spike/recursion/REPORT.md). Checked for each proof: the original's observable behaviour depends on
       nothing but its declared arguments and the memory outside its stack window (not on its stack address,
-      stale stack bytes or other registers); both versions return to their caller with the stack pointer and
-      callee-saved registers restored and store nothing through the stack pointer into the caller's frame; no
-      pointer into the frame is passed on. In such a proof A3 is stated only for the declared full-width
+      stale stack bytes or other registers; that includes, at its calls, the vector argument registers it
+      writes or a signature declares, the operands of its floating-point operations (the exception flags), on
+      x86-64 the direction flag and AL at a callee with no signature or call-site type, and DF at its exits);
+      both versions return to their caller with the stack pointer and callee-saved registers restored (x86-64:
+      and DF clear) and store nothing through the stack pointer into the caller's frame; no pointer into the
+      frame is passed on; at each self-call DF is clear (x86-64), no declared argument is wider than 8 bytes,
+      and the function has no floating-point or vector parameter or result. In such a proof A3 is stated only for the declared full-width
       arguments the original reads (_self_a3): a self-call compares nothing else, so the recompiled side may
       pass anything in the other registers and bits, and the claim must cover that state at depth (rd/recursion
       review F1). Assumed: the other assumptions also hold at every recursive call
@@ -1233,7 +1237,7 @@ def _self_a3(arch: Arch, me: Signature) -> frozenset[str]:
 
 # Inputs that two activations of the original with equal declared arguments have in common: the memory outside
 # their frames, and what their callees return and leave there (A4).
-_COMMON = re.compile(r"mem0|call\d+_(ret|ret_hi|mem|frame_out|stack_args_out)|probe_.*")
+_COMMON = re.compile(r"mem0|call\d+_(ret|ret_hi|fret\d+|mem|frame_out|stack_args_out)|probe_.*")
 
 
 def _leaves(terms) -> list[z3.ExprRef]:
@@ -1283,6 +1287,17 @@ def _without_stack_tests(inputs: Inputs, facts: list[z3.BoolRef], terms: list, r
     return [z3.simplify(z3.substitute(t, *false)) for t in terms]
 
 
+def _fop_terms(where: str, segments) -> list:
+    """(what, operand) for every floating-point operation in the segments (CallEvent.fops / PathResult.fops):
+    under A13 the exception flags are a function of the operations and their operands. In a fixed order per
+    segment (by mnemonic first); a different pairing between two paths can only make the check fail."""
+    out = []
+    for g, seg in enumerate(segments):
+        for n, op in enumerate(sorted(seg, key=lambda f: (str(f.key[:3]), f.key[3]))):
+            out.extend((f"{where} segment {g} fp op {n} {op.key[:3]} operand {m}", t) for m, t in enumerate(op.terms))
+    return out
+
+
 def _dependence_query(arch: Arch, inputs: Inputs, assume: list[z3.BoolRef], paths: list[PathResult],
                       cuts: list[list[z3.BoolRef]], sig: Signature, rlimit: int, timeout_ms: int | None
                       ) -> tuple[list[z3.BoolRef], list[list[z3.BoolRef]]] | str:
@@ -1311,6 +1326,28 @@ def _dependence_query(arch: Arch, inputs: Inputs, assume: list[z3.BoolRef], path
                 out.extend((f"call {k} stack argument byte {d}", ev.mem.byte(ev.stack_at + d))
                            for d in sorted(ev.stack_bytes or ()))
             out.append((f"call {k} memory", ev.mem.byte(event_probes[k])))
+            # x86-64: the direction flag at a call (compared there, Differ._event_parts), and AL at a callee with
+            # no signature or call-site type (compared, or left out with "al entry", by Differ._al_parts): what
+            # a nested call hands its callees must depend on its declared arguments alone, as everything else.
+            if ev.df is not None and not ev.tail:
+                out.append((f"call {k} direction flag", ev.df))
+            if ev.al is not None and ev.sig is None and ev.site is None:
+                out.append((f"call {k} AL", ev.al))
+            # Vector argument registers the main comparison may compare (Differ._float_arg_parts): the ones this
+            # version writes, the declared ones and, at a variadic callee, every one; an earlier call's float
+            # result, its low 8 bytes. Left out: the caller's junk (ENTRY, not read under A14) and what an
+            # earlier call left (CLOBBER, A10).
+            decl = {i for i, _ in ev.fdecl}
+            for i, x in enumerate(ev.vraw):
+                o = ev.vorigin[i] if i < len(ev.vorigin) else SET
+                if o == FRESULT:
+                    out.append((f"call {k} vector argument {i} (low 8 bytes)", _width(x, 8)))
+                elif o == SET or (o == ENTRY and (i in decl or ev.fvariadic)):
+                    out.append((f"call {k} vector argument {i}", x))
+            out.extend(_fop_terms(f"call {k}", ev.fops))
+        out.extend(_fop_terms("exit", p.fops))
+        if p.kind in ("return", "tailcall") and "DF" in p.regs:
+            out.append(("direction flag at the exit", p.regs["DF"]))
         if p.kind == "return" and sig.ret_bytes:
             out.append(("return value", _width(p.regs[arch.ret_reg], sig.ret_bytes)))
         out.append(("memory", p.mem.byte(probe)))
@@ -1394,7 +1431,7 @@ def _recursion_checks(arch: Arch, inputs: Inputs, assume: list[z3.BoolRef], ex_a
     breaks = ex_a.abi_breaks + ex_b.abi_breaks
     if breaks:
         groups.append(("a recursive call may not return with the stack pointer, callee-saved registers and return "
-                       "address restored", assume, [[z3.Or(*[z3.And(*cond, bad) for cond, bad in breaks])]]))
+                       "address restored (x86-64: and the direction flag clear)", assume, [[z3.Or(*[z3.And(*cond, bad) for cond, bad in breaks])]]))
     dependence = _dependence_query(arch, inputs, assume, paths_a, ex_a.cuts, sig, rlimit, timeout_ms)
     if isinstance(dependence, str):
         return dependence, "", False
