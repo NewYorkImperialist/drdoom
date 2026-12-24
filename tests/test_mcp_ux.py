@@ -166,6 +166,7 @@ def test_header_check_setup_problem_is_not_counted_as_an_attempt(x86, tmp_path, 
         return pipeline.Check(False, "build error", "BUILD ERROR: the C opened a file other than itself and "
                               "the compiler's own headers, which is not allowed")
     monkeypatch.setattr(pipeline, "check_candidate", fake)
+    monkeypatch.setattr(mcp_server.Session, "probe_build", lambda self: "the probe C fails the same way")
 
     async def steps(c):
         await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
@@ -331,7 +332,7 @@ def test_next_skips_functions_given_up_on(x86, tmp_path):
     clamp = x86.functions["clamp"].addr
     first = s.next_todo()
     st = s.states[first]
-    st.status, st.attempts = "counterexample", mcp_server.MAX_ATTEMPTS
+    st.status, st.session_attempts = "counterexample", mcp_server.MAX_ATTEMPTS
     assert s.next_todo() != first and s.next_todo(after=first) != first
     for e in s.order:
         if e != first:
@@ -339,7 +340,7 @@ def test_next_skips_functions_given_up_on(x86, tmp_path):
     assert s.next_todo() is None
     t = s.next_text(None)
     assert t.startswith("No functions left to try:") and "drdoom_status" in t
-    st.attempts = 1
+    st.session_attempts = 1
     assert s.next_todo() == first                                # 1 attempt: still worth another try
 
 

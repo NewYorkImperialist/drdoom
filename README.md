@@ -669,10 +669,13 @@ When no compiler sandbox works, DrDoom stops instead of compiling, and the plugi
   Landlock (kernel 5.13+).
   `DRDOOM_SANDBOX=bwrap` or `DRDOOM_SANDBOX=landlock` makes it try only that one.
 
+### Running without a sandbox (humans only)
+
 Only on machines and binaries you trust, you can compile without a sandbox: `drdoom --no-sandbox
 prove ...`, `drdoom mcp --no-sandbox`, or `DRDOOM_NO_SANDBOX=1` (for the Claude Code plugin, set it in
 the environment you start `claude` from). Then a hostile binary may be able to make the compiler read
-files you own. DrDoom never tells your agent about this switch.
+files you own. DrDoom never tells your agent about this switch, and its setup errors point only at the
+Sandbox section above.
 
 ## Related work
 

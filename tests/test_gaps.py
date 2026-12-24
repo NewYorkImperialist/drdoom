@@ -78,8 +78,8 @@ def _open(x86, tmp_path, names):
 def test_open_reports_alignment_between_all_functions_as_padding(x86, tmp_path):
     every = sorted(x86.functions, key=lambda n: x86.functions[n].addr)
     opened, status = _open(x86, tmp_path, every)
-    rows = opened.structured_content["gaps"]
-    assert rows and all(r["kind"] == "padding" for r in rows)
+    assert opened.structured_content["gaps"] == []                 # only unlisted code is listed
+    assert opened.structured_content["padding_gaps"]["count"] > 0
     assert "hold only padding" in opened.structured_content["message"]
     assert "The list covers all the code." in status.structured_content["coverage"]
 
@@ -89,6 +89,6 @@ def test_open_reports_functions_ghidra_did_not_list_as_unlisted_code(x86, tmp_pa
     rows = opened.structured_content["gaps"]
     pow2 = x86.functions["is_pow2"].addr
     hit = [r for r in rows if int(r["start"], 16) <= pow2 < int(r["end"], 16)]
-    assert hit and hit[0]["kind"] == "unlisted code" and hit[0]["text"].startswith("unlisted code (")
+    assert hit and hit[0]["size"] == int(hit[0]["end"], 16) - int(hit[0]["start"], 16)
     assert "of unlisted code" in opened.structured_content["message"]
     assert f"{hit[0]['start']}-{hit[0]['end']}: unlisted code" in opened.structured_content["message"]

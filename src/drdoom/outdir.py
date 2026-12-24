@@ -13,6 +13,7 @@ link at the same moment; that is outside the threat model (files planted before 
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import secrets
@@ -167,20 +168,32 @@ class OutDir:
         return d / name
 
     def read_text(self, name: str, max_bytes: int = 64 << 20) -> str | None:
-        """`name`'s text, or None if it is missing, a link, not a regular file, or larger than `max_bytes`."""
+        """`name`'s text, or None if it is missing, a link, not a regular file, or larger than `max_bytes`.
+        Opened with O_NONBLOCK, so a FIFO planted under the name can't hang the read (security review S8);
+        any other failure to read it is an OutputError."""
         check_name(name)
         d = self._dir(create=False)
         if d is None:
             return None
+        path = d / name
         try:
-            fd = os.open(d / name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
-        except OSError:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+        except (FileNotFoundError, NotADirectoryError):
             return None
-        with os.fdopen(fd, "rb") as f:
-            st = os.fstat(f.fileno())
+        except OSError as e:
+            if e.errno in (errno.ELOOP, errno.EMLINK, errno.ENXIO, errno.EOPNOTSUPP):
+                return None                   # a link (O_NOFOLLOW), or a socket or device
+            raise OutputError(f"could not read {path}: {e.strerror or e}") from None
+        try:
+            st = os.fstat(fd)             # before fdopen, which refuses a directory without closing the fd
             if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
-                return None
-            return f.read(max_bytes + 1)[:max_bytes].decode("utf-8", "replace")
+                return None               # a directory, FIFO, socket or device, or too large
+            with os.fdopen(fd, "rb", closefd=False) as f:
+                return f.read(max_bytes + 1)[:max_bytes].decode("utf-8", "replace")
+        except OSError as e:
+            raise OutputError(f"could not read {path}: {e.strerror or e}") from None
+        finally:
+            os.close(fd)
 
     def unlink(self, name: str, sub: str | None = None) -> None:
         """Remove `name` if present (a link is removed itself, never its target)."""
