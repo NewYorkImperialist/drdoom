@@ -493,6 +493,14 @@ def _cls(parts: list[Part]) -> str:
     return "mixed" if ks == {True, False} else "float" if ks == {True} else "int"
 
 
+def _regs(w: int) -> int:
+    """General registers an integer of w bytes takes: one per 8 bytes (_BitInt(65..128) takes two, as
+    __int128; signature review 9 F2). Wider integers are passed in memory, so never reach here as such."""
+    if w > 16:
+        raise FactsError(f"a {w}-byte integer in registers (the prover models at most 16)")
+    return (w + 7) // 8
+
+
 class _X86:
     GPR = ("RDI", "RSI", "RDX", "RCX", "R8", "R9")
 
@@ -514,7 +522,7 @@ class _X86:
         for lf in m.leaves(p.ty):
             k, w = _kind(m, lf)
             if k in ("int", "ptr"):
-                need = 2 if w == 16 else 1
+                need = _regs(w)
                 if self.gpr + need <= 6:
                     for r in range(need):
                         parts.append(Part(k, min(8, w - 8 * r), self.GPR[self.gpr + r], _ext(p.attrs)))
@@ -545,8 +553,8 @@ class _X86:
         for lf in m.leaves(f_ret):
             k, w = _kind(m, lf)
             if k in ("int", "ptr"):
-                if w == 16:
-                    parts += [Part(k, 8, "RAX"), Part(k, 8, "RDX")]
+                if w > 8:
+                    parts += [Part(k, 8, "RAX"), Part(k, w - 8, "RDX")]
                     gi = 2
                 else:
                     parts.append(Part(k, w, ("RAX", "RDX", "?")[min(gi, 2)], _ext(ret_attrs)))
@@ -592,12 +600,12 @@ class _A64:
                 self.vec = 8
                 parts.append(Part("memory" if agg else lvs[0][0], total, self._stack(total, 8)))
         else:                                          # integer scalar / integer block
-            regs = sum(2 if w == 16 else 1 for _, w in lvs)
-            if p.attrs.get("alignstack") == 16 or any(w == 16 for _, w in lvs):
+            regs = sum(_regs(w) for _, w in lvs)
+            if p.attrs.get("alignstack") == 16 or any(w > 8 for _, w in lvs):
                 self.gpr += self.gpr % 2               # AAPCS64 C.8: 16-aligned values start on an even register
             if self.gpr + regs <= 8:
                 for k, w in lvs:
-                    for r in range(2 if w == 16 else 1):
+                    for r in range(_regs(w)):
                         parts.append(Part(k, min(8, w - 8 * r), f"x{self.gpr}", _ext(p.attrs)))
                         self.gpr += 1
             else:
@@ -622,7 +630,7 @@ class _A64:
         for lf in m.leaves(f_ret):
             k, w = _kind(m, lf)
             if k in ("int", "ptr"):
-                for r in range(2 if w == 16 else 1):
+                for r in range(_regs(w)):
                     parts.append(Part(k, min(8, w - 8 * r), f"x{gi}", _ext(ret_attrs)))
                     gi += 1
             else:

@@ -56,6 +56,37 @@ def test_f4_twin_double_prototype_still_refused():
     assert rep.verdict in (pipeline.TESTED, pipeline.UNKNOWN), rep.verdict
 
 
+# ------------------------------------------------------------------ F2: _BitInt(65..127) takes two registers
+
+BO = "_BitInt(65) f(long x) { return (_BitInt(65))x * 2; }\n"
+
+
+@pytest.mark.parametrize("target", [AE, AM, X])
+def test_f2_bitint65_result_compares_its_second_register(target):
+    """Bit 64 of the result is in x1 (RDX): the recovered C loses it."""
+    rep, c = check(target, BO, "_BitInt(65) f(long x) { return (_BitInt(65))(long)((unsigned long)x * 2); }\n",
+                   "_BitInt(65) f(long x)")
+    assert_not_proven(rep)
+
+
+@pytest.mark.parametrize("target", [AE, X])
+def test_f2_twin_bitint65_result_is_proven(target):
+    rep, c = check(target, BO, BO, "_BitInt(65) f(long x)")
+    assert rep.verdict in pipeline.CERTIFIED, (rep.verdict, rep.prover, rep.detail)
+    assert rep.signature["ret_bytes"] > 8, rep.signature
+
+
+@pytest.mark.parametrize("target", [AE, AM])
+def test_f2_bitint65_argument_takes_an_even_register_pair(target):
+    from drdoom import abi_facts, build, contract
+    from drdoom.arch import AARCH64
+    src = "long g(long a, _BitInt(65) b, long c) { return a + (long)b + c; }\n"
+    abi = contract.APPLE_ARM64 if target == AM else contract.AAPCS64
+    ff = abi_facts.analyze_ir(build.emit_ir(src, AARCH64, abi), "g", AARCH64, abi)
+    regs = [[p.loc for p in a.parts] for a in ff.definition.args]
+    assert regs == [["x0"], ["x2", "x3"], ["x4"]], regs
+
+
 # ------------------------------------------------------------------ F1: a result wider than the C's type
 
 O16 = "__int128 f(long x) { return (__int128)x * 3 + ((__int128)(x ^ 5) << 64); }\n"
