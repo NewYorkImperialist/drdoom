@@ -47,9 +47,11 @@ AARCH64 = Arch(
     sp="sp",
     pc="pc",
     link_reg="x30",
-    # x29 (frame pointer) is callee-saved; x18 is the platform register on Apple targets.
+    # x29 (frame pointer) is callee-saved. x18 is caller-saved on Linux (a temporary any callee may use) and
+    # the platform register on Apple targets (the kernel zeroes it at any moment): either way a call may change
+    # it (merge4-redteam F1). Writes to it are refused on Apple (symex.writable_registers).
     callee_saved=tuple(f"x{i}" for i in range(19, 30)) + ("sp",),
-    caller_saved=tuple(f"x{i}" for i in range(0, 18)),
+    caller_saved=tuple(f"x{i}" for i in range(0, 19)),
     flags=("NG", "ZR", "CY", "OV"),
     seeded=_X + ("sp", "NG", "ZR", "CY", "OV"),
     call_pushes_return=False,

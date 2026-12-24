@@ -414,6 +414,7 @@ class Pair:
             ends=self.ends,
             self_sig=self.self_sig,
             placement=placed.placement,
+            apple=getattr(self.original, "fmt", "elf") == "macho",
         )
 
     # Set by the caller when known (pipeline.check_candidate): the declared return type as C text and the

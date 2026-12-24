@@ -211,10 +211,18 @@ _SCRATCH = {
 }
 
 
-def writable_registers(arch: Arch, regs: dict[str, RegRef]) -> frozenset[int]:
-    """Register-space byte offsets code may write (_WRITABLE, _SCRATCH)."""
+# Apple arm64 reserves x18 (the platform register): the kernel zeroes it on system calls and on preemption, so
+# a value written there may be gone at any instruction (measured on an M1, merge4-redteam F1).
+_APPLE_RESERVED = {"aarch64": ("x18",)}
+
+
+def writable_registers(arch: Arch, regs: dict[str, RegRef], apple: bool = False) -> frozenset[int]:
+    """Register-space byte offsets code may write (_WRITABLE, _SCRATCH; on Apple not _APPLE_RESERVED)."""
     out = set()
+    skip = _APPLE_RESERVED.get(arch.name, ()) if apple else ()
     for n in (*_WRITABLE.get(arch.name, ()), *_SCRATCH.get(arch.name, ())):
+        if n in skip:
+            continue
         if n in regs:
             vn = regs[n]
             out.update(range(vn.offset, vn.offset + vn.size))
@@ -1094,8 +1102,10 @@ class Executor:
                  site_sigs: dict[int, Signature] | None = None,
                  call_refusal: "Callable[[int], str | None] | None" = None, ends=None,
                  self_sig: Signature | None = None, self_target: int | None = None, self_mode: str = "call",
-                 placement=None):
-        """placement: placement.Placement when this is the recompiled code whose own sections are placed
+                 placement=None, apple: bool = False):
+        """apple: the code runs on Apple arm64, where x18 is reserved (a write to it is refused).
+
+        placement: placement.Placement when this is the recompiled code whose own sections are placed
         (assumption A16): its constants and direct addresses that are addresses in its own sections are read as
         placed there (drdoom's address plus the section's variable).
 
@@ -1133,7 +1143,8 @@ class Executor:
         self.tag = tag
         self.regs = inputs.regs
         self._entry_readable = readable_at_entry(self.arch, self.regs)
-        self._writable = writable_registers(self.arch, self.regs)
+        self.apple = apple
+        self._writable = writable_registers(self.arch, self.regs, apple)
         self._write_ok: set[tuple[int, int]] = set()       # (offset, size) already checked against _writable
         # Bytes a call clobbers besides those Executor._call writes: {offset: (value name, byte index, size)}.
         self._lazy_clobbered: dict[int, tuple[str, int, int]] = {}
@@ -1225,6 +1236,11 @@ class Executor:
         if space == "register":
             if (vn.offset, vn.size) not in self._write_ok:
                 bad = system_write(self.regs, self._writable, vn.offset, vn.size)
+                if bad is not None and self.apple and any(
+                        self.regs[n].offset <= vn.offset < self.regs[n].offset + self.regs[n].size
+                        for n in _APPLE_RESERVED.get(self.arch.name, ())):
+                    raise Unsupported(f"writes {bad}, the platform register Apple reserves (the kernel zeroes it "
+                                      "at any moment, so a value kept there can be lost)")
                 if bad is not None:
                     raise Unsupported(f"writes {bad}, a system register the prover does not model")
                 self._write_ok.add((vn.offset, vn.size))
@@ -2227,7 +2243,8 @@ class Executor:
         for name in self.arch.caller_saved:
             vn = self.regs[name]
             v = z3.BitVec(f"{self.tag}_clobber{k}_{name}", vn.size * 8)
-            self.set_reg(st, name, v)
+            # What the callee leaves, not a write by this code (Apple's x18 may change though code can't write it).
+            st.regs.update({vn.offset + i: z3.Extract(8 * i + 7, 8 * i, v) for i in range(vn.size)})
             if name in self.arch.arg_regs or name == SRET_REG.get(self.arch.name):
                 kind = CLOBBER
                 if name == self.arch.ret_reg2:

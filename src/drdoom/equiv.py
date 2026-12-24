@@ -89,7 +89,9 @@ Assumptions (part of the trusted base, recorded in every certificate):
       goes for x8 when it holds what an earlier call left there; and through a tail call. Likewise a direct callee's result register
       after the call holds its result (A4) or, if it returns nothing, possibly its value from before the call:
       labelled "result" when a pair of paths uses that result and the versions held different values there.
-      On x86-64, at a call to a variadic or unprototyped callee the original sets AL to the number of vector
+      On arm64, x18 is caller-saved too: a temporary any callee may change on Linux, and on Apple the platform
+      register, which the kernel may zero at any moment, so code that writes it there is refused (equiv.check's
+      `apple`). On x86-64, at a call to a variadic or unprototyped callee the original sets AL to the number of vector
       registers the call uses (a constant from 0 to 8; at a call made in a variadic function it may instead pass
       on its own AL untouched), so a callee with no known signature, called with anything else in AL, doesn't
       read AL.
@@ -1526,7 +1528,7 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
           readonly: list[tuple[int, int]] | None = None, rlimit: int = MAIN_RLIMIT,
           site_sigs: dict[int, Signature] | None = None, call_refusal=None,
           images: list[tuple[int, int]] | None = None, ends=None,
-          self_sig: Signature | None = None, placement=None) -> Result:
+          self_sig: Signature | None = None, placement=None, apple: bool = False) -> Result:
     """PROVEN, BOUNDED (loops: proven for inputs within the loop bound), COUNTEREXAMPLE, UNKNOWN,
     UNSUPPORTED, or LOOP (only with loop_bound=0).
 
@@ -1547,6 +1549,9 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     and `rodata`, `readonly` and `images` then describe the original alone. A difference that shows only with
     them placed elsewhere than drdoom links them is UNSUPPORTED with Result.placed set.
 
+    apple: the code runs on Apple arm64 (a Mach-O original), where x18 is the reserved platform register: a
+    write to it is refused (on Linux it is a temporary that every call clobbers).
+
     readonly: [lo, hi) ranges where a store crashes (read-only data and code); default: the rodata ranges.
     rlimit: the final query's work budget in z3 resource units (UNKNOWN when used up). timeout_ms: the
     wall-clock backstop for each solver call (default BACKSTOP_MS, far off); every check has a work budget,
@@ -1560,14 +1565,14 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     clear_caches()              # each proof builds its terms in the same order, whatever came before
     try:
         return _check(arch, a, b, sig, callee_sigs, rodata, timeout_ms, loop_bound, readonly, rlimit, site_sigs,
-                      call_refusal, images, ends, self_sig, placement)
+                      call_refusal, images, ends, self_sig, placement, apple)
     finally:
         clear_caches()
 
 
 def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, rodata, timeout_ms: int | None,
            loop_bound: int, readonly, rlimit: int, site_sigs=None, call_refusal=None, images=None,
-           ends=None, self_sig=None, placement=None) -> Result:
+           ends=None, self_sig=None, placement=None, apple=False) -> Result:
     t0 = time.monotonic()
     if float_refused(sig):
         return Result(UNSUPPORTED, "the prototype has floating-point or vector values the prover does not model "
@@ -1606,7 +1611,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         two = sig.ret_bytes > 8 and not sig.sret
         ex_a = _Executor(Program(arch, a.code, a.base, a.parts), inputs, "A", callee_sigs, assume=base,
                          loop_bound=k, ret_two_regs=two, call_refusal=call_refusal, ends=ends,
-                         self_sig=me, self_target=a.base, self_mode=self_mode)
+                         self_sig=me, self_target=a.base, self_mode=self_mode, apple=apple)
         ex_b = None
         try:
             try:
@@ -1619,7 +1624,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                 ex_b = _Executor(Program(arch, b.code, b.base, b.parts), inputs, "B", callee_sigs, assume=assume,
                                  loop_bound=k, ret_two_regs=two, site_sigs=site_sigs, call_refusal=call_refusal,
                                  ends=ends, self_sig=me, self_target=a.base, self_mode=self_mode,
-                                 placement=placement)
+                                 placement=placement, apple=apple)
                 paths_b = ex_b.run()
             finally:
                 rung_backstop = rung_backstop or ex_a.backstop or (ex_b is not None and ex_b.backstop)
