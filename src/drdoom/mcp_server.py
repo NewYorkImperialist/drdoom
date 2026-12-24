@@ -1511,15 +1511,16 @@ class Store:
                 raise
         funcs = self.analyses[sha]
         try:
-            out.ensure()                    # made only once the binary has loaded and been analyzed
-        except OutputError as e:
-            raise ToolError(str(e)) from None
+            try:
+                out.ensure()                # made only once the binary has loaded and been analyzed
+            except OutputError as e:
+                raise ToolError(str(e)) from None
+            lock = self.lock_for(path, out, sha)
+        except BaseException:
+            copy_dir.cleanup()
+            raise
         provable = set(pipeline.select(funcs, image, ()))
         order = [e for e in _decompile.call_graph_order(funcs) if e in provable]
-        old = self.sessions.pop(path, None)
-        if old is not None:
-            old.release()                   # replaced: the file changed, or another out_dir was asked for
-        lock = lock_out(out, sha)
         s = Session(path, out, image, sha, funcs, order, self.options, scratch_cap=self.work_cap, lock_fd=lock,
                     copy=copy, copy_dir=copy_dir)
         s.out_note = out_note
@@ -1528,6 +1529,24 @@ class Store:
             log.info("restored %d function results from %s", restored, out.file("report.json"))
         self.sessions[path] = s
         return s
+
+    def lock_for(self, path: Path, out: OutDir, sha: str) -> int:
+        """The lock on `out` for a new session of `path`, which replaces the open one (if any) only once the
+        lock is held: a refused open leaves that session, its folder and its lock as they were."""
+        old = self.sessions.get(path)
+        if old is not None and old.out == out:
+            old.release()                   # the same folder: its lock passes to the new session
+            try:
+                lock = lock_out(out, sha)
+            except ToolError:
+                old.take_lock()
+                raise
+        else:
+            lock = lock_out(out, sha)
+            if old is not None:
+                old.release()
+        self.sessions.pop(path, None)
+        return lock
 
     def get(self, binary: str, progress: ProgressFn | None = None) -> Session:
         """The session for `binary`, opening it (with the default output directory) if needed."""

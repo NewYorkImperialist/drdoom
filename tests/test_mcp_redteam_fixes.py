@@ -631,3 +631,21 @@ def test_a_row_without_the_c_sha256_is_not_restored_and_the_note_says_why(x86, t
     row, notes = _reopen_row(x86, tmp_path)
     assert row["status"] == "todo"
     assert any("written by an older drdoom" in n for n in notes)
+
+
+# -- review F5: a refused open leaves the open session alone ----------------------------------------------
+
+
+def test_an_open_refused_for_a_locked_folder_keeps_the_open_session(x86, tmp_path):
+    b = str(x86.path)
+    other = store_for(x86, root=tmp_path)
+    other.open(b, "p")                                  # another server holds "p"
+    store = store_for(x86, root=tmp_path)
+    s = store.open(b, "o")
+    with pytest.raises(mcp_server.ToolError, match="in use by another drdoom session"):
+        store.open(b, "p")
+    assert store.get(b) is s and s.lock_fd is not None
+    with pytest.raises(mcp_server.ToolError, match="in use by another drdoom session"):
+        store_for(x86, root=tmp_path).open(b, "o")      # "o" is still locked by s
+    other.release()
+    store.release()
