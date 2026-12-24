@@ -90,7 +90,8 @@ PAGE_SIZE = 50            # function rows per drdoom_open / drdoom_status result
 MAX_PAGE = 1000
 # drdoom_function splits longer material into parts: Claude Code warns about results over about 10,000 tokens
 # and moves very long ones to a file instead of showing them.
-FUNCTION_PART_CHARS = 40_000
+FUNCTION_PART_CHARS = 24_000      # one part, head included (about 7,000 tokens)
+PART_NOTE_CHARS = 250             # room kept for the "part k of n" line
 MAX_GAP_ROWS = 200        # gaps between functions listed in a result's `gaps` (the text names at most 20)
 
 
@@ -1148,9 +1149,19 @@ def create_server(store: Store | None = None) -> MCPServer:
                             + (" (restored from report.json, not re-checked)" if st.restored else "")
                             + ". Resubmitting is allowed; a weaker result will not replace it.")
             elif st.feedback:
-                first = st.feedback.splitlines()[0]
+                first = st.feedback.splitlines()[0][:300]
                 head.append(f"Last attempt ({st.rep.name if st.rep else '?'}): {first}")
-            pieces = split_parts(body, fence=(f"BEGIN-BINARY-DATA-{nonce}", f"END-BINARY-DATA-{nonce}"))
+            # The preamble saying what the markers mean opens every part, and the cap counts the head, the
+            # part note and the closing line too.
+            preamble = ""
+            if body.startswith("Everything between") and "\n\n" in body:
+                preamble, body = body.split("\n\n", 1)
+                preamble += "\n\n"
+            tail = (f"\n\nWrite C for this function following drdoom_rules, then call drdoom_prove(binary, "
+                    f"function=\"{e:#x}\", name, prototype, c_source, globals, callees_used).")
+            room = (FUNCTION_PART_CHARS - len("\n".join(head)) - PART_NOTE_CHARS - len(tail) - len(preamble) - 4)
+            pieces = split_parts(body, max(room, 2000),
+                                 fence=(f"BEGIN-BINARY-DATA-{nonce}", f"END-BINARY-DATA-{nonce}"))
             n = len(pieces)
             if not 1 <= part <= n:
                 raise ToolError(f"function {e:#x} has {n} part{'s' if n > 1 else ''}; part must be 1 to {n}.")
@@ -1159,10 +1170,9 @@ def create_server(store: Store | None = None) -> MCPServer:
                         if part < n else "")
                 head.append(f"This function's material is long: part {part} of {n}.{more} Read every part "
                             "before writing the C.")
-            body = "\n".join(head) + "\n\n" + pieces[part - 1]
+            body = "\n".join(head) + "\n\n" + preamble + pieces[part - 1]
             if part == n:
-                body += (f"\n\nWrite C for this function following drdoom_rules, then call drdoom_prove(binary, "
-                         f"function=\"{e:#x}\", name, prototype, c_source, globals, callees_used).")
+                body += tail
             return body
 
     @server.tool(annotations=ro, structured_output=False)

@@ -113,3 +113,42 @@ def test_instructions_say_names_outside_the_markers_are_plain():
     i = mcp_server.INSTRUCTIONS
     assert "drdoom_function's symbol names" not in i
     assert "FUN_<address>" in i and "only between" in i
+
+
+# -- MCP 3: parts fit one result, and every part says what the markers mean ---------------------------
+
+
+def long_analyze(image, lines: int = 1500):
+    base = fake_analyze(image, ALL)
+
+    def analyze(binary):
+        funcs = base(binary)
+        clamp = image.functions["clamp"].addr
+        code = "\n".join(f"  x{i} = y{i} + {i};  // " + "z" * 80 for i in range(lines))
+        funcs[clamp] = dataclasses.replace(funcs[clamp], c_code=code)
+        return funcs
+    return analyze
+
+
+def test_every_part_is_capped_with_its_head_and_repeats_the_preamble(x86, tmp_path):
+    binary = str(x86.path)
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": binary, "out_dir": "o"})
+        first = await c.call_tool("drdoom_function", {"binary": binary, "function": "clamp"})
+        n = int(text(first).split("part 1 of ")[1].split(".")[0])
+        rest = [await c.call_tool("drdoom_function", {"binary": binary, "function": "clamp", "part": k})
+                for k in range(2, n + 1)]
+        return [first, *rest]
+    parts = [text(p) for p in call(mcp_server.create_server(store(x86, tmp_path, long_analyze(x86))), steps)]
+    assert len(parts) >= 6
+    assert mcp_server.FUNCTION_PART_CHARS <= 24_000
+    got = []
+    for p in parts:
+        assert len(p) <= mcp_server.FUNCTION_PART_CHARS
+        nonce = re.search(r"BEGIN-BINARY-DATA-([0-9a-f]{12})", p).group(1)
+        assert (f"Everything between BEGIN-BINARY-DATA-{nonce} and END-BINARY-DATA-{nonce} comes from the "
+                "binary") in p
+        assert p.index("Everything between") < p.index(f"BEGIN-BINARY-DATA-{nonce}\n")
+        got += [ln for ln in p.splitlines() if ln.startswith("  x")]
+    assert len(got) == 1500
