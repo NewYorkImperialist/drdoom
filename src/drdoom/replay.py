@@ -29,6 +29,7 @@ stack window that differs at the call, and the live frame when the callee can se
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import hashlib
 import random
@@ -88,7 +89,8 @@ class FrameView:
     lo: int                                   # the stack pointer at the call (x86: above the return address)
     data: bytes                               # the frame's bytes from lo up to the entry stack pointer
     saved: frozenset[int]                     # bytes holding a saved register (not a C object)
-    ptrs: dict[int, int]                      # {argument index: offset} of the pointers into the frame
+    ptrs: dict[int, int]                      # {argument index: offset} of the pointers into the frame (and
+                                              # SRET_KEY / CHAIN_KEY for x8 and the static-chain register)
     # {key: (start, end)}: each object the callee can reach (a pointer argument, or a frame address stored in
     # the frame), from where it points up to the next object, saved register, stored pointer or the entry
     # stack pointer. Keys name an object the same way in both versions (frame_key).
@@ -126,6 +128,13 @@ class Run:
     ncalls: int = 0
     max_visits: int | None = None             # most times any one instruction ran (count_visits=True)
     vregs: dict[int, int] = field(default_factory=dict)   # vector registers at exit (number: 128-bit value)
+    # {call index: {vector argument register: (value, set)}} for the vector argument registers a call's float
+    # arguments (FloatLayout.callee_args) don't cover, at VEC_SEEN bytes; set: the function put the value
+    # there (or it is one of its own float arguments), not the emulator (uncompared_vectors).
+    vec_args: dict[int, dict[int, tuple[int, bool]]] = field(default_factory=dict)
+    # The same at exit for the vector result registers (VEC_RESULTS) the C's return type doesn't cover
+    # (FloatLayout.ret), with a third flag: the function's own code wrote it (not only an entry value).
+    vec_exit: dict[int, tuple[int, bool, bool]] = field(default_factory=dict)
     # The last call was a tail call (made with the entry stack pointer and the function's own return address):
     # the callee returned straight to the caller, and the run's result is its result.
     tail: bool = False
@@ -206,11 +215,29 @@ class FloatLayout:
     args: tuple[tuple[int, int], ...] = ()      # the same for the function's own float arguments (shown in feedback)
     # {callee address: ((vector register number, bytes), ...)}: the float arguments of each call to it.
     callee_args: dict[int, tuple[tuple[int, int], ...]] = field(default_factory=dict)
-    blind: str = ""                             # a float value that is left uncompared (then no TESTED), or ""
+    blind: str = ""                             # a value that is left uncompared (then no TESTED), or ""
+    # The C's own calls to each pinned callee, {address: (Signature of each call site, ...)}, and the callee's
+    # name in the C: verify.Pair merges them with the callee's known signature as pipeline.make_plan does, so
+    # testing compares at least what the C passes (review E1).
+    call_sites: dict[int, tuple[Signature, ...]] = field(default_factory=dict)
+    call_names: dict[int, str] = field(default_factory=dict)
 
 
 # A float argument of a call that the function never set (FloatLayout.callee_args, execute).
 UNSET = ("unset",)
+
+# Vector argument registers (xmm0-7, v0-7), and the bytes of one that uncompared_vectors looks at where the C
+# declares no float: the low 8 on x86-64 (scalar SSE ops keep the upper lanes, which no scalar argument uses),
+# all 16 on arm64 (a scalar write clears the rest).
+VEC_ARGS = 8
+VEC_SEEN = {"x86_64": 8, "aarch64": 16}
+# Vector registers a result may be returned in: xmm0-1 (SysV), v0-v3 (AAPCS64 homogeneous aggregates).
+VEC_RESULTS = {"x86_64": 2, "aarch64": 4}
+
+
+# FrameView.ptrs keys of a frame address in the arm64 struct-return register (x8) and in the static-chain
+# register (R10 / x18): past every argument index.
+SRET_KEY, CHAIN_KEY = 1000, 1001
 
 
 # x86 MXCSR at every run's start: all exceptions masked, round to nearest (the float plan's assumption A8;
@@ -458,6 +485,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         return full
 
     def on_write(mu_, access, address, size, value, user):
+        value &= MASK64                         # Unicorn passes it signed; register values are unsigned (M1)
         full = full_address(mu_, address, size, "store") if x86 else address
         if readonly and run.error is None and any((full - lo + size - 1) % 2**64 < hi - lo + size - 1
                                                   for lo, hi in readonly):     # as symex._readonly_store
@@ -474,12 +502,15 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                     saved_bytes.update(range(address, address + 8))
         g = k[0]
         for i in range(size):
-            b = (address + i) & MASK64
+            b = (address + i) & MASK64          # where the emulator holds it (x86: the 52-bit cut)
             v = (value >> (8 * i)) & 0xFF
-            writes[b] = v
+            # What the function wrote is keyed by the full address, so two versions writing addresses that
+            # differ only above bit 52 don't compare equal (review L1).
+            key = (full + i) & MASK64
+            writes[key] = v
             cur[b] = g
             if not win_lo <= b < sp0:
-                own[b] = v
+                own[key] = v
 
     mu.hook_add(uc.UC_HOOK_MEM_WRITE, on_write)
 
@@ -554,6 +585,14 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         ptrs = {i: v - sp0 for i, v in enumerate(full) if sp0 - STACK_MAX <= v < sp0}
         if ptrs:
             run.frame_args[kk] = dict(ptrs)
+        # The struct-return register (arm64 x8, for every callee, whatever its signature) and the static chain
+        # (R10 / x18) reach the frame too, as in the prover (A7, symex._frame_pointers; review M2). Keyed after
+        # the arguments, so an object an argument also points at keeps the argument's key.
+        for key, reg in ((SRET_KEY, None if x86 else "x8"), (CHAIN_KEY, "R10" if x86 else "x18")):
+            if reg is not None:
+                v = mu_.reg_read(ids[reg])
+                if sp0 - STACK_MAX <= v < sp0:
+                    ptrs[key] = v - sp0
         lo = mu_.reg_read(ids[arch.sp]) + (8 if arch.call_pushes_return else 0) - sp0
         lo = max(lo, -STACK_MAX)
         stored = stored_frame_pointers(lo) if lo < 0 else {}
@@ -687,6 +726,16 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 word = int.from_bytes(mu_.mem_read(base + 8 * i, 8), "little")
                 args += (word & ((1 << (8 * n)) - 1),)
                 full.append(word if n == 8 else 0)
+        covered = {r for r, _ in floats.callee_args.get(address, ())} if floats is not None else set()
+        seen_mask = (1 << (8 * VEC_SEEN[arch.name])) - 1
+        vec_seen = {}
+        for r in range(VEC_ARGS):
+            if r not in covered:
+                whole = mu_.reg_read(_vector_id(arch, r))
+                last, meaningful = vset.get(r, (None, True))
+                # Written: the whole register changed (a scalar write rarely leaves all 128 bits as they were).
+                vec_seen[r] = (whole & seen_mask, meaningful or last is None or whole != last)
+        run.vec_args[k[0]] = vec_seen
         if floats is not None and address in floats.callee_args:
             for r, n in floats.callee_args[address]:
                 m = (1 << (8 * n)) - 1
@@ -870,11 +919,77 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     if floats is not None:
         vnums |= {r for r, _ in floats.ret}
     run.vregs = {n: mu.reg_read(_vector_id(arch, n)) for n in sorted(vnums)}
+    seen_mask = (1 << (8 * VEC_SEEN[arch.name])) - 1
+    covered = {r for r, _ in floats.ret} if floats is not None else set()
+    for r in range(VEC_RESULTS[arch.name]):
+        if r not in covered:
+            whole = mu.reg_read(_vector_id(arch, r))
+            last, meaningful = vset.get(r, (None, True))
+            written = last is None or whole != last
+            run.vec_exit[r] = (whole & seen_mask, meaningful or written, written)
     run.ncalls = k[0]
     run.final = {b: own[b] if b in own else base_at(run.ncalls, b) for b in writes if not win_lo <= b < sp0}
     if count_visits:
         run.max_visits = _max_visits(blocks)
     return run
+
+
+def relax_args(arch: Arch, run: Run, strict: dict[int, Signature], declared: dict[int, Signature]) -> Run:
+    """`run`, made with the callees modelled by `strict` (every argument recorded at 8 bytes, every argument
+    register; verify.Pair.strict_callees), with each call's arguments cut to what `declared` compares: the
+    declared argument registers at their declared widths, then AL and the stack slots at theirs, then the float
+    arguments as they are (the same in both)."""
+    nregs = len(arch.arg_regs)
+    events = []
+    for t, args in run.events:
+        s, d = strict.get(t), declared.get(t)
+        if s is None or d is None or s.arg_bytes == d.arg_bytes:
+            events.append((t, args))
+            continue
+        ns, nd = min(len(s.arg_bytes), nregs), min(len(d.arg_bytes), nregs)
+        if d.variadic:
+            ns = nd = nregs
+        al = 1 if d.variadic and arch.name == "x86_64" else 0
+        stack = d.arg_bytes[nregs:]
+        regs = [args[i] & ((1 << (8 * min(d.arg_bytes[i] if i < len(d.arg_bytes) else 8, 8))) - 1)
+                for i in range(nd)]
+        rest = list(args[ns:ns + al])
+        rest += [args[ns + al + j] & ((1 << (8 * n)) - 1) for j, n in enumerate(stack)]
+        events.append((t, tuple(regs + rest) + tuple(args[ns + al + len(stack):])))
+    return dataclasses.replace(run, events=events)
+
+
+def uncompared_vectors(arch: Arch, a: Run, b: Run) -> str:
+    """What compare() can't see in two runs that agree there: a vector argument register (Run.vec_args) the
+    original set at a call, which the C's call passes no float in, holding another value in the rewrite (review
+    E3); a vector result register the C's return type doesn't cover (Run.vec_exit) that the original set,
+    holding another value in the rewrite at exit (E7). A callee or caller may read it (the C may have dropped a
+    float), or not (a leftover): either way the comparison says nothing about it, so the verdict can't be
+    TESTED. "" when there is none. `a` is the original."""
+    if not conclusive(a, b):
+        return ""
+    if a.error is None and b.error is None and not (a.tail and b.tail):
+        for r, (x, was_set, _) in sorted(a.vec_exit.items()):
+            # The first result register (xmm0 / v0, when the C returns no float), whenever the values differ; a
+            # later one (the rest of a float aggregate) only when the rewrite never wrote it: a correct rewrite
+            # of a double result often leaves other scratch in xmm1 than the original, which no caller of a
+            # function returning a double reads.
+            if was_set and r in b.vec_exit and b.vec_exit[r][0] != x and (r == 0 or not b.vec_exit[r][2]):
+                return (f"the original returns with a value in {_vector_name(arch, r)} that the C's return type "
+                        f"doesn't cover, and the rewrite's value there differs (a floating-point result is not "
+                        f"compared there)")
+    if len(a.events) != len(b.events):
+        return ""
+    for k, ((ta, _), (tb, _)) in enumerate(zip(a.events, b.events)):
+        va, vb = a.vec_args.get(k, {}), b.vec_args.get(k, {})
+        if ta != tb:
+            continue
+        for r, (x, was_set) in sorted(va.items()):
+            if was_set and r in vb and vb[r][0] != x:
+                return (f"call {k} (to {ta:#x}): the original passes a value in {_vector_name(arch, r)} where the C "
+                        f"passes no floating-point argument, and the rewrite's value there differs (a dropped "
+                        f"floating-point argument is not compared)")
+    return ""
 
 
 def frame_objects(lo: int, ptrs: dict[int, int], stored: dict[int, int],
@@ -1350,17 +1465,19 @@ def _call_view_diffs(a: Run, b: Run) -> list[str]:
                             f"recovered {fb.data[x - fb.lo]:#04x}"]
             continue
         # Laid out differently (the prover gives no verdict then): each object both versions pass, byte by
-        # byte from where it is pointed at, over the extent both have, where both versions set the byte (an
-        # unset byte is the C's indeterminate value; an unrelated local may sit next to the object in one
-        # version only).
+        # byte from where it is pointed at, over the extent both have, where the original set the byte (an
+        # unset byte is the C's indeterminate value). A byte the original set and the rewrite didn't is
+        # compared too: a field the rewrite forgets (review E6).
         for key in sorted(set(fa.objects) & set(fb.objects)):
             (ca, ea), (cb, eb) = fa.objects[key], fb.objects[key]
             for rel in range(min(ea - ca, eb - cb)):
                 xa, xb = ca + rel, cb + rel
                 if xa in fa.saved or xa in fa.skip or xb in fb.saved or xb in fb.skip:
                     continue
-                if xa in fa.defined and xb in fb.defined and fa.data[xa - fa.lo] != fb.data[xb - fb.lo]:
-                    what = f"argument {key[1]}" if key[0] == "a" else "a frame address stored in the frame"
+                if xa in fa.defined and fa.data[xa - fa.lo] != fb.data[xb - fb.lo]:
+                    what = ("a frame address stored in the frame" if key[0] != "a" else
+                            "the struct-return register x8" if key[1] == SRET_KEY else
+                            "the static-chain register" if key[1] == CHAIN_KEY else f"argument {key[1]}")
                     return [f"call {k} stack object reached through {what}, byte {rel}: original "
                             f"{fa.data[xa - fa.lo]:#04x} at entry sp{xa:+d}, recovered {fb.data[xb - fb.lo]:#04x} "
                             f"at entry sp{xb:+d}"]

@@ -143,7 +143,12 @@ def test_big_struct_by_value_is_unsupported(target):
     twin, _ = check(target, W6_ORIG, SB + "long g(struct B b);\n"
                     "long f(long x, long y) { struct B b = { x, y, y }; return g(b) + 1; }\n",
                     "long f(long x, long y)", g)
-    assert_tested_not_proven(twin, "struct")
+    if target.startswith("x86"):
+        # The copy in the stack-argument area is never compared: no TESTED (review E5).
+        assert twin.verdict == pipeline.UNKNOWN and unsupported(twin), (twin.verdict, twin.detail)
+        assert "passes a 24-byte struct by value on the stack, which is not compared" in twin.detail, twin.detail
+    else:
+        assert_tested_not_proven(twin, "struct")
 
 
 # ------------------------------------------------------------------ R6: structs holding doubles
