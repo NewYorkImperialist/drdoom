@@ -185,13 +185,15 @@ class OutDir:
                 return None                   # a link (O_NOFOLLOW), or a socket or device
             raise OutputError(f"could not read {path}: {e.strerror or e}") from None
         try:
-            with os.fdopen(fd, "rb") as f:
-                st = os.fstat(f.fileno())
-                if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
-                    return None
+            st = os.fstat(fd)             # before fdopen, which refuses a directory without closing the fd
+            if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+                return None               # a directory, FIFO, socket or device, or too large
+            with os.fdopen(fd, "rb", closefd=False) as f:
                 return f.read(max_bytes + 1)[:max_bytes].decode("utf-8", "replace")
         except OSError as e:
             raise OutputError(f"could not read {path}: {e.strerror or e}") from None
+        finally:
+            os.close(fd)
 
     def unlink(self, name: str, sub: str | None = None) -> None:
         """Remove `name` if present (a link is removed itself, never its target)."""

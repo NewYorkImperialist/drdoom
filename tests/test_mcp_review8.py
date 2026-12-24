@@ -791,3 +791,14 @@ def test_heartbeats_arrive_in_order_and_stop_with_the_result(x86, tmp_path, monk
     time.sleep(0.05)
     assert len(sent) == at_result > 40                   # nothing is sent after the result
     assert sent == sorted(sent) and len(set(sent)) == len(sent)
+
+
+def test_read_text_of_a_directory_is_none_and_leaks_no_fd(tmp_path):
+    import os
+    from drdoom.outdir import OutDir
+    out = OutDir(tmp_path, ["o"])
+    out.ensure()
+    os.mkdir(out.file("report.json"))
+    fds = len(os.listdir("/dev/fd"))
+    assert all(out.read_text("report.json") is None for _ in range(30))
+    assert len(os.listdir("/dev/fd")) <= fds + 1
