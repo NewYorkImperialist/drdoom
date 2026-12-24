@@ -528,7 +528,9 @@ hidden pointer, a frame the two versions lay out differently), that covers:
   one value shared by both versions would hide a difference. Writing any system register
   with arm64's `msr` is refused too;
 - arm64 instructions that Ghidra's instruction semantics get wrong: the atomic instructions
-  added in ARMv8.1 (`ldadd`, `swp`, `cas` and the rest of that family) and `rmif`.
+  added in ARMv8.1 (`ldadd`, `swp`, `cas` and the rest of that family) and `rmif`;
+- arm64 saturating multiplies that Ghidra lifts without the saturation (`sqdmull`, `sqdmlal`,
+  `sqdmlsl`, and `sqdmulh` and `sqrdmulh` by element).
 
 Certificates refer to "the assumptions in drdoom/equiv.py": that file's docstring lists
 them, numbered A1-A11, in the prover's own terms.
