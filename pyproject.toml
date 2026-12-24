@@ -64,3 +64,4 @@ include = ["src/drdoom", "tests", "examples", "spike/target.c", "README.md", "LI
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["slow: takes minutes (builds a whole library first, e.g. the survey scripts); deselect with -m 'not slow'"]
