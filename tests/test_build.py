@@ -298,6 +298,24 @@ def test_the_allowed_headers_and_what_they_include_open():
     assert build.recompile(src, "f", AARCH64, {}).code
 
 
+VARIADIC = ("#include <stdarg.h>\n#include <stdint.h>\n"
+            "int64_t f(int32_t n, ...) { va_list ap, aq; va_start(ap, n); va_copy(aq, ap); int64_t s = 0;"
+            " for (int32_t i = 0; i < n; i++) s += va_arg(ap, int64_t); s += va_arg(aq, int64_t);"
+            " va_end(aq); va_end(ap); return s; }\n")
+
+
+@pytest.mark.parametrize("arch_name", ["aarch64", "x86_64"])
+def test_stdarg_and_what_it_includes_open(arch_name):
+    from drdoom.arch import ARCHES
+    assert build.recompile(VARIADIC, "f", ARCHES[arch_name], {}).code
+
+
+def test_stdarg_opens_no_other_compiler_header(text_checks_only):
+    from drdoom.arch import ARCHES
+    with pytest.raises(build.BuildError, match="opened a file other than itself"):
+        build.recompile("#include <xmmintrin.h>\n" + VARIADIC, "f", ARCHES["x86_64"], {})
+
+
 # -- a backslash, then spaces or tabs, then a newline is a line splice to clang (it only warns), but the text
 # checks joined only a backslash right before the newline (security review 7, S4). Refused outright. -------
 
@@ -335,7 +353,8 @@ def test_plain_line_splices_still_build():
 def test_setup_problem_check_joins_splices_like_clang():
     from drdoom import mcp_server
     check = pipeline.Check(False, "build error", "BUILD ERROR: the C opened a file other than itself and the "
-                           "compiler's own <stdint.h>, <stddef.h> and <stdbool.h>, which is not allowed")
+                           "compiler's own <stdint.h>, <stddef.h>, <stdbool.h> and <stdarg.h>, which is not "
+                           "allowed")
     clean = "#include <stdint.h>\nint f(int x) { return x; }\n"
     assert mcp_server.build_setup_problem(check, '#inc\\ \nlude "/etc/hosts"\n' + clean) is None
     assert "not your C" in mcp_server.build_setup_problem(check, clean)
@@ -368,3 +387,40 @@ def test_token_pasting_is_refused_however_spelled(define, outside, tmp_path, tex
             build.recompile(src, "f", AARCH64, {}, workdir=tmp_path / f"w{i}")
         errors.append(str(e.value))
     assert errors[0] == errors[1]
+
+
+# -- attributes: a macro can put the two `[` of a C23 [[...]] attribute side by side, which the candidate
+# check (raw text) can't see, and they reached the IR as a section, a constructor or llvm.used (red team). --
+
+ATTRIBUTE_BYPASS = [
+    '#define E\nint g [E[gnu::section(".evil")]] = 1;\nint f(void) { return g; }\n',
+    '#define L [\nint g L L gnu::section(".evil") ] ] = 1;\nint f(void) { return g; }\n',
+    "#define E\n[E[gnu::constructor]] int f(void) { return 0; }\n",
+    "#define E\n[E[gnu::used, gnu::retain]] static int q = 3;\nint f(void) { return 0; }\n",
+    "#define E\n#define LB <:\nint g LB E<:gnu::section(\".evil\"):>:> = 1;\nint f(void) { return g; }\n",
+    '#define A __attribute__\nA((constructor)) int f(void) { return 0; }\n',
+    '__attribute((section(".evil"))) int g = 1;\nint f(void) { return g; }\n',
+]
+
+
+@pytest.mark.parametrize("src", ATTRIBUTE_BYPASS, ids=["empty-macro", "bracket-macro", "constructor", "used",
+                                                       "digraphs", "attribute-macro", "short-spelling"])
+@pytest.mark.parametrize("step", ["recompile", "emit_ir"])
+def test_attributes_are_refused_after_preprocessing(src, step):
+    with pytest.raises(build.BuildError, match="attribute"):
+        if step == "recompile":
+            build.recompile(src, "f", AARCH64, {})
+        else:
+            build.emit_ir(src, AARCH64)
+
+
+@pytest.mark.parametrize("src", [
+    "int f(int *a, int *b, int i) { return a[b[i]] + a[ b [ i ] ]; }\n",
+    "#define AT(p, i) (p)[i]\nint f(int *a, int *b, int i) { return AT(a, AT(b, i)); }\n",
+    "#define IX [\nint f(int *a, int *b, int i) { return a IX b IX i ] ]; }\n",
+    'int f(int i) { const char *s = "[[x]] __attribute__ __declspec"; return s[i] + "[" [0] + \'[\'; }\n',
+    "int f(int *a, int i) { return a<:a<:i:>:>; }\n",
+    "#include <stddef.h>\nint f(int i) { return (int)sizeof(max_align_t) + i; }\n",   # its header has one
+])
+def test_no_false_attribute_alarm_after_preprocessing(src):
+    assert build.recompile(src, "f", AARCH64, {}).code

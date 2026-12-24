@@ -91,6 +91,25 @@ def test_vector_headers_are_refused(header):
     assert any(header in m and "not allowed" in m for m in p), p
 
 
+def test_stdarg_passes():
+    src = ("#include <stdarg.h>\n" + HEAD + "uint32_t f(uint32_t x, ...) { va_list ap, aq; va_start(ap, x);"
+           " va_copy(aq, ap); uint32_t y = va_arg(ap, uint32_t) + va_arg(aq, uint32_t); va_end(aq); va_end(ap);"
+           " return x + y; }\n")
+    assert problems(src) == []
+
+
+def test_stdarg_lets_no_other_header_in():
+    p = problems("#include <stdarg.h>\n#include <xmmintrin.h>\n" + HEAD + BODY)
+    assert any("xmmintrin.h" in m and "not allowed" in m for m in p), p
+    assert not any("<stdarg.h> is not allowed" in m for m in p), p
+
+
+@pytest.mark.parametrize("call", ["__builtin_popcount(x)", "__builtin_bswap32(x)", "__builtin_ctz(x | 1)"])
+def test_other_builtins_are_still_refused(call):
+    p = problems("#include <stdarg.h>\n" + HEAD + f"uint32_t f(uint32_t x) {{ return {call}; }}\n")
+    assert any("builtins" in m and "not allowed" in m for m in p), p
+
+
 def test_vector_like_names_that_are_not_vectors_pass():
     src = HEAD + "uint32_t f(uint32_t x) { uint32_t m128 = x, vec = 2, size_x4 = 3; return m128 + vec + size_x4; }\n"
     assert problems(src) == []

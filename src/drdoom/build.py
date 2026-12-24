@@ -19,7 +19,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-from drdoom import binfmt, sandbox
+from drdoom import binfmt, sandbox, scribe
 from drdoom.contract import APPLE_ARM64
 from drdoom.arch import Arch
 from drdoom.equiv import RECOMPILED_BASE
@@ -592,10 +592,10 @@ def _clean_source(c_source: str) -> str:
 
 @functools.lru_cache(maxsize=None)
 def _resource_include(cc: str) -> Path:
-    """clang's own header folder (stdint.h, stddef.h, stdbool.h): the only files a candidate may open, and
-    the only folder its #include searches (`frontend_flags`). Asked without the sandbox: the query reads no
-    input (like `clang --version`), and the folder goes into report.json's flags even when compiling is
-    refused."""
+    """clang's own header folder (stdint.h, stddef.h, stdbool.h, stdarg.h): the only files a candidate may
+    open, and the only folder its #include searches (`frontend_flags`). Asked without the sandbox: the query
+    reads no input (like `clang --version`), and the folder goes into report.json's flags even when
+    compiling is refused."""
     try:
         p = subprocess.run([cc, "-print-resource-dir"], capture_output=True, text=True, timeout=30,
                            stdin=subprocess.DEVNULL, env=sandbox.CHILD_ENV)
@@ -641,17 +641,20 @@ def _dependencies(deps: str | Path) -> list[str]:
     return files
 
 
-# The headers a candidate may open, in clang's own header folder: the three it may include and the pieces
-# clang's stddef.h is split into (__stddef_size_t.h, ..., which of them depends on the __need_* macros).
-_OPENABLE_HEADER = re.compile(r"(?:stdint|stddef|stdbool|__stddef_\w+)\.h")
+# The headers a candidate may open, in clang's own header folder: the four it may include, the pieces
+# clang's stddef.h is split into (__stddef_size_t.h, ..., which of them depends on the __need_* macros), and
+# the pieces clang's stdarg.h (macros only: va_list and va_start, va_arg, va_end, va_copy as the
+# __builtin_va_* builtins) includes since clang 18.
+_OPENABLE_HEADER = re.compile(r"(?:stdint|stddef|stdbool|stdarg|__stddef_\w+|__stdarg_(?:header_macro|"
+                              r"__gnuc_va_list|va_list|va_arg|__va_copy|va_copy))\.h")
 
 
 def _check_opened_files(cc: str, src: Path, deps: str, cwd: Path) -> None:
     """Every file the preprocessor opened (#include, #embed, however spelled) must be the candidate itself
-    or clang's own <stdint.h>, <stddef.h> or <stdbool.h> (with the files those include). Not the rest of
-    clang's header folder: its intrinsics headers declare vector types and builtins the C may not use.
-    This asks clang what it read instead of guessing from the text. `deps` is the dependency list's text;
-    relative names in it are relative to `cwd`, the tool's folder."""
+    or clang's own <stdint.h>, <stddef.h>, <stdbool.h> or <stdarg.h> (with the files those include). Not the
+    rest of clang's header folder: its intrinsics headers declare vector types and builtins the C may not
+    use. This asks clang what it read instead of guessing from the text. `deps` is the dependency list's
+    text; relative names in it are relative to `cwd`, the tool's folder."""
     allowed = _resource_include(cc)
     own = src.resolve()
     for f in _dependencies(deps):
@@ -659,8 +662,9 @@ def _check_opened_files(cc: str, src: Path, deps: str, cwd: Path) -> None:
         p = p.resolve()
         if p == own or (p.parent == allowed and _OPENABLE_HEADER.fullmatch(p.name)):
             continue
-        raise BuildError("the C opened a file other than itself and the compiler's own <stdint.h>, <stddef.h> "
-                         "and <stdbool.h>, which is not allowed (only those three headers may be included)", "")
+        raise BuildError("the C opened a file other than itself and the compiler's own <stdint.h>, <stddef.h>, "
+                         "<stdbool.h> and <stdarg.h>, which is not allowed (only those four headers may be "
+                         "included)", "")
 
 
 def _check_preprocessed(cflags: list[str], src: Path, c_source: str) -> None:
@@ -684,6 +688,28 @@ def _check_preprocessed(cflags: list[str], src: Path, c_source: str) -> None:
     if m:
         raise BuildError(f"after preprocessing, the C uses {m.group(0)!r}, which is not allowed "
                          "(no inline assembly, include probes or pragmas)", "")
+    _check_attributes(pre, c_source)
+
+
+def _check_attributes(pre: str, c_source: str) -> None:
+    """No attributes (they reach the object as sections, constructors, llvm.used, aliases, ...).
+
+    `[[`: searched in the preprocessed text, because a macro can put the two `[` side by side (`#define E`,
+    then `[E[gnu::section(".x")]]`) where the raw text has none. Two `[` tokens in a row only ever begin an
+    attribute in C (C23 6.7.13.1), so this is sound and never fires on indexing: `a[b[i]]` has a token between
+    them. Literals are emptied first (scribe's lexer) and `<:` is the digraph for `[` (kept as spelled in
+    clang's -E output). The allowed headers have no `[[`.
+
+    `__attribute__`, `__attribute`, `__declspec`: searched as words in the raw text, also lexed. With `##`
+    refused (`_clean_source`) no macro can build the word, so every use is spelled out there. Not in the
+    preprocessed text: clang's stddef.h declares max_align_t with one."""
+    if scribe._DOUBLE_BRACKET.search(scribe._code_text(pre).replace("<:", "[")):
+        raise BuildError("after preprocessing, the C uses a [[...]] attribute, which is not allowed "
+                         "(recovered C needs no attributes)", "")
+    m = scribe._ATTRIBUTE_WORD.search(scribe._code_text(c_source))
+    if m:
+        raise BuildError(f"the C uses {m.group(0)!r} (an attribute), which is not allowed "
+                         "(recovered C needs no attributes)", "")
 
 
 def frontend_flags(arch: Arch, abi: str = "") -> list[str]:
@@ -729,7 +755,7 @@ def emit_ir(c_source: str, arch: Arch, abi: str = "", workdir: Path | None = Non
 APPLE_ARM64_TARGET = "arm64-apple-macos13"
 RETARGET_TRIPLE = "aarch64-unknown-linux-gnu"
 # No config file (Homebrew's adds -isysroot to the macOS SDK) and no system headers: like the ELF build,
-# only clang's own freestanding headers (stdint.h, stddef.h, stdbool.h) are found.
+# only clang's own freestanding headers (stdint.h, stddef.h, stdbool.h, stdarg.h) are found.
 _APPLE_DRIVER = ["--no-default-config", "-nostdlibinc", "-target", APPLE_ARM64_TARGET]
 _IR_ASM = re.compile(r'^module asm\b|\basm\s+(?:sideeffect\s+|alignstack\s+|inteldialect\s+|unwind\s+)*"',
                      re.M)

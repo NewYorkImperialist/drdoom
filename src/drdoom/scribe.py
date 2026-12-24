@@ -56,7 +56,10 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 MAX_TOKENS = 64_000          # streamed; thinking counts toward it, so leave room
 MAX_SCHEMA_RESENDS = 2       # after schema_enforcement_failed (or unusable JSON)
-ALLOWED_HEADERS = ("stdint.h", "stddef.h", "stdbool.h")
+# clang's own freestanding headers. <stdarg.h> holds only macros: va_start, va_arg, va_end and va_copy become
+# the __builtin_va_* builtins in the preprocessor, so the builtins rule below (which reads the C as written)
+# sees the macro names only.
+ALLOWED_HEADERS = ("stdint.h", "stddef.h", "stdbool.h", "stdarg.h")
 
 Arch = Literal["aarch64", "x86_64"]
 
@@ -689,7 +692,7 @@ def _literal_problems(c_source: str) -> list[str]:
 # that holds one is caught where it is defined (build refuses `##`, so no macro can paste a name together).
 # `[[` (two `[` tokens in a row, `<:` is a digraph for `[`) only ever starts a C23 attribute. Not seen here:
 # an expansion that puts two `[` side by side (an empty macro between them, or a macro argument that starts
-# with `[`); that needs the preprocessor, which this check doesn't run.
+# with `[`); that needs the preprocessor, which this check doesn't run (build._check_attributes does).
 _ATTRIBUTE_WORD = re.compile(r"\b(?:__attribute__|__attribute|__declspec)\b")
 _DOUBLE_BRACKET = re.compile(r"\[\s*\[")
 # Rule 8: no vector types. Attributes that make one (refused above too, named here for a clearer message),
