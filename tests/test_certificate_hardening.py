@@ -296,6 +296,29 @@ def test_cold_parts_are_hashed_and_recheck_verifies_them(tmp_path):
     assert any("does not hold" in p for p in _problems(bad)), _problems(bad)
 
 
+def test_cold_part_lines_and_their_hashes_must_match_one_to_one(tmp_path):
+    """Review R4: a cold part whose sha256 line is gone (or a hash for a part the header doesn't name, or two for
+    one) fails recheck, with or without --code-a. Only a header with no cold-part hash at all reads as an older
+    drdoom's (the next test)."""
+    r = _split()
+    lines = r.smt2.split("\n")
+    sha = next(ln for ln in lines if ln.startswith("; sha256 A cold part"))
+    part = next(ln for ln in lines if ln.startswith("; split-off cold part of A"))
+    other = "; split-off cold part of A: 0x100020 (4 bytes)"
+    for i, text in enumerate((
+            "\n".join(ln for ln in lines if ln != part),                       # a hash for no named part
+            "\n".join(ln if ln != part else part + "\n" + other for ln in lines),   # a named part with no hash
+            "\n".join(ln if ln != sha else sha + "\n" + sha for ln in lines))):   # two hashes for one part
+        (tmp_path / str(i)).mkdir()
+        main = _write(r, tmp_path / str(i))
+        main.write_text(text)
+        bad = recheck.check_set(main, _opts())
+        assert any("one to one" in p for p in _problems(bad)), (i, _problems(bad))
+    (tmp_path / "ok").mkdir()
+    good = recheck.check_set(_write(r, tmp_path / "ok"), _opts())
+    assert not any("one to one" in p for p in _problems(good)), _problems(good)
+
+
 def test_certificate_without_cold_part_hashes_still_rechecks(tmp_path):
     """A format-2 certificate from before the cold-part hashes: --code-a checks the main part, with a note."""
     r = _split()
