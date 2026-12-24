@@ -560,12 +560,15 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
                          "the original's symbols it was given (a symbol the linker makes up); use the "
                          "original's symbols only", "")
 
-    def link(out: Path, pins: dict[str, int] = pinned, starts: dict[str, int] | None = None) -> list[str]:
+    def link(out: Path, pins: dict[str, int] = pinned, starts: dict[str, int] | None = None,
+             relocs: bool = False) -> list[str]:
         # --no-relax: lld turns arm64 adrp+add into adr+nop when the target is near, which would make the
         # links with moved sections (Recompiled.moved, .own) differ in instructions, not just constants.
+        # relocs: keep the relocations lld applied in the output (--emit-relocs, non-allocated sections only:
+        # the code and data are the same), for the ranges of the C's own sections (_own_layout).
         place = [f"--section-start={n}={a:#x}" for n, a in starts.items()] if starts else [f"-Ttext={base:#x}"]
-        cmd = [tool("ld.lld"), *LLD_FLAGS, "--no-relax", f"--entry={func}", *place,
-               f"--image-base={base - 0x1000:#x}", "-o", str(out), str(obj)]
+        cmd = [tool("ld.lld"), *LLD_FLAGS, "--no-relax", *(["--emit-relocs"] if relocs else []), f"--entry={func}",
+               *place, f"--image-base={base - 0x1000:#x}", "-o", str(out), str(obj)]
         return cmd + [f"--defsym={name}={addr:#x}" for name, addr in sorted(pins.items())]
     data, _ = _produce(work, exe.name, link, "link recovered C", (obj,), own=str(src))
     _put(exe, data)
@@ -660,11 +663,12 @@ def _own_layout(work: Path, exe: Path, image: binfmt.Image, func: str, link, obj
         return None, "the recompiled C has two sections of the same name"
     out = work / f"{func}.own.elf"
     try:
-        data, _ = _produce(work, out.name, lambda o: link(o, starts=starts),
+        data, _ = _produce(work, out.name, lambda o: link(o, starts=starts, relocs=True),
                            "link recovered C with its sections moved", (obj,), own=str(src))
         _put(out, data)
         moved = {s.name: s for s in _sections(out)}
         img = binfmt.load(out)
+        relocs = _relocations(out, [s.name for s in secs], moved)
     except (BuildError, ValueError) as e:
         return None, f"linking the recompiled C with its own sections moved failed: {getattr(e, 'msg', e)}"
     finally:
@@ -683,7 +687,50 @@ def _own_layout(work: Path, exe: Path, image: binfmt.Image, func: str, link, obj
     maddr, mcode = img.function_bytes(func)
     if maddr != first.addr + text.delta or len(mcode) != first.size:
         return None, "the function did not move with its code section"
-    return placement.OwnLayout(own, mcode), ""
+    return placement.OwnLayout(own, mcode, relocs), ""
+
+
+_SHN_ABS = 0xFFF1
+
+
+def _relocations(path: Path, names: list[str], moved: dict[str, _Section]) -> list:
+    """The relocations lld applied in a link made with relocs=True, as placement.OwnReloc: the field's own
+    section (index in `names`) and offset there, and what it points at (an own section and the offset there
+    plus the addend, or a fixed address: an original's symbol the C was given). Fields in sections that are
+    not allocated (none, with drdoom's flags) are left out; a field or target in an allocated section that is
+    not one of the C's own can't be placed: BuildError."""
+    from drdoom import placement
+    b = lief.ELF.parse(str(path))
+    if b is None:
+        raise BuildError(f"could not read {path.name}", "")
+    index = {n: k for k, n in enumerate(names)}
+    sections = list(b.sections)
+    out = []
+    for r in b.relocations:
+        if r.purpose != lief.ELF.Relocation.PURPOSE.NONE:      # dynamic or PLT ones: none in a static link
+            continue
+        applied = r.section
+        if applied is None or not applied.flags & lief.ELF.Section.FLAGS.ALLOC.value:
+            continue
+        src = index.get(applied.name)
+        if src is None:
+            raise BuildError(f"a relocation in {_printable(applied.name)[:40]}, which is not one of the C's own "
+                             "sections", "")
+        at = r.address - moved[applied.name].addr
+        sym = r.symbol
+        shndx = sym.shndx if sym is not None else 0
+        value = (sym.value if sym is not None else 0) + r.addend
+        kind = r.type.name if hasattr(r.type, "name") else str(r.type)
+        if shndx in (0, _SHN_ABS):          # a fixed address (a pinned symbol of the original, or none)
+            out.append(placement.OwnReloc(kind, src, at, None, value))
+            continue
+        name = sections[shndx].name if shndx < len(sections) else ""
+        dst = index.get(name)
+        if dst is None:
+            raise BuildError(f"a relocation against {_printable(name)[:40]}, which is not one of the C's own "
+                             "sections", "")
+        out.append(placement.OwnReloc(kind, src, at, dst, value - moved[name].addr))
+    return out
 
 
 SPLICE_WITH_SPACE = re.compile(r"\\[ \t\v\f]+(?:\r\n|\n|\r)")

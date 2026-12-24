@@ -534,3 +534,27 @@ def test_thread_local_variables_are_not_proven():
     img = original("long f(long x) { return x + 1; }\n", "x86_64-elf")
     rep, c = check(img, "_Thread_local long t;\nlong f(long x) { t = x; return x + 1; }\n", "long f(long x)")
     assert rep.verdict not in pipeline.CERTIFIED and "thread-local" in rep.detail, (rep.verdict, rep.detail)
+
+
+# ------------------------------------------------------------------ red team of A16 (spike/patches/burn/a16-redteam.md)
+# Each own section's range comes from the relocations the linker applies to the C's object: a placement the
+# fields of those relocations still fit is one a linker may pick, and the proof must cover it.
+
+RET0 = "unsigned long f(void) { return 0; }\n"
+
+
+def _own_address_shifted(n: int, extra: str = "") -> str:
+    return (f"{extra}static const char tbl[16] = {{1, 2, 3}};\n"
+            f"unsigned long f(void) {{ return {'(unsigned long)gv[0] + ' if extra else ''}((unsigned long)tbl >> {n}); }}\n")
+
+
+def test_x86_own_address_in_a_zero_extended_field_may_lie_up_to_4_gib():
+    """F1: `movl $tbl, %eax` is an R_X86_64_32, which lld links anywhere below 4 GiB (not just below 2 GiB):
+    tbl >> 31 is 1 there."""
+    rep, c = check(original(RET0, "x86_64-elf"), _own_address_shifted(31), "unsigned long f(void)")
+    placed_elsewhere(rep, c)
+
+
+def test_twin_x86_own_address_in_a_zero_extended_field_stays_below_4_gib():
+    rep, c = check(original(RET0, "x86_64-elf"), _own_address_shifted(32), "unsigned long f(void)")
+    proven(rep, c)

@@ -7,8 +7,12 @@ address of the original at drdoom's layout, or a pointer `buf + K` stored in the
 (spike/patches/burn/x86-literal-gaps-design.md, cases (a) and (b2)).
 
 So every own output section s gets a variable D_s, its distance from drdoom's address for it, and the proof
-holds for every D_s a linker could pick (aligned as the section requires, inside the code model's range,
-overlapping nothing else: `Placement.assumptions`). D_s = 0 is drdoom's layout, so this only adds states.
+holds for every D_s a linker could pick (aligned as the section requires, in user address space, where every
+relocation lld applied to the C's object still fits, overlapping nothing else: `Placement.assumptions`).
+D_s = 0 is drdoom's layout, so this only adds states. The relocations are those of the third link (below),
+kept with --emit-relocs: each one's field has a width, and a placement that leaves the value out of it is one
+the linker refuses (red team of A16, F1 and F2: a range taken from the code model instead was narrower than
+what lld accepts).
 
 Which constants of the recompiled code, and which words of its read-only data, are addresses in its own
 sections is read off a third link of the same object with each own section moved by its own distance
@@ -59,12 +63,85 @@ class OwnSection:
     moved: bytes | None = None  # the same bytes in the third link
 
 
+@dataclass(frozen=True)
+class OwnReloc:
+    """A relocation lld applied to the C's object (build._relocations): a field of `type` (lief's name, such
+    as X86_64_32S) at offset `at` of own section `src`, holding an address in own section `dst` at offset
+    `off` (the addend included), or with dst None the fixed address `off` (an original's symbol plus the
+    addend)."""
+    type: str
+    src: int
+    at: int
+    dst: int | None
+    off: int
+
+
 @dataclass
 class OwnLayout:
-    """The recompiled object's own sections, and the function's code in the third link (at its address plus
-    its section's delta)."""
+    """The recompiled object's own sections, the function's code in the third link (at its address plus
+    its section's delta), and the relocations lld applied (which fields must still fit wherever the sections
+    go)."""
     sections: list[OwnSection]
     moved_code: bytes
+    relocs: list[OwnReloc] = field(default_factory=list)
+
+
+# What a relocation's field holds and the values lld accepts there (lld's checkInt / checkUInt /
+# checkIntUInt for the type; the ELF psABIs): a placement that leaves a value out of range is one no linker
+# makes. "abs": the address S + A; "rel": S + A - P, with P the field's own address; "page": arm64 adrp's
+# page(S + A) - page(P), within 0xfff of S + A - P either way (the fit is widened by that). A type not listed
+# keeps no section anywhere (more placements: a weaker claim, never a wrong one).
+_FIELDS: dict[str, tuple[str, int, int]] = {
+    "X86_64_32": ("abs", 0, 2**32 - 1),
+    "X86_64_32S": ("abs", -2**31, 2**31 - 1),
+    "X86_64_PC32": ("rel", -2**31, 2**31 - 1),
+    "X86_64_PLT32": ("rel", -2**31, 2**31 - 1),
+}
+_PAGE = 0xFFF
+# Where user code is: x86-64's lower canonical half, arm64's 48-bit virtual addresses; from the first page.
+_TOP = {"x86_64": 2**47, "aarch64": 2**48}
+_FLOOR = 0x1000
+
+
+@dataclass(frozen=True)
+class Fit:
+    """lo <= start(plus) - start(minus) + c <= hi for every c from cmin to cmax, with start(k) section k's
+    placed address and a missing section (None) left out: the relocations of one type from section `minus`
+    (or to a fixed address) to section `plus` (or from a fixed field), together."""
+    type: str
+    plus: int | None
+    minus: int | None
+    cmin: int
+    cmax: int
+    lo: int
+    hi: int
+
+
+def fits_of(relocs: list[OwnReloc]) -> list[Fit]:
+    """The constraints the relocations put on the placement, one per (type, plus, minus), in a fixed order.
+    A field and target in the same section give none (their distance is the link's)."""
+    groups: dict[tuple[str, int | None, int | None], list[int]] = {}
+    for r in relocs:
+        spec = _FIELDS.get(r.type)
+        if spec is None:
+            continue
+        kind = spec[0]
+        if kind == "abs":
+            if r.dst is None:
+                continue                # a fixed address in a field: the original's, which doesn't move
+            key, c = (r.type, r.dst, None), r.off
+        else:
+            if r.dst == r.src:
+                continue
+            key, c = (r.type, r.dst, r.src), r.off - r.at
+        groups.setdefault(key, []).append(c)
+    out = []
+    for (kind, plus, minus), cs in sorted(groups.items(), key=lambda kv: (kv[0][0], -1 if kv[0][1] is None else kv[0][1],
+                                                                          -1 if kv[0][2] is None else kv[0][2])):
+        how, lo, hi = _FIELDS[kind]
+        slack = _PAGE if how == "page" else 0
+        out.append(Fit(kind, plus, minus, min(cs), max(cs), lo - slack, hi + slack))
+    return out
 
 
 class Unplaceable(Unsupported):
@@ -91,9 +168,31 @@ class Placement:
         self._word_at: dict[int, dict[int, tuple[int, int, int, int]]] = {
             k: {at + j: (at, w, word, m) for at, (w, word, m) in words.items() for j in range(w)}
             for k, words in self._words.items()}
+        self.fits = fits_of(self.layout.relocs)
+        self.bounds = self._bounds()
         self._arrays: dict[int, z3.ArrayRef] = {}
         self._warrays: dict[tuple[int, int], tuple[z3.ArrayRef, int] | None] = {}
         self._own_memo: dict[int, tuple[z3.ExprRef, frozenset[int]]] = {}
+
+    # ---- where the sections may go
+    def _bounds(self) -> list[tuple[int, int]]:
+        """[lowest, highest] start of each own section that A16 allows by itself (the user address range and
+        the fits naming that section alone; the fits between two sections are left out, so this is no
+        narrower than A16)."""
+        top = _TOP[self.arch.name]
+        out = [[_FLOOR, top - max(s.size, 1)] for s in self.layout.sections]
+        for f in self.fits:
+            for c in (f.cmin, f.cmax):
+                if abs(c) >= 2**62:
+                    raise Unplaceable(f"a relocation of the C's own code ({f.type}) points too far for the prover "
+                                      "to place its sections")
+            if f.plus is not None and f.minus is None:          # start + c in [lo, hi]
+                k = f.plus
+                out[k] = [max(out[k][0], f.lo - f.cmin), min(out[k][1], f.hi - f.cmax)]
+            elif f.plus is None and f.minus is not None:        # c - start in [lo, hi]
+                k = f.minus
+                out[k] = [max(out[k][0], f.cmax - f.hi), min(out[k][1], f.cmin - f.lo)]
+        return [(lo, hi) for lo, hi in out]
 
     # ---- the third link, read
     def _decode(self, diff: int, bits: int) -> int | None:
@@ -193,9 +292,10 @@ class Placement:
 
     def _terms(self, a: z3.BitVecRef) -> list[z3.BitVecRef]:
         """The summands of `a`, with a zero-extended (32-bit constant + low 32 bits of an own variable) (x86
-        `mov eax, offset buf`) read as the constant + the variable: equal under A16, which keeps every own
-        section that code reaches with 32-bit absolute addresses below 2**31. z3.simplify writes ZeroExt(32, y)
-        as Concat(0, y) (review finding 6). No sign-extended form: for c >= 2**31 it would not equal c + D."""
+        `mov eax, offset buf`) read as the constant + the variable: equal under A16 when the constant's place
+        in its section stays below 4 GiB wherever A16 allows the section (an R_X86_64_32 or 32S field keeps it
+        there: `_fits32`). z3.simplify writes ZeroExt(32, y) as Concat(0, y) (review finding 6). No
+        sign-extended form: for c >= 2**31 it would not equal c + D."""
         out = []
         for x in (a.children() if z3.is_app_of(a, z3.Z3_OP_BADD) else [a]):
             inner = None
@@ -211,17 +311,20 @@ class Placement:
                     var = [q for q in parts if z3.is_app_of(q, z3.Z3_OP_EXTRACT) and q.params() == [31, 0]
                            and q.arg(0).get_id() in self.ids]
                     num = [q for q in parts if z3.is_bv_value(q)]
-                    if len(var) == 1 and len(var) + len(num) == len(parts) and self._low(self.ids[var[0].arg(0).get_id()]):
+                    if len(var) == 1 and len(var) + len(num) == len(parts) and \
+                            self._fits32(self.ids[var[0].arg(0).get_id()], sum(n.as_long() for n in num) % 2**32):
                         out.append(var[0].arg(0))
                         out += [z3.BitVecVal(n.as_long(), 64) for n in num]
                         continue
             out.append(x)
         return out
 
-    def _low(self, k: int) -> bool:
-        """Section k is linked below 2 GiB on x86-64, where A16 keeps it (32-bit absolute addresses reach it)."""
-        s = self.layout.sections[k]
-        return s.addr + s.size <= 2**31
+    def _fits32(self, k: int, c: int) -> bool:
+        """The address `c` of drdoom's layout, read as section k's address plus a distance, stays within
+        [0, 2**32) wherever A16 allows section k (c + D_k then needs no 33rd bit)."""
+        lo, hi = self.bounds[k]
+        off = c - self.layout.sections[k].addr
+        return lo + off >= 0 and hi + off < 2**32
 
     def _decompose(self, a: z3.BitVecRef) -> tuple[int, z3.BitVecRef] | None:
         """(section index, offset term) when `a` is an own read-only section's variable plus terms free of own
@@ -348,44 +451,52 @@ class Placement:
         return [(z3.BitVecVal(s.addr, 64) + self.vars[k], s.size) for k, s in enumerate(self.layout.sections)
                 if not s.writable]
 
+    def start(self, k: int) -> z3.BitVecRef:
+        """Section k's placed address."""
+        return z3.BitVecVal(self.layout.sections[k].addr, 64) + self.vars[k]
+
     def assumptions(self, images: list[tuple[int, int]], sp0: z3.BitVecRef, stack_max: int,
                     above: int) -> list[tuple[str, z3.BoolRef]]:
-        """A16: where a linker may put the C's own sections. Aligned as each section says; inside the code
-        model clang compiled for (x86-64 small: below 2 GiB when drdoom linked it there, else within 2 GiB of
-        the original; arm64 small: within 4 GiB of the original, below 2**48); not overlapping each other, the
-        original's segments, or the stack window and the bytes above it (A2). A 4-byte own address in the C's
-        read-only data stays below 4 GiB (the linker refuses a 32-bit field it doesn't fit)."""
+        """A16: where a linker may put the C's own sections. Aligned as each section says; in user address
+        space (from 0x1000; below 2**47 on x86-64, 2**48 on arm64); where every field of the relocations lld
+        applied still fits (`fits_of`: on x86-64 an R_X86_64_32 below 4 GiB, an R_X86_64_32S below 2 GiB, a
+        rip-relative one within 2 GiB of its instruction); not overlapping each other, the original's segments,
+        or the stack window and the bytes above it (A2)."""
         out = []
         starts = []
         lo_img = min((lo for lo, _ in images), default=0)
+        top = _TOP[self.arch.name]
         for k, s in enumerate(self.layout.sections):
             n = f"{k}_{_ident(s.name)}"
-            start = z3.BitVecVal(s.addr, 64) + self.vars[k]
+            start = self.start(k)
             size = max(s.size, 1)
             starts.append((start, size))
             out.append((f"A16_{n}_align", (self.vars[k] & (max(s.align, 1) - 1)) == 0))
-            if self.arch.name == "x86_64" and s.addr + s.size <= 2**31:
-                # the non-PIC small code model: 32-bit absolute fields, so below 2 GiB
-                out.append((f"A16_{n}_range", z3.And(z3.UGE(start, 0x1000), z3.ULE(start, 2**31 - size))))
-            elif self.arch.name == "x86_64":
-                # linked above 2 GiB (an image there): only rip-relative references link, so within 2 GiB
-                # of the original (review finding 4)
-                near = z3.ULT(start - (lo_img - 2**31 + size) % 2**64, 2**32 - 2 * size)
-                out.append((f"A16_{n}_range", z3.And(z3.UGE(start, 0x1000), z3.ULE(start, 2**47 - size), near)))
-            else:
-                near = z3.ULT(start - (lo_img - 2**32 + size) % 2**64, 2**33 - 2 * size)
-                out.append((f"A16_{n}_range", z3.And(z3.UGE(start, 0x1000), z3.ULE(start, 2**48 - size), near)))
+            rng = [z3.UGE(start, _FLOOR), z3.ULE(start, top - size)]
+            if self.arch.name != "x86_64":
+                rng.append(z3.ULT(start - (lo_img - 2**32 + size) % 2**64, 2**33 - 2 * size))
+            out.append((f"A16_{n}_range", z3.And(*rng)))
             for a, b in images:
                 out.append((f"A16_{n}_outside_{a:#x}", z3.Or(z3.ULE(start + size, a), z3.ULE(b, start))))
             out.append((f"A16_{n}_stack", z3.Or(z3.ULE(start + size, sp0 - stack_max), z3.ULE(sp0 + above, start))))
-            for at, (w, word, m) in sorted(self._words.get(k, {}).items()):
-                if w == 4:
-                    out.append((f"A16_{n}_word_{at:#x}", z3.ULT(z3.BitVecVal(word, 64) + self.vars[m], 2**32)))
         for i in range(len(starts)):
             for j in range(i + 1, len(starts)):
                 (a, sa), (b, sb) = starts[i], starts[j]
                 out.append((f"A16_{i}_apart_{j}", z3.Or(z3.ULE(a + sa, b), z3.ULE(b + sb, a))))
+        for m, f in enumerate(self.fits):
+            x = self._fit_term(f)
+            out.append((f"A16_fit_{m}", z3.And(x + f.cmin >= f.lo, x + f.cmax <= f.hi)))
         return out
+
+    def _fit_term(self, f: Fit) -> z3.BitVecRef:
+        """start(plus) - start(minus), as a signed 64-bit value (exact: every start is below 2**48 under the
+        range assumption, every c below 2**62 in size: _bounds)."""
+        x = z3.BitVecVal(0, 64)
+        if f.plus is not None:
+            x = x + self.start(f.plus)
+        if f.minus is not None:
+            x = x - self.start(f.minus)
+        return x
 
     def at_link_layout(self) -> list[z3.BoolRef]:
         """drdoom's layout: every distance 0."""

@@ -497,10 +497,13 @@ A proof is only as good as what it rests on. DrDoom assumes:
   static variables) may sit anywhere a linker can put them, and the proof covers every
   such place, not just the one DrDoom links them at (assumption A16): each output
   section of the C's link gets an unknown distance from DrDoom's address for it,
-  aligned as the section requires, within the reach of the code model clang compiled
-  for, and clear of the original's segments, of the stack and of the C's other
-  sections. DrDoom learns which values are addresses of the C's own objects by linking
-  the C a third time with each section moved by its own distance. C that matches the
+  aligned as the section requires, in user address space, wherever every relocation
+  the linker applied to the C's object still fits (on x86-64 an R_X86_64_32 field
+  below 4 GiB, an R_X86_64_32S field below 2 GiB, a rip-relative one within 2 GiB of
+  its instruction, a 64-bit one anywhere), and clear of the original's segments, of
+  the stack and of the C's other sections. DrDoom learns which values are addresses of
+  the C's own objects by linking the C a third time with each section moved by its own
+  distance (and keeping that link's relocations). C that matches the
   original only at DrDoom's layout (say, its own buffer's address plus a number chosen
   at run time, which lands on a global of the original there) is sent back. The
   original's symbols that the C names stay where the original has them.
