@@ -8,8 +8,10 @@ import dataclasses
 import random
 from pathlib import Path
 
+import pytest
+
 from drdoom import binfmt, build, contract, pipeline, verify
-from drdoom.arch import X86_64
+from drdoom.arch import AARCH64, X86_64
 from drdoom.symex import Signature
 
 DATA = """
@@ -53,10 +55,10 @@ frag:
 """ + DATA
 
 
-def _link(asm: str, work: Path, pie: bool) -> binfmt.Image:
+def _link(asm: str, work: Path, pie: bool, arch=X86_64) -> binfmt.Image:
     work.mkdir(parents=True, exist_ok=True)
     (work / "fn.s").write_text(asm)
-    build._run([build.clang(), f"--target={X86_64.clang_target_elf}", "-c", "-o", str(work / "fn.o"),
+    build._run([build.clang(), f"--target={arch.clang_target_elf}", "-c", "-o", str(work / "fn.o"),
                 str(work / "fn.s")], "compile", workdir=work, read=(work / "fn.s",))
     build._run([build.tool("ld.lld"), "-pie" if pie else "--no-pie", "--entry=0", "-o", str(work / "orig.elf"),
                 str(work / "fn.o")], "link", workdir=work)
@@ -127,6 +129,81 @@ def test_f3_a_difference_before_the_refused_target_still_counts(tmp_path):
     pair = _frag_pair(tmp_path, "int f(int x, int *p) { if (x < 0) { *p = 6; return 7; } return x + 1; }\n")
     rep = pair.fuzz(200)
     assert not rep.ok
+
+
+def test_f3_a_difference_after_the_refused_target_is_a_difference(tmp_path, monkeypatch):
+    """A run that reaches refused code and then differs is a difference, and a conclusive one, wherever runs
+    are judged (replay.refused_reason drops only runs that agree): here both versions go to frag for x < 0
+    and the recovered C adds 1 to what it returns."""
+    from drdoom import equiv, replay
+    pair = _frag_pair(tmp_path, "extern int FRAG(int, int *);\n"
+                                "int f(int x, int *p) { if (x < 0) return FRAG(x, p) + 1; return x + 1; }\n")
+    sc = replay.random_scenario(pair.arch, random.Random(1))
+    sc = dataclasses.replace(sc, regs={**sc.regs, "RDI": 0xFFFFFFFF}, sampler=None)
+    diffs, conclusive = pair.run(sc)
+    assert diffs and conclusive, (diffs, conclusive)
+    # The counterexample path (a prover's counterexample replayed): the difference stands, and is conclusive.
+    monkeypatch.setattr(replay, "scenario_from_counterexample", lambda cx: sc)
+    rep = pair.replay_report(equiv.Counterexample.__new__(equiv.Counterexample))
+    assert rep.diffs and rep.conclusive, rep
+    assert not pair.fuzz(200).ok
+
+
+# Calls to code that is refused only when jumped to (frag uses what its jumper left: x86 eax, arm64 w9): made
+# by a real call, the runs model it as a callee as the prover does, and count. Each form of call the return
+# address is decoded from (replay.execute's called()) must be seen as one.
+CALL_ASM = {
+    "x86_64": """
+.text
+.globl f
+.type f,@function
+f:  pushq %rax
+    {call}
+    addl $1, %eax
+    popq %rcx
+    retq
+.size f, .-f
+frag:
+    movl %eax, (%rsi)
+    movl $7, %eax
+    retq
+.section .rodata
+slot: .quad frag
+""",
+    "aarch64": """
+.text
+.globl f
+.type f,%function
+f:  stp x29, x30, [sp, #-16]!
+    {call}
+    add w0, w0, #1
+    ldp x29, x30, [sp], #16
+    ret
+.size f, .-f
+frag:
+    str w9, [x1]
+    mov w0, #7
+    ret
+""",
+}
+CALLS = [("x86_64", "callq frag"), ("x86_64", "leaq frag(%rip), %rax\n    callq *%rax"),
+         ("x86_64", "callq *slot(%rip)"), ("aarch64", "bl frag"), ("aarch64", "adr x10, frag\n    blr x10")]
+
+
+@pytest.mark.parametrize("arch_name,call", CALLS)
+def test_a_real_call_to_code_refused_only_as_a_jump_target_counts(tmp_path, arch_name, call):
+    from drdoom import replay
+    arch = {"x86_64": X86_64, "aarch64": AARCH64}[arch_name]
+    img = _link(CALL_ASM[arch_name].replace("{call}", call), tmp_path / "o", pie=False, arch=arch)
+    entry, code = img.function_bytes("f")
+    frag = entry + len(code)
+    rec = build.recompile("extern int FRAG(int, int *);\nint f(int x, int *p) { return FRAG(x, p) + 1; }\n",
+                          "f", img.arch, {"FRAG": frag}, base=build.recompile_base(img), abi=contract.abi_of(img),
+                          workdir=tmp_path / "rec")
+    pair = verify.Pair(img, entry, code, rec, PTR_SIG, {}, "f")
+    assert pair.target_refusal(frag, True) and pair.target_refusal(frag, False) is None
+    rep = pair.fuzz(60)
+    assert rep.ok and not rep.refused and replay.LIMIT_REFUSED not in rep.inconclusive, rep.to_dict()
 
 
 def test_x86_call_decoding_checks_the_target():
