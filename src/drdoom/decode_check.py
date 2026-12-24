@@ -40,7 +40,10 @@ from typing import Iterable, Sequence
 
 import pypcode
 
+from drdoom.arch import X86_64
+
 REASON = "an instruction the CPU may reject"
+UNAVAILABLE = "LLVM's disassembler could not cross-check the code"
 X86_MAX = 15                      # longest x86 instruction; a longer one is #UD
 TIMEOUT_S = 60
 _CACHE_MAX = 1 << 16
@@ -136,6 +139,35 @@ class Unavailable(Exception):
     """LLVM's disassembler could not be run (the check then refuses)."""
 
 
+# The LLVM major versions this module's parsers and alias table were tested with (inclusive). Another version
+# may print other text, accept other encodings or word its warnings differently (a SoftFail warning that is
+# not recognised would pass), so the check refuses with any other. To widen it: run tests/test_decode_check.py
+# and spike/rd/decode-check.md's corpus and sweep scripts with that LLVM's llvm-objdump and llvm-mc, and fix
+# whatever they show, before changing this.
+LLVM_TESTED = (23, 23)
+_MAJORS: dict[str, int | str] = {}
+
+
+def _tool(name: str) -> str:
+    """The LLVM tool `name` (build.tool), refused unless its major version is in LLVM_TESTED."""
+    from drdoom import build
+    path = build.tool(name)
+    with _LOCK:
+        known = _MAJORS.get(path)
+    if known is None:
+        rc, out, err = _run([path, "--version"], None, None)
+        m = re.search(r"^\s*(?:\w+ )?LLVM version (\d+)\.", out, re.M)
+        known = int(m.group(1)) if rc == 0 and m and "Apple" not in out else (out.strip() or err.strip())[:120]
+        with _LOCK:
+            _MAJORS[path] = known
+    lo, hi = LLVM_TESTED
+    if not isinstance(known, int) or not lo <= known <= hi:
+        got = f"LLVM {known}" if isinstance(known, int) else f"an unknown version ({known!r})"
+        span = f"LLVM {lo}" if lo == hi else f"LLVM {lo} to {hi}"
+        raise Unavailable(f"{name} is {got}; decode_check is tested with {span} only (LLVM_TESTED)")
+    return path
+
+
 # x86 prefixes LLVM prints as words of their own, on the instruction's line ("rep movsq") or on a line of
 # their own ("lock", then the instruction).
 _X86_PREFIXES = frozenset("lock rep repe repz repne repnz data16 data32 addr16 addr32 rex rex64 rex.w cs ds es fs "
@@ -176,7 +208,6 @@ _OBJDUMP_INSN = re.compile(r"^\s*[0-9a-f]+:\s((?:\s?[0-9a-f]{2}(?![0-9a-f]))+)\s
 
 
 def _llvm_x86(windows: list[bytes]) -> list[_Llvm]:
-    from drdoom import build
     text, syms = bytearray(), []
     for w in windows:
         syms.append((len(text), len(w)))
@@ -184,11 +215,13 @@ def _llvm_x86(windows: list[bytes]) -> list[_Llvm]:
     with tempfile.TemporaryDirectory(prefix="drdoom-decode-") as tmp:
         obj = Path(tmp) / "code.o"
         obj.write_bytes(_elf(62, bytes(text), syms))
-        tool = build.tool("llvm-objdump")
+        tool = _tool("llvm-objdump")
         rc, out, err = _run([tool, "-d", "-z", "-M", "intel", "--no-print-imm-hex",
                              str(obj)], tmp, None)
     if rc != 0:
         raise Unavailable(f"llvm-objdump failed: {err.strip()[:200]}")
+    if err.strip():                       # it prints nothing there for an object like this one
+        raise Unavailable(f"llvm-objdump said something unexpected: {err.strip()[:200]}")
     lines: dict[int, list[tuple[int, str]]] = {}
     cur = None
     for line in out.splitlines():
@@ -226,20 +259,35 @@ def _llvm_x86(windows: list[bytes]) -> list[_Llvm]:
     return res
 
 
-_MC_WARN = re.compile(r"^<stdin>:(\d+):\d+: warning: (invalid instruction encoding|potentially undefined "
-                      r"instruction encoding)", re.M)
+_MC_WARN = re.compile(r"^<stdin>:(\d+):(\d+): warning: (invalid instruction encoding|potentially undefined "
+                      r"instruction encoding)$")
+
+
+def _mc_warnings(err: str, src_lines: list[str]) -> dict[int, str]:
+    """llvm-mc's stderr: input line index -> "invalid" or "softfail". Each warning is followed by the input
+    line it names and a caret; any other line (another warning, a reworded one, an error) is Unavailable, since
+    a SoftFail word also prints its instruction and would otherwise pass."""
+    bad: dict[int, str] = {}
+    lines = [ln for ln in err.splitlines() if ln.strip()]
+    i = 0
+    while i < len(lines):
+        m = _MC_WARN.match(lines[i])
+        n = int(m.group(1)) - 1 if m else -1
+        if not 0 <= n < len(src_lines) or lines[i + 1:i + 3] != [src_lines[n], " " * (int(m.group(2)) - 1) + "^"]:
+            raise Unavailable(f"llvm-mc said something unexpected: {lines[i].strip()[:200]}")
+        bad[n] = "invalid" if m.group(3).startswith("invalid") else "softfail"
+        i += 3
+    return bad
 
 
 def _llvm_a64(words: list[bytes]) -> list[_Llvm]:
-    from drdoom import build
-    src = "".join("[" + " ".join(f"0x{b:02x}" for b in w) + "]\n" for w in words)
-    tool = build.tool("llvm-mc")
-    rc, out, err = _run([tool, "--disassemble", "-triple=aarch64", "-mattr=+all"], None, src)
-    bad: dict[int, str] = {}
-    for m in _MC_WARN.finditer(err):
-        bad[int(m.group(1)) - 1] = "invalid" if m.group(2).startswith("invalid") else "softfail"
-    if rc != 0 and not bad:
-        raise Unavailable(f"llvm-mc failed: {err.strip()[:200]}")
+    src_lines = ["[" + " ".join(f"0x{b:02x}" for b in w) + "]" for w in words]
+    tool = _tool("llvm-mc")
+    rc, out, err = _run([tool, "--disassemble", "-triple=aarch64", "-mattr=+all"], None,
+                        "".join(f"{ln}\n" for ln in src_lines))
+    bad = _mc_warnings(err, src_lines)
+    if rc != 0 and "invalid" not in bad.values():
+        raise Unavailable(f"llvm-mc failed (exit status {rc})")
     printed = [ln.strip().replace("\t", " ") for ln in out.splitlines()
                if ln.startswith("\t") and not ln.lstrip().startswith((".text", "//"))]
     expected = sum(1 for i in range(len(words)) if bad.get(i) != "invalid")
@@ -395,7 +443,7 @@ def check_many(arch, jobs: Sequence[tuple[Chunks, Iterable[tuple[int, int]] | No
     except Exception as e:  # noqa: BLE001 - no answer from LLVM: refuse
         for j in sorted({r[0] for r in rows}):
             first = min(r[1] for r in rows if r[0] == j)
-            out[j].append(Problem(first, "", "", f"LLVM's disassembler could not cross-check the code ({e})"))
+            out[j].append(Problem(first, "", "", f"{UNAVAILABLE} ({e})"))
         return out
     for (j, addr, length, raw, sl, stext), g in zip(rows, got):
         why = _compare(arch, length, sl, g)
@@ -419,7 +467,65 @@ def _compare(arch, length: int, sl, g: _Llvm) -> str | None:
         return "Ghidra's disassembler gives no text for it"
     if not same_family(arch, sl[0], g.mnem):
         return f"LLVM decodes another instruction ({g.text!r})"
+    if arch.name == "x86_64":
+        why = _x86_widths(sl, g)
+        if why:
+            return why
     return _reserved(arch, sl, g)
+
+
+# Operand widths (x86). SLEIGH reads each 0x66 prefix as a toggle (66 66 01 f0 is ADD EAX,ESI to it, add ax, si
+# to the CPU and to LLVM): same length, same name, other width (decode-check-review.md F1). So the widths of
+# the general-purpose register operands and the sizes of the memory operands must agree too.
+_GPR = {**{r: 8 for r in "rax rbx rcx rdx rsi rdi rbp rsp".split()},
+        **{r: 4 for r in "eax ebx ecx edx esi edi ebp esp".split()},
+        **{r: 2 for r in "ax bx cx dx si di bp sp".split()},
+        **{r: 1 for r in "al bl cl dl ah bh ch dh sil dil bpl spl".split()},
+        **{f"r{i}": 8 for i in range(8, 32)}, **{f"r{i}d": 4 for i in range(8, 32)},
+        **{f"r{i}w": 2 for i in range(8, 32)}, **{f"r{i}b": 1 for i in range(8, 32)}}
+_MEM_SIZE = {"byte": 1, "word": 2, "dword": 4, "qword": 8, "tword": 10, "tbyte": 10, "xmmword": 16,
+             "ymmword": 32, "zmmword": 64, "float": 4, "double": 8}
+_MEM = re.compile(r"^(\w+)\s+ptr\b")
+
+
+_VECTOR = re.compile(r"\b(?:[xyz]mm\d+|k[0-7]|mm\d|st\(?\d?)")
+
+
+def _widths(body: str, vector: bool) -> list[int | None]:
+    """Per operand: the width of a general-purpose register, the size of a memory operand, else None. With
+    `vector` (an operand is a vector, mask or x87 register) memory sizes are left out: SLEIGH's text gives some
+    as the register's (VPMOVQD xmmword ptr, a gather's ymmword ptr) where LLVM gives the bytes moved, and a
+    0x66 prefix on those instructions changes the instruction, which the names show."""
+    out = []
+    for op in body.lower().split("#")[0].split(","):
+        op = op.strip()
+        if not op:
+            continue
+        m = _MEM.match(op)
+        if m:
+            out.append(None if vector else _MEM_SIZE.get(m.group(1)))
+            continue
+        out.append(_GPR.get(re.sub(r"\{.*", "", op).strip()))
+    return out
+
+
+def _x86_widths(sl, g: _Llvm) -> str | None:
+    fam = family(X86_64, sl[0]) | family(X86_64, g.mnem)
+    if "nop" in fam or "xlatb" in fam or any(_X86_STRING.match(f) for f in fam):
+        return None                       # NOPs and string instructions: SLEIGH prints the address registers
+    words = g.text.lower().split()
+    while words and words[0] in _X86_PREFIXES:
+        words.pop(0)
+    llvm_ops = " ".join(words[1:])
+    vector = bool(_VECTOR.search(sl[1].lower()) or _VECTOR.search(llvm_ops))
+    a, b = _widths(sl[1], vector), _widths(llvm_ops, vector)
+    if len(a) != len(b):
+        return None
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x is not None and y is not None and x != y:
+            return (f"LLVM reads operand {i + 1} as {y} byte(s) where Ghidra reads {x} ({g.text!r}), as with a "
+                    "repeated 0x66 prefix")
+    return None
 
 
 # Encodings both decoders accept that the architecture leaves undefined (found by running the random sweep
@@ -459,3 +565,77 @@ def reason(problems: Sequence[Problem], who: str = "") -> str:
     p = problems[0]
     more = f" (and {len(problems) - 1} more)" if len(problems) > 1 else ""
     return f"{REASON}{' in ' + who if who else ''}: {p}{more}"
+
+
+# --------------------------------------------------------------------------- the checked decoder of the analyses
+
+
+class Checked:
+    """What one analysis decoded with SLEIGH, checked against LLVM on demand (decode-check-review.md F2).
+
+    The analyses that read code outside the two proven versions (noreturn.py's walks, retuse.py's scans,
+    symex.convention_breaks and borrowed_state through their Programs) note each instruction they decode;
+    `problems(addrs)` sends everything noted and not yet checked to LLVM in one process and returns the
+    problems among `addrs` (default: all noted). An analysis that gets a problem gives its safe answer: the
+    callee may return, the caller may read the result, the call is refused."""
+
+    def __init__(self, arch):
+        self.arch = arch
+        self._todo: dict[int, tuple[int, int, bytes]] = {}      # addr -> (length, chunk base, chunk)
+        self._done: dict[int, Problem | None] = {}
+
+    def note(self, addr: int, length: int, base: int, chunk: bytes) -> None:
+        if addr not in self._done:
+            self._todo[addr] = (length, base, chunk)
+
+    def prefill(self, ranges: Iterable[tuple[int, bytes]]) -> None:
+        """Check a linear sweep of each (start, code) range up front, in one LLVM process shared with
+        `check_functions` (retuse.py asks the same): an analysis that decodes one function at a time then
+        starts a process only for instructions off that sweep. Whether an instruction is misread depends only
+        on the bytes from its address, so an answer holds for any walk that decodes there."""
+        probs, addrs = _functions(self.arch, ranges)
+        if any(p.why.startswith(UNAVAILABLE) for p in probs):
+            return                        # no answer: each instruction is asked about again, and refused then
+        by = {p.addr: p for p in probs}
+        for a in addrs:
+            self._done.setdefault(a, by.get(a))
+            self._todo.pop(a, None)
+
+    def problems(self, addrs: Iterable[int] | None = None) -> list[Problem]:
+        if self._todo:
+            todo, self._todo = self._todo, {}
+            chunks = {b: c for _, b, c in todo.values()}
+            got = check_many(self.arch, [(list(chunks.items()), [(a, n) for a, (n, _, _) in todo.items()])])[0]
+            failed = next((p for p in got if p.why.startswith(UNAVAILABLE)), None)
+            by = {p.addr: p for p in got}
+            for a in todo:
+                self._done[a] = failed or by.get(a)
+        want = self._done if addrs is None else addrs
+        return sorted((p for a in want if (p := self._done.get(a)) is not None), key=lambda p: p.addr)
+
+
+_FUNCTIONS: "OrderedDict[tuple, tuple[tuple[Problem, ...], frozenset[int]]]" = OrderedDict()
+
+
+def check_functions(arch, ranges: Iterable[tuple[int, bytes]]) -> list[Problem]:
+    """Problems in a linear SLEIGH sweep of each (start, code) range, all in one LLVM process; remembered for
+    the same ranges (retuse.py sweeps every function of the binary for each question)."""
+    return list(_functions(arch, ranges)[0])
+
+
+def _functions(arch, ranges: Iterable[tuple[int, bytes]]) -> tuple[tuple[Problem, ...], frozenset[int]]:
+    """check_functions, with the addresses of the instructions the sweep checked."""
+    ranges = sorted(ranges, key=lambda r: r[0])
+    key = (arch.name, tuple((a, len(c), hash(c)) for a, c in ranges))
+    with _LOCK:
+        hit = _FUNCTIONS.get(key)
+    if hit is None:
+        insns = [sweep(arch, c, a) for a, c in ranges]
+        got = check_many(arch, [([(a, c)], ins) for (a, c), ins in zip(ranges, insns)])
+        hit = (tuple(p for ps in got for p in ps), frozenset(a for ins in insns for a, _ in ins))
+        if not any(p.why.startswith(UNAVAILABLE) for p in hit[0]):     # a failure is asked again next time
+            with _LOCK:
+                _FUNCTIONS[key] = hit
+                if len(_FUNCTIONS) > 64:
+                    _FUNCTIONS.popitem(last=False)
+    return hit

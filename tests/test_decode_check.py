@@ -20,8 +20,11 @@ from drdoom.symex import Program
 @pytest.fixture(autouse=True)
 def cold_cache():
     dc._CACHE.clear()
+    dc._FUNCTIONS.clear()
     yield
     dc._CACHE.clear()
+    dc._FUNCTIONS.clear()
+    dc._MAJORS.clear()
 
 
 def problems(arch, hexbytes: str) -> list[dc.Problem]:
@@ -99,6 +102,22 @@ def test_x86_rep_prefix_on_other_instructions(hexbytes):
     assert len(probs) == 1 and "rep" in probs[0].why
 
 
+@pytest.mark.parametrize("hexbytes, llvm", [
+    ("666601f0", "add ax, si"),                   # SLEIGH: ADD EAX,ESI (each 0x66 toggles; review F1)
+    ("66668937", "mov word ptr [rdi], si"),
+    ("6666896701", "mov word ptr [rdi + 1], sp"),
+    ("66660fafc6", "imul ax, si"),
+    ("66660f44c1", "cmove ax, cx"),
+    ("6666d3e0", "shl ax, cl"),
+    ("6666f7f1", "div cx"),
+    ("666650", "push ax"),
+    ("666658", "pop ax"),
+])
+def test_x86_repeated_operand_size_prefix(hexbytes, llvm):
+    p = problems(X86_64, hexbytes)
+    assert len(p) == 1 and "byte(s) where Ghidra reads" in p[0].why and p[0].llvm == llvm
+
+
 def test_x86_mov_to_cs():
     probs = problems(X86_64, "8e0e")
     assert len(probs) == 1 and "CS" in probs[0].why
@@ -124,6 +143,10 @@ def test_problem_text_and_reason():
     (X86_64, "e1d1"), (X86_64, "48a7"),                                            # loopz/loope, CMPSD/cmpsq
     (X86_64, "c5fe6f07"), (X86_64, "62f17d48fec1"),                                # vmovdqu, vpaddd zmm
     (X86_64, "0f180e"), (X86_64, "0f0d0e"),                                        # prefetcht0 (NOP), prefetchw
+    (X86_64, "66662e0f1f840000000000"), (X86_64, "666648e800000000"),              # clang's NOP pad, TLS call
+    (X86_64, "6601f0"), (X86_64, "66896701"), (X86_64, "f348ab"), (X86_64, "a7"),  # add ax,si; mov; rep stosq
+    (X86_64, "62f27e08350424"), (X86_64, "62f2fd29a10c18"),                        # vpmovqd [rsp]; vpscatterqq
+    (X86_64, "62f27d49910c0500000000"), (X86_64, "d9c9"),                          # vpgatherqd; fxch
     (AARCH64, "42000054"), (AARCH64, "43000054"),                                  # b.cs/b.hs, b.cc/b.lo
     (AARCH64, "e97f40b2"), (AARCH64, "00a4082f"), (AARCH64, "54a6086f"),           # orr/mov, uxtl/ushll(2)
     (AARCH64, "21a4084f"), (AARCH64, "28791f33"), (AARCH64, "ff0308eb"),           # sxtl2, bfm/bfi, negs/cmp
@@ -197,7 +220,8 @@ def test_one_process_per_batch_and_cached(monkeypatch):
     real = dc._run
 
     def counting(cmd, workdir, stdin):
-        calls.append(cmd[0])
+        if "--version" not in cmd:
+            calls.append(cmd[0])
         return real(cmd, workdir, stdin)
 
     monkeypatch.setattr(dc, "_run", counting)
@@ -231,3 +255,171 @@ def test_check_programs_reads_what_was_lifted():
     a.insn(0x5000)
     bad_a, bad_b = dc.check_programs([a, b])
     assert [p.addr for p in bad_a] == [0x1004, 0x5000] and bad_b == []
+
+
+# --------------------------------------------------------------------------- the parsers and the version, with
+# the tools' answers changed (decode-check-review.md F4, F5)
+
+def _changed(monkeypatch, tool: str, change):
+    """dc._run, with `change(rc, out, err) -> (rc, out, err)` applied to what `tool` answers (not --version)."""
+    real = dc._run
+
+    def fake(cmd, workdir, stdin):
+        rc, out, err = real(cmd, workdir, stdin)
+        if cmd[0].endswith(tool) and "--version" not in cmd:
+            rc, out, err = change(rc, out, err)
+        return rc, out, err
+    monkeypatch.setattr(dc, "_run", fake)
+
+
+def _refused(arch, hexbytes):
+    probs = dc.check(arch, bytes.fromhex(hexbytes), 0x1000)
+    return len(probs) == 1 and probs[0].why.startswith(dc.UNAVAILABLE)
+
+
+def test_objdump_exit_status_counts(monkeypatch):
+    _changed(monkeypatch, "llvm-objdump", lambda rc, out, err: (1, out, err))
+    assert _refused(X86_64, "31c0c3")
+
+
+def test_objdump_stderr_counts(monkeypatch):
+    _changed(monkeypatch, "llvm-objdump", lambda rc, out, err: (rc, out, err + "warning: something new\n"))
+    assert _refused(X86_64, "31c0c3")
+
+
+def test_mc_printed_line_count_is_checked(monkeypatch):
+    """One printed instruction more than the words sent: the lines can't be matched to the words."""
+    _changed(monkeypatch, "llvm-mc", lambda rc, out, err: (rc, out + "\tnop\n", err))
+    assert _refused(AARCH64, "1f2003d5c0035fd6")
+
+
+def test_mc_unknown_stderr_line_refuses(monkeypatch):
+    """A SoftFail word prints its instruction, so only the warning tells it apart: a warning reworded (by
+    another LLVM version) must refuse, not pass."""
+    _changed(monkeypatch, "llvm-mc", lambda rc, out, err: (rc, out, err.replace("potentially undefined",
+                                                                                "possibly unpredictable")))
+    assert _refused(AARCH64, "000440f8")
+    _changed(monkeypatch, "llvm-mc", lambda rc, out, err: (rc, out, err + "<stdin>:1:1: note: new\n"))
+    assert _refused(AARCH64, "1f2003d5")
+
+
+@pytest.mark.parametrize("version", ["LLVM (http://llvm.org/):\n  LLVM version 18.1.3\n",
+                                     "Apple LLVM version 17.0.0\n", "garbage\n"])
+def test_llvm_version_outside_the_tested_range_refuses(monkeypatch, version):
+    real = dc._run
+
+    def fake(cmd, workdir, stdin):
+        return (0, version, "") if "--version" in cmd else real(cmd, workdir, stdin)
+    monkeypatch.setattr(dc, "_run", fake)
+    dc._MAJORS.clear()
+    for arch, code in ((X86_64, "31c0c3"), (AARCH64, "c0035fd6")):
+        probs = dc.check(arch, bytes.fromhex(code), 0x1000)
+        assert len(probs) == 1 and "LLVM_TESTED" in probs[0].why
+
+
+def test_this_llvm_is_in_the_tested_range():
+    for tool in ("llvm-objdump", "llvm-mc"):
+        dc._tool(tool)
+
+
+def test_check_programs_second_program():
+    """A problem only in the second program (the recovered C's build) is found and reported there."""
+    a = Program(X86_64, bytes.fromhex("31c0c3"), 0x1000)
+    b = Program(X86_64, bytes.fromhex("c5f16ed7c3"), 0x9000)
+    a.insn(0x1000), a.insn(0x1002), b.insn(0x9000), b.insn(0x9004)
+    bad_a, bad_b = dc.check_programs([a, b])
+    assert bad_a == [] and [p.addr for p in bad_b] == [0x9000]
+
+
+# --------------------------------------------------------------------------- the analyses' checked decoder
+
+def test_checked_batches_and_remembers(monkeypatch):
+    calls = []
+    real = dc._run
+
+    def counting(cmd, workdir, stdin):
+        if "--version" not in cmd:
+            calls.append(cmd[0])
+        return real(cmd, workdir, stdin)
+    monkeypatch.setattr(dc, "_run", counting)
+    code = bytes.fromhex("31c0666601f0c3")       # xor eax, eax; add ax, si (doubled 66); ret
+    c = dc.Checked(X86_64)
+    for addr, n in dc.sweep(X86_64, code, 0x1000):
+        c.note(addr, n, 0x1000, code)
+    assert [p.addr for p in c.problems()] == [0x1002] and len(calls) == 1
+    assert c.problems([0x1000, 0x1006]) == [] and [p.addr for p in c.problems([0x1002])] == [0x1002]
+    assert len(calls) == 1
+
+
+def test_checked_fails_closed(monkeypatch):
+    monkeypatch.setattr(build, "tool", lambda name: "/nonexistent/" + name)
+    c = dc.Checked(X86_64)
+    c.note(0x1000, 2, 0x1000, bytes.fromhex("31c0c3"))
+    c.note(0x1002, 1, 0x1000, bytes.fromhex("31c0c3"))
+    probs = c.problems([0x1002])
+    assert len(probs) == 1 and probs[0].why.startswith(dc.UNAVAILABLE)
+
+
+def test_check_functions():
+    good, bad = (0x1000, bytes.fromhex("31c0c3")), (0x2000, bytes.fromhex("66660f44c1c3"))
+    assert dc.check_functions(X86_64, [good]) == []
+    assert [p.addr for p in dc.check_functions(X86_64, [good, bad])] == [0x2000]
+
+
+# --------------------------------------------------------------------------- noreturn.py and retuse.py
+
+def _asm_fn(name: str, body: str) -> str:
+    return (f'__asm__(".globl {name}\\n.type {name},%function\\n.p2align 4\\n{name}:\\n.intel_syntax noprefix\\n'
+            f'{body}.size {name}, .-{name}\\n");\n')
+
+
+@pytest.mark.parametrize("body, never", [
+    (".byte 0x66,0x66,0xb8,0x00,0x00,0xc3,0x90\\nud2\\n", False),   # mov ax, 0; ret to the CPU (review F2)
+    ("mov eax, 0\\nud2\\n", True),
+])
+def test_noreturn_misread_code_may_return(body, never):
+    from drdoom import noreturn
+    from tests.helpers import original
+    img = original(_asm_fn("g", body) + "int main(void) { return 0; }\n", "x86_64-elf")
+    d = noreturn.analyze(img).decision(img.symbols["g"])
+    assert d.never_returns is never
+    assert (dc.REASON in d.reason) is not never
+
+
+@pytest.mark.parametrize("hidden", [True, False])
+def test_retuse_misread_caller_reads_everything(hidden):
+    from drdoom import retuse
+    from tests.helpers import original
+    after = ".byte 0x66,0x66,0xb8,0x00,0x00,0x89,0x03\\n" if hidden else "mov eax, 0\\nmov [rbx], ax\\n"
+    img = original(_asm_fn("f", "lea eax, [rdi+1]\\nret\\n")
+                   + _asm_fn("h", f"push rbx\\nmov rbx, rsi\\ncall f\\n{after}pop rbx\\nret\\n"), "x86_64-elf")
+    fs = {f.addr: retuse.CodeRange(f.addr, img.read(f.addr, f.size)) for f in img.functions.values() if f.size}
+    f, h = img.symbols["f"], img.symbols["h"]
+    use = retuse.return_use(img.arch, f, fs)
+    an = retuse.DemandAnalysis(img.arch, fs)
+    if hidden:
+        assert use.width == 8 and dc.REASON in use.unreadable
+        assert an.ret_demand(f).mask == retuse.FULL and an.ret_demand(f).open
+        assert retuse.unreadable(img.arch, fs, skip=h) == ""       # the asking function's own code is left out
+    else:
+        assert use.width == 0 and use.unreadable == "" and an.ret_demand(f).mask == 0
+
+
+def test_noreturn_checks_every_function_in_one_process(monkeypatch):
+    from drdoom import noreturn
+    from tests.helpers import original
+    src = "__attribute__((noinline, noreturn)) void die(void) { for (;;) __builtin_trap(); }\n" + "".join(
+        f"__attribute__((noinline)) int f{i}(int x) {{ if (x == {i}) die(); return x * {i} + (x > 3 ? "
+        f"f{max(i - 1, 0)}(x - 1) : 0); }}\n" for i in range(30))
+    img = original(src, "x86_64-elf")
+    calls = []
+    real = dc._run
+
+    def counting(cmd, workdir, stdin):
+        if "--version" not in cmd:
+            calls.append(cmd[0])
+        return real(cmd, workdir, stdin)
+    monkeypatch.setattr(dc, "_run", counting)
+    a = noreturn.analyze(img)
+    assert a.never_returns(img.symbols["die"]) and not a.never_returns(img.symbols["f7"])
+    assert len(calls) == 1
