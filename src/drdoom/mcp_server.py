@@ -138,15 +138,22 @@ _WORD = {PROVEN: PROVEN, PROVEN_ASSUMING: PROVEN, BOUNDED: BOUNDED, BOUNDED_ASSU
          UNKNOWN: UNKNOWN}
 
 
-def at_least_as_strong(new: FunctionReport, old: FunctionReport) -> bool:
+def at_least_as_strong(new: FunctionReport, old: FunctionReport, new_checked: dict[int, str] | None = None,
+                       old_checked: dict[int, str] | None = None) -> bool:
     """Whether `new` may replace the standing result `old` (a FINAL verdict). Across verdict words the rank
     decides (PROVEN > BOUNDED > TESTED > UNKNOWN; a non-final result never replaces). With the same word, new
     must be at least as strong on every count: its assumptions or labels a subset of old's, for BOUNDED a loop
-    bound K at least old's, for TESTED and UNKNOWN at least as many random runs that completed and agree."""
+    bound K at least old's, for TESTED and UNKNOWN at least as many random runs that completed and agree.
+
+    A label names a type, not its width ("return type T" for any typedef T, "argument types of g"), so a new
+    result with a label must also have been checked at the same widths as old: its own signature and every
+    callee's (`new_checked`, `old_checked`: Session.prove's callee signature keys; None = not known)."""
     word = _WORD.get(new.verdict)
     if word is None or word != _WORD[old.verdict]:
         return _RANK.get(new.verdict, 0) > _RANK[old.verdict]
     if not set(new.assumes) <= set(old.assumes):
+        return False
+    if new.assumes and (new.signature != old.signature or new_checked is None or new_checked != old_checked):
         return False
     if word == BOUNDED:
         k = lambda r: (r.prover or {}).get("bound")  # noqa: E731
@@ -240,9 +247,12 @@ class FunctionState:
     unlisted: list[int] = field(default_factory=list)   # blocked: the calls with no listed callee
     hint: str = ""                         # the last attempt's closest callee names, for next_step
     session_attempts: int = 0              # this session's attempts that were the C's fault (the limit's count)
-    # The recovered callees' (name, prototype) the standing result was checked against, by address; and the
-    # callees whose name or prototype has changed since (status STALE).
+    # The recovered callees' (name, signature key) the standing result was checked against, by address (the
+    # signature calls were compared at, `sig_key`: widths, trust; not the prototype's text); and the callees
+    # whose name or signature has changed since (status STALE).
     contract: dict[int, tuple[str, str]] = field(default_factory=dict)
+    # Every callee's signature key the standing result was checked at (None: not known, a restored record).
+    checked: dict[int, str] | None = field(default_factory=dict)
     stale: list[int] = field(default_factory=list)
     # COUNTEREXAMPLE results for this function, in this session and the restored history: never reset (not by
     # reset_attempts either), and shown with a later TESTED, which many wrong attempts make weaker evidence.
@@ -539,7 +549,9 @@ class Session:
         old = st.rep
         # A STALE result too: only a FINAL result at least as strong replaces it (a failed attempt goes to
         # attempts/ and leaves its files alone).
-        keep_old = old is not None and old.verdict in FINAL and not at_least_as_strong(rep, old)
+        checked = {c.address: sig_key(callee_sigs[c.address]) for c in callees}
+        keep_old = (old is not None and old.verdict in FINAL
+                    and not at_least_as_strong(rep, old, checked, st.checked))
         if keep_old:
             old.rounds = rep.rounds          # the history still records the attempt
         else:
@@ -552,7 +564,9 @@ class Session:
                          else _STATUS_OF_KIND.get(check.kind, "failed"))
             st.hint = callee_hint(check, callees)
             final = check.done and rep.verdict in FINAL
-            st.contract = {c.address: (c.name, c.prototype) for c in callees if c.recovered} if final else {}
+            st.contract = ({c.address: (self.pipe.recovered[c.address][0], checked[c.address]) for c in callees
+                            if c.recovered and c.address in self.pipe.recovered} if final else {})
+            st.checked = checked if final else {}
             st.stale = []
             self._save(e, rep, cand)
             self.mark_stale_callers(e)
@@ -562,10 +576,18 @@ class Session:
         self.scratch_note = self.trim_scratch()
         return rep, check, st
 
+    def callee_contract(self, e: int) -> tuple[str, str] | None:
+        """What a caller of `e` is given and checked against now: e's recovered name and the signature calls
+        to it are compared at (`sig_key`); None if e is not recovered."""
+        if e not in self.pipe.recovered or self.states[e].status not in (*DONE, STALE):
+            return None
+        c = pipeline.callee_info(e, self.funcs, self.pipe.recovered, self.shown(e))
+        return self.pipe.recovered[e][0], sig_key(self.pipe._callee_sig(c))
+
     def mark_stale_callers(self, e: int) -> None:
-        """Mark STALE every done function whose result was checked against a name or prototype of callee `e`
+        """Mark STALE every done function whose result was checked against a name or signature of callee `e`
         that is no longer e's standing one (e re-proven under another, or no longer done)."""
-        now = self.pipe.recovered.get(e) if self.states[e].status in (*DONE, STALE) else None
+        now = self.callee_contract(e)
         for k, other in self.states.items():
             if k != e and other.status in DONE and e in other.contract and other.contract[e] != now:
                 other.status = STALE
@@ -700,6 +722,8 @@ class Session:
                  status={f"{e:#x}": self.states[e].status for e in self.order},
                  callee_contracts={f"{e:#x}": {f"{a:#x}": list(np) for a, np in self.states[e].contract.items()}
                                    for e in self.order if self.states[e].contract},
+                 checked_signatures={f"{e:#x}": {f"{a:#x}": k for a, k in self.states[e].checked.items()}
+                                     for e in self.order if self.states[e].checked is not None},
                  todo=[f"{e:#x}" for e in self.order if self.states[e].status == "todo"])
         return d
 
@@ -753,6 +777,7 @@ class Session:
             return 0
         status = doc.get("status") if isinstance(doc.get("status"), dict) else {}
         contracts = doc.get("callee_contracts") if isinstance(doc.get("callee_contracts"), dict) else {}
+        checked = doc.get("checked_signatures") if isinstance(doc.get("checked_signatures"), dict) else {}
         functions = doc.get("functions") if isinstance(doc.get("functions"), list) else []
         n = 0
         dropped: list[str] = []
@@ -774,6 +799,7 @@ class Session:
             if rep.verdict in FINAL:
                 st.status = STALE if status.get(f"{e:#x}") == STALE else rep.verdict.lower()
                 st.contract = _restored_contract(contracts.get(f"{e:#x}"))
+                st.checked = _restored_checked(checked.get(f"{e:#x}"))
             else:
                 old = status.get(f"{e:#x}")
                 st.status = old if old in _NONFINAL_STATUS else "failed"
@@ -1107,18 +1133,41 @@ def normal_prototype(prototype: str) -> str:
     return out
 
 
+def sig_key(sig: Any) -> str:
+    """A callee signature as one canonical string (every field of symex.Signature: widths, extension, trust),
+    for comparing what calls were checked at across results and restarts."""
+    return json.dumps(dataclasses.asdict(sig), sort_keys=True, separators=(",", ":"))
+
+
+def _sig_key_ok(k: Any) -> bool:
+    if not isinstance(k, str) or len(k) > 4000:
+        return False
+    try:
+        return isinstance(json.loads(k), dict)
+    except ValueError:
+        return False
+
+
 def _restored_contract(raw: Any) -> dict[int, tuple[str, str]]:
     """A FunctionState.contract from report.json's callee_contracts entry; entries of the wrong shape (or with a
-    name or prototype that is not plain) are left out."""
+    name that is not plain) are left out."""
     out: dict[int, tuple[str, str]] = {}
     if not isinstance(raw, dict):
         return out
     for addr, np in raw.items():
         if (isinstance(addr, str) and re.fullmatch(r"0x[0-9a-f]{1,16}", addr) and isinstance(np, list)
-                and len(np) == 2 and all(isinstance(x, str) for x in np) and _NAME_OK.fullmatch(np[0])
-                and _plain_prototype(np[1])):
+                and len(np) == 2 and isinstance(np[0], str) and _NAME_OK.fullmatch(np[0]) and _sig_key_ok(np[1])):
             out[int(addr, 16)] = (np[0], np[1])
     return out
+
+
+def _restored_checked(raw: Any) -> dict[int, str] | None:
+    """A FunctionState.checked from report.json's checked_signatures entry; None (not known) unless every entry
+    has the right shape."""
+    if not isinstance(raw, dict) or not all(isinstance(a, str) and re.fullmatch(r"0x[0-9a-f]{1,16}", a)
+                                            and _sig_key_ok(k) for a, k in raw.items()):
+        return None
+    return {int(a, 16): k for a, k in raw.items()}
 
 
 def _restored_report(d: Any) -> FunctionReport | None:

@@ -517,3 +517,55 @@ def test_a_weaker_final_result_does_not_replace_a_stale_one(x86, tmp_path, monke
     assert "result stands" in second.structured_content["next_step"]
     st = s.states[x86.functions["clamp"].addr]
     assert st.status == mcp_server.STALE and st.rep.verdict == "PROVEN"
+
+
+# -- review F2: results are compared at the widths they were checked at, not the prototype's text ---------
+
+NOINLINE = "__attribute__((noinline)) "
+
+
+def test_a_callee_at_new_widths_behind_the_same_prototype_text_makes_its_callers_stale(tmp_path):
+    from tests.fakes import fake_analyze
+    from tests.test_pipeline import FAST
+    img = original(NOINLINE + "int h(int a, long u) { return a * 3 + (int)u; }\n"
+                   + NOINLINE + "int k(int x) { return h(x, 5) * 2; }\n", "x86_64-elf")
+    b = str(img.path)
+    store = mcp_server.Store(analyze=fake_analyze(img, ["h", "k"], calls={"k": ["h"]}, data={}), options=FAST,
+                             out_root=tmp_path)
+    h = lambda t: f"typedef {t} T;\nint h(int a, T u) {{ return a * 3 + (int)u; }}\n"  # noqa: E731
+    k = "typedef int T;\nint h(int a, T u);\nint k(int x) { return h(x, 5) * 2; }\n"
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+        await prove(c, b, "h", h("int"), "int h(int a, T u)")
+        kk = await prove(c, b, "k", k, "int k(int x)", callees_used=["h"])
+        renamed_params = await prove(c, b, "h", h("int").replace("T u", "T v").replace("(int)u", "(int)v"),
+                                     "int h(int a, T v)")
+        st1 = await c.call_tool("drdoom_status", {"binary": b})
+        wide = await prove(c, b, "h", h("long"), "int h(int a, T u)")
+        st2 = await c.call_tool("drdoom_status", {"binary": b})
+        return kk, renamed_params, st1, wide, st2
+    kk, renamed_params, st1, wide, st2 = call(mcp_server.create_server(store), steps)
+    row = lambda st: next(f for f in st.structured_content["functions"] if f["ghidra_name"] == "k")  # noqa: E731
+    assert kk.structured_content["verdict"] == "PROVEN"
+    assert renamed_params.structured_content["status"] == "proven"
+    assert row(st1)["status"] == "proven"           # parameter names are not part of what calls are checked at
+    assert wide.structured_content["status"] == "proven"
+    assert row(st2)["status"] == "stale"
+
+
+def test_a_labelled_result_at_other_widths_does_not_replace_one_with_the_same_label_text(tmp_path):
+    from tests.fakes import fake_analyze
+    from tests.test_pipeline import FAST
+    img = original(NOINLINE + "long f(int x) { return ((long)x << 32) | (x & 0xffff); }\n", "x86_64-elf")
+    b = str(img.path)
+    store = mcp_server.Store(analyze=fake_analyze(img, ["f"], calls={}, data={}), options=FAST, out_root=tmp_path)
+    src = lambda t: f"typedef {t} T;\nT f(int x) {{ return (T)(x & 0xffff); }}\n"  # noqa: E731
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+        return [(await prove(c, b, "f", src(t), "T f(int x)")).structured_content for t in ("int", "short")]
+    wide, narrow = call(mcp_server.create_server(store), steps)
+    assert wide["verdict"] == "PROVEN_ASSUMING" and narrow["verdict"] == "PROVEN_ASSUMING"
+    assert "result stands" in narrow["next_step"]
+    assert "typedef int T;" in (tmp_path / "o" / "f.c").read_text()
