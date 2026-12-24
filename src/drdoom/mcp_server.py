@@ -1965,6 +1965,9 @@ def create_server(store: Store | None = None) -> MCPServer:
 
 
 _FIX = "Fix the C and call drdoom_prove again with the complete translation unit."
+# An assumption label about a declared type (pipeline._assumptions, verify.Pair.relax_labels), not about the
+# calling convention or the stack.
+_TYPE_LABEL = re.compile(r"(?:return|argument|result) types? ")
 
 
 def _argument_problem(err: ValueError, globals: list) -> str:
@@ -2038,14 +2041,26 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
                     f"with K, never as plain PROVEN. {nxt_text}")
         elif rep.verdict in (PROVEN_ASSUMING, BOUNDED_ASSUMING):
             within = " within the loop bound" if rep.verdict == BOUNDED_ASSUMING else ""
-            body = (f"Proven{within}, but only under an assumption drdoom cannot check: {'; '.join(rep.assumes)}. "
-                    "Compared in full, the two versions differ in bits that this type says are unused "
-                    "(e.g. the upper bits of the return register); the proof holds if every caller and callee "
-                    f"uses the values as these types say ({rep.detail}). Accepted with this label, never as "
-                    f"plain PROVEN.\n{wrote}\n"
+            types = [a for a in rep.assumes if _TYPE_LABEL.match(a)]
+            others = [a for a in rep.assumes if a not in types]
+            why = []
+            if types:
+                why.append("for a type it names, compared in full the two versions differ in bits that the type says "
+                           "are unused (e.g. the upper bits of the return register), so the proof holds only if "
+                           "every caller and callee uses the values as the type says")
+            if others:
+                why.append(("for the rest, " if types else "") + "the proof holds only if the calls and the calling "
+                           "convention behave as the label says")
+            why_text = "; ".join(why)
+            body = (f"Proven{within}, but only under {'an assumption' if len(rep.assumes) == 1 else 'assumptions'} "
+                    f"drdoom cannot check: {'; '.join(rep.assumes)}. {why_text[0].upper() + why_text[1:]} "
+                    f"({rep.detail}). "
+                    f"Accepted with this label, never as plain PROVEN.\n{wrote}\n"
                     f"Callers now get: {rep.prototype}")
-            step = (f"Done, as {shown}. If the original really returns or passes a wider value, declare that type "
-                    f"and resubmit for a plain proof; otherwise always show the label with it. {nxt_text}")
+            step = (f"Done, as {shown}. "
+                    + ("If the original really returns or passes a wider value than a type in the label, declare that "
+                       "type and resubmit for a plain proof; otherwise always show the label with it. " if types else
+                       "Always show the label with it. ") + nxt_text)
         elif rep.verdict == PROVER_BUG:
             body = (f"{rep.detail}\nThis is a drdoom bug, not a problem with your C: nothing was recorded as "
                     "proven. Please report it, and move on.")

@@ -455,3 +455,23 @@ def test_a_tested_after_counterexamples_says_how_many_even_after_a_reset(x86, tm
     async def reopen(c):
         return await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
     assert row(call(mcp_server.create_server(store_for(x86, root=tmp_path)), reopen))["verdict_text"] == want
+
+
+# -- R12 (the MCP part): an _ASSUMING result explains a convention label without calling it a type --------
+
+
+@pytest.mark.parametrize("assumes, typed", [(["return type int"], True),
+                                            (["callees read no stack argument at calls where the C passes none"],
+                                             False)])
+def test_assuming_result_wording_follows_the_label(x86, tmp_path, monkeypatch, assumes, typed):
+    _stubbed_results(monkeypatch, [("PROVEN_ASSUMING", assumes, None, None)])
+    b = str(x86.path)
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+        return await prove(c, b, "clamp", c_of("clamp", 1), prototype("clamp"))
+    r = call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
+    said = text(r)
+    assert r.structured_content["verdict_text"] == f"PROVEN (assumes {assumes[0]})"
+    assert ("the type says are unused" in said) is typed and ("declare that type" in said) is typed
+    assert ("calling convention behave as the label says" in said) is not typed
