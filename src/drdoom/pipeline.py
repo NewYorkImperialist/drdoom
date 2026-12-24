@@ -804,7 +804,7 @@ def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[st
     if twice:
         reasons.append(abi_facts.RETURNS_TWICE_TEXT.format(who="the call to " + ", ".join(twice)))
     for c in facts.calls:
-        s, why = abi_facts.signature(c, arch, abi)
+        s, why = abi_facts.signature(c, arch, abi, addr=pinned.get(c.callee) if c.callee is not None else None)
         reasons += why
         if c.callee is not None and c.callee in pinned:
             sites.setdefault(pinned[c.callee], []).append(s)
