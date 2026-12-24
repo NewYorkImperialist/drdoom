@@ -379,6 +379,10 @@ match:
 - the return target;
 - all memory outside the function's own stack frame.
 
+A path can also end in a call that never returns (`abort`, `exit`, the program's own `die`). Then both
+versions must make that call, on the same inputs, with the same arguments and the same memory visible to
+it; there is no return value to compare. A GCC `.cold` part of the function is executed as part of it.
+
 Crashes count too. An x86 divide error, or a store into the binary's read-only
 data or code, stops the program on real hardware. If one version crashes and the
 other doesn't, that is a difference. If both crash, only what escaped before the
@@ -531,6 +535,9 @@ A proof is only as good as what it rests on. DrDoom assumes:
   emulator maps memory wherever the function looks. Labelling such proofs "assumes valid
   pointers", or turning them into counterexamples, is planned (`spike/rd-memfault/DESIGN.md`).
 - On x86-64, the direction flag is clear at entry (the ABI requires it).
+- A call that never returns does not: an imported function on the list in `src/drdoom/noreturn.py`
+  (`abort`, `exit`, `__assert_fail`, `__stack_chk_fail`, ...) is that library function, and code in the
+  binary from which no return can be reached never returns. Each use is written in the certificate header.
 - No other thread, signal handler or device changes memory while the function runs.
 
 Where DrDoom can see that code would break one of these assumptions, it doesn't try a proof: the
@@ -558,7 +565,7 @@ hidden pointer, a frame the two versions lay out differently), that covers:
   `sqdmlsl`, and `sqdmulh` and `sqrdmulh` by element).
 
 Certificates refer to "the assumptions in drdoom/equiv.py": that file's docstring lists
-them, numbered A1-A11, in the prover's own terms.
+them, numbered A1-A12, in the prover's own terms.
 
 The proof is about the recovered C **as compiled by clang with the recorded
 flags**. A different compiler, different flags, or undefined behavior that another

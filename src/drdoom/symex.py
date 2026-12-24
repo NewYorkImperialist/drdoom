@@ -59,22 +59,32 @@ class Insn:
 class Program:
     """Lazily lifted instructions of one function, keyed by address."""
 
-    def __init__(self, arch: Arch, code: bytes, base: int):
+    def __init__(self, arch: Arch, code: bytes, base: int, parts: tuple = ()):
+        """parts: (address, bytes) of the function's split-off cold parts (noreturn.PathEnds.cold_parts):
+        a jump into one stays inside the function."""
+        self.parts = tuple(parts)
         self.arch = arch
         self.code = code
         self.base = base
         self.ctx = pypcode.Context(arch.sleigh)
         self._cache: dict[int, Insn] = {}
 
+    def _chunk(self, addr: int) -> tuple[int, bytes] | None:
+        for base, code in ((self.base, self.code), *self.parts):
+            if base <= addr < base + len(code):
+                return base, code
+        return None
+
     def contains(self, addr: int) -> bool:
-        return self.base <= addr < self.base + len(self.code)
+        return self._chunk(addr) is not None
 
     def insn(self, addr: int) -> Insn:
         if addr not in self._cache:
             if not self.contains(addr):
                 raise Unsupported(f"jump outside the function to {addr:#x}")
+            base, code = self._chunk(addr)
             try:
-                tx = self.ctx.translate(self.code, addr, offset=addr - self.base, max_instructions=1)
+                tx = self.ctx.translate(code, addr, offset=addr - base, max_instructions=1)
             except (pypcode.BadDataError, pypcode.UnimplError) as e:
                 raise Unsupported(f"cannot lift instruction at {addr:#x}: {e}") from e
             ops = list(tx.ops)
@@ -82,7 +92,7 @@ class Program:
             length = ops[0].inputs[0].size
             body = ops[1:]
             if self.arch.name in sleigh_fixes.ARCHES:
-                d = self.ctx.disassemble(self.code, addr, offset=addr - self.base, max_instructions=1)
+                d = self.ctx.disassemble(code, addr, offset=addr - base, max_instructions=1)
                 if d.instructions:
                     ins = d.instructions[0]
                     body = sleigh_fixes.patch(self.arch.name, ins.mnem, ins.body, body, self.ctx.registers)
@@ -90,7 +100,8 @@ class Program:
         return self._cache[addr]
 
     def disasm(self, addr: int) -> str:
-        d = self.ctx.disassemble(self.code, addr, offset=addr - self.base, max_instructions=1)
+        base, code = self._chunk(addr)
+        d = self.ctx.disassemble(code, addr, offset=addr - base, max_instructions=1)
         ins = d.instructions[0]
         return f"{ins.mnem} {ins.body}"
 
@@ -530,6 +541,7 @@ class CallEvent:
     stack_full: bool = False
     sret_origin: str = ""
     sret_by: tuple | None = None        # x8's (call index, target, chain) when sret_origin is CLOBBER
+    noreturn: bool = False              # the callee never returns: the path ends at this call
     # A direct call, for each result register whose value after the call is the callee's result as both
     # versions share it (Inputs.call_result / call_result_hi): (register, chain as in clobbered_by ending with
     # this call, that result variable). A callee that returns nothing may leave the register unchanged instead
@@ -554,7 +566,7 @@ STATIC_CHAIN_REG = {"x86_64": "R10", "aarch64": "x18"}
 @dataclass
 class PathResult:
     cond: list[z3.BoolRef]
-    kind: str                       # "return" | "tailcall" | "fault" (x86 divide trap)
+    kind: str                       # "return" | "tailcall" | "fault" (x86 divide trap) | "noreturn"
     regs: dict[str, z3.BitVecRef]  # final values of the registers the check compares
     ret_target: z3.BitVecRef | None
     mem: Memory
@@ -830,8 +842,11 @@ class Executor:
                  max_paths: int = 256, max_steps: int = 20000,
                  assume: list[z3.BoolRef] | None = None, loop_bound: int = 0, ret_two_regs: bool = False,
                  site_sigs: dict[int, Signature] | None = None,
-                 call_refusal: "Callable[[int], str | None] | None" = None):
-        """loop_bound K: each path may enter an instruction at most K+1 times. A path that would go past
+                 call_refusal: "Callable[[int], str | None] | None" = None, ends=None):
+        """ends: noreturn.PathEnds for the original binary. With it, a path ends at a call that never returns
+        (PathResult kind "noreturn"). Without it, every call returns.
+
+        loop_bound K: each path may enter an instruction at most K+1 times. A path that would go past
         that is cut (its condition goes to `cuts`, and the proof leaves those inputs out). K = 0 means
         loop-free only: the first back edge raises LoopFound.
 
@@ -861,6 +876,8 @@ class Executor:
         # A direct call target -> why the prover can't model a call to it (None: it can): a function that
         # returns twice (setjmp), a callee that breaks the calling convention (verify.Pair.call_refusal).
         self.call_refusal = call_refusal
+        self.ends = ends
+        self.noreturn_targets: set[int] = set()     # the never-returning callees some path ended at
         self.max_paths = max_paths
         self.max_steps = max_steps
         self._undefined = 0             # undefined values made so far (sleigh_fixes.UNDEFINED)
@@ -1080,9 +1097,9 @@ class Executor:
         elif o == OP.CALL:
             if self._space(ins[0]) != "ram":
                 raise Unsupported("CALL to a non-ram target")
-            self._call(st, z3.BitVecVal(ins[0].offset, 64))
+            return self._call(st, z3.BitVecVal(ins[0].offset, 64))
         elif o == OP.CALLIND:
-            self._call(st, self._addr64(r(0)), self.site_sigs.get(insn.addr))
+            return self._call(st, self._addr64(r(0)), self.site_sigs.get(insn.addr))
         elif o == OP.CALLOTHER:
             name = ins[0].getUserDefinedOpName() if hasattr(ins[0], "getUserDefinedOpName") else "?"
             if name == sleigh_fixes.UNDEFINED and out is not None:
@@ -1155,7 +1172,7 @@ class Executor:
         if self.p.contains(addr):
             self._goto(st, addr)
             return ("goto", None)
-        return ("exit", self._tailcall(st, z3.BitVecVal(addr, 64)))
+        return ("exit", self._leave(st, z3.BitVecVal(addr, 64)))
 
     def _cbranch(self, st: State, insn: Insn, op):
         cond = simplify(self.read(st, op.inputs[1]) != 0)
@@ -1252,7 +1269,7 @@ class Executor:
             if self.p.contains(addr):
                 self._goto(st, addr)
                 return ("goto", None)
-            return ("exit", self._tailcall(st, target))
+            return ("exit", self._leave(st, target))
         # Jump table: enumerate the feasible targets under the path condition.
         s = budget(z3.Solver(), ENUM_RLIMIT)
         s.add(*st.cond)
@@ -1283,7 +1300,7 @@ class Executor:
                 self._goto(f, v)
                 forks.append(f)
             else:
-                self._extra_exits.append(self._tailcall(f, z3.BitVecVal(v, 64)))
+                self._extra_exits.append(self._leave(f, z3.BitVecVal(v, 64)))
         return ("fork", forks)
 
     def _assumptions_for_enum(self):
@@ -1381,13 +1398,53 @@ class Executor:
         origin, by = self._origin(st, reg)
         return self.reg(st, reg), sig is not None and sig.sret, origin, by
 
-    def _call(self, st: State, target: z3.BitVecRef, site: Signature | None = None) -> None:
+    def _ends_here(self, t: z3.BitVecRef, jump: bool) -> bool:
+        """Whether a call (or a jump out of the function) to `t` ends the path: the callee never returns, on
+        the original's evidence. Refuses the targets for which neither "it returns" nor "it ends the path" can
+        be trusted (spike/noreturn-jumps/DESIGN.md)."""
+        if self.ends is None or not z3.is_bv_value(t):
+            return False
+        addr = t.as_long()
+        how = "jump" if jump else "call"
+        if self.ends.split_part(addr):
+            # Never a path's end: a split-off cold part is not a function. verify.Pair.call_refusal refuses the
+            # call or jump (by its .cold name, or as an address inside a known function past its entry).
+            return False
+        twice = self.ends.returns_twice(addr)
+        if twice:
+            raise Unsupported(f"{how} to {twice}, which returns twice; the second return is not modelled")
+        d = self.ends.decision(addr)
+        if d is None:
+            return False
+        if d.unwinds:
+            raise Unsupported(f"{how} to {d.name} ({addr:#x}), which leaves by unwinding the stack through this "
+                              "function; the unwind tables and saved registers it reads are not compared")
+        if jump and not self.ends.function_at(addr):
+            raise Unsupported(f"jump to {addr:#x}, which never returns but is not known to be a function's entry "
+                              "(no symbol): it may be a cold part of this function, which reads more than a call "
+                              "does")
+        self.noreturn_targets.add(addr)
+        return True
+
+    def _leave(self, st: State, target: z3.BitVecRef) -> PathResult:
+        """A jump out of the function: a tail call, or the end of the path at a callee that never returns."""
+        t = simplify(target)
+        if self._ends_here(t, jump=True):
+            return self._call(st, t, noreturn_tail=True)[1]
+        return self._tailcall(st, target)
+
+    def _call(self, st: State, target: z3.BitVecRef, site: Signature | None = None,
+              noreturn_tail: bool = False) -> tuple | None:
+        """A call event and what the callee does to this function's state. For a callee that never returns,
+        only the event: -> ("exit", the path's result). noreturn_tail: a jump (not a call) to such a callee."""
         k = len(st.events)
         t = simplify(target)
+        noreturn = noreturn_tail or self._ends_here(t, jump=False)
         csig = self._callee_sig(t)
         site = site if csig is None else None
         args = self._call_args(st, target, site)
-        self._check_call(st, t, k, args, site=site)
+        # A jump frees this function's frame, so it is checked as a tail call is.
+        self._check_call(st, t, k, args, tail=noreturn_tail, site=site)
         origin, clobbered_by = self._reg_origins(st, csig or site)
         x8, x8_declared, x8_origin, x8_by = self._sret_ptr(st, csig or site)
         sp_call = self.reg(st, self.arch.sp)
@@ -1423,7 +1480,11 @@ class Executor:
                                    site=site, raw=raw, al=al, stack_at=simplify(at), sret_ptr=x8,
                                    sret_declared=x8_declared, sret_origin=x8_origin, stack_bytes=stack_bytes,
                                    stack_last=stack_last, stack_full=stack_full, sret_by=x8_by, sig=csig,
-                                   vraw=self._vector_args(st)))
+                                   vraw=self._vector_args(st), noreturn=noreturn))
+        if noreturn:
+            # The path ends here: nothing the callee would do to this function's state matters, and the bytes
+            # after the call are never looked at.
+            return ("exit", self._exit(st, "noreturn", None))
         if frame is None:
             # The ABI gives the callee its stack-argument slots, and it may overwrite them (review F2-3): the
             # declared ones get what the callee left. Undeclared slots keep their values (an assumption: compiled
@@ -1493,6 +1554,7 @@ class Executor:
             if n < 8:
                 hi = callee_result(hi, n, sig, z3.BitVec(f"{self.tag}_call{k}_ret_hi_junk", 64))
             self.set_reg(st, self.arch.ret_reg2, hi)
+        return None
 
     def _check_call(self, st: State, t: z3.BitVecRef, k: int, args: list[z3.BitVecRef],
                     tail: bool = False, site: Signature | None = None) -> None:
@@ -1785,7 +1847,10 @@ class Executor:
 
         These constrain the callee's result only, never this function's accesses through it, which may land
         anywhere, save slots included (review H0). Pointers a callee leaves in memory are not constrained."""
-        seen = [(k, ev) for k, ev in enumerate(st.events) if ev.frame is not None and not ev.tail]
+        # Not a callee that never returns: it hands nothing back, and a fact about its (shared) result variable
+        # would constrain the other version's call of the same index.
+        seen = [(k, ev) for k, ev in enumerate(st.events)
+                if ev.frame is not None and not ev.tail and not ev.noreturn]
         if not seen:
             return []
         slots: list[tuple[int, int]] = []

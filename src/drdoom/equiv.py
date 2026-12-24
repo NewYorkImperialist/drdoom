@@ -6,7 +6,9 @@ observable behaviour:
     memory the callee can see outside the caller's stack window, and the part of the frame it can reach;
     a callee with no Signature gets every argument register compared at 8 bytes, except what A10 says it
     can't use and what a labelled relaxation leaves out, Result.relaxed),
-  * the same exit kind (return or tail call) and return target,
+  * the same exit kind (return, tail call, or a call that never returns) and return target; on a path that
+    ends in a call that never returns, the calls up to and including it, with what each callee sees, and
+    nothing after it,
   * the same return value at the width the function's Signature gives,
 (The pipeline's strict pass, policy U3, gives every argument register and stack slot 8 bytes and the whole
 return register; a narrow callee result is then shared only in the bytes the ABI makes the callee define,
@@ -91,6 +93,11 @@ Assumptions (part of the trusted base, recorded in every certificate):
       first undeclared one, below the entry stack pointer, with at most three empty slots in a row (alignment
       padding, up to a 32-byte alignment). Those bytes are compared (compiled code stores every stack
       argument it passes, right above the stack pointer). A run longer than 128 slots is refused.
+  A12. A call or jump that noreturn.py shows never returns does not: an imported function with a name on its
+      list (abort, exit, __assert_fail, __stack_chk_fail, ...) is that library function, and code in the
+      binary from which no return can be reached never returns. Such a callee reads nothing of its caller but
+      what an ordinary callee may (arguments, memory, a frame it can reach), so the caller's callee-saved
+      registers and return address are not compared there. The certificate header lists each use.
 Relaxations (only with a label: Result.relaxed names them, the certificate header lists each place):
   "entry": at a call whose callee has no signature, an argument register the original never writes, past
       the function's own declared parameters, is the caller's junk and is not compared (trusts the declared
@@ -175,6 +182,7 @@ class Version:
     code: bytes
     base: int
     label: str
+    parts: tuple = ()       # (address, bytes) of split-off cold parts, executed as part of the function
 
 
 @dataclass
@@ -221,6 +229,8 @@ class Result:
     # place for the certificate header. Empty when the proof holds without them (checked by the solver).
     relaxed: list[str] = field(default_factory=list)
     relaxed_detail: list[str] = field(default_factory=list)
+    # Why each callee a path ended at never returns (assumption A12; noreturn.Analysis.why).
+    noreturn_facts: list[str] = field(default_factory=list)
 
 
 def assumptions(arch: Arch, inputs: Inputs, images: list[tuple[int, int]] | None = None,
@@ -301,7 +311,8 @@ def original_reads(arch: Arch, inputs: Inputs, paths: list[PathResult], cuts: li
     """The argument registers the original reads (A3): those whose entry value occurs, at any width, in its own
     path conditions (not the A7 facts about what callees returned) on complete and cut paths, in the address
     or value of a store, in a register it leaves at its exit (unless that register still holds its own entry
-    value), a return target, a read-only-store crash condition, or a call's target or arguments. A call
+    value; none at a path's end at a call that never returns, where no register is compared), a return
+    target, a read-only-store crash condition, or a call's target or arguments. A call
     argument that is the register's entry value passed on untouched counts only where the callee's signature
     declares that argument (not a variadic callee's extra registers), and not at a call to `entry`, the
     function itself, whose signature is the recovered C's. Built from the original's paths only."""
@@ -327,6 +338,8 @@ def original_reads(arch: Arch, inputs: Inputs, paths: list[PathResult], cuts: li
         if p.ret_target is not None:
             roots.append(p.ret_target)
         for name, v in p.regs.items():
+            if p.kind == "noreturn":
+                break                   # no register is compared where a path ends at a call that never returns
             if name in inputs.named and name in arch.arg_regs and v.eq(inputs.named[name]):
                 continue                # never touched: nothing read
             roots.append(v)
@@ -844,6 +857,15 @@ class Differ:
         out: list[tuple[str, z3.BoolRef]] = []
         for k, (ea, eb) in enumerate(zip(pa.events, pb.events)):
             out.extend(self._event_parts(k, ea, eb))
+        if pa.kind == "noreturn":
+            # Nothing runs after the last call: its target, arguments and view of memory were compared above.
+            # There is no return, so no return value, and nothing reads this function's callee-saved
+            # registers (A12). The memory at that point is compared once more below.
+            out.append(("memory", self.mem_differs(pa.mem, pb.mem, self.probe)))
+            if "DF" in pa.regs and "DF" in pb.regs:
+                # x86-64: the ABI requires the direction flag clear at a call, and this call is the path's exit.
+                out.append(("direction flag (DF) at the exit", pa.regs["DF"] != pb.regs["DF"]))
+            return out
         if pa.kind == "return":
             out.append(("return address", pa.ret_target != pb.ret_target))
             r = self.arch.ret_reg
@@ -891,7 +913,7 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
           timeout_ms: int | None = None, loop_bound: int = DEFAULT_LOOP_BOUND,
           readonly: list[tuple[int, int]] | None = None, rlimit: int = MAIN_RLIMIT,
           site_sigs: dict[int, Signature] | None = None, call_refusal=None,
-          images: list[tuple[int, int]] | None = None) -> Result:
+          images: list[tuple[int, int]] | None = None, ends=None) -> Result:
     """PROVEN, BOUNDED (loops: proven for inputs within the loop bound), COUNTEREXAMPLE, UNKNOWN,
     UNSUPPORTED, or LOOP (only with loop_bound=0).
 
@@ -902,6 +924,9 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
 
     call_refusal: direct call target -> why a call to it can't be modelled, or None (verify.Pair: functions
     that return twice, callees that break the calling convention): such a call makes the verdict UNSUPPORTED.
+
+    ends: noreturn.PathEnds of the original binary: paths end at calls that never return, and the original's
+    split-off cold parts (Version.parts) are part of the function. None: every call returns.
 
     readonly: [lo, hi) ranges where a store crashes (read-only data and code); default: the rodata ranges.
     rlimit: the final query's work budget in z3 resource units (UNKNOWN when used up). timeout_ms: the
@@ -916,13 +941,14 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     clear_caches()              # each proof builds its terms in the same order, whatever came before
     try:
         return _check(arch, a, b, sig, callee_sigs, rodata, timeout_ms, loop_bound, readonly, rlimit, site_sigs,
-                      call_refusal, images)
+                      call_refusal, images, ends)
     finally:
         clear_caches()
 
 
 def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, rodata, timeout_ms: int | None,
-           loop_bound: int, readonly, rlimit: int, site_sigs=None, call_refusal=None, images=None) -> Result:
+           loop_bound: int, readonly, rlimit: int, site_sigs=None, call_refusal=None, images=None,
+           ends=None) -> Result:
     t0 = time.monotonic()
     if sig.has_float:
         return Result(UNSUPPORTED, "the prototype has floating-point or vector values, which the prover "
@@ -944,15 +970,16 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     chosen, rung_backstop = None, False
     for k in reversed(rungs):
         two = sig.ret_bytes > 8 and not sig.sret
-        ex_a = _Executor(Program(arch, a.code, a.base), inputs, "A", callee_sigs, assume=base, loop_bound=k,
-                         ret_two_regs=two, call_refusal=call_refusal)
+        ex_a = _Executor(Program(arch, a.code, a.base, a.parts), inputs, "A", callee_sigs, assume=base,
+                         loop_bound=k, ret_two_regs=two, call_refusal=call_refusal, ends=ends)
         ex_b = None
         try:
             try:
                 paths_a = ex_a.run()
                 assume = assumptions(arch, inputs, images, original_reads(arch, inputs, paths_a, ex_a.cuts, a.base))
-                ex_b = _Executor(Program(arch, b.code, b.base), inputs, "B", callee_sigs, assume=assume,
-                                 loop_bound=k, ret_two_regs=two, site_sigs=site_sigs, call_refusal=call_refusal)
+                ex_b = _Executor(Program(arch, b.code, b.base, b.parts), inputs, "B", callee_sigs, assume=assume,
+                                 loop_bound=k, ret_two_regs=two, site_sigs=site_sigs, call_refusal=call_refusal,
+                                 ends=ends)
                 paths_b = ex_b.run()
             finally:
                 rung_backstop = rung_backstop or ex_a.backstop or (ex_b is not None and ex_b.backstop)
@@ -973,6 +1000,8 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         chosen = (k, ex_a, ex_b, paths_a, paths_b, assume)
     k, ex_a, ex_b, paths_a, paths_b, assume = chosen
     cuts = ex_a.cuts + ex_b.cuts
+    facts = list(dict.fromkeys(line for t in sorted(ex_a.noreturn_targets | ex_b.noreturn_targets)
+                               for line in ends.why(t)))
     if not paths_a or not paths_b:
         return Result(UNKNOWN, f"every path of {'A' if not paths_a else 'B'} runs past the loop bound ({k})",
                       seconds=time.monotonic() - t0)
@@ -993,7 +1022,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     s = budget(z3.Solver(), rlimit, timeout_ms)
     s.add(*(normalised or query))
     note = k if cuts else None
-    smt2 = _certificate(s, arch, a, b, normalised is not None, note, rlimit)
+    smt2 = _certificate(s, arch, a, b, normalised is not None, note, rlimit, facts)
     t1 = time.monotonic()
     res = _main_check(s)
     main_secs = time.monotonic() - t1
@@ -1003,7 +1032,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         # original query.
         s = budget(z3.Solver(), rlimit, timeout_ms)
         s.add(*query)
-        smt2 = _certificate(s, arch, a, b, False, note, rlimit)
+        smt2 = _certificate(s, arch, a, b, False, note, rlimit, facts)
         used_norm = False
         t1 = time.monotonic()
         res = _main_check(s)
@@ -1050,13 +1079,13 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         if used_norm and norm is not None:
             o = z3.Solver()
             o.add(*query)
-            extra = dict(original_smt2=_certificate(o, arch, a, b, False, note, rlimit),
+            extra = dict(original_smt2=_certificate(o, arch, a, b, False, note, rlimit, facts),
                          lemmas_smt2=lemma_certificate(norm, f"{a.label} vs {b.label} ({arch.name})"))
         relaxed, detail, twin_backstop = _relaxations(assume, twins, arch, sig, rlimit, timeout_ms)
         backstop = backstop or twin_backstop
         return Result(verdict, reason, paths=paths, seconds=time.monotonic() - t0, smt2=smt2,
                       pairs_smt2=pairs_smt2, assumptions=_assumption_text(arch), bound=bound, backstop=backstop,
-                      relaxed=relaxed, relaxed_detail=detail, **extra)
+                      relaxed=relaxed, relaxed_detail=detail, noreturn_facts=facts, **extra)
     if res == z3.unknown:
         if main_backstop:
             return Result(UNKNOWN, backstop_text(timeout_ms), paths=paths, seconds=secs, smt2=smt2, backstop=True)
@@ -1068,12 +1097,16 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         return Result(UNKNOWN, why, paths=paths, seconds=secs, smt2=smt2, backstop=backstop)
     keep = _keep_saved(inputs, paths_a)
     m = _friendly_model(s, arch, inputs, sig, rlimit, keep)
-    differs, events = _explain(m, explain)
+    differs, events, original = _explain(m, explain)
     layout = [name[len(LAYOUT):] for name in differs if name.startswith(LAYOUT)]
     if layout:
         return Result(UNSUPPORTED, "a callee can see this function's stack frame, and the two versions lay it "
                       "out differently there (the prover needs the same layout): " + ", ".join(layout),
                       paths=paths, seconds=secs, backstop=backstop)
+    if ends is not None and _only_the_canary(ends, ex_a.noreturn_targets, original, differs):
+        return Result(UNSUPPORTED, "the original has a stack protector and the recompiled C has none: a callee that "
+                      "can write this function's frame can overwrite the guard value, and the original then stops "
+                      "at __stack_chk_fail: " + ", ".join(differs), paths=paths, seconds=secs, backstop=backstop)
     # The verdict is settled above, from the model as before. Now only choose which counterexample to report:
     # one the emulator can run (replayable.py). The new model is taken only if it satisfies the original query
     # and still names a difference of the same sort (no frame-layout one); otherwise the one above stays.
@@ -1083,19 +1116,33 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     better = replayable.prefer(s, m, paths_a + paths_b, inputs.sp0, _merge_ranges(images + list(readonly or [])),
                                args, keep)
     if better is not m and _satisfies(better, query):
-        d2, e2 = _explain(better, explain)
+        d2, e2, _ = _explain(better, explain)
         if d2 and not any(name.startswith(LAYOUT) for name in d2):
             m, differs, events = better, d2, e2
     return Result(COUNTEREXAMPLE, ", ".join(differs), paths=paths, seconds=time.monotonic() - t0, smt2=smt2,
                   counterexample=_extract(m, inputs, differs, query, events), backstop=backstop)
 
 
-def _explain(m: z3.ModelRef, explain: list) -> tuple[list[str], list]:
-    """(what differs, the original's calls) on the pair of paths the model takes."""
+def _explain(m: z3.ModelRef, explain: list) -> tuple[list[str], list, PathResult | None]:
+    """(what differs, the original's calls, the original's path) on the pair of paths the model takes."""
     for pa, pb, parts in explain:
         if z3.is_true(m.eval(z3.And(*pa.cond, *pb.cond), model_completion=True)):
-            return [name for name, c in parts if z3.is_true(m.eval(c, model_completion=True))], pa.events
-    return [], []
+            return [name for name, c in parts if z3.is_true(m.eval(c, model_completion=True))], pa.events, pa
+    return [], [], None
+
+
+def _only_the_canary(ends, targets: set[int], original: PathResult | None, differs: list[str]) -> bool:
+    """Whether a difference is one the original's stack protector alone explains: drdoom compiles recovered C
+    without one, so no C can match the guard value in the frame or the call when it was overwritten. Only ever
+    turns a counterexample into "not supported"."""
+    guard = {t for t in targets if ends.name_of(t) == "__stack_chk_fail"}
+    if not guard or original is None or not differs:
+        return False
+    if original.kind == "noreturn":
+        t = original.events[-1].target
+        if t.as_long() in guard:
+            return True
+    return all("stack frame" in d for d in differs)
 
 
 def _relaxation_labels(arch: Arch, sig: Signature) -> dict[str, str]:
@@ -1298,7 +1345,7 @@ def _keep_saved(inputs: Inputs, paths: list[PathResult]) -> list[z3.BoolRef]:
     for p in paths:
         keep, saved = [], frozenset()
         for k, ev in enumerate(p.events):
-            if ev.frame:
+            if ev.frame and not ev.noreturn:
                 lo, before, now = ev.frame
                 saved = saved | now        # after the first such call the slots hold that callee's output
                 keep += [z3.Select(inputs.frame_out(k), z3.BitVecVal(x, 64)) == before[x - lo]
@@ -1358,7 +1405,7 @@ def _satisfies(m: z3.ModelRef, fs: list[z3.BoolRef]) -> bool:
 
 
 def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: bool,
-                 bound: int | None = None, rlimit: int = MAIN_RLIMIT) -> str:
+                 bound: int | None = None, rlimit: int = MAIN_RLIMIT, facts: list[str] = ()) -> str:
     header = [
         f"; drdoom equivalence certificate ({arch.name})",
         f"; A = {a.label} @ {a.base:#x} ({len(a.code)} bytes), B = {b.label} @ {b.base:#x} ({len(b.code)} bytes)",
@@ -1373,6 +1420,8 @@ def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: b
     if normalised:
         header += ["; Bit-vector arithmetic is in drdoom's linear normal form (equiv._Normaliser: identities only).",
                    "; <name>.lemmas.smt2 proves each rewrite; <name>.original.smt2 is the query before them."]
+    header += [f"; split-off cold part of A: {addr:#x} ({len(code)} bytes)" for addr, code in a.parts]
+    header += [f"; never returns (A12): {' '.join(line.split())}" for line in facts]
     header += [
         "(set-logic QF_ABV)",
     ]
@@ -1428,7 +1477,7 @@ def _extract(m: z3.ModelRef, inputs: Inputs, differs: list[str], query: list[z3.
     frame_out: dict[int, dict[int, int]] = {}
     saved: frozenset = frozenset()
     for k, ev in enumerate(events):
-        if not ev.frame:
+        if not ev.frame or ev.noreturn:
             continue
         lo, before, now = ev.frame
         saved = saved | now                # slots that held saved registers at an earlier call too

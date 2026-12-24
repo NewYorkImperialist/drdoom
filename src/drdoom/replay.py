@@ -138,6 +138,8 @@ class Run:
     # The last call was a tail call (made with the entry stack pointer and the function's own return address):
     # the callee returned straight to the caller, and the run's result is its result.
     tail: bool = False
+    # The run ended at a call to a callee that never returns (never_returns): the last event.
+    noreturn: bool = False
     # Of each call to a callee with no Signature: where each argument register's value comes from, one
     # (kind, index of the call that left it) per register of Arch.arg_regs, kind as symex.CallEvent.reg_origin
     # (ENTRY / CLOBBER / CLOBBER2 / RESULT2 / SET). compare() leaves out what equiv.Differ._skip does.
@@ -291,8 +293,12 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             callee_sigs: dict[int, Signature], callees: set[int], max_insns: int = 200_000,
             protect: list[tuple[int, int]] = (), fixed: list[tuple[int, int]] | None = None,
             readonly: list[tuple[int, int]] = (), count_visits: bool = False,
-            floats: FloatLayout | None = None, side: str = "original") -> Run:
+            floats: FloatLayout | None = None, side: str = "original",
+            never_returns: Callable[[int], bool] | None = None) -> Run:
     """Run one function on a scenario.
+
+    never_returns(address): the callee at address never returns (the prover's answer, noreturn.PathEnds, from
+    the original): the run stops at a call to it.
 
     side: "original" or "recompiled", the version this is (a counterexample's per-version junk, ret_junk).
 
@@ -756,6 +762,10 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         nstack = max(0, len(sig.arg_bytes) - len(arch.arg_regs)) if sig is not None else 0
         args_at = sp_now + (8 if arch.call_pushes_return else 0)
         frame_writes(mu_, kk, sig, full, args_at, nstack)
+        if never_returns is not None and never_returns(address):
+            run.noreturn = True
+            mu_.emu_stop()
+            return
         for rel, val in sorted(sc.args_out.get(kk, {}).items()):     # a counterexample's stack-argument slots
             a = args_at + rel
             if win_lo <= a < sp0:
@@ -875,7 +885,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 # still a call, and the target is never executed. Finish it as the code hook would, go on.
                 on_callee(mu, pc, 0, None)
                 start, e = mu.reg_read(pc_id), None
-                if run.error is not None or start == ret_target:
+                if run.error is not None or run.noreturn or start == ret_target:
                     break
                 continue
             if err.errno in _UNMAPPED_ERRORS and run.error is None and run.emulator_limit is None \
@@ -911,7 +921,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 # space). The prover's memory has no faults, so this says nothing about the code.
                 limit(LIMIT_EXCEPTION, f"a memory access raised a CPU exception ({e})")
     pc = mu.reg_read(ids["pc" if arch.name == "aarch64" else "RIP"])
-    if run.error is None and pc != ret_target:
+    if run.error is None and pc != ret_target and not run.noreturn:
         run.error = f"did not return within {max_insns} instructions (stopped at {pc:#x})"
         run.out_of_steps = True
     run.regs = {n: mu.reg_read(ids[n]) for n in set(arch.callee_saved) | {arch.ret_reg, arch.ret_reg2} if n in ids}
@@ -1287,12 +1297,16 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
         diffs.append(f"one version faulted: A={a.error} B={b.error}")
         return diffs
     faulted = a.error is not None             # both, with faults the prover models (inconclusive_reason)
+    if not faulted and a.noreturn != b.noreturn:
+        stopped, went = ("original", "recovered") if a.noreturn else ("recovered", "original")
+        return [f"the {stopped} version stopped at a call that never returns; the {went} version did not"]
+    ended = a.noreturn                        # both: no return value or registers to compare
     if faulted and a.fault_kind != b.fault_kind:
         return [f"the versions fault differently: original {a.error}, recovered {b.error}"]
     # After a tail call in both versions the result is the callee's, which the prover leaves uncompared (equiv
     # compares a return value only at a return exit): under the strict model its upper bits are each version's
     # own junk, so comparing them would be a difference the code didn't make. The call itself is compared.
-    if not faulted and not (a.tail and b.tail):
+    if not faulted and not ended and not (a.tail and b.tail):
         if sig.ret_bytes:
             mask = (1 << (8 * min(sig.ret_bytes, 8))) - 1
             ra, rb = a.regs[arch.ret_reg] & mask, b.regs[arch.ret_reg] & mask
@@ -1308,7 +1322,7 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
             if not _same_float(va, vb, n):
                 diffs.append(f"float return value ({_vector_name(arch, r)}): original {show_float(va, n)}, "
                              f"recovered {show_float(vb, n)}")
-    if not faulted:
+    if not faulted and not ended:
         for n in arch.callee_saved:
             if n in a.regs and a.regs[n] != b.regs.get(n):
                 diffs.append(f"callee-saved {n}: {a.regs[n]:#x} vs {b.regs.get(n, 0):#x}")
@@ -1416,7 +1430,7 @@ def skips_that_mattered(arch: Arch, sig: Signature, a: Run, b: Run, floats: Floa
     if not conclusive(a, b) or (a.error is None) != (b.error is None):
         return set()
     out: set[str] = set()
-    if a.error is None and not (a.tail and b.tail):
+    if a.error is None and not a.noreturn and not (a.tail and b.tail):
         for r, n in (floats.ret if floats is not None else ()):
             m = (1 << (8 * n)) - 1
             va, vb = a.vregs.get(r, 0) & m, b.vregs.get(r, 0) & m
