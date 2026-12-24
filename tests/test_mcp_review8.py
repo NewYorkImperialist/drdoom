@@ -191,20 +191,60 @@ def missing_callee_args(x86, fn="clamp"):
             "c_source": c_of(fn, 1), "callees_used": ["helper_not_listed"]}
 
 
+def disassembly_analyze(image, lines: dict[str, str]):
+    """fake_analyze with the given functions' disassembly text."""
+    base = fake_analyze(image, ALL)
+
+    def analyze(binary):
+        funcs = base(binary)
+        return {e: dataclasses.replace(f, disassembly=lines.get(f.name, f.disassembly)) for e, f in funcs.items()}
+    return analyze
+
+
+def unlisted_call(x86):
+    clamp = x86.functions["clamp"].addr
+    return {"clamp": f"{clamp:08x}: PUSH RBP\n{clamp + 1:08x}: CALL 0x00209990\n{clamp + 6:08x}: RET"}
+
+
 def test_a_callee_missing_from_the_list_blocks_the_function(x86, tmp_path):
     async def steps(c):
         await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
         r = await c.call_tool("drdoom_prove", missing_callee_args(x86))
         return r, await c.call_tool("drdoom_open", {"binary": str(x86.path)})
-    r, opened = call(mcp_server.create_server(store(x86, tmp_path)), steps)
+    r, opened = call(mcp_server.create_server(store(x86, tmp_path, disassembly_analyze(x86, unlisted_call(x86)))),
+                     steps)
     d = r.structured_content
     assert d["verdict"] == "REJECTED" and d["status"] == "blocked"
     assert "no C can pass yet" in d["next_step"] and "don't retry" in d["next_step"]
-    assert "tell the user" in d["next_step"]
+    assert "tell the user" in d["next_step"] and "0x209990" in d["next_step"]
     clamp = f"{x86.functions['clamp'].addr:#x}"
     assert d.get("next") != clamp and opened.structured_content["next"] != clamp
     row = next(f for f in opened.structured_content["functions"] if f["entry"] == clamp)
     assert row["status"] == "blocked"
+
+
+@pytest.mark.parametrize("dis", ["", "jump inside"])
+def test_a_lone_wrong_callee_name_is_rejected_and_retryable(x86, tmp_path, dis):
+    clamp = x86.functions["clamp"].addr
+    lines = {"clamp": f"{clamp:08x}: JMP 0x{clamp + 4:08x}\n{clamp + 4:08x}: RET"} if dis else {}
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        return await c.call_tool("drdoom_prove", missing_callee_args(x86))
+    d = call(mcp_server.create_server(store(x86, tmp_path, disassembly_analyze(x86, lines))), steps).structured_content
+    assert (d["verdict"], d["status"]) == ("REJECTED", "rejected")
+    assert "no C can pass yet" not in d["next_step"] and d["next_step"].startswith(mcp_server._FIX)
+
+
+def test_a_misspelled_callee_gets_the_closest_listed_name(x86, tmp_path):
+    args = {"binary": str(x86.path), "function": "scaled_clamp", "name": "scaled_clamp",
+            "prototype": prototype("scaled_clamp"), "c_source": c_of("scaled_clamp", 1), "callees_used": ["clmap"]}
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        return await c.call_tool("drdoom_prove", args)
+    d = call(mcp_server.create_server(store(x86, tmp_path)), steps).structured_content
+    assert d["status"] == "rejected" and "did you mean `clamp`" in d["next_step"]
 
 
 def test_a_misspelled_callee_among_other_problems_is_not_blocked(x86, tmp_path):
@@ -221,7 +261,7 @@ def test_skill_says_what_to_do_about_a_missing_callee():
     from pathlib import Path
     skill = (Path(__file__).parent.parent / "skills" / "prove" / "SKILL.md").read_text()
     step = skill.split("   4. ", 1)[1].split("   5. ", 1)[0]
-    assert "not one of the given callees" in step and "blocked" in step
+    assert "does not list" in step and "blocked" in step and "merely wrong is only REJECTED" in step
 
 
 # -- MCP 6: recovered callees and Ghidra's guesses are told apart -------------------------------------

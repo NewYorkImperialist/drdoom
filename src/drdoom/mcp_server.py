@@ -20,8 +20,10 @@ thread), so `main()` runs the MCP event loop on a background thread and keeps th
 
 from __future__ import annotations
 
+import ast
 import concurrent.futures
 import dataclasses
+import difflib
 import hashlib
 import hmac
 import json
@@ -200,6 +202,8 @@ class FunctionState:
     stem: str | None = None                # file stem of <stem>.c / <stem>.smt2 in out_dir
     restored: bool = False                 # rep came from report.json, not checked in this session
     accepted_round: int | None = None      # the attempt behind the standing accepted result (its scratch is kept)
+    unlisted: list[int] = field(default_factory=list)   # blocked: the calls with no listed callee
+    hint: str = ""                         # the last attempt's closest callee names, for next_step
 
 
 @dataclass
@@ -428,9 +432,12 @@ class Session:
         else:
             st.rep, st.restored = rep, False
             st.accepted_round = rnd if check.done and rep.verdict in pipeline.ACCEPTED else None
+            # Blocked only when a call the binary really makes has no listed callee: a wrong name is fixable.
+            st.unlisted = unlisted_targets(f, callees) if missing_callee_only(check) else []
             st.status = (rep.verdict.lower() if check.done
-                         else "blocked" if missing_callee_only(check)
+                         else "blocked" if st.unlisted
                          else _STATUS_OF_KIND.get(check.kind, "failed"))
+            st.hint = callee_hint(check, callees)
             self._save(e, rep, cand)
         self.write_report()
         if (Path(self.work.name) / f"{e:x}-{rnd}").is_dir():
@@ -609,6 +616,8 @@ class Session:
             else:
                 old = status.get(f"{e:#x}")
                 st.status = old if old in _NONFINAL_STATUS else "failed"
+                if st.status == "blocked":
+                    st.status = "rejected"      # which calls were missing is not kept: a new session may retry
             stem = Path(rep.c_file).stem if rep.c_file else None
             st.stem = stem if stem and _STEM_OK.fullmatch(stem) else None
             accepted = rep.verdict in pipeline.ACCEPTED
@@ -687,16 +696,63 @@ def drop_link_noise(log: str) -> str:
 
 
 _MISSING_CALLEE = " is not one of the given callees"
-BLOCKED_STEP = ("Every problem is a call to a function that is not listed under <callees>, so no C can pass yet: "
-                "don't retry this function. Leave it as blocked and tell the user which call is missing (the "
-                "disassembly's target address).")
+
+
+def blocked_step(targets: list[int]) -> str:
+    where = ", ".join(f"{t:#x}" for t in targets[:8])
+    return (f"The disassembly calls or jumps to {where}, which <callees> does not list, and every problem is a "
+            "callee name that is not listed, so no C can pass yet: don't retry this function. Leave it as blocked "
+            f"and tell the user that the call to {where} is missing from drdoom's callee list.")
+
+
+def missing_callee_names(check: pipeline.Check) -> list[str]:
+    """The callee names lint refused (`'<n>' is not one of the given callees`)."""
+    out = []
+    for p in check.lint or []:
+        if p.endswith(_MISSING_CALLEE):
+            try:
+                n = ast.literal_eval(p[:-len(_MISSING_CALLEE)])
+            except (ValueError, SyntaxError):
+                continue
+            if isinstance(n, str):
+                out.append(n)
+    return out
 
 
 def missing_callee_only(check: pipeline.Check) -> bool:
-    """The C was rejected only for calling names that are not in the callee list: a call the binary makes
-    to something drdoom did not list, so no C can pass (agent_rules: a callee missing from the list)."""
+    """The C was rejected only for calling names that are not in the callee list."""
     return (not check.done and check.kind == "lint" and bool(check.lint)
             and all(p.endswith(_MISSING_CALLEE) for p in check.lint))
+
+
+_FLOW = re.compile(r"^\s*(?:0x)?[0-9a-fA-F]+:\s*(?:call|callq|jmp|jmpq|j[a-z]{1,3}|bl|b|b\.[a-z]{2}|cbn?z|tbn?z)\b"
+                   r"[^\n]*?\b(?:0x)?([0-9a-fA-F]{4,16})\s*$", re.I | re.M)
+
+
+def unlisted_targets(f: DecompiledFunction, callees: list) -> list[int]:
+    """Addresses the function's disassembly calls or jumps to (a direct call, or a jump out of its own body: a
+    tail call) that are neither inside it nor a listed callee: calls no C can name, since it may call only
+    the listed callees."""
+    listed = {c.address for c in callees}
+    out: list[int] = []
+    for m in _FLOW.finditer(f.disassembly or ""):
+        t = int(m.group(1), 16)
+        if t in listed or t in out or any(lo <= t < hi for lo, hi in f.body):
+            continue
+        out.append(t)
+    return out
+
+
+def callee_hint(check: pipeline.Check, callees: list) -> str:
+    """For each refused callee name, the closest listed one."""
+    names = [c.name for c in callees]
+    hints = []
+    for n in missing_callee_names(check):
+        close = difflib.get_close_matches(n, names, n=1, cutoff=0.6)
+        hints.append(f"`{n[:60]}` is not a listed callee name" + (f"; did you mean `{close[0]}`?" if close else "."))
+    if not hints:
+        return ""
+    return " " + " ".join(hints) + " Use the names exactly as <callees> gives them."
 
 
 def _tree_size(root: Path) -> int:
@@ -1613,12 +1669,12 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
     elif check.kind == "internal error":
         step = f"This is a drdoom internal error, not a problem with your C. Tell the user and move on. {nxt_text}"
     elif st.status == "blocked":
-        step = f"{BLOCKED_STEP} {nxt_text}"
+        step = f"{blocked_step(st.unlisted)} {nxt_text}"
     elif st.attempts >= MAX_ATTEMPTS:
         step = (f"That was attempt {st.attempts}. {LIMIT_RULE} Leave this function as {st.status} and move on. "
                 f"{nxt_text}")
     else:
-        step = _FIX
+        step = _FIX + st.hint
     data["next_step"] = step
     return _result(*_with_notes(f"{head}\n\n{check.feedback}\n\n{step}", data,
                                 f"{head}. What differs or failed is in `feedback`.\n{step}",
