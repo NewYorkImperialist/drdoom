@@ -442,7 +442,8 @@ class Session:
             raise SetupProblem(problem)      # nothing is recorded: the attempt doesn't count against the C
         st.attempts = rnd + 1
         if not check.done and check.kind in _COUNTED:
-            st.session_attempts += 1        # not a drdoom error (FAILED) or a setup fault        st.feedback = "" if check.done else check.feedback
+            st.session_attempts += 1        # not a drdoom error (FAILED) or a setup fault
+        st.feedback = "" if check.done else check.feedback
         if not check.done:
             if check.kind == "counterexample":
                 rep.verdict = COUNTEREXAMPLE
