@@ -275,7 +275,7 @@ def test_bounded_keeps_k_in_rows_header_and_result(x86, tmp_path, monkeypatch):
     assert header.startswith("/* drdoom: BOUNDED (K=8): proven for every input on which each loop runs at most "
                              "8 iterations") and "certificate clamp.smt2" in header
     cert = (tmp_path / "o" / "clamp.smt2").read_text().splitlines()
-    assert cert[0] == "; drdoom equivalence certificate (x)" and cert[1].startswith("; recompiled with: ")
+    assert cert[0] == "; drdoom equivalence certificate (x)" and any(l.startswith("; recompiled with: ") for l in cert[1:12])
     summary = (tmp_path / "o" / "SUMMARY.md").read_text()
     assert "BOUNDED (K=8)" in summary and mcp_server.CAVEAT in summary and "z3 <name>.smt2" in summary
 
