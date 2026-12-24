@@ -192,6 +192,7 @@ _PAC_FN = {(k, sp): z3.Function(f"drdoom_pac_i{k}{'sp' if sp else 'z'}", z3.BitV
                                 z3.BitVecSort(64))
            for k in "ab" for sp in (True, False)}
 _PAC_NO = "pointer authentication the prover cannot match"
+_SIGNED_WALK = 4096                 # nodes Executor._holds_signed visits before it answers "maybe signed"
 
 
 def _pac_term(t: z3.ExprRef) -> bool:
@@ -1374,10 +1375,15 @@ class Executor:
                 continue
             hit = self._signed_bytes.get(id(b))
             if hit is None:
-                todo, seen, found = [b], 0, False
-                while todo and not found and seen < 64:     # through extracts, concats and ifs only
+                todo, seen, found = [b], set(), False
+                while todo and not found:                   # through extracts, concats and ifs only
                     t = todo.pop()
-                    seen += 1
+                    if t.get_id() in seen:
+                        continue
+                    seen.add(t.get_id())
+                    if len(seen) > _SIGNED_WALK:
+                        found = True        # gave up: maybe signed (sysreg2-review E), so the use is refused
+                        break
                     found = _pac_term(t)
                     if z3.is_app_of(t, z3.Z3_OP_EXTRACT) or z3.is_app_of(t, z3.Z3_OP_CONCAT):
                         todo.extend(t.children())

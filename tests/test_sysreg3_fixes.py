@@ -217,3 +217,12 @@ def test_xpaclri_of_a_value_that_may_not_be_canonical_is_refused():
               S(8, [8]))
     assert r.verdict == UNSUPPORTED and "xpaclri" in r.reason, (r.verdict, r.reason)
 
+
+def test_signed_search_giving_up_answers_signed():
+    """E: a signed slot reached only past _holds_signed's walk limit, loaded into x30 at a tail call."""
+    st = "; ".join(f"str x2, [x1, #{8 * i}]" for i in range(6))
+    a = (f"{st}; paciasp; sub sp, sp, #64; str x30, [sp, #16]; and x3, x3, #7; ldr x30, [sp, x3, lsl #3]; "
+         f"add sp, sp, #64; {TAIL}")
+    b = f"{st}; sub sp, sp, #64; str x30, [sp, #16]; add sp, sp, #64; {TAIL}"
+    r = check(AARCH64, a64_asm(a), a64_asm(b), S(8, [8, 8, 8, 8]), {G: S(4, [])})
+    assert r.verdict == UNSUPPORTED and "pointer authentication" in r.reason, (r.verdict, r.reason)
