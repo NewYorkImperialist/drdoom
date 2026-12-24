@@ -1241,8 +1241,11 @@ class Executor:
                 if bad is not None and self.apple and any(
                         self.regs[n].offset <= vn.offset < self.regs[n].offset + self.regs[n].size
                         for n in _APPLE_RESERVED.get(self.arch.name, ())):
-                    raise Unsupported(f"writes {bad}, the platform register Apple reserves (the kernel zeroes it "
-                                      "at any moment, so a value kept there can be lost)")
+                    # "a system register": pipeline.machine_refusal then keeps random testing (whose emulator
+                    # keeps x18) from standing in for the proof.
+                    raise Unsupported(f"writes {bad}, the platform register Apple reserves, as good as a system "
+                                      "register: the kernel zeroes it at any moment, so a value kept there can be "
+                                      "lost")
                 if bad is not None:
                     raise Unsupported(f"writes {bad}, a system register the prover does not model")
                 self._write_ok.add((vn.offset, vn.size))
