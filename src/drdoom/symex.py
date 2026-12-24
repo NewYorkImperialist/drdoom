@@ -1683,6 +1683,10 @@ class Executor:
         if sig.variadic or sig.sret or sig.ret_bytes > 8 or len(sig.arg_bytes) > len(self.arch.arg_regs):
             raise Unsupported("recursive call of a function that is variadic, returns a struct or more than 8 "
                               "bytes, or takes arguments on the stack")
+        if sig.has_float:
+            # The self-call model (A15) was written for integer arguments and results; the floats rules (A14)
+            # at a self-call are not checked against it.
+            raise Unsupported("recursive call of a function with a floating-point parameter or result")
         if st.frame_visible:
             raise Unsupported("recursive call after a callee that could reach this function's stack frame")
         c = sp_offset(self.reg(st, self.arch.sp), self.inputs.sp0)
@@ -1711,6 +1715,9 @@ class Executor:
         it found them (equiv asks whether that can happen; the self-call model assumes it can't)."""
         sp0, sp, named = self.inputs.sp0, self.arch.sp, self.inputs.named
         bad = [regs[n] != named[n] for n in self.arch.callee_saved if n != sp]
+        # arm64 d8-d15 (the low 8 bytes of q8-q15) too: after a self-call the model keeps them, as for any callee.
+        bad += [regs[n] != z3.Extract(63, 0, self.inputs.vectors["q" + n[1:]])
+                for n in self.arch.vector_callee_saved]
         pushed = self.arch.pointer_bytes if self.arch.call_pushes_return and kind == "return" else 0
         bad.append(regs[sp] != sp0 + pushed)
         if self.arch.link_reg:
