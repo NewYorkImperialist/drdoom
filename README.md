@@ -744,6 +744,23 @@ github.com to download Ghidra, download the
 unzip it, and run `uv run drdoom setup --ghidra /path/to/ghidra`. Run the `uv run` commands in
 the checkout folder, or add `--project /path/to/drdoom` after `uv run`.
 
+**Your first binary.** [`spike/target.c`](spike/target.c) holds thirteen small test functions
+(`clamp`, `abs_diff`, a `switch`, three loops, ...). Build it in a clone of this repo:
+
+```sh
+clang -O2 -dynamiclib -o target.dylib spike/target.c   # macOS: an arm64 Mach-O library
+clang --target=x86_64-linux-gnu -O2 -ffreestanding -fno-pic -c spike/target.c -o target.o \
+  && ld.lld --entry=0 -o target.elf target.o           # Linux: a static x86-64 ELF
+```
+
+Then ask Claude: *Decompile clamp in /full/path/to/target.dylib with drdoom.* The first
+`drdoom_open` runs Ghidra's analysis (about 20-60 seconds) and lists the functions it can prove (12 or
+13, depending on the build), callees first, starting with `clamp`. Claude reads `clamp` with
+`drdoom_function`, writes C for it, and `drdoom_prove` answers `PROVEN: clamp for _clamp @ 0x4c0
+(attempt 1)` (the address depends on your clang). It writes `clamp.c` and its certificate `clamp.smt2`
+to `drdoom-out/target.dylib/` in Claude's working folder; `z3 clamp.smt2` there prints `unsat` (no z3?
+`uv run --project /path/to/drdoom z3 clamp.smt2`).
+
 **Standalone CLI** (`drdoom prove`). This one is still under construction. It calls the Claude
 API itself, so after the checkout steps above it also needs credentials:
 
