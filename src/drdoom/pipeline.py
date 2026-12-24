@@ -1045,6 +1045,17 @@ _MAPPING_SYMBOL = re.compile(r"^\$[adtx](\.|$)")
 NEAR = 0x1000                   # a literal and the constant clang made of it (an address plus an offset it folded)
 
 
+def _cold_parts(image: binfmt.Image, entry: int) -> tuple[tuple[int, bytes], ...]:
+    """The parts split off the function at `entry` that the proof runs with it, as verify.Pair finds them."""
+    funcs = getattr(image, "functions", None)
+    if funcs is None:
+        return ()
+    names = {f.name for f in funcs.values() if f.addr == entry}
+    return tuple((f.addr, image.read(f.addr, f.size)) for f in sorted(funcs.values(), key=lambda f: f.addr)
+                 if f.size > 0 and noreturn.split_parent(f.name) is not None
+                 and noreturn.split_parent(f.name) in names)
+
+
 def address_literal_problems(image: binfmt.Image, entry: int, code: bytes, c_source: str,
                              rec: build.Recompiled) -> list[str]:
     """Integer literals in the C that are addresses in the original image (BINFMT-REVIEW F5), as repair text.
@@ -1081,8 +1092,15 @@ def address_literal_problems(image: binfmt.Image, entry: int, code: bytes, c_sou
         rec_abs, rec_rel = retuse.placed_constants(arch, rec.base, rec.code)
     rec_addrs = sorted(c for c in rec_abs if c >= 0x1000 and any(lo <= c < hi for lo, hi in in_image))
     # The original's absolute operands that the loader relocates (text relocations) move with the image.
-    orig_moving = [(a, n) for a, n in getattr(image, "moving", ()) if entry <= a < entry + len(code)]
-    orig_abs, orig_rel, orig_split = retuse.placed_constants(arch, entry, code, orig_moving, split=True)
+    # Read in every part the proof runs as the function: the main part and its split-off cold parts
+    # (verify.Pair.parts), so a number that only a cold part computes is not missed.
+    orig_abs, orig_rel, orig_split = set(), set(), set()
+    for start, part in ((entry, code), *_cold_parts(image, entry)):
+        part_moving = [(a, n) for a, n in getattr(image, "moving", ()) if start <= a < start + len(part)]
+        a_, r_, s_ = retuse.placed_constants(arch, start, part, part_moving, split=True)
+        orig_abs |= a_
+        orig_rel |= r_
+        orig_split |= s_
     names = {}
     for n, a in sorted(image.symbols.items(), key=lambda t: t[1]):
         if not _MAPPING_SYMBOL.match(n):

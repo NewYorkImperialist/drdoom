@@ -2312,6 +2312,12 @@ def borrowed_state(arch: Arch, programs: list[Program], addr: int, variadic: boo
                 if vn.space.name == "unique":
                     uniq[(vn.offset, vn.size)] = t
                     return
+                if vn.space.name == "ram":
+                    # An op whose output is memory at a constant address (x86 `mov [rip+g], eax` lifts to a
+                    # COPY into ram, not a STORE): the same rule as STORE.
+                    if t is not None and t[0] in "jc":
+                        uses.append(f"stores {what(t)} to memory, {where(pc)}")
+                    return
                 if vn.space.name != "register":
                     return
                 lo, hi = vn.offset, vn.offset + vn.size
