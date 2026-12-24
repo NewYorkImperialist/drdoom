@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import functools
+import hashlib
 import os
 import re
 import shutil
@@ -585,7 +586,8 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
         raise BuildError(f"function {func!r} not found after linking", "")
     addr, code = image.function_bytes(func)
     own, own_error = _own_layout(work, exe, image, func, link, obj, src)
-    for f in (obj, work / f"{func}.ll"):  # intermediates (MCP sessions keep every round's folder)
+    # intermediates (MCP sessions keep every round's folder); the object stays when the A16 header names it
+    for f in ((work / f"{func}.ll",) if own is not None else (obj, work / f"{func}.ll")):
         f.unlink(missing_ok=True)
     moved = moved_rodata = None
     if moved_exe is not None:
@@ -661,7 +663,7 @@ def _own_layout(work: Path, exe: Path, image: binfmt.Image, func: str, link, obj
     starts = {s.name: s.addr + placement.section_delta(k) for k, s in enumerate(secs)}
     if len(starts) != len(secs):
         return None, "the recompiled C has two sections of the same name"
-    out = work / f"{func}.own.elf"
+    out = work / f"{func}.own.elf"     # kept, with the object: what the A16 header lines come from
     try:
         data, _ = _produce(work, out.name, lambda o: link(o, starts=starts, relocs=True),
                            "link recovered C with its sections moved", (obj,), own=str(src))
@@ -669,10 +671,10 @@ def _own_layout(work: Path, exe: Path, image: binfmt.Image, func: str, link, obj
         moved = {s.name: s for s in _sections(out)}
         img = binfmt.load(out)
         relocs = _relocations(out, [s.name for s in secs], moved)
+        hashes = (hashlib.sha256(_take(obj)).hexdigest(), hashlib.sha256(data).hexdigest())
     except (BuildError, ValueError) as e:
-        return None, f"linking the recompiled C with its own sections moved failed: {getattr(e, 'msg', e)}"
-    finally:
         out.unlink(missing_ok=True)
+        return None, f"linking the recompiled C with its own sections moved failed: {getattr(e, 'msg', e)}"
     try:
         least = _least_input_alignment(obj)
     except BuildError as e:
@@ -696,7 +698,7 @@ def _own_layout(work: Path, exe: Path, image: binfmt.Image, func: str, link, obj
     maddr, mcode = img.function_bytes(func)
     if maddr != first.addr + text.delta or len(mcode) != first.size:
         return None, "the function did not move with its code section"
-    return placement.OwnLayout(own, mcode, relocs), ""
+    return placement.OwnLayout(own, mcode, relocs, obj.name, hashes[0], out.name, hashes[1]), ""
 
 
 _SHN_ABS = 0xFFF1

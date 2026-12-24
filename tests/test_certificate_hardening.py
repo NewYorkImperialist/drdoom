@@ -746,3 +746,72 @@ def test_placed_certificate_rechecks_with_cvc5(tmp_path, placed_switch):
     results = recheck.check_set(_write(placed_switch, tmp_path), o)
     assert all(x.ok for x in results), [(x.path.name, x.problems, [(c.solver, c.error, c.unreadable)
                                                                     for c in x.checks]) for x in results]
+
+
+# -- round 2 (a16-redteam2.md, G1): the "; A16" lines themselves, checked where recheck can --------------------
+
+def _sent_back(tmp_path):
+    """The F1 pair (an own address through a zero-extended field), sent back: its certificate is sat, and the
+    build folder holding the object and the placement link."""
+    img = original("unsigned long f(void) { return 0; }\n", "x86_64-elf")
+    pair = _pair(img, "f", "static const char tbl[16] = {1, 2, 3};\n"
+                           "unsigned long f(void) { return (unsigned long)tbl >> 31; }\n", S(8, []), {}, [])
+    r = pair.prove()
+    assert r.verdict == equiv.UNSUPPORTED and r.placed, (r.verdict, r.reason)
+    return r, pair.rec.path.parent
+
+
+def _drop_normalised(text: str) -> str:
+    return "\n".join(ln for ln in text.split("\n") if not ln.startswith(("; Bit-vector arithmetic", "; <name>.")))
+
+
+def _recheck_text(tmp_path, text: str, **kw):
+    main = tmp_path / "f.smt2"
+    main.write_text(text)
+    return _problems(recheck.check_set(main, _opts(**kw)))
+
+
+def test_alignment_claimed_in_header_and_assertion_fails_recheck(tmp_path):
+    """The red team's tamper: .rodata claimed aligned to 2**46, in the header line and the align assertion."""
+    r, _ = _sent_back(tmp_path)
+    text, n = re.subn(r"(; A16 section own1_rodata_shift: at 0x[0-9a-f]+, 0x[0-9a-f]+ bytes, aligned to )0x[0-9a-f]+",
+                      r"\g<1>0x400000000000", _drop_normalised(r.smt2))
+    assert n == 1
+    text, n = re.subn(r"\(assert \(! (.*?) :named assume_A16_1_rodata_align\)\)",
+                      f"(assert (! (= (bvand own1_rodata_shift {_bv64(2**46 - 1)}) {_bv64(0)}) "
+                      ":named assume_A16_1_rodata_align))", text, flags=re.S)
+    assert n == 1
+    probs = _recheck_text(tmp_path, text)
+    assert any("alignment" in p for p in probs), probs
+
+
+def _bv64(v: int) -> str:
+    return f"(_ bv{v % 2**64} 64)"
+
+
+def test_keep_out_line_that_is_no_segment_fails_recheck(tmp_path):
+    r, _ = _sent_back(tmp_path)
+    text = _drop_normalised(r.smt2).replace("; A16 stack:", "; A16 keep out: 0x80000000 to 0x100000000\n; A16 stack:", 1)
+    probs = _recheck_text(tmp_path, text)
+    assert any("keep-out" in p for p in probs), probs
+
+
+def test_fit_line_the_object_never_had_fails_recheck_with_the_build_files(tmp_path):
+    """Without the build files recheck takes fit lines as given; with --object it recomputes them."""
+    r, folder = _sent_back(tmp_path)
+    objs = [str(folder / "f.o"), str(folder / "f.own.elf")]
+    assert all(Path(p).is_file() for p in objs)
+    genuine = _recheck_text(tmp_path, _drop_normalised(r.smt2), objects=objs)
+    assert not any("A16" in p for p in genuine), genuine
+    text = _drop_normalised(r.smt2).replace(
+        "; A16 keep out:", "; A16 fit X86_64_32S: +start(own1_rodata_shift) +c, c from 0x0 to 0x0\n; A16 keep out:", 1)
+    probs = _recheck_text(tmp_path, text, objects=objs)
+    assert any("fit lines" in p for p in probs), probs
+
+
+def test_build_file_that_is_not_the_headers_fails_recheck(tmp_path):
+    r, folder = _sent_back(tmp_path)
+    other = tmp_path / "other.o"
+    other.write_bytes((folder / "f.o").read_bytes() + b"\0")
+    probs = _recheck_text(tmp_path, _drop_normalised(r.smt2), objects=[str(other)])
+    assert any("neither the header's object" in p for p in probs), probs

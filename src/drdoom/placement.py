@@ -86,6 +86,12 @@ class OwnLayout:
     sections: list[OwnSection]
     moved_code: bytes
     relocs: list[OwnReloc] = field(default_factory=list)
+    # the files these come from, kept in the build's folder, and their sha256 (the certificate header names
+    # them: spike/recheck/recheck.py --object recomputes the A16 lines from them)
+    object_name: str = ""
+    object_sha256: str = ""
+    link_name: str = ""
+    link_sha256: str = ""
 
 
 # What a relocation's field holds and the values lld accepts there (lld's checkInt / checkUInt /
@@ -559,9 +565,16 @@ class Placement:
         out = [f"; The recompiled C's own sections are placed symbolically (assumption A16): {secs}. The "
                "assertions assume_A16_* say where a linker may put them, as the \"; A16\" lines below say "
                "(spike/recheck/recheck.py rebuilds them from these lines)."]
+        lay = self.layout
+        if lay.object_sha256:
+            out.append(f"; A16 object sha256: {lay.object_sha256} ({_printable(lay.object_name)}, the compiled C)")
+        if lay.link_sha256:
+            out.append(f"; A16 placement link sha256: {lay.link_sha256} ({_printable(lay.link_name)}, the C linked "
+                       "with its sections moved, its relocations kept)")
         for k, s in enumerate(self.layout.sections):
+            kind = "code" if s.executable else "writable" if s.writable else "read-only"
             out.append(f"; A16 section {self.vars[k]}: at {s.addr:#x}, {s.size:#x} bytes, aligned to "
-                       f"{max(s.align, 1):#x}")
+                       f"{max(s.align, 1):#x}, {kind}")
         for f in self.fits:
             terms = ([f"+start({self.vars[f.plus]})"] if f.plus is not None else []) + \
                     ([f"-start({self.vars[f.minus]})"] if f.minus is not None else [])
