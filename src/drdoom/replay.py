@@ -420,11 +420,28 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     # unmapped-memory error, the emulator could not serve that fetch (see the restarts).
     fetch_failed: list[int | None] = [None]
     new_page = [False]                          # on_unmapped mapped a page for a load or store since a restart
+    # arm64: the load on_unmapped just mapped a page for, (address, size). Unicorn 2.1 then calls the read hook
+    # with address 0xFFFF_FFFF_FFFF_FFFF instead of the real one when the load is in the last KiB of the
+    # address space (2^64 - 1024 and up: where small negative pointers land); on_read takes it from here.
+    unmapped_load: list[tuple[int, int] | None] = [None]
+    # A memory hook of ours raised (the Python binding then stops the emulator and emu_start raises the hook's
+    # exception, after the instruction may have completed: see the access restarts).
+    hook_raised = [False]
+
+    def ours(hook):
+        def guarded(*args):
+            try:
+                return hook(*args)
+            except BaseException:
+                hook_raised[0] = True
+                raise
+        return guarded
 
     def on_unmapped(mu_, access, address, size, value, user):
         # An access may wrap around the top of the address space: its last byte is then on page 0.
         pages = {address & ~(PAGE - 1), ((address + size - 1) & MASK64) & ~(PAGE - 1)}
         fetch = access == uc.UC_MEM_FETCH_UNMAPPED
+        unmapped_load[0] = (address, size) if access == uc.UC_MEM_READ_UNMAPPED else None
         if fetch:
             fetch_failed[0] = address
         if x86 and X86_TOP_ALIAS in pages:
@@ -443,7 +460,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         except uc.UcError:
             return False
 
-    mu.hook_add(uc.UC_HOOK_MEM_UNMAPPED, on_unmapped)
+    mu.hook_add(uc.UC_HOOK_MEM_UNMAPPED, ours(on_unmapped))
 
     # x86: the hooks see only the 52-bit cut of an address (Unicorn's CPU runs without paging). A full address
     # at or above 2^52 is fine on its own: the cut is then its stand-in, used consistently by this run. It
@@ -518,12 +535,16 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             if not win_lo <= b < sp0:
                 own[key] = v
 
-    mu.hook_add(uc.UC_HOOK_MEM_WRITE, on_write)
+    mu.hook_add(uc.UC_HOOK_MEM_WRITE, ours(on_write))
 
     if effects:
         def on_read(mu_, access, address, size, value, user):
             if x86:
                 full_address(mu_, address, size, "load")
+            else:
+                pending, unmapped_load[0] = unmapped_load[0], None
+                if address == MASK64 and pending is not None and pending[1] == size:
+                    address = pending[0]
             g = k[0]
             for b in range(address, address + size):
                 b &= MASK64                     # an access may wrap around the top of the address space
@@ -548,10 +569,10 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                         and not any(lo <= b < hi for lo, hi in protect):
                     mu_.mem_write(b, bytes([sc.mem(b) & 0xFF]))
 
-        mu.hook_add(uc.UC_HOOK_MEM_READ, on_read)
+        mu.hook_add(uc.UC_HOOK_MEM_READ, ours(on_read))
     elif x86:
-        mu.hook_add(uc.UC_HOOK_MEM_READ, lambda mu_, access, address, size, value, user:
-                    full_address(mu_, address, size, "load") and None)
+        mu.hook_add(uc.UC_HOOK_MEM_READ, ours(lambda mu_, access, address, size, value, user:
+                    full_address(mu_, address, size, "load") and None))
 
     frame_seen = [False]                        # a callee was given a pointer into the frame (prover: F2)
     # {vector register: (the value the emulator last put there, whether it means anything to the function)}:
@@ -886,14 +907,20 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 continue
             if err.errno in _UNMAPPED_ERRORS and run.error is None and run.emulator_limit is None \
                     and fetch_failed[0] is None and new_page[0] and access_restarts < MAX_ACCESS_RESTARTS \
-                    and any(lo <= pc < hi for lo, hi in code):
+                    and any(lo <= pc < hi for lo, hi in code) \
+                    and (not hook_raised[0] or _rerun_safe(arch.sleigh, pc, _insn_bytes(mu, pc))):
                 # A load or store that Unicorn refused though on_unmapped mapped its page: one crossing into a
                 # page mapped in the middle of the access (arm64 ldp/stp q in clang's vectorised copies). The
                 # page is there now and the CPU state is the faulting instruction's: run it again (checked
                 # byte for byte, test_vector_copy_across_pages_runs_to_the_end). Mapping the far page from the
                 # read or write hook instead crashes Unicorn.
+                #   When the error is one our hook raised (on_read seeding a byte of the far page before it is
+                # mapped), the instruction may have completed: run it again only if that can't change what it
+                # does (_rerun_safe). Otherwise the run is inconclusive (LIMIT_MAP below), never a difference: a
+                # load into its own base register run twice loads from the value it loaded.
                 access_restarts += 1
                 new_page[0] = False
+                hook_raised[0] = False
                 if steps_left[0] is None:
                     steps_left[0] = max_insns
                     for lo, hi in code:
@@ -1080,6 +1107,41 @@ def _insn_bytes(mu, pc: int) -> bytes:
 
 
 _PCODE: dict[str, object] = {}
+_RERUN_SAFE: dict[tuple[str, int, bytes], bool] = {}
+
+
+def _rerun_safe(sleigh: str, pc: int, code: bytes) -> bool:
+    """Whether running the instruction at pc again after it completed gives what running it once did: it
+    writes no register it reads (a load into its base register, writeback, push / pop, adc), and doesn't both
+    load and store (add [rax], 1). False when it can't be decoded."""
+    key = (sleigh, pc, code)
+    hit = _RERUN_SAFE.get(key)
+    if hit is None:
+        try:
+            ops = _pcode_context(sleigh).translate(code, pc, max_instructions=1).ops
+        except Exception:  # noqa: BLE001 - undecodable: not safe to run again
+            ops = None
+        hit = ops is not None
+        if ops is not None:
+            written: list[tuple[int, int]] = []
+            read: list[tuple[int, int]] = []
+            names = set()
+            for op in ops:
+                names.add(op.opcode.name)
+                for v in op.inputs:
+                    # A register read before this instruction wrote it: an input of the instruction.
+                    if v.space.name == "register" and not any(lo <= v.offset and v.offset + v.size <= hi
+                                                              for lo, hi in written):
+                        read.append((v.offset, v.offset + v.size))
+                v = op.output
+                if v is not None and v.space.name == "register":
+                    written.append((v.offset, v.offset + v.size))
+            hit = not ({"LOAD", "STORE"} <= names) and not any(
+                a < d and c < b for a, b in read for c, d in written)
+        _RERUN_SAFE[key] = hit
+        if len(_RERUN_SAFE) > 1 << 16:
+            _RERUN_SAFE.clear()
+    return hit
 _ADDR_PROGRAMS: dict[tuple[int, bytes], list | None] = {}
 
 

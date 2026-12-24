@@ -88,8 +88,8 @@ def test_difference_found_within_the_normal_runs(case, target):
     p = _pair(original(orig_c, target), "f", rec_c, sig, {}, [])
     assert not p.fuzz(RUNS, seed=SEED).ok
     # The same scenarios as fuzz draws, all of them: one must show the difference at its own input. (fuzz stops
-    # at the first difference, which on arm64 can be another one: a pointer whose 8-byte load wraps past 2^64
-    # reads different bytes in the two versions, an emulator artifact older than these modes.)
+    # at the first difference, which may come from another input: on x86 a pointer above 2^52 reads its 52-bit
+    # cut; on arm64, before the fix for loads in the last KiB of memory, an emulator artifact.)
     rng = random.Random(SEED)
     for _ in range(RUNS):
         sc = replay.random_scenario(p.arch, rng)
