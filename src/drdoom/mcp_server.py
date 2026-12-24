@@ -989,7 +989,10 @@ def compile_setup_problem() -> str | None:
     return None
 
 
-_ALLOWED_INCLUDE = re.compile(r"^[ \t]*#[ \t]*include[ \t]*<(?:stdint|stddef|stdbool)\.h>[ \t]*$", re.M)
+# The headers recovered C may include: scribe's list, the one its rule and the build check too.
+_HEADERS_TEXT = ", ".join(f"<{h}>" for h in _scribe.ALLOWED_HEADERS)
+_ALLOWED_INCLUDE = re.compile(r"^[ \t]*#[ \t]*include[ \t]*<(?:%s)>[ \t]*$"
+                              % "|".join(map(re.escape, _scribe.ALLOWED_HEADERS)), re.M)
 _FILE_DIRECTIVE = re.compile(r"#\s*(?:include|include_next|import|embed|pragma)|__has_include|__has_embed|_Pragma"
                              r"|\?\?=|%:")
 
@@ -999,15 +1002,14 @@ _FILE_DIRECTIVE = re.compile(r"#\s*(?:include|include_next|import|embed|pragma)|
 # nothing about the C, so the probe decides whether it is the machine.
 _C_DIAGNOSTIC = re.compile(r"^[^\s:][^:\n]*\.c:\d+(?::\d+)?: (?:fatal error|error|warning|note)"
                            r"|^ld(?:64)?\.lld: error: |^>>> referenced by", re.M)
-# What a setup problem is checked against: C with nothing in it but the three headers recovered C may use.
-PROBE_C = ("#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n"
-           "int drdoom_probe(int x) { return x; }\n")
+# What a setup problem is checked against: C with nothing in it but the headers recovered C may use.
+PROBE_C = "".join(f"#include <{h}>\n" for h in _scribe.ALLOWED_HEADERS) + "int drdoom_probe(int x) { return x; }\n"
 
 
 def build_setup_problem(check: pipeline.Check, c_source: str,
                         probe: Callable[[], str | None] | None = None) -> str | None:
     """A BUILD ERROR that is this machine's setup and not the C: the compiler sandbox failing mid-run, or the
-    header check refusing a file when the C includes nothing but <stdint.h>, <stddef.h> and <stdbool.h>. The
+    header check refusing a file when the C includes nothing but the allowed headers (scribe.ALLOWED_HEADERS). The
     recompile searches only clang's own header folder (build._header_flags), so that should not happen; if it
     does, something about this clang install is unusual.
 
@@ -1027,17 +1029,17 @@ def build_setup_problem(check: pipeline.Check, c_source: str,
         return None                         # the probe C builds here: the failure is this C's
     if unexplained and not sandbox_failed and "opened a file other than itself" not in check.feedback:
         return ("drdoom cannot build C on this machine: the build failed without any message about your C, and a "
-                "C file that holds only the three allowed includes fails to build too. This is a setup problem, "
+                "C file that holds only the allowed includes fails to build too. This is a setup problem, "
                 f"not a problem with your C. Stop and tell the user to run `{setup_command()}` in a terminal and "
                 "send what it prints.")
     if sandbox_failed:
         return compile_setup_problem() or (
             "drdoom cannot compile on this machine: the compiler sandbox failed while compiling, and it fails "
-            "the same way on a C file that holds only the three allowed includes. This is a setup problem, not a "
+            "the same way on a C file that holds only the allowed includes. This is a setup problem, not a "
             f"problem with your C. Stop and tell the user to run `{setup_command()}` in a terminal and send its "
             "sandbox line (\"Compiler sandbox\").")
-    return ("drdoom's build setup is wrong on this machine, not your C: the C includes only <stdint.h>, "
-            "<stddef.h> or <stdbool.h>, yet compiling it opened a header outside clang's own folder, which "
+    return ("drdoom's build setup is wrong on this machine, not your C: the C includes only "
+            f"{_HEADERS_TEXT}, yet compiling it opened a header outside clang's own folder, which "
             "should not happen with drdoom's header flags. This is a setup problem: don't change the C for it. "
             "Stop and tell the user.")
 
@@ -1558,8 +1560,8 @@ def create_server(store: Store | None = None) -> MCPServer:
         prototype: Annotated[str, Field(description="One-line prototype matching the definition, e.g. "
                                         "\"uint32_t crc32_update(uint32_t crc, const uint8_t *buf, size_t len)\". "
                                         "The proof compares arguments and return value at its widths.")],
-        c_source: Annotated[str, Field(description="The complete C translation unit: includes (only stdint.h, "
-                                       "stddef.h, stdbool.h), extern declarations, types, and the one function. "
+        c_source: Annotated[str, Field(description="The complete C translation unit: includes (only "
+                                       f"{', '.join(_scribe.ALLOWED_HEADERS)}), extern declarations, types, and the one function. "
                                        f"At most {MAX_C_SOURCE:,} characters.")],
         globals: Annotated[list[GlobalArg] | None, Field(
             description="Every extern data object c_source declares, with its address from <data_refs> or "
