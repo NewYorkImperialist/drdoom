@@ -85,8 +85,13 @@ def _print_fixes(out: Output, checks: list[_setup.Check]) -> None:
 
 def _print_fix_list(out: Output, checks: list[_setup.Check]) -> None:
     width = max(len(c.name) for c in checks) + 2
+    first_with: dict[str, str] = {}     # a fix already printed -> the row it was printed for
     for c in checks:
         lines = c.hint.splitlines() or ["(no automatic fix: see the line above)"]
+        if c.hint and c.hint in first_with:     # e.g. one arm64 rebuild fixes every module row
+            lines = [f"(same fix as {first_with[c.hint]})"]
+        elif c.hint:
+            first_with[c.hint] = c.name
         for i, h in enumerate(lines):
             label = c.name if i == 0 else ""
             out.console.print(Text(f"  {label:<{width}}{h}", style="yellow"), soft_wrap=True)
