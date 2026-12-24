@@ -69,12 +69,83 @@ def _clang_major() -> int:
     lambda p: f'#define P "{p}"\n#include P\n' + OK,                             # include through a macro
     lambda p: f'static const unsigned char b[] = {{\n#embed "{p}"\n}};\n' + OK,   # #embed (C23)
 ], ids=["absolute", "comment_in_string", "macro", "embed"])
-def test_including_a_file_outside_is_refused(outside, tmp_path, make, text_checks_only, request):
-    if "embed" in request.node.callspec.id and _clang_major() < 19:
-        pytest.skip("this clang predates #embed (clang 19): `#embed` is just a syntax error here, no file is read")
+def test_including_a_file_outside_is_refused(outside, tmp_path, make, text_checks_only, request, monkeypatch):
+    if "embed" in request.node.callspec.id:
+        if _clang_major() < 19:
+            pytest.skip("this clang predates #embed (clang 19): `#embed` is just a syntax error here, no file is read")
+        monkeypatch.setattr(build, "_refused_directive", lambda text: None)   # the opened-files check on its own
     with pytest.raises(build.BuildError, match="opened a file") as e:
         build.recompile(make(outside), "f", AARCH64, {}, workdir=tmp_path / "work")
     assert "secret" not in str(e.value) and "42" not in e.value.log
+
+
+# -- directives scribe refuses, refused by the build too (red team: spike/patches/burn/attr-redteam.md) -----
+
+REFUSED_DIRECTIVES = {
+    "ident": '#ident "x"\n' + OK,
+    "sccs": '#sccs "x"\n' + OK,
+    "import": "#import <stdint.h>\n" + OK,
+    "include_next": "#include_next <stdint.h>\n" + OK,
+    "embed": "static const unsigned char b[] = {\n#embed __FILE__ limit(4)\n};\n" + OK,
+    "digraph": '%:ident "x"\n' + OK,
+    "comment": "#/* */import <stdint.h>\n" + OK,
+    "splice": "#emb\\\ned __FILE__\n" + OK,
+}
+
+
+@pytest.mark.parametrize("name", REFUSED_DIRECTIVES)
+def test_refused_directives_are_refused_by_the_build(name):
+    # Each compiles (the file it opens is the C itself or an allowed header), so only the name check stops it.
+    with pytest.raises(build.BuildError, match=r"uses #(ident|sccs|import|embed|include_next), which is not"):
+        build.recompile(REFUSED_DIRECTIVES[name], "f", AARCH64, {})
+
+
+@pytest.mark.parametrize("name", ["ident", "sccs", "import", "include_next", "embed"])
+@pytest.mark.parametrize("abi", ["", "apple-arm64"])
+def test_refused_directives_are_seen_in_the_preprocessed_text(name, abi, monkeypatch):
+    # The second look: what clang's -E run says it ran (-dI, -dE), with the raw-text check off.
+    if name == "embed" and _clang_major() < 19:
+        pytest.skip("this clang predates #embed (clang 19)")
+    monkeypatch.setattr(build, "_clean_source", lambda s: s)
+    with pytest.raises(build.BuildError, match=rf"after preprocessing, the C uses #{'ident' if name == 'sccs' else name}"):
+        build.recompile(REFUSED_DIRECTIVES[name], "f", AARCH64, {}, abi=abi)
+
+
+# -- the ELF route checks the frontend's IR too: the object can't show inline assembly ----------------------
+
+PAST_THE_TEXT_CHECKS = {
+    "inline-asm": "int f(int a) { __asm__ volatile(\"nop\"); return a + 1; }\n",
+    "module-asm": '__asm__(".globl drdoom_x");\nint f(int a) { return a + 1; }\n',
+    "used": "static int g(int a) __attribute__((used));\nstatic int g(int a) { return a; }\n"
+            "int f(int a) { return a + 1; }\n",
+    "alias": "int f(int a) { return a + 1; }\nint g(int a) __attribute__((alias(\"f\")));\n",
+}
+
+
+@pytest.mark.parametrize("arch_name", ["x86_64", "aarch64"])
+@pytest.mark.parametrize("name", PAST_THE_TEXT_CHECKS)
+def test_elf_route_checks_the_frontend_ir(name, arch_name, monkeypatch):
+    # As if a text check had a gap (the preprocessed-text checks off): the IR check still refuses it.
+    from drdoom.arch import ARCHES
+    monkeypatch.setattr(build, "_check_preprocessed", lambda *a, **k: None)
+    with pytest.raises(build.BuildError, match="inline assembly|plain C doesn't make"):
+        build.recompile(PAST_THE_TEXT_CHECKS[name], "f", ARCHES[arch_name], {})
+
+
+# -- no blocks on the Apple route: clang turns them on for Darwin targets -----------------------------------
+
+BLOCKS = {
+    "literal": "int f(int a) { int (^b)(int) = ^(int x) { return x + 1; }; return b(a); }\n",
+    "type": "typedef int (^blk)(int);\nint f(int a) { blk b = 0; return a + (b == 0); }\n",
+}
+
+
+@pytest.mark.parametrize("abi", ["", "apple-arm64"])
+@pytest.mark.parametrize("name", BLOCKS)
+def test_blocks_do_not_compile(name, abi):
+    with pytest.raises(build.BuildError, match="compile recovered C failed"):
+        build.recompile(BLOCKS[name], "f", AARCH64, {}, abi=abi)
+    assert "-fno-blocks" in build.frontend_flags(AARCH64, "apple-arm64")
 
 
 def test_lone_carriage_return_is_refused(outside, tmp_path):
@@ -474,8 +545,9 @@ OBJECT_EFFECTS = {
 
 @pytest.mark.parametrize("src", OBJECT_EFFECTS.values(), ids=OBJECT_EFFECTS.keys())
 @pytest.mark.parametrize("arch_name", ["aarch64", "x86_64"])
-def test_what_attributes_make_is_refused_in_the_object(src, arch_name, no_attribute_text_check):
+def test_what_attributes_make_is_refused_in_the_object(src, arch_name, no_attribute_text_check, monkeypatch):
     from drdoom.arch import ARCHES
+    monkeypatch.setattr(build, "_check_ir", lambda ir: None)      # the object check on its own
     with pytest.raises(build.BuildError, match="compiled object"):
         build.recompile(src, "f", ARCHES[arch_name], {"ext": 0x1000})
 

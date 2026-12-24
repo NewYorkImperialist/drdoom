@@ -516,6 +516,10 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
     else:
         cflags = frontend_flags(arch, abi)
         _check_preprocessed(cflags, src, c_source)
+        # The object can't show inline assembly (it is just instructions there): check the frontend's IR, at
+        # the cost of one more compile (frontend only: 50-100 ms with the sandbox). The object still comes
+        # from the C directly, so it is exactly what it was without the check.
+        _check_ir(_frontend_ir(cflags, src, work))
         data, _ = _produce(work, obj.name, lambda out: [*cflags, "-c", "-o", str(out), str(src)],
                            "compile recovered C", (src,), own=str(src))
         _check_object(data)
@@ -593,7 +597,37 @@ def _clean_source(c_source: str) -> str:
     if m:
         raise BuildError(f"the C uses {m.group(0)!r} (a pragma), which is not allowed; recovered C needs no "
                          "pragmas (remove the word from comments too)", "")
+    bad = _refused_directive(scribe._directive_text(c_source))
+    if bad:
+        raise BuildError(bad, "")
     return c_source
+
+
+# Directives that open a file (#import, #include_next, #embed) or put the C's text into the object (#ident,
+# #sccs: a .comment string). scribe.check refuses them; the build does too, in the raw text (scribe's lexer)
+# and in what clang's -E run says it did (`_check_preprocessed`: -dI prints every #include, #import and
+# #include_next it ran, -dE every #embed, and #ident and #sccs come out as #ident).
+_REFUSED_DIRECTIVE = re.compile(r"^[ \t\v\f]*+#[ \t\v\f]*+(ident|sccs|import|embed|include_next)\b", re.M)
+
+
+def _refused_directive(text: str) -> str | None:
+    m = _REFUSED_DIRECTIVE.search(text)
+    if m:
+        return (f"the C uses #{m.group(1)}, which is not allowed (recovered C needs only #include of the four "
+                "allowed headers, #define, #undef and #if/#ifdef/#ifndef/#elif/#else/#endif)")
+    return None
+
+
+@functools.lru_cache(maxsize=None)
+def _embed_flags(cc: str) -> tuple[str, ...]:
+    """`-Xclang -dE` (print each #embed in -E output) if this clang has it (19 and later, as #embed itself;
+    in an older one `#embed` is a syntax error). Asked without the sandbox: the query reads no input."""
+    try:
+        p = subprocess.run([cc, "-Xclang", "-dE", "-E", "-x", "c", "-"], capture_output=True, text=True,
+                           timeout=30, stdin=subprocess.DEVNULL, env=sandbox.CHILD_ENV)
+    except (OSError, subprocess.SubprocessError):
+        return ()
+    return ("-Xclang", "-dE") if p.returncode == 0 else ()
 
 
 @functools.lru_cache(maxsize=None)
@@ -679,7 +713,8 @@ def _check_preprocessed(cflags: list[str], src: Path, c_source: str) -> None:
     step = Path(tempfile.mkdtemp(prefix=f"{src.stem}.pp-", dir=src.parent))
     try:
         deps_file = step / f"{src.stem}.pp.d"
-        pre = _run([*cflags, "-E", "-P", "-MD", "-MF", str(deps_file), "-MT", "drdoom", str(src)],
+        pre = _run([*cflags, "-E", "-P", "-dI", *_embed_flags(cflags[0]), "-MD", "-MF", str(deps_file),
+                    "-MT", "drdoom", str(src)],
                    "preprocess recovered C", own=str(src), timeout=PREPROCESS_TIMEOUT_S, workdir=step,
                    read=(src,))
         try:
@@ -689,6 +724,9 @@ def _check_preprocessed(cflags: list[str], src: Path, c_source: str) -> None:
     finally:
         shutil.rmtree(step, ignore_errors=True)
     _check_opened_files(cflags[0], src, deps, step)
+    bad = _refused_directive(pre)
+    if bad:
+        raise BuildError(bad.replace("the C uses", "after preprocessing, the C uses", 1), "")
     # Include probes are evaluated by the preprocessor and vanish from its output: check the raw text too.
     m = _PP_FORBIDDEN.search(pre) or _PROBE.search(c_source.replace("\\\n", ""))
     if m:
@@ -750,7 +788,20 @@ def _check_object(data: bytes) -> None:
                              "attributes)", "")
 
 
+def _frontend_ir(front: list[str], src: Path, work: Path, extra: tuple[str, ...] = (),
+                 what: str = "compile recovered C") -> str:
+    """clang's LLVM IR for `src`, before any pass: what the C asked for, inline assembly and attributes
+    included, before -O2 can drop any of it."""
+    data, _ = _produce(work, f"{src.stem}.frontend.ll", lambda out: [*front, "-Xclang", "-disable-llvm-passes",
+                       *extra, "-S", "-emit-llvm", "-o", str(out), str(src)], what, (src,), own=str(src))
+    return data.decode(errors="replace")
+
+
 def _check_ir(ir: str) -> None:
+    """No inline assembly, and nothing only an attribute makes, in the frontend's IR. Run on every route:
+    the object can't show inline assembly (it is just instructions there)."""
+    if _IR_ASM.search(ir):
+        raise BuildError("the compiled C contains inline assembly, which is not allowed", "")
     m = _IR_ATTRIBUTE.search(ir)
     if m:
         raise BuildError(f"the compiled C has {m.group(0).strip()[:40]!r}, which plain C doesn't make and is not "
@@ -779,12 +830,7 @@ def emit_ir(c_source: str, arch: Arch, abi: str = "", workdir: Path | None = Non
     _put(src, c_source.encode())
     front = frontend_flags(arch, abi)
     _check_preprocessed(front, src, c_source)
-    data, _ = _produce(work, f"{stem}.ll", lambda out: [*front, "-Xclang", "-disable-llvm-passes",
-                       "-fno-discard-value-names", "-S", "-emit-llvm", "-o", str(out), str(src)],
-                       "compile recovered C to LLVM IR", (src,), own=str(src))
-    ir = data.decode(errors="replace")
-    if _IR_ASM.search(ir):
-        raise BuildError("the compiled C contains inline assembly, which is not allowed", "")
+    ir = _frontend_ir(front, src, work, ("-fno-discard-value-names",), "compile recovered C to LLVM IR")
     _check_ir(ir)
     return ir
 
@@ -801,8 +847,9 @@ def emit_ir(c_source: str, arch: Arch, abi: str = "", workdir: Path | None = Non
 APPLE_ARM64_TARGET = "arm64-apple-macos13"
 RETARGET_TRIPLE = "aarch64-unknown-linux-gnu"
 # No config file (Homebrew's adds -isysroot to the macOS SDK) and no system headers: like the ELF build,
-# only clang's own freestanding headers (stdint.h, stddef.h, stdbool.h, stdarg.h) are found.
-_APPLE_DRIVER = ["--no-default-config", "-nostdlibinc", "-target", APPLE_ARM64_TARGET]
+# only clang's own freestanding headers (stdint.h, stddef.h, stdbool.h, stdarg.h) are found. No blocks:
+# clang turns them on for Darwin targets (`^(int x) { ... }` compiled), and plain C has none (off on ELF).
+_APPLE_DRIVER = ["--no-default-config", "-nostdlibinc", "-target", APPLE_ARM64_TARGET, "-fno-blocks"]
 _IR_ASM = re.compile(r'^module asm\b|\basm\s+(?:sideeffect\s+|alignstack\s+|inteldialect\s+|unwind\s+)*"',
                      re.M)
 
@@ -812,11 +859,7 @@ def _compile_apple_arm64(src: Path, obj: Path, work: Path, arch: Arch) -> str | 
     Returns why the code can't follow Apple's ABI, or None."""
     front = frontend_flags(arch, APPLE_ARM64)
     _check_preprocessed(front, src, _take(src).decode())
-    data, _ = _produce(work, f"{src.stem}.apple.ll", lambda out: [*front, "-Xclang", "-disable-llvm-passes",
-                       "-S", "-emit-llvm", "-o", str(out), str(src)], "compile recovered C", (src,), own=str(src))
-    ir = data.decode(errors="replace")
-    if _IR_ASM.search(ir):
-        raise BuildError("the compiled C contains inline assembly, which is not allowed", "")
+    ir = _frontend_ir(front, src, work)
     _check_ir(ir)
     problem = apple_abi_problem(ir)
     ll = work / f"{src.stem}.ll"
