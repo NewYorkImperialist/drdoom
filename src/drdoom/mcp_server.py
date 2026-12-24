@@ -122,8 +122,11 @@ def _check_sizes(**fields: Any) -> None:
 
 FINAL = (PROVEN, PROVEN_ASSUMING, BOUNDED, BOUNDED_ASSUMING, TESTED, UNKNOWN)   # verdicts a function can rest at
 MAX_ATTEMPTS = 4                                   # 3 fixes; after that drdoom_prove refuses the function
-LIMIT_RULE = (f"A function gets at most {MAX_ATTEMPTS} attempts (3 fixes) without a result; after that "
-              "drdoom_prove takes no more attempts for it.")
+LIMIT_RULE = (f"A function gets at most {MAX_ATTEMPTS} attempts (3 fixes) without a result in a session; after "
+              "that drdoom_prove takes no more attempts for it.")
+LIMIT_RESET = ("If the user wants more attempts, drdoom_open(binary, reset_attempts=true) gives every function a "
+               "fresh count; only do that when the user asks.")
+_COUNTED = ("lint", "build error", "counterexample")   # attempts that were the C's fault (the limit counts these)
 SETUP_ERROR = "SETUP_ERROR"                        # the machine can't compile or analyze: not the C's fault
 # A weaker result never replaces a stronger one; a proof that relies on declared types ranks below one that doesn't.
 _RANK = {PROVEN: 6, PROVEN_ASSUMING: 5, BOUNDED: 4, BOUNDED_ASSUMING: 3, TESTED: 2, UNKNOWN: 1}
@@ -204,6 +207,7 @@ class FunctionState:
     accepted_round: int | None = None      # the attempt behind the standing accepted result (its scratch is kept)
     unlisted: list[int] = field(default_factory=list)   # blocked: the calls with no listed callee
     hint: str = ""                         # the last attempt's closest callee names, for next_step
+    session_attempts: int = 0              # this session's attempts that were the C's fault (the limit's count)
 
 
 @dataclass
@@ -276,7 +280,7 @@ class Session:
         MAX_ATTEMPTS tries without a result."""
         st = self.states[e]
         return st.status not in DONE and (st.status in ("prover_bug", "failed", "blocked")
-                                          or st.attempts >= MAX_ATTEMPTS)
+                                          or st.session_attempts >= MAX_ATTEMPTS)
 
     def next_todo(self, after: int | None = None) -> int | None:
         """The first function in call-graph order that isn't done or given up on (after `after`, wrapping
@@ -415,7 +419,8 @@ class Session:
         if problem:
             raise SetupProblem(problem)      # nothing is recorded: the attempt doesn't count against the C
         st.attempts = rnd + 1
-        st.feedback = "" if check.done else check.feedback
+        if not check.done and check.kind in _COUNTED:
+            st.session_attempts += 1        # not a drdoom error (FAILED) or a setup fault        st.feedback = "" if check.done else check.feedback
         if not check.done:
             if check.kind == "counterexample":
                 rep.verdict = COUNTEREXAMPLE
@@ -1329,7 +1334,12 @@ def create_server(store: Store | None = None) -> MCPServer:
                         "directory unless the server was started with --out-root) for <name>.c, <name>.smt2 "
                         "certificates and report.json. Relative, no '..'. Default: the binary's file name. "
                         "Results already in its report.json for the same binary are picked up.")] = None,
-                    offset: OffsetArg = 0, limit: LimitArg = None, ctx: Context | None = None) -> CallToolResult:
+                    offset: OffsetArg = 0, limit: LimitArg = None,
+                    reset_attempts: Annotated[bool, Field(
+                        description="True gives every function a fresh attempt count (the 4-attempt limit) and "
+                                    "makes blocked functions retryable. Only when the user asks for more "
+                                    "attempts.")] = False,
+                    ctx: Context | None = None) -> CallToolResult:
         """Load a binary and analyze it with Ghidra (first call per binary takes seconds to minutes; later
         calls are instant). Returns every function drdoom can prove, in call-graph order (callees before
         their callers): recover them in this order so each caller sees its callees' recovered names and
@@ -1348,6 +1358,11 @@ def create_server(store: Store | None = None) -> MCPServer:
         limit = _page_limit(offset, limit)
         with store.lock:
             s = store.open(binary, out_dir, progress_reporter(ctx))
+            if reset_attempts:
+                for st in s.states.values():
+                    st.session_attempts = 0
+                    if st.status == "blocked":
+                        st.status = "rejected"
             page = Page(offset, limit, len(s.order))
             counts = _counts(s)
             nxt = s.next_todo()
@@ -1496,10 +1511,10 @@ def create_server(store: Store | None = None) -> MCPServer:
             s = store.get(binary, progress)
             e = s.entry(function)
             st = s.states[e]
-            if st.status not in DONE and st.attempts >= MAX_ATTEMPTS:
-                raise ToolError(f"function {e:#x} already had {st.attempts} attempts without a result, so this C was "
-                                f"not checked. {LIMIT_RULE} Leave it as {st.status} and move on. "
-                                f"{s.next_text(s.next_todo(after=e))}")
+            if st.status not in DONE and st.session_attempts >= MAX_ATTEMPTS:
+                raise ToolError(f"function {e:#x} already had {st.session_attempts} attempts without a result in this "
+                                f"session, so this C was not checked. {LIMIT_RULE} Leave it as {st.status}, move on, "
+                                f"and tell the user. {LIMIT_RESET} {s.next_text(s.next_todo(after=e))}")
             problem = compile_setup_problem()
             if problem:
                 return _setup_result(s, e, problem)
@@ -1670,8 +1685,8 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
         step = f"This is a drdoom internal error, not a problem with your C. Tell the user and move on. {nxt_text}"
     elif st.status == "blocked":
         step = f"{blocked_step(st.unlisted)} {nxt_text}"
-    elif st.attempts >= MAX_ATTEMPTS:
-        step = (f"That was attempt {st.attempts}. {LIMIT_RULE} Leave this function as {st.status} and move on. "
+    elif st.session_attempts >= MAX_ATTEMPTS:
+        step = (f"That was attempt {st.session_attempts}. {LIMIT_RULE} Leave this function as {st.status} and move on. "
                 f"{nxt_text}")
     else:
         step = _FIX + st.hint

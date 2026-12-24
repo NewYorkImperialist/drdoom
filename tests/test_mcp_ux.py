@@ -332,7 +332,7 @@ def test_next_skips_functions_given_up_on(x86, tmp_path):
     clamp = x86.functions["clamp"].addr
     first = s.next_todo()
     st = s.states[first]
-    st.status, st.attempts = "counterexample", mcp_server.MAX_ATTEMPTS
+    st.status, st.session_attempts = "counterexample", mcp_server.MAX_ATTEMPTS
     assert s.next_todo() != first and s.next_todo(after=first) != first
     for e in s.order:
         if e != first:
@@ -340,7 +340,7 @@ def test_next_skips_functions_given_up_on(x86, tmp_path):
     assert s.next_todo() is None
     t = s.next_text(None)
     assert t.startswith("No functions left to try:") and "drdoom_status" in t
-    st.attempts = 1
+    st.session_attempts = 1
     assert s.next_todo() == first                                # 1 attempt: still worth another try
 
 

@@ -653,3 +653,64 @@ def test_a_long_proof_sends_heartbeats(x86, tmp_path, monkeypatch):
         return await c.call_tool("drdoom_prove", clamp_args(x86, 1), progress_callback=progress)
     call(mcp_server.create_server(store(x86, tmp_path)), steps)
     assert any("s so far" in m for m in seen), seen
+
+
+# -- review: the attempt limit is per session, counts only the C's faults, and can be reset --------------
+
+
+BAD_C = "int clamp(int v, int a, int b) { return v + ; }"
+
+
+def test_the_attempt_limit_does_not_survive_a_restart(x86, tmp_path):
+    bad = {**clamp_args(x86, 1), "c_source": BAD_C}
+
+    async def four(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        for _ in range(mcp_server.MAX_ATTEMPTS):
+            await c.call_tool("drdoom_prove", bad)
+    call(mcp_server.create_server(store(x86, tmp_path)), four)
+
+    async def again(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        return await c.call_tool("drdoom_prove", clamp_args(x86, 1))
+    r = call_lenient(mcp_server.create_server(store(x86, tmp_path)), again)
+    assert not r.is_error and r.structured_content["verdict"] == "PROVEN"
+
+
+def test_internal_errors_do_not_count_towards_the_limit(x86, tmp_path, monkeypatch):
+    from drdoom import pipeline
+    real = pipeline.check_candidate
+    calls = {"n": 0}
+
+    def flaky(*a, **k):
+        calls["n"] += 1
+        if calls["n"] <= mcp_server.MAX_ATTEMPTS:
+            raise RuntimeError("drdoom bug")
+        return real(*a, **k)
+    monkeypatch.setattr(pipeline, "check_candidate", flaky)
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        for _ in range(mcp_server.MAX_ATTEMPTS):
+            await c.call_tool("drdoom_prove", clamp_args(x86, 1))
+        return await c.call_tool("drdoom_prove", clamp_args(x86, 1))
+    r = call_lenient(mcp_server.create_server(store(x86, tmp_path)), steps)
+    assert not r.is_error and r.structured_content["verdict"] == "PROVEN"
+
+
+def test_the_refusal_says_how_to_reset_and_reset_works(x86, tmp_path):
+    bad = {**clamp_args(x86, 1), "c_source": BAD_C}
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        for _ in range(mcp_server.MAX_ATTEMPTS):
+            await c.call_tool("drdoom_prove", bad)
+        refused = await c.call_tool("drdoom_prove", clamp_args(x86, 1))
+        paged = await c.call_tool("drdoom_open", {"binary": str(x86.path), "offset": 1})
+        still = await c.call_tool("drdoom_prove", clamp_args(x86, 1))
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "reset_attempts": True})
+        return refused, paged, still, await c.call_tool("drdoom_prove", clamp_args(x86, 1))
+    refused, paged, still, after = call_lenient(mcp_server.create_server(store(x86, tmp_path)), steps)
+    assert refused.is_error and "reset_attempts=true" in text(refused) and "this session" in text(refused)
+    assert still.is_error                                   # paging the list resets nothing
+    assert not after.is_error and after.structured_content["verdict"] == "PROVEN"
