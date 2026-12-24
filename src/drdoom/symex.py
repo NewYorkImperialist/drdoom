@@ -171,6 +171,13 @@ _WRITABLE = {
     "x86_64": ("RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "RSP", *(f"R{i}" for i in range(8, 16)), "RIP",
                "CF", "PF", "AF", "ZF", "SF", "OF", "DF", *(f"ZMM{i}" for i in range(32)), *(f"K{i}" for i in range(8))),
 }
+# Modelled registers a call clobbers besides arch.caller_saved, flags and vector_caller_saved (Executor._call):
+# SysV makes ZMM16-31 and the AVX-512 mask registers caller-saved, AAPCS64 the SVE predicates (and the z bytes
+# above each q register, clobbered in _call). Kept across a call, a value there would prove equal to a spilled one.
+_CALL_CLOBBERED = {
+    "aarch64": tuple(f"p{i}" for i in range(16)),
+    "x86_64": (*(f"ZMM{i}" for i in range(16, 32)), *(f"K{i}" for i in range(8))),
+}
 # SLEIGH's own temporaries: registers its instruction semantics use for intermediate values. Lifting every
 # instruction the prover tests lift, and clang's output for the repository's C, writes tmpCY..tmpZR, TMPD1
 # (TMPZ1) and xmmTmp1/2 only; the rest are declared by the same specifications for the same purpose. Reading
@@ -755,6 +762,7 @@ class State:
     # Self-calls being executed in place (Executor self_mode "inline"): where each open activation returns to,
     # outermost first.
     returns: tuple = ()
+    lazy_clobber: int | None = None     # the last call's index: Executor._unset_byte
 
     def fork(self) -> "State":
         return State(dict(self.regs), dict(self.uniq), self.mem, self.addr, self.idx,
@@ -762,7 +770,7 @@ class State:
                      ro_faults=list(self.ro_faults), frame_visible=self.frame_visible, tainted=self.tainted,
                      entry_regs_at=self.entry_regs_at, exact_access=self.exact_access,
                      clobbers=dict(self.clobbers), accesses=list(self.accesses), fops=self.fops,
-                     fsegs=self.fsegs, returns=self.returns)
+                     fsegs=self.fsegs, returns=self.returns, lazy_clobber=self.lazy_clobber)
 
 
 @dataclass
@@ -1041,6 +1049,16 @@ class Executor:
         self._entry_readable = readable_at_entry(self.arch, self.regs)
         self._writable = writable_registers(self.arch, self.regs)
         self._write_ok: set[tuple[int, int]] = set()       # (offset, size) already checked against _writable
+        # Bytes a call clobbers besides those Executor._call writes: {offset: (value name, byte index, size)}.
+        self._lazy_clobbered: dict[int, tuple[str, int, int]] = {}
+        for n in _CALL_CLOBBERED.get(self.arch.name, ()):
+            r = self.regs[n]
+            self._lazy_clobbered.update({r.offset + i: (n, i, r.size) for i in range(r.size)})
+        if self.arch.name == "aarch64":     # SVE (AAPCS64): the bytes of z0-z31 above q0-q31, z8-z15 included
+            for i in range(32):
+                z, q = self.regs[f"z{i}"], self.regs[f"q{i}"]
+                n = z.size - q.size
+                self._lazy_clobbered.update({z.offset + q.size + j: (f"z{i}_hi", j, n) for j in range(n)})
         self.callee_sigs = callee_sigs or {}
         self.self_sig, self.self_mode = self_sig, self_mode
         self.self_target = program.base if self_target is None else self_target
@@ -1069,7 +1087,7 @@ class Executor:
         if space == "const":
             return z3.BitVecVal(vn.offset, vn.size * 8)
         if space == "register":
-            parts = [st.regs[o] if o in st.regs else self._entry_byte(o)
+            parts = [st.regs[o] if o in st.regs else self._unset_byte(st, o)
                      for o in range(vn.offset, vn.offset + vn.size)]
             return join_bytes(parts)
         if space == "unique":
@@ -1082,6 +1100,16 @@ class Executor:
         if space == "ram":
             return st.mem.load(z3.BitVecVal(vn.offset, 64), vn.size)
         raise Unsupported(f"varnode in space {space}")
+
+    def _unset_byte(self, st: State, o: int) -> z3.BitVecRef:
+        """A register byte this path hasn't written since entry, or since the last call clobbered it."""
+        hit = self._lazy_clobbered.get(o) if st.lazy_clobber is not None else None
+        if hit is None:
+            return self._entry_byte(o)
+        name, i, size = hit
+        v = z3.BitVec(f"{self.tag}_clobber{st.lazy_clobber}_{name}", 8 * size)
+        b = st.regs[o] = z3.Extract(8 * i + 7, 8 * i, v)
+        return b
 
     def _entry_byte(self, o: int) -> z3.BitVecRef:
         if o not in self._entry_readable:
@@ -1932,6 +1960,10 @@ class Executor:
             q = self.regs["q" + name[1:]]
             self.write(st, RegRef(vn.offset + vn.size, q.size - vn.size),
                        z3.BitVec(f"{self.tag}_clobber{k}_{q_name(name)}_hi", 8 * (q.size - vn.size)))
+        # _CALL_CLOBBERED: dropped here, made on first read (_unset_byte), as the same per-call values.
+        for o in self._lazy_clobbered:
+            st.regs.pop(o, None)
+        st.lazy_clobber = k
         for name in self.arch.vector_arg_regs:
             st.clobbers[name] = (self.reg(st, name), CLOBBER, k, t, chains[name])
         for i, w in fret:

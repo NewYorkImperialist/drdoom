@@ -115,3 +115,45 @@ def test_tail_jump_target_writing_a_segment_register_is_a_use():
     assert any("writes FS" in u for u in uses), (uses, unfollowed)
     ok = x86_asm("mov eax, 1; ret")
     assert borrowed_state(X86_64, [Program(X86_64, ok, 0x1000)], 0x1000, ret_bytes=4, nargs=1) == ([], None)
+
+
+@pytest.mark.parametrize("keep,restore", [
+    ("vmovd xmm16, edi", "vmovd eax, xmm16"),
+    ("kmovd k1, edi", "kmovd eax, k1"),
+], ids=["zmm16", "k1"])
+def test_x86_avx512_registers_do_not_survive_calls(keep, restore):
+    """SysV: ZMM16-31 and K0-K7 are caller-saved. Keeping x there across a call was PROVEN equal to spilling it."""
+    from tests.test_holes_f2 import CALL_G, G, check_asm
+    a = f"push rbx; mov ebx, edi; {keep}; {CALL_G}; {restore}; pop rbx; ret"
+    b = f"push rbx; mov ebx, edi; {CALL_G}; mov eax, ebx; pop rbx; ret"
+    r = check_asm(a, b, S(4, [4]), {G: S(4, [])})
+    assert r.verdict != PROVEN, (r.verdict, r.reason)
+
+
+@pytest.mark.parametrize("arch", [X86_64, AARCH64], ids=["x86", "arm64"])
+def test_calls_clobber_every_caller_saved_vector_and_mask_byte(arch, monkeypatch):
+    """After a call, ZMM16-31 and K0-K7 (x86), and the z bytes above q0-q31 and p0-p15 (arm64 SVE) hold the
+    callee's junk, not what they held before. No arm64 instruction the prover runs reads them yet."""
+    from drdoom import symex
+    regs = symex.register_table(arch)
+    if arch is X86_64:
+        names = [*(f"ZMM{i}" for i in range(16, 32)), *(f"K{i}" for i in range(8))]
+        want = {b for n in names for b in range(regs[n].offset, regs[n].offset + regs[n].size)}
+        code = x86_asm("push rbx; movabs r11, 0x200000; call r11; pop rbx; ret")
+    else:
+        want = {b for i in range(32) for b in range(regs[f"z{i}"].offset + 16, regs[f"z{i}"].offset + 32)}
+        want |= {b for i in range(16) for b in range(regs[f"p{i}"].offset, regs[f"p{i}"].offset + regs[f"p{i}"].size)}
+        code = a64_asm("stp x29, x30, [sp, #-16]!; bl #0x100; ldp x29, x30, [sp], #16; ret")
+    seen = []
+    exit_ = symex.Executor._exit
+
+    def spy(self, st, kind, ret_target):
+        seen.append({b: str(self.read(st, symex.RegRef(b, 1))) for b in want})
+        return exit_(self, st, kind, ret_target)
+
+    monkeypatch.setattr(symex.Executor, "_exit", spy)
+    symex.Executor(Program(arch, code, 0x100000), symex.Inputs(arch, []), "A").run()
+    assert seen
+    for final in seen:
+        kept = sorted(b for b in want if "clobber" not in final[b])
+        assert not kept, [hex(b) for b in kept[:8]]
