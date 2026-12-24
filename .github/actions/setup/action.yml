@@ -1,0 +1,38 @@
+name: Set up the DrDoom test environment (Linux)
+description: >-
+  Ubuntu's clang, lld and z3, bubblewrap for the compiler sandbox, Python 3.12 and the locked
+  dependencies through uv (cached). No Ghidra: the tests that need it skip themselves.
+
+runs:
+  using: composite
+  steps:
+    - name: Install clang, lld, z3 and bubblewrap
+      shell: bash
+      run: |
+        sudo apt-get update
+        # Ubuntu's own clang and lld, as the README's Debian/Ubuntu instructions install them (clang 18 on
+        # 24.04). Tests whose premise is newer clang output skip or xfail below the version they need.
+        # bubblewrap: the compiler sandbox (src/drdoom/sandbox.py; Landlock is the fallback without it).
+        sudo apt-get install -y clang lld z3 bubblewrap
+        clang --version
+        ld.lld --version
+        z3 --version
+
+    # Ubuntu 24.04 sets kernel.apparmor_restrict_unprivileged_userns=1, which stops bubblewrap (an
+    # unprivileged user namespace). Landlock is the fallback; this makes bubblewrap work too.
+    - name: Allow unprivileged user namespaces
+      shell: bash
+      run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+    - uses: astral-sh/setup-uv@v6
+      with:
+        enable-cache: true
+        cache-dependency-glob: uv.lock
+
+    # Without --extra ghidra there is no PyGhidra, so tests marked needs_ghidra skip (tests/test_decompile.py).
+    - name: Install Python 3.12 and the locked dependencies
+      shell: bash
+      run: |
+        uv python install 3.12
+        uv sync --locked
+        uv run python -c "from drdoom import sandbox; print('compiler sandbox:', sandbox.pick())"

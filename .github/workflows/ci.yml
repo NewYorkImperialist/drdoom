@@ -1,65 +1,35 @@
 name: CI
 
-# Manual only for now: the repo is private, where macOS runners count 10x against the free
-# GitHub Actions minutes. Switch back to push/pull_request at launch (owner's call).
+# The fast tier: every test file not marked slow (pytest -m "not slow"), about 7 minutes on a Mac. The slow prover
+# tests run nightly in shards (slow.yml). See "Running the tests" in the README.
 on:
+  push:
+  pull_request:
   workflow_dispatch:
+    inputs:
+      macos:
+        description: "Also run the fast tier on macOS (counts 10x against Actions minutes in a private repo)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test:
-    name: pytest (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        # macOS on Apple silicon (arm64) and Linux on x86-64.
-        os: [macos-15, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+  fast:
+    name: fast tests (Linux x86-64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
-      - uses: astral-sh/setup-uv@v6
-
-      - name: Install clang, lld and z3 (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          brew install llvm lld z3
-          "$(brew --prefix llvm)/bin/clang" --version
-          "$(brew --prefix lld)/bin/ld.lld" --version
-          z3 --version
-
-      - name: Install clang, lld and z3 (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          # bubblewrap: the compiler sandbox (src/drdoom/sandbox.py; Landlock is the fallback without it)
-          sudo apt-get install -y clang lld z3 bubblewrap
-          # src/drdoom/build.py looks for ld.lld at the Homebrew path.
-          sudo mkdir -p /opt/homebrew/opt/lld/bin
-          sudo ln -sf "$(command -v ld.lld)" /opt/homebrew/opt/lld/bin/ld.lld
-          clang --version
-          ld.lld --version
-          z3 --version
-
-      # Ubuntu 24.04 sets kernel.apparmor_restrict_unprivileged_userns=1, which stops bubblewrap (an
-      # unprivileged user namespace). Landlock is the fallback; this step makes bubblewrap work too.
-      - name: Allow unprivileged user namespaces (Linux)
-        if: runner.os == 'Linux'
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-
-      - name: Install Python 3.12 and the locked dependencies
-        run: |
-          uv python install 3.12
-          uv sync --locked
-
-      - name: Show the compiler sandbox drdoom will use
-        run: uv run python -c "from drdoom import sandbox; print(sandbox.pick())"
+      - uses: ./.github/actions/setup
 
       - name: Attack the Linux compiler sandbox, each backend on its own
-        if: runner.os == 'Linux'
         run: |
           for b in bwrap landlock; do
             echo "== $b"
@@ -67,6 +37,38 @@ jobs:
             DRDOOM_SANDBOX=$b uv run pytest -q -p no:cacheprovider tests/test_sandbox.py
           done
 
-      # Tests that need Ghidra skip without it; Mach-O builds skip off macOS (tests/conftest.py).
-      - name: Run the tests
-        run: uv run pytest -q -p no:cacheprovider
+      # Skipped here, by design:
+      # - Mach-O builds: they need macOS and Xcode's SDK (tests/conftest.py, tests/helpers.py).
+      #   Run with the macos input above, or locally on a Mac.
+      # - Everything that starts Ghidra (needs_ghidra): CI installs no Ghidra or PyGhidra.
+      # --fast-file-budget fails the run when a file not marked slow takes longer than that many seconds.
+      - name: Run the fast tier
+        run: uv run pytest -q -p no:cacheprovider -m "not slow" --fast-file-budget=120 --durations=20
+
+  fast-macos:
+    name: fast tests (macOS arm64)
+    if: github.event_name == 'workflow_dispatch' && inputs.macos
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang, lld and z3
+        run: |
+          brew install llvm lld z3
+          "$(brew --prefix llvm)/bin/clang" --version
+          "$(brew --prefix lld)/bin/ld.lld" --version
+          z3 --version
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install Python 3.12 and the locked dependencies
+        run: |
+          uv python install 3.12
+          uv sync --locked
+
+      - name: Run the fast tier
+        run: uv run pytest -q -p no:cacheprovider -m "not slow" --durations=20

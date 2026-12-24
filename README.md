@@ -954,6 +954,29 @@ If setup can't reach github.com, download the `ghidra_*_PUBLIC_*.zip` from the
 `uv run drdoom setup --ghidra /path/to/ghidra` (plugin users: the `drdoom setup` command from the
 SETUP ERROR, with `--ghidra /path/to/ghidra` added).
 
+### Running the tests
+
+The tests come in two tiers. Test files marked `slow` (`pytestmark = pytest.mark.slow`, mostly prover
+runs) take most of the time; everything else is the fast tier.
+
+```sh
+uv sync --extra ghidra              # the test tools come with it; Ghidra tests skip if no Ghidra is found
+uv run pytest -m "not slow"         # fast tier: what CI runs on every push and pull request
+uv run pytest -m slow               # slow tier: what CI runs nightly
+uv run pytest -m slow --shard=2/4   # one of the four nightly shards
+uv run pytest                       # everything
+```
+
+CI (`.github/workflows/ci.yml` and `slow.yml`) runs on Ubuntu with Ubuntu's clang, lld, z3 and
+bubblewrap, and without Ghidra, so Mach-O tests (macOS only) and tests that start Ghidra skip there.
+A manual run of `ci.yml` can add the fast tier on macOS. The fast job fails if a test file outside
+the slow tier takes more than 120 seconds (`--fast-file-budget`), so mark a new file slow if it takes
+more than about a minute. The nightly run skips itself when nothing was committed that day.
+
+Shards are whole files, balanced by the seconds per file in `tests/durations.json`. A new slow file
+needs an entry there (`tests/test_tiers.py` checks this). Each nightly shard uploads the seconds it
+measured (`--write-durations`), so the table can be refreshed when the shards drift apart.
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
