@@ -533,7 +533,10 @@ def test_thread_local_variables_are_not_proven():
     """Thread-local offsets are no addresses: the placement refuses them (review finding 15)."""
     img = original("long f(long x) { return x + 1; }\n", "x86_64-elf")
     rep, c = check(img, "_Thread_local long t;\nlong f(long x) { t = x; return x + 1; }\n", "long f(long x)")
-    assert rep.verdict not in pipeline.CERTIFIED and "thread-local" in rep.detail, (rep.verdict, rep.detail)
+    # build refuses thread-local variables in the C itself now (a build error); the placement's own refusal
+    # ("thread-local variables, which the prover does not place") stays behind it
+    assert rep.verdict not in pipeline.CERTIFIED, (rep.verdict, rep.detail)
+    assert "thread" in rep.detail + " " + (c.feedback or ""), (rep.detail, c.kind, c.feedback)
 
 
 # ------------------------------------------------------------------ red team of A16 (spike/patches/burn/a16-redteam.md)
