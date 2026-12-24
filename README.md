@@ -508,7 +508,9 @@ A proof is only as good as what it rests on. DrDoom assumes:
   distance (and keeping that link's relocations). C that matches the
   original only at DrDoom's layout (say, its own buffer's address plus a number chosen
   at run time, which lands on a global of the original there) is sent back. The
-  original's symbols that the C names stay where the original has them.
+  original's symbols that the C names stay where the original has them. A direct call
+  or jump from the function to other code of the C's own (a static helper clang kept
+  out of line) is refused: the prover follows only the function itself.
 - The stack pointer is ABI-aligned on entry, and that is all that is assumed of where
   it is: the 64 KiB below it (the function's frame, as DrDoom takes it) and the 64 KiB
   above it (the caller's frame and stack arguments) don't wrap around either end of

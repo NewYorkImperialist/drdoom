@@ -582,3 +582,27 @@ def test_twin_arm64_code_naming_an_original_symbol_stays_within_adrp_reach_of_it
     rep, c = check(original(src, target), _own_address_shifted(40, "extern int gv[4];\n"), "unsigned long f(void)",
                    ["gv"])
     proven(rep, c)
+
+
+HELPER = "static long helper(long x) { return x * 3 + 1; }\nlong f(long x) { return helper(x) + 5; }\n"
+
+
+def _calls_where_drdoom_links_the_helper(target: str) -> binfmt.Image:
+    """An original that calls the fixed address where drdoom links the C's own static helper."""
+    addr = 0
+    for _ in range(4):
+        img = original(f"typedef long (*fp)(long);\nlong f(long x) {{ return ((fp){addr:#x}UL)(x) + 5; }}\n", target)
+        rec = build.recompile(HELPER, "f", img.arch, {}, base=build.recompile_base(img), abi=contract.abi_of(img))
+        if rec.image.symbols["helper"] == addr:
+            return img
+        addr = rec.image.symbols["helper"]
+    raise AssertionError("the layout keeps moving")
+
+
+@pytest.mark.parametrize("target", ["x86_64-elf", "aarch64-elf"])
+def test_call_to_an_own_helper_outside_the_function_is_not_certified(target):
+    """F5: the call to the C's own helper was compared at drdoom's address for it, so an original calling
+    that fixed address matched for every placement."""
+    rep, c = check(_calls_where_drdoom_links_the_helper(target), HELPER, "long f(long x)")
+    not_certified(rep, c)
+    assert "outside the function" in rep.detail, (rep.verdict, rep.detail)

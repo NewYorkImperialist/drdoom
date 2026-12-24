@@ -212,7 +212,10 @@ class Placement:
         """For each P-code op of `insn` (B's lift at drdoom's layout) and the same instruction's ops in the
         third link: {slot: section index} for the constant or direct-address operands (slot = input index,
         -1 = the output) that are addresses in an own section. Control-flow targets are left out: the
-        executor follows the code at drdoom's layout."""
+        executor follows the code at drdoom's layout. A direct call or jump to code of the C's own outside the
+        function is refused: the executor doesn't follow it, and as a callee it would be compared at drdoom's
+        address for it, which an original calling that fixed address matches for every placement (red team
+        of A16, F5)."""
         if insn.addr in self._insns:
             return self._insns[insn.addr]
         ops = insn.ops
@@ -229,6 +232,8 @@ class Placement:
             if op.output is not None:
                 slots.append((-1, op.output, mop.output))
             for i, vn, mvn in slots:
+                if i == 0 and name in ("BRANCH", "CBRANCH", "CALL") and vn.space.name == "ram":
+                    self._own_target(insn.addr, vn.offset, name)
                 if i == 0 and name in ("LOAD", "STORE", "BRANCH", "CBRANCH", "CALL"):
                     continue            # a space id, or a control-flow target (followed at drdoom's layout)
                 if vn.space.name != mvn.space.name or vn.size != mvn.size:
@@ -245,6 +250,17 @@ class Placement:
             out.append(got)
         self._insns[insn.addr] = out
         return out
+
+    def _own_target(self, at: int, target: int, how: str) -> None:
+        """Refuse a direct call or jump at `at` to `target` in the C's own sections outside the function."""
+        if self.base <= target < self.base + len(self.layout.moved_code):
+            return
+        for s in self.layout.sections:
+            if s.addr <= target < s.addr + s.size:
+                verb = "calls" if how == "CALL" else "jumps to"
+                raise Unplaceable(f"the function {verb} code of the C's own outside the function (at {target:#x}, "
+                                  f"from {at:#x}), which the prover does not follow; write that code into the "
+                                  "function itself")
 
     def _classify_rodata(self) -> dict[int, dict[int, tuple[int, int, int]]]:
         """{section: {offset: (width, word, moving section)}} for the words of own read-only data that the
