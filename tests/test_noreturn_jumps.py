@@ -7,7 +7,9 @@ friends are the program's own code, judged by their instructions. The wrong pair
 from __future__ import annotations
 
 import re
+import functools
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -19,7 +21,41 @@ from drdoom.arch import AARCH64, X86_64
 from drdoom.symex import Signature
 
 ARCHES = {"x86_64-elf": X86_64, "aarch64-elf": AARCH64}
-GCC = {"x86_64": "gcc", "aarch64": "aarch64-linux-gnu-gcc"}
+# GCC drivers to try per arch, cross compilers first. Plain `gcc` is often clang (macOS) or targets the host's
+# arch, so each candidate is probed by _gcc rather than trusted by name.
+GCC_CANDIDATES = {"x86_64": ("x86_64-linux-gnu-gcc", "x86_64-elf-gcc", "x86_64-pc-linux-gnu-gcc", "gcc"),
+                  "aarch64": ("aarch64-linux-gnu-gcc", "aarch64-elf-gcc", "aarch64-none-elf-gcc", "gcc")}
+ELF_MACHINE = {"x86_64": 62, "aarch64": 183}  # e_machine: EM_X86_64, EM_AARCH64
+
+
+@functools.cache
+def _gcc(arch_name: str) -> str | None:
+    """A real GCC that compiles to a 64-bit little-endian ELF object for this arch, or None.
+
+    A candidate counts only if `--version` does not mention clang and a trial compile yields an ELF of the
+    right machine; cached, so the probe runs once per arch per session.
+    """
+    for name in GCC_CANDIDATES[arch_name]:
+        path = shutil.which(name)
+        if not path:
+            continue
+        try:
+            version = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=30).stdout
+            if "clang" in version.lower():
+                continue
+            with tempfile.TemporaryDirectory(prefix="drdoom-gcc-probe-") as d:
+                src, obj = Path(d) / "probe.c", Path(d) / "probe.o"
+                src.write_text("int probe(int x) { return x + 1; }\n")
+                if subprocess.run([path, "-c", "-o", str(obj), str(src)], capture_output=True, timeout=60).returncode:
+                    continue
+                head = obj.read_bytes()[:20]
+        except (OSError, subprocess.SubprocessError):
+            continue
+        # ELF magic, ELFCLASS64, ELFDATA2LSB, then e_machine (little-endian u16 at offset 18).
+        if (len(head) == 20 and head[:6] == b"\x7fELF\x02\x01"
+                and int.from_bytes(head[18:20], "little") == ELF_MACHINE[arch_name]):
+            return path
+    return None
 
 LIB = r"""
 void abort(void) { __builtin_trap(); }
@@ -70,7 +106,7 @@ CALLEES = {"abort": (0, []), "exit": (0, [4]), "pthread_exit": (0, [8]), "setjmp
 
 def _cc(compiler, arch, src: Path, obj: Path, extra=()):
     flags = [*build.COMMON_CFLAGS, "-fno-pic", "-w", *arch.extra_cflags, *extra]
-    cmd = [build.clang(), f"--target={arch.clang_target_elf}"] if compiler == "clang" else [shutil.which(GCC[arch.name])]
+    cmd = [build.clang(), f"--target={arch.clang_target_elf}"] if compiler == "clang" else [_gcc(arch.name)]
     build._run([*cmd, *flags, "-c", "-o", str(obj), str(src)], "compile", workdir=obj.parent, read=(src,))
 
 
@@ -87,8 +123,7 @@ def _build(fn: str, target: str, compiler: str = "clang", suffix: str = ".c", ex
     if compiler == "clang":
         _cc("clang", arch, work / f"fn{suffix}", work / "fn.o", extra)
     else:
-        import subprocess
-        subprocess.run([GCC[arch.name], *build.COMMON_CFLAGS, "-fno-pie", "-w", "-c", "-o", str(work / "fn.o"),
+        subprocess.run([_gcc(arch.name), *build.COMMON_CFLAGS, "-fno-pie", "-w", "-c", "-o", str(work / "fn.o"),
                         str(work / "fn.c")], check=True)
     build._run([build.tool("ld.lld"), "--no-pie", "--entry=0", "--dynamic-linker=/lib/ld.so", "-z", "now", "-o",
                 str(work / "orig.elf"), str(work / "fn.o"), str(work / "proj.o"), str(work / "libstub.so")], "link",
@@ -304,8 +339,10 @@ def test_jump_to_an_unnamed_noreturn_fragment_is_refused(target):
 
 @pytest.mark.parametrize("target", list(ARCHES))
 def test_gcc_cold_part(target):
-    if not shutil.which(GCC[ARCHES[target].name]):
-        pytest.skip("no gcc for this target")
+    arch = ARCHES[target]
+    if not _gcc(arch.name):
+        pytest.skip(f"no real GCC producing {arch.name} ELF objects (tried {', '.join(GCC_CANDIDATES[arch.name])}; "
+                    "clang posing as gcc does not count)")
     src = "int f(int x) { if (x < 0) { note(s_a); err_code += 2; } return x + 1; }"
     image = _build(src, target, compiler="gcc")
     pair = _pair(image, src, INT1)
