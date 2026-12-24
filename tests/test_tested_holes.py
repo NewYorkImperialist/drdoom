@@ -305,3 +305,56 @@ def test_m1_saved_slot_found_for_a_negative_value(target):
         return ra.frames[0].saved
     # The slots holding the saved registers (the callee sees the frame through &s) don't depend on their values.
     assert saved(0x8000_0000_0000_0001) == saved(0x1234) != frozenset()
+
+
+# -- M2: arm64 x8 (the struct-return pointer) reaches the frame -----------------------------------------------
+
+B3 = "struct B { long a, b, c; };\n"
+B3_DECL = ("#include <stddef.h>\n" + B3 + "".join(f"_Static_assert(offsetof(struct B, {n}) == {o}, \"{n}\");\n"
+                                                for n, o in (("a", 0), ("b", 8), ("c", 16))))
+M2_ORIG = (B3 + W + "struct B g(long x) { __asm__ volatile(\"\" ::: \"memory\"); struct B r = { x, x + 1, x + 2 }; "
+           "return r; }\nlong f(long x) { struct B b = g(x); return b.a + b.c; }\n")
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_m2_struct_result_in_another_frame_layout_stays_tested(target, tmp_path):
+    # The callee writes its result through x8 (arm64) or RDI (x86-64) into objects at different places in the
+    # two frames: the same bytes in both, so a correct rewrite agrees.
+    f = check(target, M2_ORIG, B3_DECL + "struct B g(long);\n"
+              "long f(long x) { struct B r[2]; r[1] = g(x); return r[1].a + r[1].c; }\n", ["g"], tmp_path)
+    assert f.verdict == pipeline.TESTED and plain(f), (f.verdict, f.label, f.detail)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("via", ["x8", "chain"])
+def test_m2_callee_reaches_the_frame_through_x8_or_the_static_chain(target, via):
+    import random
+    from drdoom import build, replay, verify
+    from drdoom.symex import Signature
+    x86 = target.startswith("x86")
+    if via == "x8":
+        # arm64 passes the struct-return pointer in x8 (x86-64: in RDI, an argument already).
+        src, sig = M2_ORIG, Signature(8, [8, 8] if x86 else [8], sret=True)
+    else:
+        # A frame address left in the static-chain register (R10 / x18) at a call.
+        move = "mov %0, %%r10" if x86 else "mov x18, %0"
+        src = (W + "long g(void) { __asm__ volatile(\"\" ::: \"memory\"); return 0; }\n"
+               "long f(long x) { long s = x; __asm__ volatile(\"" + move + "\" :: \"r\"(&s) : \""
+               + ("r10" if x86 else "x18") + "\", \"memory\"); return g() + s; }\n")
+        sig = Signature(8, [])
+    orig = original(src, target)
+    a, code = orig.function_bytes("f")
+    rec = build.Recompiled(orig, code, a, orig.path)            # the original against itself
+    p = verify.Pair(orig, a, code, rec, Signature(8, [8]), {orig.symbols["g"]: sig}, "f")
+    _, ra, _ = p._run(replay.random_scenario(orig.arch, random.Random(5)))
+    assert 0 in ra.frames, "the callee should see the frame"
+    if not (via == "x8" and x86):
+        key = replay.SRET_KEY if via == "x8" else replay.CHAIN_KEY
+        assert key in ra.frames[0].ptrs, ra.frames[0].ptrs
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_m2_wrong_field_of_a_struct_result(target, tmp_path):
+    f = check(target, M2_ORIG, B3_DECL + "struct B g(long);\n"
+              "long f(long x) { struct B r[2]; r[1] = g(x); return r[1].a + r[1].b; }\n", ["g"], tmp_path)
+    assert f.verdict == pipeline.COUNTEREXAMPLE, (f.verdict, f.detail)

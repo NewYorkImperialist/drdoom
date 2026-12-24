@@ -89,7 +89,8 @@ class FrameView:
     lo: int                                   # the stack pointer at the call (x86: above the return address)
     data: bytes                               # the frame's bytes from lo up to the entry stack pointer
     saved: frozenset[int]                     # bytes holding a saved register (not a C object)
-    ptrs: dict[int, int]                      # {argument index: offset} of the pointers into the frame
+    ptrs: dict[int, int]                      # {argument index: offset} of the pointers into the frame (and
+                                              # SRET_KEY / CHAIN_KEY for x8 and the static-chain register)
     # {key: (start, end)}: each object the callee can reach (a pointer argument, or a frame address stored in
     # the frame), from where it points up to the next object, saved register, stored pointer or the entry
     # stack pointer. Keys name an object the same way in both versions (frame_key).
@@ -232,6 +233,11 @@ VEC_ARGS = 8
 VEC_SEEN = {"x86_64": 8, "aarch64": 16}
 # Vector registers a result may be returned in: xmm0-1 (SysV), v0-v3 (AAPCS64 homogeneous aggregates).
 VEC_RESULTS = {"x86_64": 2, "aarch64": 4}
+
+
+# FrameView.ptrs keys of a frame address in the arm64 struct-return register (x8) and in the static-chain
+# register (R10 / x18): past every argument index.
+SRET_KEY, CHAIN_KEY = 1000, 1001
 
 
 # x86 MXCSR at every run's start: all exceptions masked, round to nearest (the float plan's assumption A8;
@@ -576,6 +582,14 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         ptrs = {i: v - sp0 for i, v in enumerate(full) if sp0 - STACK_MAX <= v < sp0}
         if ptrs:
             run.frame_args[kk] = dict(ptrs)
+        # The struct-return register (arm64 x8, for every callee, whatever its signature) and the static chain
+        # (R10 / x18) reach the frame too, as in the prover (A7, symex._frame_pointers; review M2). Keyed after
+        # the arguments, so an object an argument also points at keeps the argument's key.
+        for key, reg in ((SRET_KEY, None if x86 else "x8"), (CHAIN_KEY, "R10" if x86 else "x18")):
+            if reg is not None:
+                v = mu_.reg_read(ids[reg])
+                if sp0 - STACK_MAX <= v < sp0:
+                    ptrs[key] = v - sp0
         lo = mu_.reg_read(ids[arch.sp]) + (8 if arch.call_pushes_return else 0) - sp0
         lo = max(lo, -STACK_MAX)
         stored = stored_frame_pointers(lo) if lo < 0 else {}
@@ -1458,7 +1472,9 @@ def _call_view_diffs(a: Run, b: Run) -> list[str]:
                 if xa in fa.saved or xa in fa.skip or xb in fb.saved or xb in fb.skip:
                     continue
                 if xa in fa.defined and fa.data[xa - fa.lo] != fb.data[xb - fb.lo]:
-                    what = f"argument {key[1]}" if key[0] == "a" else "a frame address stored in the frame"
+                    what = ("a frame address stored in the frame" if key[0] != "a" else
+                            "the struct-return register x8" if key[1] == SRET_KEY else
+                            "the static-chain register" if key[1] == CHAIN_KEY else f"argument {key[1]}")
                     return [f"call {k} stack object reached through {what}, byte {rel}: original "
                             f"{fa.data[xa - fa.lo]:#04x} at entry sp{xa:+d}, recovered {fb.data[xb - fb.lo]:#04x} "
                             f"at entry sp{xb:+d}"]
