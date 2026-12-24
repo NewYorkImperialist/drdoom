@@ -2,9 +2,10 @@
 
 The recompiled x86-64 code is not PIC: `&g` is `mov eax, offset g`, an absolute operand like any number, so
 only the C's text literals used to be checked, and an address written as arithmetic (`0x2004 + 0x800 * 4`)
-was PROVEN. build.recompile now keeps the linker's relocations (--emit-relocs); a field with a relocation
-holds a symbol's address, and pipeline.address_literal_problems checks every other absolute in-image constant
-the recompiled code computes as a number the C wrote.
+was PROVEN. build.recompile now links the code a second time with the original's symbols moved
+(Recompiled.moved); what moves is computed from the original's addresses, and
+pipeline.address_literal_problems checks every other in-image constant the recompiled code computes as a
+number the C wrote, also one computed from an address of the C's own (a static buffer plus a constant).
 
 The mirror case (R4): the original uses a plain number that equals a symbol's address and the C names the
 symbol, which agree only at the link address. That matters where the image can move (an ET_DYN), not in an
@@ -22,8 +23,8 @@ from pathlib import Path
 
 import pytest
 
-from drdoom import binfmt, build, pipeline
-from drdoom.retuse import placed_constants
+from drdoom import binfmt, build, contract, pipeline
+from drdoom.retuse import moved_constants, placed_constants
 from tests.helpers import original
 from tests.test_address_literals import check
 
@@ -110,13 +111,14 @@ def test_f5_twin_global_with_arithmetic_index_is_proven():
 
 
 def test_f5_twin_global_in_an_executable_is_proven():
-    """In an ET_EXEC both versions hold gv's address as an absolute operand; the recompiled one has a
-    relocation against gv, so it is not taken for a number (nor, R4, sent back: the image never moves)."""
+    """In an ET_EXEC both versions hold gv's address as an absolute operand; in the recompiled one it moves
+    with gv when build.recompile links again, so it is not taken for a number (nor, R4, sent back: the image
+    never moves)."""
     img = original(GV + "long f(void) { return (long)&gv[1]; }\n", "x86_64-elf")
     rec = build.recompile("extern int gv[4];\nlong f(void) { return (long)&gv[1]; }\n", "f", img.arch,
                           {"gv": img.symbols["gv"]}, base=build.recompile_base(img))
-    assert any(absolute for _, _, absolute in rec.relocs), rec.relocs
-    a, r = placed_constants(img.arch, rec.base, rec.code, [(x, n) for x, n, ab in rec.relocs if ab])
+    assert rec.moved is not None and rec.moved != rec.code
+    a, r = moved_constants(img.arch, rec.base, rec.code, rec.moved, build.MOVED)
     assert img.symbols["gv"] + 4 in r and img.symbols["gv"] + 4 not in a
     rep, c = check(img, "extern int gv[4];\nlong f(void) { return (long)&gv[1]; }\n", "long f(void)", ["gv"])
     proven(rep, c)
@@ -270,3 +272,90 @@ def test_r4_arm64_twin_equality_with_the_number_is_proven(target):
     img, addr = _r4_arm(target, "int f(unsigned long x) { return x == ADDR; }\n")
     rep, c = check(img, f"int f(unsigned long x) {{ return x == {addr:#x}UL; }}\n", R4_RANGE_PROTO)
     proven(rep, c)
+
+
+# ------------------------------------------------------------------ an address of the recompiled code's own
+# A symbol the recompiled object defines itself (a static buffer, the function itself) sits where drdoom links
+# that object, so its address plus a constant can be made to land on an address of the original: right only
+# at drdoom's layout, exactly like a literal (review of the merge, build-merge.md section 2). A relocation
+# against such a symbol was taken for a reference to the original; what the second link moves is.
+
+def _own_plus(img, target, own: str, decl: str):
+    """C returning `own` + K where K makes the sum the original's `target` in the recompile (rebuilt until
+    the constant stops moving the layout)."""
+    k = 0
+    for _ in range(4):
+        c = f"{decl}long f(void) {{ return (long){own} + ({k:#x}L); }}\n"
+        rec = build.recompile(c, "f", img.arch, {}, base=build.recompile_base(img), abi=contract.abi_of(img))
+        at = rec.base if own == "&f" else rec.image.symbols[own.lstrip("&")]
+        if at + k == target:
+            return c
+        k = target - at
+    raise AssertionError("the layout keeps moving")
+
+
+OWN = {"buffer": ("buf", "static char buf[16];\n"), "function": ("&f", "long f(void);\n")}
+
+
+@pytest.mark.parametrize("own", sorted(OWN))
+def test_own_symbol_plus_constant_landing_on_the_original_is_sent_back(own):
+    img = _so(GV + "long f(void) { return (long)&gv[1]; }\n")
+    addr = img.symbols["gv"] + 4
+    rep, c = check(img, _own_plus(img, addr, *OWN[own]), "long f(void)")
+    sent_back(rep, c, addr)
+
+
+@pytest.mark.parametrize("own", sorted(OWN))
+@pytest.mark.parametrize("target", ARM)
+def test_arm64_own_symbol_plus_constant_landing_on_the_original_is_not_certified(target, own):
+    img = original(GV + "long f(void) { return (long)&gv[1]; }\n", target)
+    addr = img.symbols["gv"] + 4
+    rep, c = check(img, _own_plus(img, addr, *OWN[own]), "long f(void)")
+    not_certified(rep, c)
+
+
+def test_twin_original_symbol_plus_constant_into_another_object_is_proven():
+    """The original's symbols move together: gv + (h - gv) is h wherever the image is loaded."""
+    img = _so("int gv[4];\nint h[4];\nlong f(void) { return (long)&h[1]; }\n")
+    k = img.symbols["h"] + 4 - img.symbols["gv"]
+    rep, c = check(img, f"extern int gv[4];\nlong f(void) {{ return (long)gv + {k:#x}L; }}\n", "long f(void)",
+                   ["gv"])
+    proven(rep, c)
+
+
+SWITCH = ("int f(unsigned x, int a) { switch (x) { case 0: return a + 1; case 1: return a * 3; case 2: return a - 7;"
+          " case 3: return a ^ 5; case 4: return a << 2; case 5: return a >> 1; case 6: return ~a;"
+          " case 7: return a * a; default: return 0; } }\n")
+
+
+@pytest.mark.parametrize("target", ["x86_64-so", "x86_64-elf", "aarch64-elf"])   # Mach-O: too many paths
+def test_twin_own_jump_table_is_proven(target):
+    """The recompiled code's own jump table (an absolute address of its own on x86) is no address of the
+    original."""
+    img = _so(SWITCH) if target == "x86_64-so" else original(SWITCH, target)
+    rep, c = check(img, SWITCH, "int f(unsigned x, int a)")
+    proven(rep, c)
+
+
+
+def _own_plus_opaque(img, target):
+    """As _own_plus, with K picked from the C's own table by an index clang can't fold (x * x + x is even, so
+    the index is always 0) but the prover can: the sum is computed at run time, not as one constant."""
+    k = 0
+    for _ in range(4):
+        c = (f"static char buf[16];\nstatic const long k[2] = {{{k:#x}L, 0x5L}};\n"
+             "long f(long x) { return (long)buf + k[(x * x + x) & 1]; }\n")
+        rec = build.recompile(c, "f", img.arch, {}, base=build.recompile_base(img), abi=contract.abi_of(img))
+        if rec.image.symbols["buf"] + k == target:
+            return c
+        k = target - rec.image.symbols["buf"]
+    raise AssertionError("the layout keeps moving")
+
+
+@pytest.mark.xfail(strict=True, reason="limit: an address of the C's own plus a constant added at run time is "
+                                       "not seen; the check reads the constants the code computes, and the "
+                                       "prover models the recompiled object at one base")
+def test_limit_own_symbol_plus_constant_added_at_run_time():
+    img = _so(GV + "long f(long x) { return (long)&gv[1]; }\n")
+    rep, c = check(img, _own_plus_opaque(img, img.symbols["gv"] + 4), "long f(long x)")
+    not_certified(rep, c)

@@ -872,3 +872,12 @@ def placed_constants(arch: Arch, start: int, code: bytes, moving=(), split: bool
     there = _code_values(lifter, start + _SHIFT, _moved(code, start, moving), s_there)
     out = here & there, {v for v in here if (v + _SHIFT) & FULL in there}
     return (*out, s_here & s_there) if split else out
+
+
+def moved_constants(arch: Arch, start: int, code: bytes, moved: bytes, by: int) -> tuple[set[int], set[int]]:
+    """(fixed, moving) for code linked twice at `start`, the second time (`moved`) with the symbols it
+    references from elsewhere `by` higher (build.Recompiled.moved): values computed without them, the same in
+    both (numbers, and addresses of the code's own objects), and values that move with them."""
+    lifter = _Lifter(arch)
+    here, there = _code_values(lifter, start, code), _code_values(lifter, start, moved)
+    return here & there, {v for v in here if (v + by) & FULL in there}

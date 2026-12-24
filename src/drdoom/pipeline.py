@@ -1023,17 +1023,24 @@ def address_literal_problems(image: binfmt.Image, entry: int, code: bytes, c_sou
     # Every absolute in-image constant the recompiled code computes from the C's own numbers is checked like
     # a literal, however the C wrote it (main review 5 F5: `0x2000 + 0x800 * 4`, a quotient, a shift); and a
     # symbol reference where the original has the same value as a plain number is the mirror case (red team
-    # R4). That needs to tell a symbol's address from a number in the recompiled code. arm64 code reaches
-    # every symbol relative to its own address (adrp), so its absolute constants are numbers. x86-64
-    # recompiled code is not PIC (`mov eax, offset g`), but the linker's relocations (build.recompile keeps
-    # them) say which fields hold a symbol's address: those move with the symbols in placed_constants'
-    # second lift, so only numbers stay absolute. Without relocations, only the C's own literals count.
-    pic = arch.name == "aarch64" or getattr(rec, "relocs", None) is not None
+    # R4). That needs to tell an address of the original from the C's own numbers in the recompiled code.
+    # build.recompile links the code a second time with the original's symbols moved (Recompiled.moved):
+    # what moves with them is computed from the original's addresses; what stays is computed without them,
+    # from the C's numbers and the addresses of its own objects (a static buffer, the function itself, a
+    # jump table), which sit where drdoom links them: `(long)buf + K` landing in the original is as much a
+    # literal as the number. (x86-64 recompiled code is not PIC, so its absolute operands include symbols'
+    # addresses; the linker's relocations would say which, but not whose object the value then points into.)
+    # Without the second link: arm64 code reaches symbols relative to its own address (adrp), so its absolute
+    # constants are numbers (not so its own objects' addresses); on x86-64 only the C's literals count.
+    moved = getattr(rec, "moved", None)
+    pic = arch.name == "aarch64" or moved is not None
     if not hits and not pic:
         return []
     in_image = [(lo, hi) for lo, hi in image.ranges()]
-    moving = [(a, n) for a, n, absolute in (getattr(rec, "relocs", None) or ()) if absolute]
-    rec_abs, rec_rel = retuse.placed_constants(arch, rec.base, rec.code, moving)
+    if moved is not None:
+        rec_abs, rec_rel = retuse.moved_constants(arch, rec.base, rec.code, moved, build.MOVED)
+    else:
+        rec_abs, rec_rel = retuse.placed_constants(arch, rec.base, rec.code)
     rec_addrs = sorted(c for c in rec_abs if c >= 0x1000 and any(lo <= c < hi for lo, hi in in_image))
     # The original's absolute operands that the loader relocates (text relocations) move with the image.
     orig_moving = [(a, n) for a, n in getattr(image, "moving", ()) if entry <= a < entry + len(code)]

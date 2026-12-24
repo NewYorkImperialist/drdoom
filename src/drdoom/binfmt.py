@@ -597,42 +597,6 @@ def _in_code(segs: list[Segment], slots) -> tuple[tuple[int, int], ...]:
                         if any(s.executable and s.addr <= a and a + 8 <= s.addr + len(s.data) for s in segs)))
 
 
-# x86-64 relocation types that write a PC-relative value (PC32, PLT32, PC16, PC8, PC64, GOTPCREL, GOTPCRELX,
-# REX_GOTPCRELX): it stays the same when the code and its symbols move together. Every other type writes the
-# symbol's address (R_X86_64_64, 32, 32S, ...), by its size.
-_X86_PCREL = {2, 4, 9, 13, 15, 24, 41, 42}
-_X86_SIZE = {1: 8, 10: 4, 11: 4, 12: 2, 14: 1}
-
-
-def code_relocations(path: str | Path) -> tuple[tuple[int, int, bool], ...]:
-    """[(address, size, absolute)] of the relocated fields in the code of an x86-64 ELF linked with
-    --emit-relocs (the recompiled function, build.recompile): where the linker wrote a symbol's address
-    (absolute) or a distance to it, rather than a number the compiler emitted. A type it doesn't know counts
-    as an absolute 4-byte field."""
-    b = lief.parse(str(path))
-    if not isinstance(b, lief.ELF.Binary) or b.header.machine_type != lief.ELF.ARCH.X86_64:
-        return ()
-    secs = list(b.sections)
-    out = []
-    for sec in secs:
-        if sec.type not in (lief.ELF.Section.TYPE.RELA, lief.ELF.Section.TYPE.REL):
-            continue
-        rela = sec.type == lief.ELF.Section.TYPE.RELA
-        if not 0 < sec.information < len(secs):
-            continue
-        target = secs[sec.information]
-        if not target.flags & lief.ELF.Section.FLAGS.EXECINSTR.value:
-            continue
-        raw, ent = bytes(sec.content), 24 if rela else 16
-        for off in range(0, len(raw) - ent + 1, ent):
-            addr = int.from_bytes(raw[off:off + 8], "little")
-            typ = int.from_bytes(raw[off + 8:off + 12], "little")
-            if typ == 0:
-                continue
-            out.append((addr, _X86_SIZE.get(typ, 4), typ not in _X86_PCREL))
-    return tuple(sorted(out))
-
-
 SG_READ_ONLY = 0x10    # Mach-O segment flag: dyld write-protects the segment after its fixups
 
 
