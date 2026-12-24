@@ -173,3 +173,40 @@ def test_conditional_tail_call_after_authentication_still_proves():
     r = equiv.check(AARCH64, equiv.Version(a64_at(a, 0x100000), 0x100000, "original"),
                     equiv.Version(a64_at(b, rb), rb, "recompiled"), S(4, [4]), callee_sigs={0x104000: S(4, [4])})
     assert r.verdict == PROVEN, (r.verdict, r.reason)
+
+
+# ---- A, C, E (sysreg2-review): the pointer-authentication model's escapes.
+
+VIS = f"sub sp, sp, #16; str x30, [sp]; mov x0, sp; {CALL}"      # a callee that sees the slot
+
+
+@pytest.mark.parametrize("a,b,sig", [
+    (f"paciasp; {VIS}; ldr x30, [sp]; add sp, sp, #16; ret",
+     f"{VIS}; ldr x30, [sp]; add sp, sp, #16; ret", S(4, [4])),
+    (f"paciasp; {VIS}; ldr x30, [sp]; add sp, sp, #16; autiasp; autiasp; ret",
+     f"{VIS}; ldr x30, [sp]; add sp, sp, #16; ret", S(4, [4])),
+    (f"paciasp; {VIS}; ldr x30, [sp]; add sp, sp, #16; autiasp; retaa",
+     f"{VIS}; ldr x30, [sp]; add sp, sp, #16; ret", S(4, [4])),
+    (f"paciasp; {VIS}; ldr x0, [sp]; ldr x30, [sp]; add sp, sp, #16; autiasp; ret",
+     f"{VIS}; ldr x0, [sp]; ldr x30, [sp]; add sp, sp, #16; ret", S(8, [8])),
+], ids=["no-aut", "double-aut", "aut-then-retaa", "slot-returned"])
+def test_signed_slot_stays_signed_after_a_frame_seeing_call(a, b, sig):
+    """A: the slot a callee that sees the frame leaves is the signed value again (A7: it leaves the slot)."""
+    r = check(AARCH64, a64_asm(a), a64_asm(b), sig, {G: S(4, [8])})
+    assert r.verdict == UNSUPPORTED and "pointer authentication" in r.reason, (r.verdict, r.reason)
+
+
+@pytest.mark.parametrize("a,b,sig", [
+    (f"paciasp; sub sp, sp, #32; str x30, [sp]; mov x0, sp; {CALL}; ldr x8, [sp]; str x8, [sp, #16]; "
+     "ldr x30, [sp, #16]; add sp, sp, #32; autiasp; ret",
+     f"sub sp, sp, #32; str x30, [sp]; mov x0, sp; {CALL}; ldr x8, [sp]; str x8, [sp, #16]; ldr x30, [sp, #16]; "
+     "add sp, sp, #32; ret", S(4, [4])),
+    (f"paciasp; {VIS}; ldr x30, [sp]; xpaclri; mov x0, x30; ldr x30, [sp]; add sp, sp, #16; autiasp; ret",
+     f"{VIS}; ldr x30, [sp]; mov x0, x30; add sp, sp, #16; ret", S(8, [8])),
+    (f"paciasp; {VIS}; ldr x30, [sp]; add sp, sp, #16; autiasp; ret",
+     f"{VIS}; ldr x30, [sp]; add sp, sp, #16; ret", S(4, [4])),
+], ids=["copied-slot", "stripped", "plain"])
+def test_signed_slot_after_a_frame_seeing_call_still_proves(a, b, sig):
+    r = check(AARCH64, a64_asm(a), a64_asm(b), sig, {G: S(4, [8])})
+    assert r.verdict == PROVEN, (r.verdict, r.reason)
+

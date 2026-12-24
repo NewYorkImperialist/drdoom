@@ -1353,23 +1353,9 @@ class Executor:
             self.set_reg(st, "x30", fn(x30, z3.BitVecVal(c, 64)))
             return
         if not (_pac_term(x30) and x30.decl().eq(fn) and z3.is_true(simplify(x30.arg(1) == c))):
-            if self._reloaded_signed(st, x30, fn, c):
-                return                  # as for a plain x30: the value the callee left in the save slot
             raise Unsupported(f"{m} at {insn.addr:#x}: {_PAC_NO} (x30 is not the return address signed with "
                               f"key {key.upper()} and {'this stack pointer' if by_sp else 'modifier 0'})")
         self.set_reg(st, "x30", x30.arg(0))
-
-    def _reloaded_signed(self, st: State, x30: z3.BitVecRef, fn, c: int) -> bool:
-        """x30 is the 8 bytes a callee that could see the frame left in a slot that held a return address
-        signed by fn with modifier c (st.pac_saved)."""
-        for x, (f, mod, i, k) in st.pac_saved.items():
-            if i != 0 or not (f.eq(fn) and z3.is_true(simplify(mod == c))):
-                continue
-            if all(st.pac_saved.get(x + j, (None, None, None, None))[2:] == (j, k) for j in range(8)):
-                left = join_bytes([z3.Select(self.inputs.frame_out(k), z3.BitVecVal(x + j, 64)) for j in range(8)])
-                if z3.is_true(simplify(x30 == left)):
-                    return True
-        return False
 
     def _holds_signed(self, st: State, vn) -> bool:
         """Some byte of the register or temporary vn is part of a signed return address."""
@@ -2218,6 +2204,7 @@ class Executor:
             st.mem = st.mem.after_call(k, sp_call, self.tag, args_at=at, args_bytes=8 * nstack, kept=kept)
         else:
             st.mem = st.mem.after_call(k, sp_call, self.tag, frame[0])
+            self._resign_slots(st, k)
         if frame is not None:
             # This callee could see the frame, so what it returns or leaves in memory may be an address in it.
             inp = self.inputs
@@ -2498,6 +2485,25 @@ class Executor:
             else:
                 st.pac_saved = {n: v for n, v in st.pac_saved.items() if n != x}
         return b
+
+    def _resign_slots(self, st: State, k: int) -> None:
+        """After frame-seeing callee k: a slot that held a signed return address holds it again. The callee saw
+        the plain value (_unsigned_slot) and, as A7 has it, left the slot as it was, so on hardware the slot is
+        signed: it is PAC(what callee k left there). Without this the slot read as a plain value, so returning
+        without authenticating, authenticating twice, or handing the value out proved (sysreg2-review A). The
+        bytes of a slot only partly seen get values of this version's own."""
+        if not st.pac_saved:
+            return
+        whole = {x for x, (_, _, i, kk) in st.pac_saved.items()
+                 if i == 0 and kk == k and all(st.pac_saved.get(x + j, (None,) * 4)[2:] == (j, k) for j in range(8))}
+        part = set(st.pac_saved) - {x + j for x in whole for j in range(8)}
+        for x in sorted(whole):
+            f, mod = st.pac_saved[x][:2]
+            left = join_bytes([z3.Select(self.inputs.frame_out(k), z3.BitVecVal(x + j, 64)) for j in range(8)])
+            st.mem = st.mem.store(self.inputs.sp0 + x, f(left, mod), 8)
+        for x in sorted(part):
+            st.mem = st.mem.store(self.inputs.sp0 + x, z3.BitVec(f"{self.tag}_pac_partial{k}_{-x}", 8), 1)
+        st.pac_saved = {}
 
     def _check_frame_escapes(self, st: State, k: int, lo: int) -> None:
         """A callee that can see the frame reads every byte of it, including any frame address stored there

@@ -22,7 +22,10 @@ see symex.Signature.)
   * the same contents of every memory byte outside the caller's stack window.
 
 Assumptions (part of the trusted base, recorded in every certificate):
-  A1. Ghidra's SLEIGH semantics for the instruction set are correct.
+  A1. Ghidra's SLEIGH semantics for the instruction set are correct, and the processor implements every
+      instruction the original uses: a matched arm64 retaa/retab (an undefined instruction on a core without
+      pointer authentication) is taken for the return it is on a core with it, the core the original was
+      built for.
   A2. The stack pointer at entry is ABI-aligned; the stack window [sp - stack_max, sp) and the STACK_ABOVE
       bytes above sp (the caller's frame, stack arguments) don't wrap past either end of the address space
       and overlap no segment of either binary image (equiv.check's `images`; without them, the read-only
@@ -2226,13 +2229,18 @@ _X86_ONLY_CLAUSES = (", nor, on x86-64, at the return address the call pushed", 
                      "its exits", " (x86-64: and DF clear)", "at each self-call DF is clear (x86-64), ",
                      "from 0x1000 and below 2**47 on x86-64; ", "; on x86-64 an R_X86_64_32 field below 4 GiB, an "
                      "R_X86_64_32S field below 2 GiB, a PC32 or PLT32 field within 2 GiB of itself")
-# Text in A13, A14 and A16 that applies only to arm64, left out of x86-64 certificates.
+# Text in A1, A10, A13, A14 and A16 that applies only to arm64, left out of x86-64 certificates.
 _ARM64_ONLY_CLAUSES = (" (and arm64's saturation flag QC, which saturating NEON integer ops set)", "; FPCR = 0 on arm64, so default-NaN and alternate handling are off", "; the first signalling "
                        "then the first quiet NaN on arm64", "on an Apple M1 (arm64) and ", " / v0-v7", " / v0-v3",
                        ", v0-v3", "; arm64 callees preserve d8-d15 (the low 8 bytes of v8-v15), and so must this "
                        "function (compared at exit)", "; from 0x1000 and below 2**48 on arm64", "; on arm64 an adrp "
                        "within 4 GiB of its instruction's page, a b or bl within 128 MiB, an adr, literal load or "
-                       "conditional branch within 1 MiB, an ABS32 or PREL32 field in 32 bits")
+                       "conditional branch within 1 MiB, an ABS32 or PREL32 field in 32 bits",
+                       ": a matched arm64 retaa/retab (an undefined instruction on a core without pointer "
+                       "authentication) is taken for the return it is on a core with it, the core the original was "
+                       "built for", "On arm64, x18 is caller-saved too: a temporary any callee may change on Linux, "
+                       "and on Apple the platform register, which the kernel may zero at any moment, so code that "
+                       "writes it there is refused (equiv.check's `apple`). ")
 
 
 def _assumption_text(arch: Arch) -> list[str]:
