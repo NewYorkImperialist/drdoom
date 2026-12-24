@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from drdoom import mcp_server
+from drdoom import mcp_server, pipeline
 from tests.helpers import original
 from tests.test_mcp import c_of, call, prototype, store_for, text
 from tests.test_prover import TARGET
@@ -174,3 +174,58 @@ def test_restore_drops_a_record_whose_files_are_missing_or_changed(x86, tmp_path
     row, notes = _proven_then_reopened(x86, tmp_path, do)
     assert (row["status"], row["restored"], row["name"]) == ("todo", False, None)
     assert any("were not used, because their files" in n and "clamp" in n for n in notes)
+
+
+# -- R8: inside one verdict word, a weaker result does not replace a stronger one ------------------------
+
+
+def _stubbed_results(monkeypatch, plan):
+    """pipeline.check_candidate replaced by one that returns the planned results in order (this checks the
+    MCP bookkeeping, not the prover)."""
+    def fake_check(ctx, rep, rnd, request, cand, code, callee_sigs, **kw):
+        verdict, assumes, fuzz, bound = plan.pop(0)
+        rep.verdict, rep.assumes, rep.fuzz, rep.detail = verdict, list(assumes), fuzz, "stub"
+        rep.prover = {"verdict": verdict, "bound": bound} if bound is not None else None
+        if verdict in pipeline.CERTIFIED:
+            rep.certificate = "; stub certificate\n(check-sat)\n"
+        rep.label = pipeline.verdict_text(rep) if assumes or bound is not None else ""
+        rep.rounds.append(pipeline.Round(rnd, "prove", verdict, "stub"))
+        return pipeline.Check(True)
+    monkeypatch.setattr(pipeline, "check_candidate", fake_check)
+
+
+LENIENT = ["the upper 32 bits of the return value"]
+CASES_R8 = {   # (standing, later, whether the later one replaces it)
+    "tested_with_a_label": (("TESTED", [], {"runs": 500, "conclusive": 500}, None),
+                            ("TESTED", LENIENT, {"runs": 500, "conclusive": 500}, None), False),
+    "tested_fewer_runs": (("TESTED", [], {"runs": 500, "conclusive": 500}, None),
+                          ("TESTED", [], {"runs": 500, "conclusive": 50}, None), False),
+    "tested_more_runs": (("TESTED", [], {"runs": 500, "conclusive": 60}, None),
+                         ("TESTED", [], {"runs": 500, "conclusive": 400}, None), True),
+    "more_assumptions": (("PROVEN_ASSUMING", ["return type int"], None, None),
+                         ("PROVEN_ASSUMING", ["return type int", "argument types of clamp"], None, None), False),
+    "fewer_assumptions": (("PROVEN_ASSUMING", ["return type int", "argument types of clamp"], None, None),
+                          ("PROVEN_ASSUMING", ["return type int"], None, None), True),
+    "smaller_k": (("BOUNDED", [], None, 16), ("BOUNDED", [], None, 2), False),
+    "unlabelled_smaller_k": (("BOUNDED_ASSUMING", ["return type int"], None, 16), ("BOUNDED", [], None, 2), False),
+    "larger_k": (("BOUNDED", [], None, 2), ("BOUNDED", [], None, 16), True),
+    "plain_proof": (("PROVEN_ASSUMING", ["return type int"], None, None), ("PROVEN", [], None, None), True),
+}
+
+
+@pytest.mark.parametrize("case", sorted(CASES_R8))
+def test_a_later_result_replaces_only_if_at_least_as_strong(x86, tmp_path, monkeypatch, case):
+    standing, later, replaces = CASES_R8[case]
+    _stubbed_results(monkeypatch, [standing, later])
+    b = str(x86.path)
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+        first = await prove(c, b, "clamp", c_of("clamp", 1), prototype("clamp"))
+        second = await prove(c, b, "clamp", c_of("clamp", 1), prototype("clamp"))
+        status = await c.call_tool("drdoom_status", {"binary": b})
+        return first.structured_content, second.structured_content, status.structured_content
+    first, second, status = call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
+    row = next(f for f in status["functions"] if f["ghidra_name"] == "clamp")
+    assert row["verdict_text"] == (second if replaces else first)["verdict_text"]
+    assert ("result stands" in second["next_step"]) is not replaces

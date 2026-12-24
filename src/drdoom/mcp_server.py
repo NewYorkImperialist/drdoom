@@ -130,8 +130,31 @@ LIMIT_RESET = ("If the user wants more attempts, drdoom_open(binary, reset_attem
                "fresh count; only do that when the user asks.")
 _COUNTED = ("lint", "build error", "counterexample")   # attempts that were the C's fault (the limit counts these)
 SETUP_ERROR = "SETUP_ERROR"                        # the machine can't compile or analyze: not the C's fault
-# A weaker result never replaces a stronger one; a proof that relies on declared types ranks below one that doesn't.
+# A weaker result never replaces a stronger one (at_least_as_strong); a proof that relies on declared types ranks
+# below one that doesn't.
 _RANK = {PROVEN: 6, PROVEN_ASSUMING: 5, BOUNDED: 4, BOUNDED_ASSUMING: 3, TESTED: 2, UNKNOWN: 1}
+# Verdicts shown with the same word: inside one, a result is compared on what it rests on (at_least_as_strong).
+_WORD = {PROVEN: PROVEN, PROVEN_ASSUMING: PROVEN, BOUNDED: BOUNDED, BOUNDED_ASSUMING: BOUNDED, TESTED: TESTED,
+         UNKNOWN: UNKNOWN}
+
+
+def at_least_as_strong(new: FunctionReport, old: FunctionReport) -> bool:
+    """Whether `new` may replace the standing result `old` (a FINAL verdict). Across verdict words the rank
+    decides (PROVEN > BOUNDED > TESTED > UNKNOWN; a non-final result never replaces). With the same word, new
+    must be at least as strong on every count: its assumptions or labels a subset of old's, for BOUNDED a loop
+    bound K at least old's, for TESTED and UNKNOWN at least as many random runs that completed and agree."""
+    word = _WORD.get(new.verdict)
+    if word is None or word != _WORD[old.verdict]:
+        return _RANK.get(new.verdict, 0) > _RANK[old.verdict]
+    if not set(new.assumes) <= set(old.assumes):
+        return False
+    if word == BOUNDED:
+        k = lambda r: (r.prover or {}).get("bound")  # noqa: E731
+        return isinstance(k(new), int) and (not isinstance(k(old), int) or k(new) >= k(old))
+    if word in (TESTED, UNKNOWN):
+        runs = lambda r: (r.fuzz or {}).get("conclusive")  # noqa: E731
+        return isinstance(runs(new), int) and (not isinstance(runs(old), int) or runs(new) >= runs(old))
+    return True
 DONE = tuple(v.lower() for v in FINAL)             # statuses that need no more work
 _STATUS_OF_KIND = {"counterexample": "counterexample", "build error": "build_error", "lint": "rejected"}
 _LABEL_OF_KIND = {"counterexample": "COUNTEREXAMPLE", "build error": "BUILD ERROR", "lint": "REJECTED"}
@@ -471,8 +494,7 @@ class Session:
                 rep.verdict = _VERDICT_OF_KIND.get(check.kind, FAILED)
                 rep.detail = f"{check.kind}: {rep.rounds[-1].detail[:200] if rep.rounds else ''}"
         old = st.rep
-        keep_old = (old is not None and old.verdict in FINAL
-                    and _RANK.get(rep.verdict, 0) < _RANK[old.verdict])
+        keep_old = old is not None and old.verdict in FINAL and not at_least_as_strong(rep, old)
         if keep_old:
             old.rounds = rep.rounds          # the history still records the attempt
         else:
