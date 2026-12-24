@@ -568,12 +568,23 @@ def _x86_np_prefix(raw: bytes) -> int | None:
 #   rewrites `call *foo@GOTPCREL(%rip)` into `67 e8 rel32`).
 # * Two or more 0x66: SLEIGH toggles the operand size at each one, the CPU sees one; the width check misses the
 #   forms whose width doesn't show in the text (`66 66 d1 e0`: SHL EAX,0x1 to SLEIGH, shl ax to the CPU; push
-#   imm, leave, enter) (G4). Allowed on NOPs (clang's padding `66 66 2e 0f 1f 84 ...`), on call (the TLS
-#   sequence `66 66 48 e8`) and with REX.W, which fixes the size at 64 bits for both (lld's TLS relaxation
+#   imm, leave, enter) (G4). Allowed on NOPs (clang's padding `66 66 2e 0f 1f 84 ...`) and with REX.W, which
+#   fixes the size at 64 bits for both (the TLS call `66 66 48 e8`, lld's TLS relaxation
 #   `66 66 66 64 48 8b 04 25`).
+# * 0x66 on a near branch, call or return without REX.W (e8, e9, eb, 7x, 0f 8x, e3, ff /2, ff /4, c2, c3): Intel
+#   ignores it, AMD truncates the target to 16 bits; compilers don't emit it.
 # * 66/F2/F3 or REX in front of VEX (C4, C5) or EVEX (62): #UD (Intel SDM vol. 2, 2.3.2); SLEIGH's 66 toggle
 #   cancels for two and LLVM accepts any number (G5).
 _X86_67_OK = frozenset("lea nop".split())
+
+
+def _x86_near_branch(raw: bytes) -> bool:
+    legacy, rex, op = _x86_prefix_bytes(raw)
+    i = len(legacy) + (rex is not None) + 1                     # the byte after the opcode
+    nxt = raw[i] if i < len(raw) else None
+    return op in (0xe8, 0xe9, 0xeb, 0xe3, 0xc2, 0xc3) or (op is not None and 0x70 <= op <= 0x7f) \
+        or (op == 0x0f and nxt is not None and 0x80 <= nxt <= 0x8f) \
+        or (op == 0xff and nxt is not None and (nxt >> 3) & 7 in (2, 4))
 
 
 def _x86_prefix_rules(raw: bytes, g: _Llvm) -> str | None:
@@ -584,9 +595,12 @@ def _x86_prefix_rules(raw: bytes, g: _Llvm) -> str | None:
     if 0x67 in legacy and g.mnem not in _X86_67_OK and not (g.mnem in ("call", "jmp") and op in (0xe8, 0xe9, 0xeb)):
         return ("it has a 0x67 (32-bit address) prefix, which SLEIGH models otherwise than the CPU (it sign-extends "
                 "the address, or keeps the upper halves of RSI, RDI and RCX)")
-    if legacy.count(0x66) >= 2 and g.mnem not in ("nop", "call") and not (rex is not None and rex & 0x08):
+    wide = rex is not None and bool(rex & 0x08)
+    if legacy.count(0x66) >= 2 and g.mnem != "nop" and not wide:
         return ("it has 0x66 twice, which SLEIGH reads as two operand-size changes and the CPU as one (a 32-bit "
                 "operation to SLEIGH, 16-bit to the CPU)")
+    if 0x66 in legacy and not wide and _x86_near_branch(raw):
+        return "it has a 0x66 prefix on a near branch, call or return (vendor-dependent: AMD truncates the target)"
     return None
 
 

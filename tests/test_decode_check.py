@@ -144,6 +144,20 @@ def test_x86_doubled_operand_size_prefix_without_a_width(hexbytes):
     assert len(p) == 1 and "0x66 twice" in p[0].why
 
 
+@pytest.mark.parametrize("hexbytes", ["6666ffd0", "6666e800000000"])    # call rax, call rel with doubled 66
+def test_x86_doubled_operand_size_prefix_on_a_call(hexbytes):
+    """Only REX.W exempts a call (the TLS `66 66 48 e8`): without it the 66 is vendor-dependent there."""
+    p = problems(X86_64, hexbytes)
+    assert len(p) == 1
+
+
+@pytest.mark.parametrize("hexbytes", ["66c3", "66c20800", "66eb00", "667400", "66e300", "66e9000000000000",
+                                      "66ff20", "66ffd0"])
+def test_x86_operand_size_prefix_on_a_near_branch(hexbytes):
+    """Intel ignores 0x66 on near branches, calls and returns; AMD truncates the target to 16 bits."""
+    assert len(problems(X86_64, hexbytes)) == 1
+
+
 @pytest.mark.parametrize("hexbytes", ["6666c5f97ec0", "666666 66c5f97ec0".replace(" ", ""), "2e6666c5f97ec0",
                                       "6666c4e1f97ec0", "6666c5f877", "6666c4e27d5807"])
 def test_x86_prefix_in_front_of_vex(hexbytes):
@@ -156,7 +170,9 @@ def test_x86_prefix_in_front_of_vex(hexbytes):
     "67e800000000", "67e900000000",                     # addr32 call/jmp: the linker's GOTPCREL relaxation
     "67488d0437", "678d0437",                           # lea with 32-bit addresses (SLEIGH zero-extends)
     "66662e0f1f840000000000", "6766662e0f1f840000000000",  # clang's NOP padding
-    "666648e800000000",                                 # the TLS general-dynamic call
+    "666648e800000000", "6648ff1500000000",             # the TLS general-dynamic call (-fno-plt: through the GOT)
+    "6648ffd0",                                         # REX.W call rax
+    "662e0f1f840000000000", "66900f1f00",               # single-66 NOPs (nopw cs:..., xchg ax,ax)
     "66666664488b042500000000",                         # lld's TLS relaxation (REX.W fixes the size)
     "66664801f0",                                       # REX.W: 64-bit whatever the 66s
 ])
