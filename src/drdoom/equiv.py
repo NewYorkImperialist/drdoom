@@ -156,6 +156,18 @@ Assumptions (part of the trusted base, recorded in every certificate):
       at depth, where the two values may differ; and neither version runs out of stack (the proof says nothing
       about how deep the stack gets). A function that calls itself in one version only has those calls executed
       instead, up to the loop bound.
+  A16. The recompiled C's own sections (its code, constants, string literals, jump tables and variables: one
+      per output section of its link) may be anywhere a linker can put them, and the claim holds for every such
+      placement (drdoom/placement.py; variables own<k>_<section>_shift, the distance from drdoom's address for
+      the section, named assume_A16_* in certificates). As a linker places them, each section starts at a
+      multiple of its alignment, lies where the code model clang compiled for reaches (x86-64 non-PIC small
+      model: from 0x1000 to below 2 GiB when drdoom linked it there, else within 2 GiB of the original's lowest
+      address; arm64 small model: from 0x1000, within 4 GiB of the original's lowest address, below 2**48), and
+      overlaps no other, no segment of the original, and neither the stack window nor the bytes above it (A2);
+      a 4-byte own address in the C's read-only data stays below 4 GiB. The original's symbols the C names stay where
+      the original has them. The C's own read-only data is read as placed when the address is computed from
+      one of its own addresses; other addresses that happen to land on it read unknown bytes, in both
+      versions alike. drdoom's own layout satisfies all this (checked before each proof).
 Relaxations (only with a label: Result.relaxed names them, the certificate header lists each place):
   "entry": at a call whose callee has no signature, an argument register the original never writes, past
       the function's own declared parameters, is the caller's junk and is not compared (trusts the declared
@@ -245,6 +257,7 @@ MAX_LOOP_PAIRS = 1024           # path pairs (A x B) allowed before a loop proof
 # (spike/rd18/PROVER-SPEED.md): final query 5x (x86 copy_bytes, ~186M), cut 400x, the rest 2x-100x.
 MAIN_RLIMIT = 1_000_000_000     # the equivalence query (~200 CPU s on an idle M1); `rlimit` overrides it
 CUT_RLIMIT = 50_000_000         # can any input reach a cut path (unknown: the verdict stays BOUNDED)
+LAYOUT_RLIMIT = 10_000_000      # does drdoom's own layout satisfy A16 (placement.py): a few linear constraints
 FRIENDLY_RLIMIT = 50_000_000    # a nicer counterexample (used up: the plain model is reported)
 LEMMA_RLIMIT = 10_000_000       # one normaliser lemma in check_lemmas
 # A query with floating-point terms is first given to z3's bit-blasting FP tactic, with at most this much of the
@@ -330,6 +343,10 @@ class Result:
     # UNSUPPORTED because the original's behaviour may depend on more than the self signature says (A15); a
     # caller with narrower callee signatures may try again.
     self_refused: bool = False
+    # UNSUPPORTED because the versions differ only where the recompiled C's own sections are placed elsewhere
+    # than drdoom links them (A16): the repair text for the C (placement.send_back). A mistake in the C, which
+    # the pipeline sends back.
+    placed: str = ""
 
 
 def assumptions(arch: Arch, inputs: Inputs, images: list[tuple[int, int]] | None = None,
@@ -407,6 +424,10 @@ def named_assumptions(arch: Arch, inputs: Inputs, images: list[tuple[int, int]] 
     if len(addrs) != len(inputs.facts):
         addrs = [str(i) for i in range(len(inputs.facts))]
     a += [(f"rodata_{x}", f) for x, f in zip(addrs, inputs.facts)]
+    if inputs.placement is not None:
+        # A16: the C's own sections may be anywhere a linker can put them (their read-only data is read through
+        # the placement, not stated as facts).
+        a += inputs.placement.assumptions(_merge_ranges(images), sp0, lo, above)
     out, seen = [], set()
     for tag, f in a:
         name = "assume_" + re.sub(r"[^A-Za-z0-9_]", "_", tag)
@@ -1468,7 +1489,7 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
           readonly: list[tuple[int, int]] | None = None, rlimit: int = MAIN_RLIMIT,
           site_sigs: dict[int, Signature] | None = None, call_refusal=None,
           images: list[tuple[int, int]] | None = None, ends=None,
-          self_sig: Signature | None = None) -> Result:
+          self_sig: Signature | None = None, placement=None) -> Result:
     """PROVEN, BOUNDED (loops: proven for inputs within the loop bound), COUNTEREXAMPLE, UNKNOWN,
     UNSUPPORTED, or LOOP (only with loop_bound=0).
 
@@ -1485,6 +1506,10 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     self_sig: the signature of the function as its own callee (default: sig). Its widths are checked against
     the original, not trusted (A15).
 
+    placement: placement.Placement of b's own sections (A16; verify.Pair.prove): they are placed symbolically,
+    and `rodata`, `readonly` and `images` then describe the original alone. A difference that shows only with
+    them placed elsewhere than drdoom links them is UNSUPPORTED with Result.placed set.
+
     readonly: [lo, hi) ranges where a store crashes (read-only data and code); default: the rodata ranges.
     rlimit: the final query's work budget in z3 resource units (UNKNOWN when used up). timeout_ms: the
     wall-clock backstop for each solver call (default BACKSTOP_MS, far off); every check has a work budget,
@@ -1498,25 +1523,29 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     clear_caches()              # each proof builds its terms in the same order, whatever came before
     try:
         return _check(arch, a, b, sig, callee_sigs, rodata, timeout_ms, loop_bound, readonly, rlimit, site_sigs,
-                      call_refusal, images, ends, self_sig)
+                      call_refusal, images, ends, self_sig, placement)
     finally:
         clear_caches()
 
 
 def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, rodata, timeout_ms: int | None,
            loop_bound: int, readonly, rlimit: int, site_sigs=None, call_refusal=None, images=None,
-           ends=None, self_sig=None) -> Result:
+           ends=None, self_sig=None, placement=None) -> Result:
     t0 = time.monotonic()
     if float_refused(sig):
         return Result(UNSUPPORTED, "the prototype has floating-point or vector values the prover does not model "
                       "(vector types, long double, a float on the stack, or float parts that are not known)",
                       seconds=0.0)
-    inputs = Inputs(arch, rodata or [], readonly=readonly)
+    inputs = Inputs(arch, rodata or [], readonly=readonly, placement=placement, images=images)
     # Every assumption but A3, which is stated only for the argument registers the original reads: the
     # original is explored under these alone, the recovered C (and the query) under these plus A3 for what
     # the original's paths read (original_reads). Exploring with fewer assumptions only keeps more paths.
     # The query's assumptions, with their certificate names, are chosen per bound below (`named`).
     base = assumptions(arch, inputs, images)
+    if placement is not None:
+        why = _link_layout_refused(arch, inputs, images, timeout_ms)
+        if why:
+            return Result(UNSUPPORTED, why, seconds=time.monotonic() - t0)
     # The bounds are tried bottom-up (1, 2, 4, ..., loop_bound) and the first one that is too big ends the
     # search. Path counts only grow with K: a path either finishes within K, and then exists unchanged at
     # every larger K, or is cut and continues there. So a bound above a too-big one is too big as well and
@@ -1552,7 +1581,8 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                 assume = [f for _, f in named]
                 ex_b = _Executor(Program(arch, b.code, b.base, b.parts), inputs, "B", callee_sigs, assume=assume,
                                  loop_bound=k, ret_two_regs=two, site_sigs=site_sigs, call_refusal=call_refusal,
-                                 ends=ends, self_sig=me, self_target=a.base, self_mode=self_mode)
+                                 ends=ends, self_sig=me, self_target=a.base, self_mode=self_mode,
+                                 placement=placement)
                 paths_b = ex_b.run()
             finally:
                 rung_backstop = rung_backstop or ex_a.backstop or (ex_b is not None and ex_b.backstop)
@@ -1598,7 +1628,8 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     s = budget(z3.Solver(), rlimit, timeout_ms)
     s.add(*(normalised or query))
     note = k if cuts else None
-    smt2 = _certificate(s, arch, a, b, normalised is not None, note, rlimit, facts=facts, names=names, floats=floats)
+    smt2 = _certificate(s, arch, a, b, normalised is not None, note, rlimit, facts=facts, names=names, floats=floats,
+                        placement=placement)
     t1 = time.monotonic()
     res, s = _solve(s, normalised or query, query, floats, rlimit, timeout_ms)
     main_secs = time.monotonic() - t1
@@ -1608,7 +1639,8 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         # original query.
         s = budget(z3.Solver(), rlimit, timeout_ms)
         s.add(*query)
-        smt2 = _certificate(s, arch, a, b, False, note, rlimit, facts=facts, names=names, floats=floats)
+        smt2 = _certificate(s, arch, a, b, False, note, rlimit, facts=facts, names=names, floats=floats,
+                            placement=placement)
         used_norm = False
         t1 = time.monotonic()
         res, s = _solve(s, query, query, floats, rlimit, timeout_ms)
@@ -1695,7 +1727,8 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             o = z3.Solver()
             o.add(*query)
             ls, inst = _lemma_set(norm)
-            original = _certificate(o, arch, a, b, False, note, rlimit, facts=facts, names=names, floats=floats)
+            original = _certificate(o, arch, a, b, False, note, rlimit, facts=facts, names=names, floats=floats,
+                                    placement=placement)
             extra.update(original_smt2=_unrolled(original, k) if unreachable is not None else original,
                          lemmas_smt2=lemma_certificate(norm, about, ls),
                          link_smt2=link_certificate(norm, query, normalised, about, inst, ls))
@@ -1714,6 +1747,24 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         if split_why:
             why += f"; {split_why}"
         return Result(UNKNOWN, why, paths=paths, seconds=secs, smt2=smt2, backstop=backstop)
+    if placement is not None:
+        # A difference. Report one at drdoom's layout if there is one (it can be replayed); if every difference
+        # needs the C's own sections elsewhere, the C depends on where a linker puts its own objects.
+        where = placement.describe(s.model())
+        r0, s0, why0, bs0 = _at_link_layout(s, placement, inputs, query, q, split_pairs, disjuncts, rlimit,
+                                            timeout_ms)
+        backstop = backstop or bs0
+        if r0 == z3.sat:
+            s = s0
+        elif r0 == z3.unsat:
+            text = placement_send_back(where)
+            return Result(UNSUPPORTED, text, paths=paths, seconds=time.monotonic() - t0, smt2=smt2,
+                          backstop=backstop, placed=text)
+        else:
+            return Result(UNKNOWN, "the versions differ with the recompiled C's own sections placed elsewhere than "
+                          f"drdoom links them, and the solver could not tell whether they also differ where drdoom "
+                          f"links them ({why0})", paths=paths, seconds=time.monotonic() - t0, smt2=smt2,
+                          backstop=backstop)
     keep = _keep_saved(inputs, paths_a)
     m = _friendly_model(s, arch, inputs, sig, rlimit, keep)
     differs, events, original = _explain(m, explain)
@@ -2106,12 +2157,15 @@ _X86_ONLY_CLAUSES = (", nor, on x86-64, at the return address the call pushed", 
                      "SSE; ", " and under Rosetta 2 (x86-64)", ", or the whole of XMM i at an x86-64 variadic call "
                      "when AL > i (compared; where AL <= i, left out with the label \"varargs\")", "XMM0-7 / ", "XMM0-1 / ", "XMM0-1, ",
                      ", on x86-64 the direction flag and AL at a callee with no signature or call-site type, and DF at "
-                     "its exits", " (x86-64: and DF clear)", "at each self-call DF is clear (x86-64), ")
-# Text in A13 and A14 that applies only to arm64, left out of x86-64 certificates.
+                     "its exits", " (x86-64: and DF clear)", "at each self-call DF is clear (x86-64), ",
+                     "x86-64 non-PIC small model: from 0x1000 to below 2 GiB when drdoom linked it there, else within 2 "
+                     "GiB of the original's lowest address; ")
+# Text in A13, A14 and A16 that applies only to arm64, left out of x86-64 certificates.
 _ARM64_ONLY_CLAUSES = (" (and arm64's saturation flag QC, which saturating NEON integer ops set)", "; FPCR = 0 on arm64, so default-NaN and alternate handling are off", "; the first signalling "
                        "then the first quiet NaN on arm64", "on an Apple M1 (arm64) and ", " / v0-v7", " / v0-v3",
                        ", v0-v3", "; arm64 callees preserve d8-d15 (the low 8 bytes of v8-v15), and so must this "
-                       "function (compared at exit)")
+                       "function (compared at exit)", "; arm64 small model: from 0x1000, within 4 GiB of the "
+                       "original's lowest address, below 2**48")
 
 
 def _assumption_text(arch: Arch) -> list[str]:
@@ -2195,6 +2249,63 @@ def _feasible(assume: list[z3.BoolRef], cuts: list[list[z3.BoolRef]],
     t0 = time.monotonic()
     r = s.check()
     return r != z3.unsat, r == z3.unknown and hit_backstop(s, time.monotonic() - t0, timeout_ms)
+
+
+def _at_link_layout(s: z3.Solver, placement, inputs: Inputs, query: list[z3.BoolRef], q: list[z3.BoolRef],
+                    split_pairs, disjuncts, rlimit: int, timeout_ms: int | None):
+    """The sat query `s` (a model where the versions differ, with A16's distances anywhere) asked again at
+    drdoom's own layout, where initial memory holds the C's own read-only data as drdoom linked it: (answer, the
+    solver holding the model, why unknown, backstop). The model in `s` is kept when it is already such a layout.
+    Asked like the main query: whole, and per path pair when the whole query runs out of budget."""
+    at0 = placement.at_link_layout()
+    facts = placement.link_layout_facts(inputs.mem0_raw)
+    if _satisfies(s.model(), at0 + facts):
+        # Already one: asked again with the layout asserted, so that the nicer models picked next keep it.
+        s.add(*at0, *facts)
+        if _layout_check(s) == z3.sat:
+            return z3.sat, s, "", False
+    s0 = budget(z3.Solver(), rlimit, timeout_ms)
+    s0.add(*q, *at0, *facts)
+    t1 = time.monotonic()
+    r0 = _layout_check(s0)
+    if r0 == z3.sat and q is not query and not _satisfies(s0.model(), query):
+        # normalised: never trust it over the original query (as the main query)
+        s0 = budget(z3.Solver(), rlimit, timeout_ms)
+        s0.add(*query, *at0, *facts)
+        t1 = time.monotonic()
+        r0 = _layout_check(s0)
+    if r0 != z3.unknown:
+        return r0, s0, "", False
+    if hit_backstop(s0, time.monotonic() - t1, timeout_ms):
+        return r0, s0, backstop_text(timeout_ms), True
+    if split_pairs is None:
+        return r0, s0, f"the solver used up its work budget ({rlimit:,} z3 rlimit units)", False
+    split = _per_pair([*q[:-1], *at0, *facts], split_pairs, [*query, *at0, *facts], disjuncts, rlimit, timeout_ms)
+    return split.result, split.solver, split.why, split.backstop
+
+
+def _layout_check(s: z3.Solver):
+    """The equivalence query's check at drdoom's own layout of the recompiled C (a seam for tests)."""
+    return s.check()
+
+
+def placement_send_back(where: str) -> str:
+    from drdoom import placement as _placement
+    return _placement.send_back(where)
+
+
+def _link_layout_refused(arch: Arch, inputs: Inputs, images, timeout_ms: int | None) -> str:
+    """Why drdoom's own layout of the recompiled C (every A16 distance 0) breaks A16 or A2, or "": then the claim
+    would cover no real link (placement review finding 4)."""
+    pl = inputs.placement
+    at0 = [(v, z3.BitVecVal(0, 64)) for v in pl.vars]
+    s0 = budget(z3.Solver(), LAYOUT_RLIMIT, timeout_ms)
+    s0.add(*[z3.substitute(f, *at0) for n, f in named_assumptions(arch, inputs, images)
+             if n.startswith(("assume_A16_", "assume_A2_"))])
+    if s0.check() == z3.sat:
+        return ""
+    return ("drdoom's layout of the recompiled C is not one the placement assumption (A16) allows, so the proof "
+            "would cover no real link")
 
 
 def _assumptions_hold(assume: list[z3.BoolRef], timeout_ms: int | None = None) -> tuple[bool, str, bool]:
@@ -2298,7 +2409,7 @@ def uses_fp(smt2: str) -> bool:
 
 def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: bool,
                  bound: int | None = None, rlimit: int = MAIN_RLIMIT, facts: list[str] = (),
-                 names: list[str] | None = None, floats: bool = False) -> str:
+                 names: list[str] | None = None, floats: bool = False, placement=None) -> str:
     """The query in s as a certificate. facts: why each callee a path ends at never returns (A12); names: the
     assumptions' names (s asserts the assumptions first, then the question), see _name_assumptions; floats:
     the code ran floating-point operations (the logic then has FP; so does a query with FP terms, uses_fp)."""
@@ -2323,6 +2434,8 @@ def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: b
     header += [f"; split-off cold part of A: {addr:#x} ({len(code)} bytes)" for addr, code in a.parts]
     # The cold parts' bytes are part of what was proven, as the main part's are (review F4).
     header += [f"; sha256 A cold part {addr:#x}: {hashlib.sha256(code).hexdigest()}" for addr, code in a.parts]
+    if placement is not None:
+        header.append(placement.header())
     header += [f"; never returns (A12): {' '.join(line.split())}" for line in facts]
     if facts:
         header += ["; The code each A12 line was decided from is not hashed: A12 is a stated assumption."]
