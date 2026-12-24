@@ -824,8 +824,11 @@ class Session:
             problem = self.files_problem(e, rep, want if isinstance(want, str) else None)
             if problem:
                 # Not this function's files (another session or function wrote over them), or gone: the
-                # record says nothing that can be shown, and the stem is not claimed.
-                dropped.append(f"{self.shown(e)} @ {e:#x} ({problem})")
+                # record says nothing that can be shown, and the stem is not claimed. Files that say they are
+                # this function's go to attempts/, so they no longer look like a result and the stem is free.
+                moved = self.set_aside(e, st.stem, rep.verdict in pipeline.ACCEPTED)
+                dropped.append(f"{self.shown(e)} @ {e:#x} ({problem}"
+                               + (f"; its files were moved to attempts/{st.stem}.dropped.*" if moved else "") + ")")
                 self.states[e] = FunctionState()
                 continue
             if rep.verdict in FINAL and _NAME_OK.fullmatch(rep.name) and _plain_prototype(rep.prototype):
@@ -847,6 +850,26 @@ class Session:
                                  "functions start again as todo.")
             log.warning("restore: %s", self.restore_note)
         return n
+
+    def set_aside(self, e: int, stem: str | None, accepted: bool) -> bool:
+        """Move a dropped record's files to attempts/ (<stem>.c to <stem>.dropped.c, <stem><suffix> to
+        <stem>.dropped<suffix>) when its .c says it is function e's (its header ends "@ <e>. */"), so they no
+        longer look like a result and e can write <stem>.c again; False if nothing was moved."""
+        if not stem:
+            return False
+        sub = None if accepted else pipeline.ATTEMPTS
+        try:
+            text = self.out.read_text(f"{stem}.c", sub=sub)
+            if text is None or not text.partition("\n")[0].endswith(f" @ {e:#x}. */"):
+                return False
+            self.out.move(f"{stem}.c", sub, f"{stem}.dropped.c", pipeline.ATTEMPTS)
+            for ext in CERT_FILES:
+                if os.path.lexists(self.out.file(stem + ext)):
+                    self.out.move(stem + ext, None, f"{stem}.dropped{ext}", pipeline.ATTEMPTS)
+        except (OutputError, OSError):
+            log.exception("could not move the files of %s to %s", stem, pipeline.ATTEMPTS)
+            return False
+        return True
 
     def files_problem(self, e: int, rep: FunctionReport, c_sha256: str | None) -> str:
         """Why a restored record's files don't back it ("" if they do): its .c must exist and be the file the
@@ -877,6 +900,9 @@ class Session:
                 if cert is None:
                     return f"{name} is missing"
                 if line not in cert.split("\n"):
+                    if "; sha256 recovered C: " not in cert:
+                        return (f"{name} was written by an older drdoom (before commit 56aecf4) and has no sha256 "
+                                "of the C, so it can't be tied to it")
                     return f"{name} is not about the C in {st.stem}.c"
         return ""
 

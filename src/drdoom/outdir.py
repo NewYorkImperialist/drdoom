@@ -234,6 +234,19 @@ class OutDir:
             raise
         return fd
 
+    def move(self, name: str, sub: str | None, new_name: str, new_sub: str | None) -> Path:
+        """Rename `name` (in `sub`) to `new_name` (in `new_sub`), replacing what is there; a link is moved
+        itself, never followed."""
+        check_name(name)
+        check_name(new_name)
+        src = self._dir(sub, create=False)
+        if src is None:
+            raise OutputError(f"{self.path} has no folder {sub!r}")
+        dst = self._dir(new_sub)
+        assert dst is not None
+        os.replace(src / name, dst / new_name)
+        return dst / new_name
+
     def unlink(self, name: str, sub: str | None = None) -> None:
         """Remove `name` if present (a link is removed itself, never its target)."""
         check_name(name)

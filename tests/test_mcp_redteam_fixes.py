@@ -672,3 +672,50 @@ def test_an_out_dir_with_another_binarys_results_is_refused_unless_replace_resul
     assert refused.is_error and "holds results for another binary" in text(refused)
     assert not replaced.is_error
     assert (tmp_path / "o" / "clamp.c").exists() and (tmp_path / "o" / "report.json").read_text() == report
+
+
+# -- review F6: a dropped record's own files move to attempts/, and the function can write them again -----
+
+
+def test_a_dropped_records_files_move_to_attempts_and_the_stem_is_reused(x86, tmp_path):
+    b = str(x86.path)
+    o = tmp_path / "o"
+
+    async def first(c):
+        await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+        return await prove(c, b, "clamp", c_of("clamp", 1), prototype("clamp"))
+    assert call(mcp_server.create_server(store_for(x86, root=tmp_path)), first).structured_content["verdict"] == "PROVEN"
+    for cert in o.glob("clamp*.smt2"):          # certificates from before the sha256 line was written
+        cert.write_text("".join(l for l in cert.read_text().splitlines(True) if "sha256 recovered C" not in l))
+    old_c = (o / "clamp.c").read_text()
+
+    async def again(c):
+        opened = await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+        proved = await prove(c, b, "clamp", c_of("clamp", 1), prototype("clamp"))
+        return opened.structured_content, proved.structured_content
+    opened, proved = call(mcp_server.create_server(store_for(x86, root=tmp_path)), again)
+    row = next(f for f in opened["functions"] if f["ghidra_name"] == "clamp")
+    assert row["status"] == "todo"
+    note = next(n for n in opened["notes"] if "were not used, because their files" in n)
+    assert "clamp.smt2 was written by an older drdoom (before commit 56aecf4)" in note
+    assert "moved to attempts/clamp.dropped.*" in note
+    assert (o / "attempts" / "clamp.dropped.c").read_text() == old_c
+    assert (o / "attempts" / "clamp.dropped.smt2").exists()
+    assert proved["verdict"] == "PROVEN"
+    assert Path(proved["c_file"]).name == "clamp.c" and (o / "clamp.c").exists()
+
+
+def test_a_dropped_record_leaves_another_functions_files_where_they_are(x86, tmp_path):
+    b = str(x86.path)
+    o = tmp_path / "o"
+
+    async def first(c):
+        await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+        return await prove(c, b, "clamp", c_of("clamp", 1), prototype("clamp"))
+    call(mcp_server.create_server(store_for(x86, root=tmp_path)), first)
+    c = o / "clamp.c"
+    head, _, body = c.read_text().partition("\n")
+    c.write_text(head.replace(f"{x86.functions['clamp'].addr:#x}", "0x1234") + "\n" + body)
+    row, notes = _reopen_row(x86, tmp_path)
+    assert row["status"] == "todo" and c.exists() and not (o / "attempts" / "clamp.dropped.c").exists()
+    assert not any("moved to attempts" in n for n in notes)
