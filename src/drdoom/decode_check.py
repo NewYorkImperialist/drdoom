@@ -1,0 +1,461 @@
+"""Cross-check Ghidra's instruction decoding against LLVM's disassembler.
+
+The prover trusts SLEIGH's semantics (assumption A1). SLEIGH also decides which byte strings are
+instructions at all, and it accepts some that the CPU rejects: a VEX instruction with reserved bits set,
+x86 `FF /7` with a memory operand read as INC, an arm64 logical immediate with the reserved all-ones
+pattern read as #-1 (spike/patches/burn/merge3-redteam.md F6, F7). Such an instruction traps on the
+hardware (SIGILL), so an original that reaches it crashes where the prover's model goes on.
+
+`check` asks LLVM's disassembler, which ships next to the clang drdoom already uses (build.tool), about
+every instruction the prover lifted, in one process per call. An instruction is a problem when LLVM
+
+  * rejects the encoding ("invalid instruction encoding"),
+  * calls it potentially undefined (arm64 SoftFail: CONSTRAINED UNPREDICTABLE forms such as a load with
+    writeback into its own base register),
+  * decodes a different length, or
+  * decodes an instruction of a different family (mnemonics are compared after the alias table below,
+    so `sal`/`shl`, `movabs`/`mov`, `jz`/`je` and arm64 alias spellings are the same family).
+
+A problem is also returned when LLVM can't be run: the check fails closed.
+
+x86-64 goes through llvm-objdump (variable lengths: each instruction gets its own symbol in a small ELF
+object, with up to 15 following bytes, so LLVM's own length shows); arm64 through llvm-mc, one 4-byte
+group per instruction (llvm-objdump does not report SoftFail; llvm-mc does).
+
+spike/rd/decode-check.md has the measurements: cost, false refusals on clang output, true positives.
+"""
+
+from __future__ import annotations
+
+import bisect
+import os
+import re
+import struct
+import tempfile
+import threading
+from collections import OrderedDict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable, Sequence
+
+import pypcode
+
+REASON = "an instruction the CPU may reject"
+X86_MAX = 15                      # longest x86 instruction; a longer one is #UD
+TIMEOUT_S = 60
+_CACHE_MAX = 1 << 16
+
+
+@dataclass(frozen=True)
+class Problem:
+    addr: int
+    sleigh: str                   # Ghidra's text ("INC dword ptr [RDI]")
+    llvm: str                     # LLVM's text, "" when it rejected the bytes
+    why: str                      # plain reason
+    raw: bytes = b""
+
+    def __str__(self) -> str:
+        if not self.raw:
+            return f"at {self.addr:#x}: {self.why}"
+        return f"at {self.addr:#x} (bytes {self.raw.hex(' ')}, which Ghidra reads as {self.sleigh!r}): {self.why}"
+
+
+@dataclass(frozen=True)
+class _Llvm:
+    """LLVM's reading of the first instruction of a byte window."""
+    status: str                   # "ok", "invalid", "softfail"
+    length: int = 0
+    mnem: str = ""                # first word after any prefixes, lower case
+    text: str = ""
+    prefixes: tuple[str, ...] = ()  # x86 prefixes LLVM printed as words of their own ("rep", "lock")
+
+
+# --------------------------------------------------------------------------- SLEIGH side
+
+_CTX: dict[str, pypcode.Context] = {}
+_LOCK = threading.RLock()         # the shared SLEIGH contexts and the cache (`drdoom mcp` proves on threads)
+
+
+def _context(arch) -> pypcode.Context:
+    with _LOCK:
+        if arch.sleigh not in _CTX:
+            _CTX[arch.sleigh] = pypcode.Context(arch.sleigh)
+        return _CTX[arch.sleigh]
+
+
+def _sleigh_text(ctx, chunk: bytes, base: int, addr: int) -> tuple[str, str, int] | None:
+    try:
+        with _LOCK:
+            d = ctx.disassemble(chunk, addr, offset=addr - base, max_instructions=1)
+    except Exception:  # noqa: BLE001 - SLEIGH can't decode it: nothing it lifts
+        return None
+    if not d.instructions:
+        return None
+    ins = d.instructions[0]
+    return ins.mnem, ins.body, ins.length
+
+
+def sweep(arch, code: bytes, base: int) -> list[tuple[int, int]]:
+    """A linear sweep of the code with SLEIGH: (address, length) of each instruction it decodes; bytes it
+    can't decode are stepped over (1 byte on x86, 4 on arm64) and left out."""
+    ctx, out, off = _context(arch), [], 0
+    step = 4 if arch.name == "aarch64" else 1
+    while off < len(code):
+        t = _sleigh_text(ctx, code, base, base + off)
+        if t is None or t[2] <= 0:
+            off += step
+            continue
+        out.append((base + off, t[2]))
+        off += t[2]
+    return out
+
+
+# --------------------------------------------------------------------------- LLVM side
+
+_CACHE: "OrderedDict[tuple[str, bytes], _Llvm]" = OrderedDict()
+
+
+def _remember(key, value: _Llvm) -> None:
+    _CACHE[key] = value
+    _CACHE.move_to_end(key)
+    if len(_CACHE) > _CACHE_MAX:
+        _CACHE.popitem(last=False)
+
+
+def _run(cmd: list[str], workdir: str | None, stdin: str | None) -> tuple[int, str, str]:
+    from drdoom import build, sandbox
+    kind = sandbox.current()
+    argv, pre, env, cwd = sandbox.prepare(kind, cmd, Path(workdir) if workdir else None, (), (), build._limits)
+    rc, out, err, problem = build._supervise(argv, pre, env, cwd, stdin, TIMEOUT_S)
+    if problem:
+        raise RuntimeError(f"{os.path.basename(cmd[0])} {problem}")
+    return rc, out, err
+
+
+class Unavailable(Exception):
+    """LLVM's disassembler could not be run (the check then refuses)."""
+
+
+# x86 prefixes LLVM prints as words of their own, on the instruction's line ("rep movsq") or on a line of
+# their own ("lock", then the instruction).
+_X86_PREFIXES = frozenset("lock rep repe repz repne repnz data16 data32 addr16 addr32 rex rex64 rex.w cs ds es fs "
+                          "gs ss xacquire xrelease notrack bnd".split())
+
+
+def _elf(machine: int, text: bytes, syms: Sequence[tuple[int, int]]) -> bytes:
+    """A minimal ELF64 relocatable object: .text holding `text`, one FUNC symbol per (offset, size)."""
+    shstr = b"\0.text\0.symtab\0.strtab\0.shstrtab\0"
+    strtab = bytearray(b"\0")
+    symtab = bytearray(24)
+    for i, (off, size) in enumerate(syms):
+        name = len(strtab)
+        strtab += b"i%d\0" % i
+        symtab += struct.pack("<IBBHQQ", name, 0x12, 0, 1, off, size)
+    o_text = 64
+    o_sym = (o_text + len(text) + 7) & ~7
+    o_str = o_sym + len(symtab)
+    o_shs = o_str + len(strtab)
+    o_sh = (o_shs + len(shstr) + 7) & ~7
+    body = bytearray(o_sh)
+    body[o_text:o_text + len(text)] = text
+    body[o_sym:o_sym + len(symtab)] = symtab
+    body[o_str:o_str + len(strtab)] = strtab
+    body[o_shs:o_shs + len(shstr)] = shstr
+    sh = bytes(64)
+    sh += struct.pack("<IIQQQQIIQQ", 1, 1, 6, 0, o_text, len(text), 0, 0, 16, 0)       # .text AX
+    sh += struct.pack("<IIQQQQIIQQ", 7, 2, 0, 0, o_sym, len(symtab), 3, 1, 8, 24)      # .symtab
+    sh += struct.pack("<IIQQQQIIQQ", 15, 3, 0, 0, o_str, len(strtab), 0, 0, 1, 0)      # .strtab
+    sh += struct.pack("<IIQQQQIIQQ", 23, 3, 0, 0, o_shs, len(shstr), 0, 0, 1, 0)       # .shstrtab
+    head = b"\x7fELF\x02\x01\x01" + bytes(9)
+    head += struct.pack("<HHIQQQIHHHHHH", 1, machine, 1, 0, 0, o_sh, 0, 64, 0, 0, 64, 5, 4)
+    return head + bytes(body[64:]) + sh
+
+
+_OBJDUMP_SYM = re.compile(r"^[0-9a-f]+ <i(\d+)>:$")
+_OBJDUMP_INSN = re.compile(r"^\s*[0-9a-f]+:\s((?:\s?[0-9a-f]{2}(?![0-9a-f]))+)\s+(.*)$")
+
+
+def _llvm_x86(windows: list[bytes]) -> list[_Llvm]:
+    from drdoom import build
+    text, syms = bytearray(), []
+    for w in windows:
+        syms.append((len(text), len(w)))
+        text += w
+    with tempfile.TemporaryDirectory(prefix="drdoom-decode-") as tmp:
+        obj = Path(tmp) / "code.o"
+        obj.write_bytes(_elf(62, bytes(text), syms))
+        tool = build.tool("llvm-objdump")
+        rc, out, err = _run([tool, "-d", "-z", "-M", "intel", "--no-print-imm-hex",
+                             str(obj)], tmp, None)
+    if rc != 0:
+        raise Unavailable(f"llvm-objdump failed: {err.strip()[:200]}")
+    lines: dict[int, list[tuple[int, str]]] = {}
+    cur = None
+    for line in out.splitlines():
+        m = _OBJDUMP_SYM.match(line)
+        if m:
+            cur = int(m.group(1))
+            lines[cur] = []
+            continue
+        m = _OBJDUMP_INSN.match(line)
+        if m and cur is not None:
+            lines[cur].append((len(m.group(1).split()), re.sub(r"\s*<[^>]*>$", "", m.group(2).strip())))
+    res = []
+    for i, w in enumerate(windows):
+        got = lines.get(i)
+        if not got:
+            raise Unavailable(f"llvm-objdump printed nothing for instruction {i}")
+        n, words, pre = 0, [], []
+        st = None
+        for size, txt in got:
+            n += size
+            if txt.startswith("<unknown>") or not txt:
+                st = _Llvm("invalid", n, "", " ".join(words + ["<unknown>"]))
+                break
+            words.append(" ".join(txt.split()))
+            toks = txt.lower().split()
+            while toks and toks[0] in _X86_PREFIXES:
+                pre.append(toks.pop(0))
+            if not toks:
+                continue                    # prefixes printed alone ("lock"): the instruction follows
+            st = _Llvm("ok", n, toks[0], " ".join(words), tuple(pre))
+            break
+        if st is None:                      # only prefixes up to the window's end
+            st = _Llvm("invalid", n, "", " ".join(words))
+        res.append(st)
+    return res
+
+
+_MC_WARN = re.compile(r"^<stdin>:(\d+):\d+: warning: (invalid instruction encoding|potentially undefined "
+                      r"instruction encoding)", re.M)
+
+
+def _llvm_a64(words: list[bytes]) -> list[_Llvm]:
+    from drdoom import build
+    src = "".join("[" + " ".join(f"0x{b:02x}" for b in w) + "]\n" for w in words)
+    tool = build.tool("llvm-mc")
+    rc, out, err = _run([tool, "--disassemble", "-triple=aarch64", "-mattr=+all"], None, src)
+    bad: dict[int, str] = {}
+    for m in _MC_WARN.finditer(err):
+        bad[int(m.group(1)) - 1] = "invalid" if m.group(2).startswith("invalid") else "softfail"
+    if rc != 0 and not bad:
+        raise Unavailable(f"llvm-mc failed: {err.strip()[:200]}")
+    printed = [ln.strip().replace("\t", " ") for ln in out.splitlines()
+               if ln.startswith("\t") and not ln.lstrip().startswith((".text", "//"))]
+    expected = sum(1 for i in range(len(words)) if bad.get(i) != "invalid")
+    if len(printed) != expected:
+        raise Unavailable(f"llvm-mc printed {len(printed)} instructions for {expected} valid words")
+    res, it = [], iter(printed)
+    for i in range(len(words)):
+        st = bad.get(i, "ok")
+        if st == "invalid":
+            res.append(_Llvm("invalid", 4))
+            continue
+        txt = next(it).split("//")[0].strip()
+        res.append(_Llvm(st, 4, txt.split(None, 1)[0].lower(), txt))
+    return res
+
+
+def llvm_decode(arch, windows: list[bytes]) -> list[_Llvm]:
+    """LLVM's reading of the first instruction of each window, in one process (cached by window)."""
+    key = arch.name
+    have = {}
+    with _LOCK:
+        for w in windows:
+            g = _CACHE.get((key, w))
+            if g is not None:
+                have[w] = g
+    todo = [w for w in dict.fromkeys(windows) if w not in have]
+    if todo:
+        got = _llvm_a64(todo) if arch.name == "aarch64" else _llvm_x86(todo)
+        have.update(zip(todo, got))
+    with _LOCK:
+        for w, g in have.items():
+            _remember((key, w), g)
+    return [have[w] for w in windows]
+
+
+# --------------------------------------------------------------------------- mnemonic families
+
+# SLEIGH and LLVM print one instruction under different names in three ways: a condition code has synonyms
+# (x86 jz/je, arm64 b.cs/b.hs), x86 SLEIGH writes prefixes as a suffix (ADD.LOCK, MOVSQ.REP), and one of
+# them prints an alias the other doesn't (movabs, arm64 mov for orr, uxtl for ushll #0). A name stands for
+# the set of instructions it can be an alias of (`_X86_BASES`, `_A64_ALIASES`); two names are one family
+# when their sets meet.
+# The table is the observed differences on clang output (spike/rd/decode-check.md) plus the alias lists of
+# the Intel SDM and the Arm ARM for the same instructions; it is not transitive (cmp and negs share subs,
+# neither shares anything with add).
+
+_X86_CC = {"z": "e", "nz": "ne", "c": "b", "nae": "b", "nc": "ae", "nb": "ae", "na": "be", "nbe": "a",
+           "nge": "l", "nl": "ge", "ng": "le", "nle": "g", "pe": "p", "po": "np"}
+_X86_CC_OPS = ("loop", "j", "set", "cmov")
+_X86_CC_NAMES = frozenset("o no b ae e ne be a s ns p np l ge le g".split())
+_X86_BASES = {
+    "movabs": {"mov"}, "sal": {"shl"}, "fucompi": {"fucomip"}, "fcompi": {"fcomip"},
+    "xlat": {"xlatb"},
+    # SLEIGH reads the classic prefetch hints as NOP, which is what they do architecturally. The newer
+    # ones in the same opcode space (prefetchit0/1, prefetchrst2, cldemote) stay refused.
+    **{p: {"nop"} for p in ("prefetcht0", "prefetcht1", "prefetcht2", "prefetchnta", "prefetchw", "prefetchwt1")},
+    "cmpsq": {"cmpsd"},               # SLEIGH names 48 a7 CMPSD (and lifts an 8-byte compare)
+}
+_X86_SSE_CMP = re.compile(r"^(v?)cmp(?:eq|lt|le|unord|neq|nlt|nle|ord|eq_uq|nge|ngt|false|neq_oq|ge|gt|true|eq_os|"
+                          r"lt_oq|le_oq|unord_s|neq_us|nlt_uq|nle_uq|ord_s|eq_us|nge_uq|ngt_uq|false_os|neq_os|"
+                          r"ge_oq|gt_oq|true_us)(ps|pd|ss|sd|ph|sh)$")
+_X86_PCMP = re.compile(r"^vpcmp(?:eq|lt|le|false|neq|nlt|nle|true|ge|gt)(u?)(b|w|d|q)$")
+_X86_CMPCCXADD = re.compile(r"^cmp(n?[a-z]{1,2})xadd$")
+_X86_PCLMUL = re.compile(r"^(v?)pclmul(?:lq|hq)(?:lq|hq)dq$")
+
+_A64_CC = {"cs": "hs", "cc": "lo"}
+_A64_ALIASES = {                  # alias -> the instructions it stands for (Arm ARM "alias of")
+    "mov": {"orr", "movz", "movn", "add", "umov", "ins", "dup", "dupm", "sel", "cpy", "orr.v"},
+    "movs": {"orrs", "ands"}, "cmp": {"subs"}, "cmn": {"adds"}, "tst": {"ands"}, "neg": {"sub"},
+    "negs": {"subs"}, "ngc": {"sbc"}, "ngcs": {"sbcs"}, "mvn": {"orn", "not"},
+    "lsl": {"ubfm", "lslv"}, "lsr": {"ubfm", "lsrv"}, "asr": {"sbfm", "asrv"}, "ror": {"extr", "rorv"},
+    "sxtb": {"sbfm"}, "sxth": {"sbfm"}, "sxtw": {"sbfm"}, "uxtb": {"ubfm"}, "uxth": {"ubfm"},
+    "sbfx": {"sbfm"}, "sbfiz": {"sbfm"}, "ubfx": {"ubfm"}, "ubfiz": {"ubfm"},
+    "bfi": {"bfm"}, "bfxil": {"bfm"}, "bfc": {"bfm"},
+    "mul": {"madd"}, "mneg": {"msub"}, "smull": {"smaddl"}, "umull": {"umaddl"}, "smnegl": {"smsubl"},
+    "umnegl": {"umsubl"},
+    "cset": {"csinc"}, "cinc": {"csinc"}, "csetm": {"csinv"}, "cinv": {"csinv"}, "cneg": {"csneg"},
+    "sxtl": {"sshll"}, "sxtl2": {"sshll2"}, "uxtl": {"ushll"}, "uxtl2": {"ushll2"},
+    "nop": {"hint"}, "yield": {"hint"}, "wfe": {"hint"}, "wfi": {"hint"}, "sev": {"hint"}, "sevl": {"hint"},
+    "esb": {"hint"}, "psb": {"hint"}, "tsb": {"hint"}, "csdb": {"hint"}, "bti": {"hint"},
+    "dc": {"sys"}, "ic": {"sys"}, "at": {"sys"}, "tlbi": {"sys"},
+}
+
+
+def family(arch, mnem: str) -> frozenset[str]:
+    """The instructions a mnemonic can name, for comparing SLEIGH's and LLVM's names of one instruction:
+    two mnemonics are one family when their sets meet."""
+    m = mnem.lower().strip()
+    if arch.name == "aarch64":
+        if m.startswith(("b.", "bc.")):
+            head, cc = m.split(".", 1)
+            return frozenset({f"{head}.{_A64_CC.get(cc, cc)}"})
+        return frozenset({m, *_A64_ALIASES.get(m, ())})
+    m = m.split(".", 1)[0]                                    # ADD.LOCK, MOVSQ.REP, ...
+    hit = _X86_CMPCCXADD.match(m)
+    if hit:
+        return frozenset({f"cmp{_X86_CC.get(hit.group(1), hit.group(1))}xadd"})
+    for op in _X86_CC_OPS:
+        if m.startswith(op):
+            cc = m[len(op):]
+            cc = _X86_CC.get(cc, cc)
+            if cc in _X86_CC_NAMES:
+                return frozenset({op + cc})
+    for rx, fmt in ((_X86_SSE_CMP, "{0}cmp{1}"), (_X86_PCMP, "vpcmp{0}{1}"), (_X86_PCLMUL, "{0}pclmulqdq")):
+        hit = rx.match(m)
+        if hit:
+            return frozenset({fmt.format(*hit.groups())})
+    return frozenset({m, *_X86_BASES.get(m, ())})
+
+
+def same_family(arch, sleigh_mnem: str, llvm_mnem: str) -> bool:
+    return bool(family(arch, sleigh_mnem) & family(arch, llvm_mnem))
+
+
+# --------------------------------------------------------------------------- the check
+
+Chunks = Sequence[tuple[int, bytes]]
+
+
+def check(arch, code: bytes, base: int, insns: Iterable[tuple[int, int]] | None = None,
+          parts: Chunks = ()) -> list[Problem]:
+    """Problems with the instructions at `insns` ((address, length) as SLEIGH lifted them; None: a linear
+    sweep of `code` and `parts` with SLEIGH). `code` is at `base`; `parts` are further (address, bytes)
+    chunks (split-off cold parts). An empty list: LLVM decodes every one the same way."""
+    return check_many(arch, [([(base, code), *parts], insns)])[0]
+
+
+def check_many(arch, jobs: Sequence[tuple[Chunks, Iterable[tuple[int, int]] | None]]) -> list[list[Problem]]:
+    """`check` for several pieces of code (chunks, insns) at once: one LLVM process for all of them."""
+    ctx = _context(arch)
+    rows, windows, out = [], [], []
+    for j, (chunks, insns) in enumerate(jobs):
+        chunks = sorted(chunks, key=lambda bc: bc[0])
+        starts = [b for b, _ in chunks]
+        if insns is None:
+            insns = [i for b, c in chunks for i in sweep(arch, c, b)]
+        out.append([])
+        for addr, length in sorted(set(insns)):
+            i = bisect.bisect_right(starts, addr) - 1
+            if i < 0 or addr >= chunks[i][0] + len(chunks[i][1]):
+                out[j].append(Problem(addr, "?", "", "it is outside the function's code"))
+                continue
+            b, c = chunks[i]
+            off = addr - b
+            sl = _sleigh_text(ctx, c, b, addr)
+            stext = f"{sl[0]} {sl[1]}".strip() if sl else "?"
+            rows.append((j, addr, length, c[off:off + length], sl, stext))
+            windows.append(c[off:off + (4 if arch.name == "aarch64" else X86_MAX)])
+    if not rows:
+        return out
+    try:
+        got = llvm_decode(arch, windows)
+    except Exception as e:  # noqa: BLE001 - no answer from LLVM: refuse
+        for j in sorted({r[0] for r in rows}):
+            first = min(r[1] for r in rows if r[0] == j)
+            out[j].append(Problem(first, "", "", f"LLVM's disassembler could not cross-check the code ({e})"))
+        return out
+    for (j, addr, length, raw, sl, stext), g in zip(rows, got):
+        why = _compare(arch, length, sl, g)
+        if why:
+            out[j].append(Problem(addr, stext, g.text, why, raw))
+    for probs in out:
+        probs.sort(key=lambda p: p.addr)
+    return out
+
+
+def _compare(arch, length: int, sl, g: _Llvm) -> str | None:
+    if g.status == "invalid":
+        return "LLVM's disassembler rejects the encoding"
+    if g.status == "softfail":
+        return f"LLVM's disassembler calls the encoding potentially undefined ({g.text!r})"
+    if arch.name != "aarch64" and length > X86_MAX:
+        return f"it is {length} bytes long, more than the 15 an x86 instruction may have"
+    if g.length != length:
+        return f"LLVM decodes {g.length} bytes ({g.text!r}) where Ghidra decodes {length}"
+    if sl is None:
+        return "Ghidra's disassembler gives no text for it"
+    if not same_family(arch, sl[0], g.mnem):
+        return f"LLVM decodes another instruction ({g.text!r})"
+    return _reserved(arch, sl, g)
+
+
+# Encodings both decoders accept that the architecture leaves undefined (found by running the random sweep
+# on the CPU, spike/rd/decode-check.md).
+_X86_STRING = re.compile(r"^(?:movs|stos|lods|cmps|scas|ins|outs)[bwdq]?$")
+_X86_BRANCH = re.compile(r"^(?:ret|retq|jmp|call|j[a-z]+)$")      # rep ret, bnd jmp: compilers emit these
+_A64_WRITEBACK = re.compile(r"^(?:st|ld)\w*\s+([wx])(\d+)(?:,\s*[wx](\d+))?,\s*\[x(\d+)(?:,[^\]]*\]!|\],)", re.I)
+
+
+def _reserved(arch, sl, g: _Llvm) -> str | None:
+    mnem, body = sl[0].lower(), sl[1].lower()
+    if arch.name == "aarch64":
+        m = _A64_WRITEBACK.match(f"{mnem} {body}")
+        if m and (m.group(2) == m.group(4) or m.group(3) == m.group(4)):
+            return ("it writes back into the base register it also loads or stores (CONSTRAINED UNPREDICTABLE "
+                    "in the Arm ARM; an Apple M-series CPU traps)")
+        return None
+    reps = [p for p in g.prefixes if p.startswith("rep")]
+    if reps and not _X86_STRING.match(g.mnem) and not _X86_BRANCH.match(g.mnem):
+        return (f"it has a {reps[0]} prefix on an instruction that defines none (reserved in the Intel SDM; "
+                f"Rosetta 2 traps)")
+    if g.mnem == "mov" and re.match(r"^cs\s*,", body):
+        return "it moves into CS, which raises #UD"
+    return None
+
+
+def check_programs(progs: Sequence) -> list[list[Problem]]:
+    """Problems with every instruction each symex.Program has lifted so far, in one LLVM process. All the
+    programs must be of one architecture."""
+    if not progs:
+        return []
+    jobs = [([(p.base, p.code), *p.parts], [(a, i.length) for a, i in p._cache.items()]) for p in progs]
+    return check_many(progs[0].arch, jobs)
+
+
+def reason(problems: Sequence[Problem], who: str = "") -> str:
+    p = problems[0]
+    more = f" (and {len(problems) - 1} more)" if len(problems) > 1 else ""
+    return f"{REASON}{' in ' + who if who else ''}: {p}{more}"
