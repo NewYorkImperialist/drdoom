@@ -779,7 +779,8 @@ hidden pointer, a frame the two versions lay out differently), that covers:
   cannot match"): on hardware with pointer authentication a check that fails traps, and on a
   core without it `retaa` and `retab` are undefined instructions. A function is refused the
   same way when a signed value is used before it is authenticated (computed with, compared,
-  stored outside the frame, passed or returned). The signing and checking clang and GCC emit in
+  stored outside the frame, passed or returned, or left in x30 at a jump out of the function, conditional
+  or through a register). The signing and checking clang and GCC emit in
   prologues and epilogues pair up and still prove. A callee that can see the frame sees the
   saved return address as the unsigned one, as the recovered version saves it;
 - arm64 instructions that Ghidra's instruction semantics get wrong: the atomic instructions

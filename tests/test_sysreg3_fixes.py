@@ -112,3 +112,64 @@ def test_call_through_a_pointer_to_another_function_still_proves():
     b = b.replace(b"\x48\x89\xE0", b"\x31\xC0\x90")
     r = check(X86_64, a, b, S(8, [8]), rodata=[(G, (0x300000).to_bytes(8, "little"))])
     assert r.verdict == PROVEN, (r.verdict, r.reason)
+
+
+# ---- B and F3 (sysreg2-review B, merge4-redteam F3): arm64 tail calls compare x30 (the address the callee
+# returns to), and a signed x30 may not leave the function by a conditional or indirect jump either.
+
+TAIL = "movz x16, #0x20, lsl #16; br x16"
+
+
+def a64_at(text: str, base: int, g: int = 0x104000) -> bytes:
+    """Assembled and linked at `base`, with the symbol g at `g` (for direct and conditional jumps to it)."""
+    from drdoom import build
+    mc = shutil.which("llvm-mc") or shutil.which("llvm-mc-18") or build.tool("llvm-mc")
+    oc = shutil.which("llvm-objcopy") or shutil.which("llvm-objcopy-18") or build.tool("llvm-objcopy")
+    with tempfile.TemporaryDirectory() as d:
+        s, o, e, b = (os.path.join(d, n) for n in ("a.s", "a.o", "a.elf", "a.bin"))
+        with open(s, "w") as f:
+            f.write(".text\n" + text.replace(";", "\n") + "\n")
+        subprocess.run([mc, "-triple=aarch64", "-mattr=+pauth", "-filetype=obj", "-o", o, s], check=True)
+        subprocess.run([build.tool("ld.lld"), "-o", e, o, f"-Ttext={base:#x}", f"--defsym=g={g:#x}", "-e", "0",
+                        "--image-base=0"], check=True, capture_output=True)
+        subprocess.run([oc, "-O", "binary", "--only-section=.text", e, b], check=True)
+        with open(b, "rb") as f:
+            return f.read()
+
+
+def test_arm64_tail_call_compares_x30():
+    r = check(AARCH64, a64_asm(f"mov x30, x1; {TAIL}"), a64_asm(TAIL), S(4, [4, 8]), {G: S(4, [4])})
+    assert r.verdict == COUNTEREXAMPLE and "x30" in r.reason, (r.verdict, r.reason)
+
+
+def test_arm64_tail_call_with_x30_restored_still_proves():
+    a = f"stp x29, x30, [sp, #-16]!; mov x29, sp; add w0, w0, #1; ldp x29, x30, [sp], #16; {TAIL}"
+    b = f"add w0, w0, #1; {TAIL}"
+    r = check(AARCH64, a64_asm(a), a64_asm(b), S(4, [4]), {G: S(4, [4])})
+    assert r.verdict == PROVEN, (r.verdict, r.reason)
+
+
+def test_signed_x30_at_an_indirect_tail_call_is_refused():
+    r = check(AARCH64, a64_asm(f"paciasp; {TAIL}"), a64_asm(TAIL), S(4, [4, 8]), {G: S(4, [4])})
+    assert r.verdict == UNSUPPORTED and "is in x30" in r.reason, (r.verdict, r.reason)
+
+
+@pytest.mark.parametrize("a,b", [
+    ("paciasp; cbz w0, g; autiasp; add w0, w0, #1; ret", "cbz w0, g; add w0, w0, #1; ret"),
+    ("paciasp; tbz w0, #0, g; autiasp; add w0, w0, #1; ret", "tbz w0, #0, g; add w0, w0, #1; ret"),
+    ("paciasp; cmp w0, #0; b.eq g; autiasp; add w0, w0, #1; ret", "cmp w0, #0; b.eq g; add w0, w0, #1; ret"),
+], ids=["cbz", "tbz", "b.eq"])
+def test_signed_x30_at_a_conditional_tail_call_is_refused(a, b):
+    rb = 0x108000
+    r = equiv.check(AARCH64, equiv.Version(a64_at(a, 0x100000), 0x100000, "original"),
+                    equiv.Version(a64_at(b, rb), rb, "recompiled"), S(4, [4]), callee_sigs={0x104000: S(4, [4])})
+    assert r.verdict == UNSUPPORTED and "is in x30" in r.reason, (r.verdict, r.reason)
+
+
+def test_conditional_tail_call_after_authentication_still_proves():
+    rb = 0x108000
+    a = "paciasp; autiasp; cbz w0, g; add w0, w0, #1; ret"
+    b = "cbz w0, g; add w0, w0, #1; ret"
+    r = equiv.check(AARCH64, equiv.Version(a64_at(a, 0x100000), 0x100000, "original"),
+                    equiv.Version(a64_at(b, rb), rb, "recompiled"), S(4, [4]), callee_sigs={0x104000: S(4, [4])})
+    assert r.verdict == PROVEN, (r.verdict, r.reason)

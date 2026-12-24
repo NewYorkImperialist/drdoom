@@ -8,7 +8,8 @@ observable behaviour:
     can't use and what a labelled relaxation leaves out, Result.relaxed, and so does a variadic one past its
     named parameters, only with the label "varargs"; on x86-64 also AL, the vector-register count, where the
     callee may be variadic: Differ._al_parts),
-  * the same exit kind (return, tail call, or a call that never returns) and return target; on a path that
+  * the same exit kind (return, tail call, or a call that never returns) and return target (at an arm64 tail
+    call, x30, where the tail callee returns to); on a path that
     ends in a call that never returns, the calls up to and including it, with what each callee sees, and
     nothing after it,
   * the same return value at the width the function's Signature gives,
@@ -1205,6 +1206,10 @@ class Differ:
                 r2, n2 = self.arch.ret_reg2, self.sig.ret_bytes - 8
                 out.append(("return value (second register)", _width(pa.regs[r2], n2) != _width(pb.regs[r2], n2)))
             out.extend(self._float_return_parts(pa, pb))
+        link = self.arch.link_reg
+        if pa.kind == "tailcall" and link and link in pa.regs and link in pb.regs:
+            # arm64: the address the tail callee returns to (x86-64's is in memory, compared below).
+            out.append((f"return address ({link}) at the tail call", pa.regs[link] != pb.regs[link]))
         if pa.kind != "fault":          # at a trap only the calls made and memory written so far are observable
             for name in self.arch.callee_saved:
                 out.append((f"callee-saved {name}", pa.regs[name] != pb.regs[name]))

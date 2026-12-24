@@ -2008,6 +2008,14 @@ class Executor:
         if st.returns:
             # As _tailcall: the open activations' frames would still be live below this one.
             raise Unsupported("a jump out of the function inside a recursive call that is being unrolled")
+        if self._signed:
+            # Every jump out (b, a taken cbz/tbz/b.cond, br; _pac_escape sees only the plain b) hands the callee
+            # what a call does, and x30 is where it returns to (merge4-redteam F3, sysreg2-review B).
+            bad = [n for n in (*self.arch.arg_regs, *self.arch.vector_arg_regs, "x30")
+                   if self._holds_signed(st, self.regs[n])]
+            if bad:
+                raise Unsupported(f"a jump out of the function to {t}: {_PAC_NO} (a signed return address is in "
+                                  f"{', '.join(bad)} at a tail call before it is authenticated)")
         if self._ends_here(t, jump=True):
             return self._call(st, t, noreturn_tail=True)[1]
         return self._tailcall(st, target)
@@ -2625,6 +2633,9 @@ class Executor:
 
     def _exit(self, st: State, kind: str, ret_target: z3.BitVecRef | None) -> PathResult:
         regs = self._observed_regs(st)
+        if kind == "tailcall" and self.arch.link_reg:
+            # arm64: the tail callee returns to x30 (equiv compares it; sysreg2-review B).
+            regs[self.arch.link_reg] = self.reg(st, self.arch.link_reg)
         target = None if ret_target is None else simplify(self._addr64(ret_target))
         # A path that ends at a call that never returns never comes back to a self-call site: not checked.
         if self.self_sig is not None and self.self_mode == "call" and kind not in ("fault", "noreturn"):
