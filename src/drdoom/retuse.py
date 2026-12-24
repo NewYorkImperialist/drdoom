@@ -20,6 +20,7 @@ from typing import Callable
 
 import pypcode
 
+from . import decode_check
 from .arch import Arch
 
 MAX_SCAN = 32                 # instructions to scan after each call
@@ -38,6 +39,22 @@ class ReturnUse:
     width: int                # bytes of the return register some caller reads (0: no caller reads it)
     sites: int                # direct call sites found
     readers: list[int]        # addresses of the call sites whose caller reads the value
+    unreadable: str = ""      # why the answer is "all of it": LLVM decodes some code otherwise (`unreadable`)
+
+
+def unreadable(arch: Arch, functions: dict[int, CodeRange], skip: int | None = None) -> str:
+    """Why the binary's code can't be read as SLEIGH reads it ('' when it can): decode_check's problems in
+    any function but `skip`'s (the function asked about, whose own code the proof and the testing check). Any
+    other function counts, as a call can hide in bytes SLEIGH misreads (decode-check-review.md F2:
+    `66 66 b8 00 00 89 03` is a mov of an immediate to SLEIGH and `mov ax, 0; mov [rbx], eax` to the CPU,
+    which reads the callee's result). Each answer here is then the safe one: every byte is read. The whole
+    binary goes to LLVM once (decode_check.check_functions remembers the answer)."""
+    probs = decode_check.check_functions(arch, [(r.start, r.code) for r in functions.values()])
+    own = functions.get(skip) if skip is not None else None
+    if own is not None:
+        probs = [p for p in probs if p.why.startswith(decode_check.UNAVAILABLE)
+                 or not own.start <= p.addr < own.start + len(own.code)]
+    return decode_check.reason(probs, "the binary's code") if probs else ""
 
 
 class _Lifter:
@@ -151,6 +168,9 @@ def return_use(arch: Arch, target: int, functions: dict[int, CodeRange], depth: 
     to ask about instead (arch.ret_reg2: the second half of a 9-16 byte result; signature review 9 F1).
     """
     lifter = _Lifter(arch, reg)
+    why = unreadable(arch, functions, skip=target)
+    if why:
+        return ReturnUse(lifter.ret_hi - lifter.ret_lo, 0, [], why)
     return _use(lifter, target, functions, depth, set(), noreturn)
 
 
@@ -391,6 +411,7 @@ class DemandAnalysis:
         self._entry: dict[int, _St] = {}
         self._busy: set[int] = set()
         self._nr: dict[int, bool] = {}
+        self._unread: dict = {}                      # `unreadable` by skipped entry (shared by `with_open`)
         self._ret_vn = self.regs[arch.ret_reg]
         arg = list(arch.arg_regs)
         if arch.name == "x86_64":
@@ -438,10 +459,19 @@ class DemandAnalysis:
                 self._nr[target] = False
         return self._nr[target]
 
+    def unreadable(self, skip: int | None = None) -> str:
+        """`unreadable` for the analysed functions: when not '', the answers that rest on them are the safe
+        ones. A function's demanded result skips its own code; the registers a function reads do not."""
+        if skip not in self._unread:
+            self._unread[skip] = unreadable(self.arch, self.functions, skip)
+        return self._unread[skip]
+
     def ret_demand(self, target: int, depth: int = 0) -> DemandedBits:
         """Union of the bits of `target`'s return value that its callers demand."""
         if target in self._ret:
             return self._ret[target]
+        if self.unreadable(target):
+            return DemandedBits(FULL, FULL, [], True, [self.unreadable(target)])
         if self.never_returns(target):
             # Nothing comes back from it, so no caller can read a result.
             return DemandedBits(0, 0, [], False, ["it never returns"])
@@ -513,7 +543,7 @@ class DemandAnalysis:
 
     def _entry_state(self, entry: int) -> _St:
         if entry not in self._entry:
-            if entry in self._busy or entry not in self.functions:
+            if entry in self._busy or entry not in self.functions or self.unreadable():
                 return self._all_args()
             self._busy.add(entry)
             try:
