@@ -12,6 +12,8 @@ from drdoom.equiv import COUNTEREXAMPLE, PROVEN, check_lemmas
 from drdoom.symex import Signature
 from tests.helpers import original, prove
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 TARGET = (Path(__file__).parent.parent / "spike" / "target.c").read_text()
 S = Signature
 

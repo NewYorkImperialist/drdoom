@@ -23,6 +23,8 @@ from tests.fakes import FakeScribe, answer, fake_analyze
 from tests.helpers import original
 from tests.test_prover import CASES, TARGET
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 FAST = pipeline.Options(timeout_ms=30000, fuzz_proven=20, fuzz_tested=60)   # TESTED needs verify.MIN_CONCLUSIVE
 ALL = ["clamp", "abs_diff", "rotl32", "scaled_clamp", "bump"]
 

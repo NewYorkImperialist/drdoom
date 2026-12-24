@@ -124,6 +124,7 @@ _SLIDE_ORIG: dict[str, object] = {}
 
 # x86-64 `slide` (packssdw after pcmpgtd/pxor/shift tricks) proves too, but takes ~40 s of solver time;
 # packssdw is covered by test_simd_userops_match_reference instead.
+@pytest.mark.slow  # long vector proofs; CI runs them nightly (.github/workflows/slow.yml)
 @pytest.mark.parametrize("target,name", [("aarch64-macho", "slide"), ("aarch64-macho", "slide16"),
                                          ("x86_64-elf", "slide16")])
 def test_vectorized_saturating_code_is_proven(target, name):

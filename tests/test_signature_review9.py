@@ -14,6 +14,8 @@ import pytest
 from drdoom import cproto, pipeline
 from tests.test_types_from_ir import assert_not_proven, check
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 X, AE, AM = "x86_64-elf", "aarch64-elf", "aarch64-macho"
 
 # ------------------------------------------------------------------ F4: Ghidra's float type names

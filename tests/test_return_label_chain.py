@@ -27,6 +27,8 @@ from drdoom.persona import Output
 from tests.fakes import FakeScribe, answer, fake_analyze
 from tests.helpers import original
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 # x86-64: two of inner's 8 arguments go on the stack. arm64: two of its 10.
 INNER = {
     "x86_64-elf": ("__attribute__((noinline)) int inner(void *p, int level, int m, int w, int ml, int st,\n"

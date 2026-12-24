@@ -26,6 +26,8 @@ from tests.fakes import FakeScribe, answer, fake_analyze
 from tests.helpers import original
 from tests.test_types_from_ir import check
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 PLAIN = pipeline.PROVEN          # the verdict that carries no label
 TARGETS = ["x86_64-elf", "aarch64-elf"]
 

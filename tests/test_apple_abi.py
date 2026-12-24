@@ -14,6 +14,8 @@ from drdoom.symex import Signature
 from tests.fakes import FakeScribe, answer, fake_analyze
 from tests.helpers import original, prove_and_replay
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 S = Signature
 APPLE = contract.APPLE_ARM64
 

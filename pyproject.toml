@@ -64,4 +64,7 @@ include = ["src/drdoom", "tests", "examples", "spike/target.c", "README.md", "LI
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["slow: takes minutes (builds a whole library first, e.g. the survey scripts); deselect with -m 'not slow'"]
+addopts = "--strict-markers"
+markers = [
+    "slow: long tests (whole prover files, survey scripts that build a library first); CI runs them nightly in shards, the rest on every push",
+]

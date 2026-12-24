@@ -19,6 +19,8 @@ from drdoom.persona import Output
 from tests.fakes import FakeScribe, answer, fake_analyze
 from tests.helpers import original
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 TARGETS = ["x86_64-elf", "aarch64-elf"]
 OPTIONS = pipeline.Options(max_repairs=0, timeout_ms=60000, fuzz_tested=200)
 W = "__attribute__((noinline, weak)) "

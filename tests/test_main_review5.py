@@ -25,6 +25,8 @@ from drdoom.symex import Signature as S
 from tests.helpers import original, prove
 from tests.test_types_from_ir import assert_not_proven, check
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 ALL = ["x86_64-elf", "aarch64-elf", "aarch64-macho"]
 ARM = ["aarch64-elf", "aarch64-macho"]
 

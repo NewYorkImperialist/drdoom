@@ -8,10 +8,14 @@ from __future__ import annotations
 
 import random
 
+import pytest
+
 from drdoom import equiv, replay, verify
 from drdoom.arch import X86_64
 from drdoom.symex import Signature
 from tests.test_replay_model import A_BASE, CALL_H, H, pair
+
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
 
 SP = 0x7100_0000_0008
 RET = (0x5000_0000_0000).to_bytes(8, "little")

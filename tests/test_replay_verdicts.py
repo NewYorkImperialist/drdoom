@@ -15,6 +15,8 @@ from tests.test_mcp_ux import prove_args
 from tests.test_pipeline import bad, good, run
 from tests.test_pipeline import x86  # noqa: F401 - fixture
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 
 @pytest.fixture(autouse=True)
 def isolated_home(tmp_path, monkeypatch):

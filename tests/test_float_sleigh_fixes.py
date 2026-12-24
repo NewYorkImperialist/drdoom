@@ -40,6 +40,8 @@ from drdoom.arch import AARCH64, X86_64
 from drdoom.equiv import UNSUPPORTED
 from drdoom.symex import Signature as S
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 OP = pypcode.OpCode
 LANG = {"aarch64": AARCH64.sleigh, "x86_64": X86_64.sleigh}
 

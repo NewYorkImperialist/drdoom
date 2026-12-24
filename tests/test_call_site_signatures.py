@@ -22,6 +22,8 @@ from drdoom.symex import Program
 from drdoom.symex import Signature as S
 from tests.helpers import _pair, original
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 TARGETS = ["x86_64-elf", "aarch64-elf"]
 targets = pytest.mark.parametrize("target", TARGETS)
 

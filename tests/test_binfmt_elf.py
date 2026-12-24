@@ -21,6 +21,9 @@ from drdoom.equiv import PROVEN
 from drdoom.symex import Signature as S
 from tests.helpers import _pair, clang_major, original
 
+# The text-relocation proofs take most of this file's time; CI runs them nightly (.github/workflows/slow.yml).
+SLOW = pytest.mark.slow
+
 TARGET = {"x86_64": "x86_64-linux-gnu", "aarch64": "aarch64-linux-gnu"}
 P64K = ["-z", "common-page-size=65536", "-z", "max-page-size=65536"]   # RELRO padded to 64 KiB
 
@@ -143,6 +146,7 @@ def _textrel_so(arch: str) -> Path:
     return _build([(TR_DATA, "-fno-pic"), (TR_CODE, "-fPIC")], ["-z", "notext"], TARGET[arch])
 
 
+@SLOW
 @pytest.mark.parametrize("arch", ["x86_64", "aarch64"])
 def test_textrel_in_rodata_is_resolved(arch):
     """The file holds placeholders (zero) in rtab; the loader writes &a and &gv there."""
@@ -151,6 +155,7 @@ def test_textrel_in_rodata_is_resolved(arch):
     _facts_are_mapped_read_only(im)
 
 
+@SLOW
 @pytest.mark.parametrize("arch", ["x86_64", "aarch64"])
 def test_textrel_wrong_claim_is_not_proven(arch):
     """Was PROVEN: g0() == 0 (the file's placeholder), and the true answer got a COUNTEREXAMPLE."""
@@ -173,6 +178,7 @@ def test_symbol_textrel_in_rodata_is_unknown():
 TRTEXT = "__attribute__((visibility(\"%s\"))) int gv[2];\nlong g(void) { return (long)&gv[1]; }\n"
 
 
+@SLOW
 def test_relative_textrel_in_code_is_patched():
     """movabs rax, imm64 with R_X86_64_RELATIVE: the loader writes &gv[1] into the instruction."""
     im = binfmt.load(_build([(TRTEXT % "hidden", "-fno-pic -mcmodel=large")], ["-z", "notext"]))

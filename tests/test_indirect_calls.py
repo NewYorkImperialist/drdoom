@@ -26,6 +26,8 @@ from tests.helpers import original, prove
 from tests.test_holes_u3 import assert_not_plain_proven, assert_plain_proven
 from tests.test_types_from_ir import check
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 TARGETS = ["x86_64-elf", "aarch64-elf"]
 targets = pytest.mark.parametrize("target", TARGETS)
 

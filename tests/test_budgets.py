@@ -14,6 +14,8 @@ from drdoom.equiv import BOUNDED, COUNTEREXAMPLE, PROVEN, UNKNOWN
 from drdoom.symex import Signature as S
 from tests.helpers import _pair, original
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 # x86-64: lea eax, [rdi+rdi]; ret   vs   add edi, edi; mov eax, edi; ret
 DOUBLE_A = bytes.fromhex("8d043f" "c3")
 DOUBLE_B = bytes.fromhex("01ff" "89f8" "c3")

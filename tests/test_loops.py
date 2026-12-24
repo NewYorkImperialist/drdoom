@@ -13,6 +13,8 @@ from drdoom.equiv import BOUNDED, COUNTEREXAMPLE, LOOP, PROVEN, check_lemmas
 from drdoom.symex import Signature as S
 from tests.helpers import _pair, original, prove_and_replay
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 TARGET = (Path(__file__).parent.parent / "spike" / "target.c").read_text()
 H = "#include <stdint.h>\n#include <stddef.h>\n"
 

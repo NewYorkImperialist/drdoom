@@ -14,6 +14,8 @@ import pytest
 from drdoom import pipeline
 from tests.test_types_from_ir import check
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 ALL = ["x86_64-elf", "aarch64-elf", "aarch64-macho"]
 ELF = ["x86_64-elf", "aarch64-elf"]
 LABEL = "no vector argument register (floating-point argument) that the recovered C doesn't pass a value in"

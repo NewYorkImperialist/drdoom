@@ -19,6 +19,8 @@ from drdoom import build, contract, cproto, equiv, pipeline
 from drdoom.scribe import Callee, DataRef, ScribeRequest, ScribeResult
 from tests.helpers import original
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 FAST = pipeline.Options(timeout_ms=30000, fuzz_proven=20, fuzz_tested=120)  # TESTED needs verify.MIN_CONCLUSIVE conclusive runs
 BOTH = ["x86_64-elf", "aarch64-macho"]
 U = "union U { long l; double d; };\n"

@@ -7,7 +7,11 @@ from __future__ import annotations
 import subprocess
 import sys
 
+import pytest
+
 from tests.test_decompile import GHIDRA, needs_ghidra
+
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
 
 SCRIPT = """
 import faulthandler, sys, threading, gc

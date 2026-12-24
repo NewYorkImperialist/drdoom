@@ -25,6 +25,8 @@ from drdoom.symex import Signature as S
 from tests import realrun
 from tests.helpers import _pair, original
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 NI = ("#define OPQ(x) ({ __typeof__(x) _t = (x); __asm__ volatile(\"\" : \"+r\"(_t)); _t; })\n"
       "#define ESC(p) __asm__ volatile(\"\" : : \"r\"(p) : \"memory\")\n"
       "__attribute__((noinline)) ")

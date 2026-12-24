@@ -20,6 +20,8 @@ from tests.test_mcp import c_of, call, prototype, store_for, text
 from tests.test_pipeline import ALL
 from tests.test_prover import TARGET
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 
 @pytest.fixture(scope="module")
 def x86():

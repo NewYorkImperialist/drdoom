@@ -18,6 +18,8 @@ from drdoom import build, equiv, replay, verify
 from drdoom.arch import X86_64
 from drdoom.symex import Signature
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 A_BASE, B_BASE = 0x400000, 0x6000_0000_0000
 H, G, RO = 0x401000, 0x404000, 0x402000          # a callee, a global, read-only data (outside both functions)
 
