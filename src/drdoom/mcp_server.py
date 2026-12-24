@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Annotated, Any, Callable
 
 import anyio.from_thread
+import anyio.lowlevel
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
@@ -375,9 +376,21 @@ class Session:
             self._ret_use = pipeline.return_use_lookup(self.image, self.funcs)
         ctx = pipeline.CheckContext(self.image, self.base, Path(self.work.name), self.options, self._ret_use,
                                     contract.abi_of(self.image))
+        now = {"phase": "compile", "since": time.monotonic()}
+
         def phase(p: str) -> None:
+            now.update(phase=p, since=time.monotonic())
             if progress is not None:
                 progress(f"{PHASE_TEXT.get(p, p)}: {cand.name} for {self.shown(e)} @ {e:#x} (attempt {rnd + 1})")
+        stop = threading.Event()
+
+        def heartbeat() -> None:
+            # A proof can run for many minutes in one phase: say it is still going.
+            while not stop.wait(HEARTBEAT_S):
+                progress(f"{PHASE_TEXT.get(now['phase'], now['phase'])}: {cand.name} for {self.shown(e)} @ {e:#x} "
+                         f"(attempt {rnd + 1}), {time.monotonic() - now['since']:.0f} s so far")
+        if progress is not None:
+            threading.Thread(target=heartbeat, name="drdoom-heartbeat", daemon=True).start()
         try:
             check = (pipeline._reject(rep, rnd, early) if (early := precheck(cand, callees)) else
                      pipeline.check_candidate(ctx, rep, rnd, request, cand, code, callee_sigs,
@@ -392,6 +405,8 @@ class Session:
             rep.verdict, rep.detail = FAILED, f"internal error: {type(err).__name__}: {err}"
             rep.rounds.append(Round(rnd, "internal", "error", rep.detail))
             check = pipeline.Check(False, "internal error", f"drdoom internal error: {type(err).__name__}: {err}")
+        finally:
+            stop.set()
         problem = build_setup_problem(check, cand.c_source, self.probe_build)
         if problem:
             raise SetupProblem(problem)      # nothing is recorded: the attempt doesn't count against the C
@@ -493,7 +508,11 @@ class Session:
         else:
             for suffix in pipeline.CERT_SUFFIXES:
                 self.out.unlink(f"{stem}{suffix}")
-        if rep.verdict == PROVER_BUG:
+        if rep.verdict not in FINAL:
+            # A failed attempt's name and prototype are not given to callers: they would be told to call a
+            # function by a name nothing has checked (and it is listed as recovered).
+            self.pipe.recovered.pop(e, None)
+            self.pipe.sigs.pop(e, None)
             return
         try:
             if cproto.prototype_name(cand.prototype) == cand.name:
@@ -601,7 +620,7 @@ class Session:
                                          if k in pipeline.CERT_SUFFIXES[1:]}
             else:
                 rep.certificate, rep.certificate_extra = None, {}
-            if rep.verdict != PROVER_BUG and _NAME_OK.fullmatch(rep.name) and _plain_prototype(rep.prototype):
+            if rep.verdict in FINAL and _NAME_OK.fullmatch(rep.name) and _plain_prototype(rep.prototype):
                 try:
                     if cproto.prototype_name(rep.prototype) == rep.name:
                         sig = pipeline.caller_signature(rep)
@@ -1043,12 +1062,20 @@ def progress_reporter(ctx: Context | None) -> ProgressFn | None:
     if ctx is None:
         return None
     count = 0
+    try:
+        # The event loop's token, so a thread anyio didn't start (drdoom_prove's heartbeat) can report too.
+        token = anyio.from_thread.run_sync(anyio.lowlevel.current_token)
+    except Exception:  # noqa: BLE001 - not in an anyio worker thread (a test calling the function directly)
+        token = None
+    lock = threading.Lock()
 
     def report(message: str) -> None:
         nonlocal count
-        count += 1
+        with lock:
+            count += 1
+            n = count
         try:
-            anyio.from_thread.run(ctx.report_progress, count, None, message)
+            anyio.from_thread.run(ctx.report_progress, n, None, message, token=token)
         except Exception:  # noqa: BLE001 - no event loop to send on, client gone, ...
             log.debug("progress notification not sent: %s", message, exc_info=True)
     return report
@@ -1062,6 +1089,15 @@ def _result(text: str, data: dict[str, Any], message: str | None = None, is_erro
     data = {"message": text if message is None else message, **data}
     return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=data,
                           is_error=is_error)
+
+
+def _with_open_sandbox(text: str, data: dict[str, Any], message: str | None) -> tuple[str, dict[str, Any], str | None]:
+    """drdoom_open's result with the unsandboxed warning when the sandbox is off (its notes are its own)."""
+    if not sandbox.opted_out():
+        return text, data, message
+    data["sandbox"] = "unsandboxed"
+    tail = "\n\n" + UNSANDBOXED
+    return text + tail, data, (None if message is None else message + tail)
 
 
 def _with_notes(text: str, data: dict[str, Any], message: str | None,
@@ -1272,13 +1308,13 @@ def create_server(store: Store | None = None) -> MCPServer:
             head = (f"{s.binary} ({s.image.arch.name}): {len(s.order)} functions, callees first. "
                     f"Output: {s.out_dir}\n{_counts_line(counts)}\n{note}{page.note('drdoom_open')}")
             nxt_text = s.next_text(nxt)
-            return _result(f"{head}\n{_table(s, page.offset, page.stop)}\n\n{nxt_text}",
+            return _result(*_with_open_sandbox(f"{head}\n{_table(s, page.offset, page.stop)}\n\n{nxt_text}",
                            {"binary": str(s.binary), "arch": s.image.arch.name,
                             "out_dir": str(s.out_dir), "counts": counts, "notes": notes,
                             **s.gap_fields(page),
                             "next": f"{nxt:#x}" if nxt is not None else None, "next_step": nxt_text,
                             **page.fields(s)},
-                           message=f"{head}{nxt_text}")
+                           f"{head}{nxt_text}"))
 
     @server.tool(annotations=ro, structured_output=False)       # prose: JSON would only escape it
     def drdoom_function(binary: BinaryArg, function: FunctionArg, part: PartArg = 1) -> str:
@@ -1417,7 +1453,7 @@ def create_server(store: Store | None = None) -> MCPServer:
                                     globals=[GlobalRef(name=g.name, address=g.address) for g in globals or []],
                                     callees_used=list(callees_used or []), notes=notes, entry=e, model="mcp")
             except ValueError as err:
-                raise ToolError(f"bad arguments: {err}") from None
+                raise ToolError(_argument_problem(err, globals or [])) from None
             try:
                 rep, check, st = s.prove(e, cand, progress)
             except SetupProblem as err:
@@ -1432,7 +1468,8 @@ def create_server(store: Store | None = None) -> MCPServer:
         """Progress for a binary: every function in call-graph order with its status, `verdict_text` (the
         verdict as it must be shown, with its loop bound K or assumption) and recovered name, totals, the
         output directory, `coverage` (whether code outside the listed functions is only padding) and `caveat`
-        (say it with the results). Writes report.json and SUMMARY.md there
+        (say it with the results), and `next` / `next_step` (the function to do next, if any). Writes
+        report.json and SUMMARY.md there
         (always for every function; the list in this result comes in pages: `offset`, `limit`,
         `next_offset`)."""
         _check_sizes(binary=binary)
@@ -1447,20 +1484,41 @@ def create_server(store: Store | None = None) -> MCPServer:
                 raise ToolError(f"could not write the report: {err}") from None
             counts = _counts(s)
             covered, _ = s.coverage()
+            nxt = s.next_todo()
+            nxt_text = s.next_text(nxt)
             head = (f"{s.binary}: {len(s.order)} functions; {_counts_line(counts)}\n"
                     f"Output: {s.out_dir} (report: {path.name}, summary: {summary.name})\n"
                     + (f"{covered}\n" if covered else "") + f"{page.note('drdoom_status')}")
             return _result(*_with_notes(
-                f"{head}\n{_table(s, page.offset, page.stop)}\n\n{CAVEAT}",
+                f"{head}\n{_table(s, page.offset, page.stop)}\n\n{nxt_text}\n\n{CAVEAT}",
                 {"binary": str(s.binary), "out_dir": str(s.out_dir), "report": s.rel(path),
                  "summary": s.rel(summary), "counts": counts, "coverage": covered or None,
-                 **s.gap_fields(page), "caveat": CAVEAT, **page.fields(s)},
-                f"{head}{CAVEAT}", []))
+                 **s.gap_fields(page), "caveat": CAVEAT,
+                 "next": f"{nxt:#x}" if nxt is not None else None, "next_step": nxt_text, **page.fields(s)},
+                f"{head}{nxt_text}\n{CAVEAT}", []))
 
     return server
 
 
 _FIX = "Fix the C and call drdoom_prove again with the complete translation unit."
+
+
+def _argument_problem(err: ValueError, globals: list) -> str:
+    """A plain sentence for arguments ScribeResult refuses (pydantic's text names its own internals)."""
+    bad = []
+    for g in globals:
+        try:
+            int(g.address.strip(), 16)
+        except ValueError:
+            bad.append(f"{g.name[:60]!r} has address {g.address[:60]!r}")
+    if bad:
+        return (f"bad globals: {'; '.join(bad)}, which is not a hex address. Give each extern's address in hex "
+                "exactly as listed under <data_refs> or <strings>, e.g. \"0x100008010\". Nothing was checked.")
+    errors = getattr(err, "errors", None)
+    if callable(errors):
+        parts = [f"{'.'.join(str(x) for x in e.get('loc', ()))}: {e.get('msg', '')}" for e in errors()]
+        return f"bad arguments: {'; '.join(parts)[:500]}. Nothing was checked."
+    return f"bad arguments: {str(err)[:500]}. Nothing was checked."
 
 
 def _setup_result(s: Session, e: int, problem: str) -> CallToolResult:
@@ -1512,6 +1570,8 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
         elif rep.verdict == BOUNDED:
             body = (f"Not a full proof: {rep.detail}.\n{wrote}\n"
                     f"Callers now get: {rep.prototype}")
+            step = (f"Done, as {shown}: proven only for inputs whose loops stay within the bound; always show it "
+                    f"with K, never as plain PROVEN. {nxt_text}")
         elif rep.verdict in (PROVEN_ASSUMING, BOUNDED_ASSUMING):
             within = " within the loop bound" if rep.verdict == BOUNDED_ASSUMING else ""
             body = (f"Proven{within}, but only under an assumption drdoom cannot check: {'; '.join(rep.assumes)}. "

@@ -524,3 +524,92 @@ def test_clean_escapes_c1_controls_and_line_separators():
     from drdoom import scribe
     t = scribe._clean("a\x85b\x9bc\u2028d\u2029e", 100)
     assert not any(ch in t for ch in "\x85\x9b\u2028\u2029") and "a" in t and "e" in t
+
+
+# -- MCP 11: small things -----------------------------------------------------------------------------
+
+
+def fabricate(monkeypatch, verdict, delay: float = 0.0, **fields):
+    from drdoom import pipeline
+    import time
+
+    def fake(ctx, rep, rnd, request, cand, *a, **k):
+        time.sleep(delay)
+        rep.verdict = verdict
+        for key, v in fields.items():
+            setattr(rep, key, v)
+        rep.rounds.append(pipeline.Round(rnd, "prove", verdict))
+        return pipeline.Check(True)
+    monkeypatch.setattr(pipeline, "check_candidate", fake)
+
+
+def test_a_name_from_a_failed_attempt_is_not_given_to_callers(x86, tmp_path):
+    srv_store = store(x86, tmp_path)
+    args = {**clamp_args(x86, 2), "name": "clamp_bad", "prototype": prototype("clamp").replace("clamp", "clamp_bad"),
+            "c_source": c_of("clamp", 2).replace("clamp", "clamp_bad")}
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        r = await c.call_tool("drdoom_prove", args)
+        return r, await c.call_tool("drdoom_function", {"binary": str(x86.path), "function": "scaled_clamp"})
+    r, fn = call(mcp_server.create_server(srv_store), steps)
+    assert r.structured_content["verdict"] == "COUNTEREXAMPLE"
+    assert "clamp_bad" not in text(fn)
+    s = srv_store.sessions[x86.path.resolve()]
+    assert x86.functions["clamp"].addr not in s.pipe.recovered
+
+
+def test_bounded_next_step_reminds_of_the_bound(x86, tmp_path, monkeypatch):
+    fabricate(monkeypatch, "BOUNDED", prover={"verdict": "BOUNDED", "bound": 8}, detail="proven up to K",
+              certificate="; drdoom equivalence certificate (x)\n(check-sat)\n")
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        return await c.call_tool("drdoom_prove", clamp_args(x86, 1))
+    step = call(mcp_server.create_server(store(x86, tmp_path)), steps).structured_content["next_step"]
+    assert step.startswith("Done, as BOUNDED (K=8)") and "never as plain PROVEN" in step
+
+
+def test_open_says_when_the_sandbox_is_off(x86, tmp_path, monkeypatch):
+    from drdoom import sandbox
+    monkeypatch.setattr(sandbox, "opted_out", lambda: True)
+
+    async def steps(c):
+        return await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+    r = call(mcp_server.create_server(store(x86, tmp_path)), steps)
+    assert r.structured_content["sandbox"] == "unsandboxed" and mcp_server.UNSANDBOXED in text(r)
+
+
+def test_a_bad_global_address_is_a_plain_message(x86, tmp_path):
+    args = {**clamp_args(x86, 1), "globals": [{"name": "g_x", "address": "not-hex"}]}
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        return await c.call_tool("drdoom_prove", args)
+    r = call_lenient(mcp_server.create_server(store(x86, tmp_path)), steps)
+    t = text(r)
+    assert r.is_error and "g_x" in t and "not-hex" in t and "hex address" in t
+    assert "pydantic" not in t.lower() and "validation error" not in t.lower()
+
+
+def test_status_says_what_to_do_next(x86, tmp_path):
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        return await c.call_tool("drdoom_status", {"binary": str(x86.path)})
+    d = call(mcp_server.create_server(store(x86, tmp_path)), steps).structured_content
+    assert d["next"] and d["next_step"].startswith("Next: drdoom_function(")
+
+
+def test_a_long_proof_sends_heartbeats(x86, tmp_path, monkeypatch):
+    fabricate(monkeypatch, "PROVEN", delay=0.6, detail="d", certificate="; c\n")
+    monkeypatch.setattr(mcp_server, "HEARTBEAT_S", 0.1)
+    seen: list[str] = []
+
+    async def progress(value, total, message):
+        seen.append(message or "")
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        return await c.call_tool("drdoom_prove", clamp_args(x86, 1), progress_callback=progress)
+    call(mcp_server.create_server(store(x86, tmp_path)), steps)
+    assert any("s so far" in m for m in seen), seen
