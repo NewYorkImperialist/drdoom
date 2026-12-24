@@ -166,6 +166,7 @@ def test_header_check_setup_problem_is_not_counted_as_an_attempt(x86, tmp_path, 
         return pipeline.Check(False, "build error", "BUILD ERROR: the C opened a file other than itself and "
                               "the compiler's own headers, which is not allowed")
     monkeypatch.setattr(pipeline, "check_candidate", fake)
+    monkeypatch.setattr(mcp_server.Session, "probe_build", lambda self: "the probe C fails the same way")
 
     async def steps(c):
         await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})

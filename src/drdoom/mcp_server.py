@@ -392,7 +392,7 @@ class Session:
             rep.verdict, rep.detail = FAILED, f"internal error: {type(err).__name__}: {err}"
             rep.rounds.append(Round(rnd, "internal", "error", rep.detail))
             check = pipeline.Check(False, "internal error", f"drdoom internal error: {type(err).__name__}: {err}")
-        problem = build_setup_problem(check, cand.c_source)
+        problem = build_setup_problem(check, cand.c_source, self.probe_build)
         if problem:
             raise SetupProblem(problem)      # nothing is recorded: the attempt doesn't count against the C
         st.attempts = rnd + 1
@@ -422,6 +422,22 @@ class Session:
             self.rounds_made[(e, rnd)] = None
         self.scratch_note = self.trim_scratch()
         return rep, check, st
+
+    def probe_build(self) -> str | None:
+        """Compile PROBE_C the way candidates are compiled: None if it builds, else what failed."""
+        work = Path(self.work.name) / "setup-probe"
+        try:
+            build.recompile(PROBE_C, "drdoom_probe", self.image.arch, {}, workdir=work, base=self.base,
+                            abi=contract.abi_of(self.image))
+        except build.Unsupported:
+            return None
+        except build.BuildError as err:
+            return err.msg
+        except Exception as err:  # noqa: BLE001 - a probe that can't even run is a setup failure too
+            return f"{type(err).__name__}: {err}"
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        return None
 
     def trim_scratch(self) -> str:
         """Keep the scratch folders under `scratch_cap`: delete the oldest attempts' folders that are not behind
@@ -810,19 +826,37 @@ _FILE_DIRECTIVE = re.compile(r"#\s*(?:include|include_next|import|embed|pragma)|
                              r"|\?\?=|%:")
 
 
-def build_setup_problem(check: pipeline.Check, c_source: str) -> str | None:
+# What a setup problem is checked against: C with nothing in it but the three headers recovered C may use.
+PROBE_C = ("#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n"
+           "int drdoom_probe(int x) { return x; }\n")
+
+
+def build_setup_problem(check: pipeline.Check, c_source: str,
+                        probe: Callable[[], str | None] | None = None) -> str | None:
     """A BUILD ERROR that is this machine's setup and not the C: the compiler sandbox failing mid-run, or the
     header check refusing a file when the C includes nothing but <stdint.h>, <stddef.h> and <stdbool.h>. The
     recompile searches only clang's own header folder (build._header_flags), so that should not happen; if it
-    does, something about this clang install is unusual."""
+    does, something about this clang install is unusual.
+
+    Hostile C can make a build fail with either message (security review S5), so `probe` (compile PROBE_C:
+    None if it builds, else why not) decides: it is a setup problem only if the probe fails too. The text
+    returned is drdoom's own, never the build output."""
     if check.done or check.kind != "build error":
         return None
-    if "no sandbox for the compiler is available" in check.feedback:
-        return compile_setup_problem() or check.feedback
-    if "opened a file other than itself" not in check.feedback:
-        return None
-    if _FILE_DIRECTIVE.search(_ALLOWED_INCLUDE.sub("", re.sub(r"\\[ \t\v\f]*\r?\n", "", c_source))):
-        return None                     # the C itself asks for another file
+    sandbox_failed = "no sandbox for the compiler is available" in check.feedback
+    if not sandbox_failed:
+        if "opened a file other than itself" not in check.feedback:
+            return None
+        if _FILE_DIRECTIVE.search(_ALLOWED_INCLUDE.sub("", re.sub(r"\\[ \t\v\f]*\r?\n", "", c_source))):
+            return None                     # the C itself asks for another file
+    if probe is not None and probe() is None:
+        return None                         # the probe C builds here: the failure is this C's
+    if sandbox_failed:
+        return compile_setup_problem() or (
+            "drdoom cannot compile on this machine: the compiler sandbox failed while compiling, and it fails "
+            "the same way on a C file that holds only the three allowed includes. This is a setup problem, not a "
+            f"problem with your C. Stop and tell the user to run `{setup_command()}` in a terminal and send its "
+            "sandbox line (\"Compiler sandbox\").")
     return ("drdoom's build setup is wrong on this machine, not your C: the C includes only <stdint.h>, "
             "<stddef.h> or <stdbool.h>, yet compiling it opened a header outside clang's own folder, which "
             "should not happen with drdoom's header flags. This is a setup problem: don't change the C for it. "
