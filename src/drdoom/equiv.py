@@ -2211,7 +2211,11 @@ def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: b
                    "; <name>.lemmas.smt2 proves each rewrite; <name>.original.smt2 is the query before them;",
                    "; <name>.link.smt2 instantiates the lemmas so that this query follows from the original."]
     header += [f"; split-off cold part of A: {addr:#x} ({len(code)} bytes)" for addr, code in a.parts]
+    # The cold parts' bytes are part of what was proven, as the main part's are (review F4).
+    header += [f"; sha256 A cold part {addr:#x}: {hashlib.sha256(code).hexdigest()}" for addr, code in a.parts]
     header += [f"; never returns (A12): {' '.join(line.split())}" for line in facts]
+    if facts:
+        header += ["; The code each A12 line was decided from is not hashed: A12 is a stated assumption."]
     body = s.to_smt2()
     floats = floats or uses_fp(body)
     if floats:

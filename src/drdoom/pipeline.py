@@ -249,6 +249,9 @@ def verdict_text(rep: FunctionReport) -> str:
         fz = rep.fuzz or {}
         if fz.get("float_blind"):
             return f"UNKNOWN (floating-point values not compared{tail})"
+        if isinstance(fz.get("refused"), int) and fz["refused"] > 0:
+            return (f"UNKNOWN (random testing reached code the prover refused to take for a C function: "
+                    f"{fz['refused']}/{fz.get('runs')} runs{tail})")
         c, r = fz.get("conclusive"), fz.get("runs")
         if isinstance(c, int) and isinstance(r, int) and c > 0:
             need = fz.get("min_conclusive") if isinstance(fz.get("min_conclusive"), int) else verify.MIN_CONCLUSIVE
@@ -1394,6 +1397,11 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
         rep.verdict, rep.detail = TESTED, f"{why}; {agree}{labels}"
     elif fz.float_blind:
         rep.verdict, rep.detail = UNKNOWN, f"{why}; {agree}, but {fz.float_blind}{labels}"
+    elif fz.refused:
+        # Random testing modelled that code as a callee and never ran it (review F3): it tested nothing there.
+        rep.verdict, rep.detail = UNKNOWN, (f"{why}; {agree}, but in {fz.refused} of {fz.runs} runs random testing "
+                                            "reached code the prover refused to take for a C function, which it "
+                                            f"does not run ({fz.refused_detail}){labels}")
     else:
         rep.verdict, rep.detail = UNKNOWN, (f"{why}; {agree}; at least {verify.MIN_CONCLUSIVE} are needed"
                                             + inconclusive_text(fz.inconclusive) + labels)

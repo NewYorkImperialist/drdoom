@@ -257,6 +257,79 @@ def test_header_has_the_code_hashes_and_recheck_verifies_them(tmp_path):
     assert any("recovered C" in p and "does not match" in p for p in _problems(bad)), _problems(bad)
 
 
+# x86-64, A's main part at 0x100000 jumps to its cold part at 0x100010 for negative x (test edi, edi; js), and
+# both double x. The proof runs the cold part, so its bytes are what was proven too (review F4).
+SPLIT_A = bytes.fromhex("85ff" "780c" "8d043f" "c3")
+SPLIT_COLD = bytes.fromhex("8d043f" "c3")
+
+
+def _split(cold: bytes = SPLIT_COLD) -> equiv.Result:
+    return equiv.check(X86_64, equiv.Version(SPLIT_A, 0x100000, "original", ((0x100010, cold),)),
+                       equiv.Version(DOUBLE_B, equiv.RECOMPILED_BASE, "recompiled"), S(4, [4]))
+
+
+def test_cold_parts_are_hashed_and_recheck_verifies_them(tmp_path):
+    r = _split()
+    assert r.verdict == PROVEN, r.reason
+    assert f"; sha256 A cold part 0x100010: {hashlib.sha256(SPLIT_COLD).hexdigest()}" in r.smt2
+    assert _split(bytes.fromhex("8d047f" "c3")).verdict != PROVEN    # the cold part's bytes matter
+    main = _write(r, tmp_path)
+    # A binary with the main part at file offset 0x40 and the cold part 0x10 after it, as in the address space.
+    image = bytearray(b"\xcc" * 0x80)
+    image[0x40:0x48], image[0x50:0x54] = SPLIT_A, SPLIT_COLD
+    (tmp_path / "image.bin").write_bytes(bytes(image))
+    changed = bytearray(image)
+    changed[0x50:0x54] = bytes.fromhex("8d047f" "c3")                 # the cold part changed, the main part not
+    (tmp_path / "changed.bin").write_bytes(bytes(changed))
+    (tmp_path / "a.bin").write_bytes(SPLIT_A)
+    (tmp_path / "cold.bin").write_bytes(SPLIT_COLD)
+    for kw in (dict(code_a=str(tmp_path / "image.bin") + "@0x40"),
+               dict(code_a=str(tmp_path / "a.bin"), code_a_parts=[str(tmp_path / "cold.bin")])):
+        good = recheck.check_set(main, _opts(**kw))
+        assert all(x.ok for x in good), (kw, _problems(good))
+    bad = recheck.check_set(main, _opts(code_a=str(tmp_path / "changed.bin") + "@0x40"))
+    assert any("cold part of A at 0x100010" in p and "does not match" in p for p in _problems(bad)), _problems(bad)
+    bad = recheck.check_set(main, _opts(code_a=str(tmp_path / "a.bin"), code_a_parts=[str(tmp_path / "a.bin")]))
+    assert any("does not match the header's cold part" in p for p in _problems(bad)), _problems(bad)
+    # A file of the main part only can't show the cold part: that is a failure, not a pass.
+    bad = recheck.check_set(main, _opts(code_a=str(tmp_path / "a.bin")))
+    assert any("does not hold" in p for p in _problems(bad)), _problems(bad)
+
+
+def test_cold_part_lines_and_their_hashes_must_match_one_to_one(tmp_path):
+    """Review R4: a cold part whose sha256 line is gone (or a hash for a part the header doesn't name, or two for
+    one) fails recheck, with or without --code-a. Only a header with no cold-part hash at all reads as an older
+    drdoom's (the next test)."""
+    r = _split()
+    lines = r.smt2.split("\n")
+    sha = next(ln for ln in lines if ln.startswith("; sha256 A cold part"))
+    part = next(ln for ln in lines if ln.startswith("; split-off cold part of A"))
+    other = "; split-off cold part of A: 0x100020 (4 bytes)"
+    for i, text in enumerate((
+            "\n".join(ln for ln in lines if ln != part),                       # a hash for no named part
+            "\n".join(ln if ln != part else part + "\n" + other for ln in lines),   # a named part with no hash
+            "\n".join(ln if ln != sha else sha + "\n" + sha for ln in lines))):   # two hashes for one part
+        (tmp_path / str(i)).mkdir()
+        main = _write(r, tmp_path / str(i))
+        main.write_text(text)
+        bad = recheck.check_set(main, _opts())
+        assert any("one to one" in p for p in _problems(bad)), (i, _problems(bad))
+    (tmp_path / "ok").mkdir()
+    good = recheck.check_set(_write(r, tmp_path / "ok"), _opts())
+    assert not any("one to one" in p for p in _problems(good)), _problems(good)
+
+
+def test_certificate_without_cold_part_hashes_still_rechecks(tmp_path):
+    """A format-2 certificate from before the cold-part hashes: --code-a checks the main part, with a note."""
+    r = _split()
+    main = _write(r, tmp_path)
+    main.write_text("\n".join(ln for ln in r.smt2.split("\n") if not ln.startswith("; sha256 A cold part")))
+    (tmp_path / "a.bin").write_bytes(SPLIT_A)
+    results = recheck.check_set(main, _opts(code_a=str(tmp_path / "a.bin")))
+    assert all(x.ok for x in results), _problems(results)
+    assert any("no sha256 of them" in n for n in results[0].notes), results[0].notes
+
+
 def test_a_given_file_without_a_hash_in_the_header_fails(tmp_path):
     r = _double()
     main = _write(r, tmp_path)

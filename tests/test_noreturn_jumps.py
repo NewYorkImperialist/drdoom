@@ -340,6 +340,50 @@ def test_jump_to_an_unnamed_noreturn_fragment_is_refused(target):
     assert res.verdict == equiv.UNSUPPORTED and "not known to be a function" in res.reason, (res.verdict, res.reason)
 
 
+def test_runs_reaching_an_unnamed_noreturn_fragment_rule_out_tested(target):
+    """Random testing after the refusal above (review F3): the runs stop at the fragment in both versions, as at
+    a call that never returns, so recovered C calling it agreed on every run, though the fragment stores a
+    register only the original sets. Those runs say nothing now, and rule out TESTED."""
+    from drdoom import replay
+    # The fragment stores a register no call passes (x86: r10d for SPLIT's r8d), so the calls compare equal.
+    image = _build(_split_asm(target, ".Lfragment", False).replace("%r8d", "%r10d"), target, suffix=".s")
+    entry, code = image.function_bytes("f")
+    rec = build.recompile(REC_DECLS + "extern void FRAG(void);\nint f(int x) { if (x < 0) FRAG(); return x + 1; }",
+                          "f", image.arch, {"FRAG": entry + len(code)}, base=build.recompile_base(image),
+                          abi=contract.abi_of(image))
+    pair = verify.Pair(image, entry, code, rec, INT1, {}, "f")
+    assert pair.prove().verdict == equiv.UNSUPPORTED
+    rep = pair.fuzz(100)
+    assert rep.ok, rep.failure
+    assert rep.inconclusive.get(replay.LIMIT_REFUSED, 0) > 0 and rep.refused and not rep.enough, rep.to_dict()
+
+
+def test_runs_reaching_an_unwinding_callee_rule_out_tested(target):
+    """pthread_exit unwinds through f, which the prover refuses; random testing stopped there and agreed."""
+    from drdoom import replay
+    src = "void f(int x) { if (x) pthread_exit(0); err_code = 1; }"
+    pair = _pair(_build(src, target), src, VOID1)
+    rep = pair.fuzz(60)
+    assert rep.ok, rep.failure
+    assert rep.inconclusive.get(replay.LIMIT_REFUSED, 0) > 0 and not rep.enough, rep.to_dict()
+
+
+def test_runs_reaching_setjmp_rule_out_tested(target):
+    """Review R2: random testing models setjmp as a callee that returns once and no callee ever longjmps, so C
+    that differs only after a longjmp agreed on every run. If observe longjmps to b, the original returns x
+    (longjmp restores the callee-saved register holding it), the recovered C x + 1 (from its volatile slot)."""
+    from drdoom import replay
+    orig = "long b[64]; int f(int x) { if (setjmp(b)) return x; x = x + 1; observe(x); return x; }"
+    rec = "long b[64]; int f(int x) { volatile int v = x; if (setjmp(b)) return v; v = v + 1; observe(v); return v; }"
+    pair = _pair(_build(orig, target), rec, INT1)
+    res = pair.prove()
+    assert res.verdict == equiv.UNSUPPORTED and "returns twice" in res.reason, (res.verdict, res.reason)
+    rep = pair.fuzz(200)
+    assert rep.ok, rep.failure
+    assert rep.refused and not rep.enough, rep.to_dict()
+    assert "returns twice" in rep.refused_detail and replay.LIMIT_REFUSED in rep.inconclusive
+
+
 @pytest.mark.parametrize("target", list(ARCHES))
 def test_gcc_cold_part(target):
     arch = ARCHES[target]

@@ -57,6 +57,11 @@ class FuzzReport:
     # A floating-point value the runs didn't compare (no float layout, an x87 value...): then no TESTED, however
     # many runs agree (review X1).
     float_blind: str = ""
+    # Runs that agreed but reached code the prover refuses to take for a C function (replay.refused_reason), and
+    # the first one's detail: random testing modelled that code as a callee and never ran it, so it tested
+    # nothing there. Then no TESTED either, however many other runs agree (review F3).
+    refused: int = 0
+    refused_detail: str = ""
     # What the comparison left out that differed between the versions in at least one conclusive run with no
     # difference (replay.skips_that_mattered: replay.SKIP_* keys, in replay.SKIP_ORDER), and the label text of
     # each: what a TESTED verdict then rests on.
@@ -74,8 +79,9 @@ class FuzzReport:
 
     @property
     def enough(self) -> bool:
-        """No difference, enough conclusive runs (MIN_CONCLUSIVE) and every float value compared: TESTED."""
-        return self.ok and self.conclusive >= MIN_CONCLUSIVE and not self.float_blind
+        """No difference, enough conclusive runs (MIN_CONCLUSIVE), every float value compared and no run
+        reaching code the prover refused as no C function: TESTED."""
+        return self.ok and self.conclusive >= MIN_CONCLUSIVE and not self.float_blind and not self.refused
 
     def within_bound(self, bound: int) -> bool:
         """Whether the failing run stayed inside a loop bound of `bound` iterations in both versions: then a
@@ -89,6 +95,8 @@ class FuzzReport:
             d["max_visits"] = list(self.max_visits)
         if self.float_blind:
             d["float_blind"] = self.float_blind
+        if self.refused:
+            d["refused"], d["refused_detail"] = self.refused, self.refused_detail
         if self.skipped:
             d["skipped"] = list(self.skipped)
         if self.relaxed:
@@ -228,6 +236,7 @@ class Pair:
                          + [(s.addr, s.addr + len(s.data)) for im in images for s in im.segments
                             if not s.writable])
         self._refusals: dict[tuple[int, bool], str | None] = {}
+        self._targets: dict[tuple[int, bool], str | None] = {}
         self._names: dict[int, list[str]] | None = None
         self._programs: list | None = None
 
@@ -252,6 +261,45 @@ class Pair:
             self._refusals[key] = why
         return self._refusals[key]
 
+    def target_refusal(self, addr: int, jump: bool) -> str | None:
+        """Why random testing can't model the code at `addr`, reached by a call (or, `jump`, by a jump out of
+        the function), as a callee, or None: the prover's reasons for refusing it as code that is not a C
+        function (call_refusal: a split-off part, code inside a function, one breaking the convention, at a
+        jump one using what its jumper left; noreturn: one that unwinds the stack through this function, at a
+        jump a never-returning one not known to be a function's entry). The concrete runs model a callee as
+        the prover does, so a run that reaches such code would compare only the call and agree however the
+        code behaves there (review F3): two runs that agree with one of them there are inconclusive
+        (replay.refused_reason), and any such run rules out TESTED (FuzzReport.refused).
+
+        A function that returns twice (setjmp, by symbol or import name) is refused too: the prover refuses
+        it, and random testing models only its first return, so code that differs only after a longjmp back
+        to it agrees on every run (review R2)."""
+        key = (addr, jump)
+        if key not in self._targets:
+            twice = self._returns_twice(addr) or (self.ends.returns_twice(addr) if self.ends is not None else "")
+            why = (f"{shown_name(twice, addr)} returns twice, and random testing models only its first return"
+                   if twice else self.call_refusal(addr, jump))
+            d = None if why or self.ends is None or self.ends.split_part(addr) else self.ends.decision(addr)
+            if d is not None and d.unwinds:
+                why = (f"{self.ends.describe(addr)} leaves by unwinding the stack through this function; the "
+                       "unwind tables and saved registers it reads are not compared")
+            elif d is not None and jump and not self.ends.function_at(addr):
+                why = (f"the jump to {addr:#x} goes to code that never returns but is not known to be a "
+                       "function's entry: it may be a part of this function, which reads more than a call does")
+            self._targets[key] = why
+        return self._targets[key]
+
+    def _returns_twice(self, addr: int) -> str:
+        names = self._names_at(addr)
+        return min((t for n in names if (t := abi_facts.returns_twice_name(n))), default="")
+
+    def _names_at(self, addr: int) -> list[str]:
+        if self._names is None:
+            self._names = {}
+            for n, a in getattr(self.original, "symbols", {}).items():
+                self._names.setdefault(a, []).append(n)
+        return self._names.get(addr, [])
+
     def _stack_args(self, addr: int) -> bool | None:
         """Whether a callee takes stack arguments: known only from a signature its own proof bounds (a
         prototype may miss a stack parameter, review H3); None: unknown."""
@@ -267,15 +315,11 @@ class Pair:
         return b""
 
     def _entry_refusal(self, addr: int) -> str | None:
-        if self._names is None:
-            self._names = {}
-            for n, a in getattr(self.original, "symbols", {}).items():
-                self._names.setdefault(a, []).append(n)
         why = None
-        names = self._names.get(addr, [])
-        twice = sorted({t for n in names if (t := abi_facts.returns_twice_name(n))})
+        names = self._names_at(addr)
+        twice = self._returns_twice(addr)
         if twice:
-            why = abi_facts.RETURNS_TWICE_TEXT.format(who=f"{twice[0]}")
+            why = abi_facts.RETURNS_TWICE_TEXT.format(who=f"{twice}")
         cold = sorted(n for n in names
                       if n.endswith(".cold") or ".cold." in n and n.rpartition(".cold.")[2].isdigit())
         inside = [f for f in getattr(self.original, "functions", {}).values()
@@ -421,9 +465,10 @@ class Pair:
 
     def run(self, sc: replay.Scenario) -> tuple[list[str], bool]:
         """(differences, conclusive) for one scenario; inconclusive = both versions faulted, or the
-        emulator couldn't model memory one of them touched (replay.conclusive)."""
+        emulator couldn't model memory one of them touched (replay.conclusive), or they agree and one reached
+        code the prover refuses to take for a callee (replay.refused_reason)."""
         diffs, ra, rb = self._run(sc)
-        return diffs, replay.conclusive(ra, rb)
+        return diffs, replay.conclusive(ra, rb) and replay.refused_reason(ra, rb, diffs) is None
 
     def _run(self, sc: replay.Scenario, count_visits: bool = False, callees: dict[int, Signature] | None = None,
              sig: Signature | None = None) -> tuple[list[str], replay.Run, replay.Run]:
@@ -473,7 +518,8 @@ class Pair:
         callees = self.declared_callees if callees is None else callees
         targets = self.callees | set(callees)
         kw = dict(protect=self.code_ranges, fixed=self.fixed, readonly=self.readonly, count_visits=count_visits,
-                  floats=self.floats, never_returns=self.ends.stops_at if self.ends else None)
+                  floats=self.floats, never_returns=self.ends.stops_at if self.ends else None,
+                  refused=self.target_refusal)
         if any(self.recursive):
             kw.update(max_insns=RECURSIVE_STEPS, max_calls=RECURSIVE_CALLS)
         ra = replay.execute(self.arch, self.segments, self.entry, sc, callees, targets, **kw)
@@ -545,7 +591,7 @@ class Pair:
         (inconclusive: the emulator couldn't run these inputs, `reason` says why; conclusive with no
         difference: both versions agreed, so the difference is in something the emulator doesn't model)."""
         diffs, ra, rb = self._run(replay.scenario_from_counterexample(cx))
-        why = replay.inconclusive_reason(ra, rb)
+        why = replay.inconclusive_reason(ra, rb) or replay.refused_reason(ra, rb, diffs)
         return ReplayReport(diffs, why is None, "" if why is None else why[1])
 
     @property
@@ -593,7 +639,7 @@ class Pair:
         for i in range(runs):
             sc = replay.random_scenario(self.arch, rng)
             diffs, ra, rb, used = self._run_u3(sc)
-            why = replay.inconclusive_reason(ra, rb)
+            why = replay.inconclusive_reason(ra, rb) or replay.refused_reason(ra, rb, diffs)
             rep.runs += 1
             if why is None:
                 rep.conclusive += 1
@@ -604,6 +650,9 @@ class Pair:
                     skipped |= replay.skips_that_mattered(self.arch, self.sig, ra, rb, self.floats)
             else:
                 rep.inconclusive[why[0]] = rep.inconclusive.get(why[0], 0) + 1
+                if why[0] == replay.LIMIT_REFUSED:
+                    rep.refused += 1
+                    rep.refused_detail = rep.refused_detail or why[1]
             if diffs:
                 regs = self.floats.args if self.floats is not None else \
                     tuple((r, 8) for r in range(8)) if self.sig.has_float else ()
