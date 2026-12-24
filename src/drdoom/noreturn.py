@@ -53,6 +53,7 @@ import pypcode
 
 from drdoom import binfmt
 from drdoom.arch import Arch
+from drdoom.scribe import shown_name
 
 OP = pypcode.OpCode
 MAX_INSNS = 20000          # instructions examined per function before giving up ("may return")
@@ -157,6 +158,22 @@ KNOWN: dict[str, Known] = {k.name: k for k in [
 
 
 # =========================================================================== decisions (the evidence)
+
+def shown(name: str, addr: int | None = None) -> str:
+    """A function's or import's name from the binary as drdoom's text may show it (reasons, refusals and the
+    certificate's "never returns (A12)" lines, which the agent reads): `scribe.shown_name`, so FUN_<addr> in
+    place of a name that is not a plain identifier of at most 40 characters. An import has no address of its
+    own: such a name is replaced by a description."""
+    if addr is not None:
+        return shown_name(name, addr)
+    return name if name and shown_name(name, 0) == name else "an import whose name is not shown"
+
+
+def _shown_library(path: str) -> str:
+    """The library an import is bound from, as shown: the file name, if shown_name keeps it."""
+    base = path.rsplit("/", 1)[-1]
+    return f" from {base}" if base and shown_name(base, 0) == base else ""
+
 
 @dataclass(frozen=True)
 class PathEnd:
@@ -331,7 +348,17 @@ class _Region:
 
     @property
     def label(self) -> str:
-        return self.name if self.name.startswith("code at") else f"{self.name} ({self.start:#x})"
+        """The region as text shows it: names from the binary only as `shown` allows."""
+        n = self.name
+        if n.startswith("code at"):
+            return n
+        if n.startswith("stub for "):
+            n = f"stub for {shown(n[len('stub for '):])}"
+        elif (m := re.fullmatch(r"(.*)\+(0x[0-9a-f]+)", n, re.S)) and self.start - int(m.group(2), 16) == self.lo:
+            n = f"{shown(m.group(1), self.lo)}+{m.group(2)}"
+        else:
+            n = shown(n, self.start)
+        return f"{n} ({self.start:#x})"
 
 
 @dataclass
@@ -432,8 +459,9 @@ class Analysis:
         return r
 
     def _name(self, key) -> str:
+        """The callee as text shows it (`shown`)."""
         if isinstance(key, str):
-            return key
+            return f"the import {shown(key)}"
         r = self._regions.get(key)
         return r.label if r is not None else f"{key:#x}"
 
@@ -444,11 +472,11 @@ class Analysis:
 
     def _import_decision(self, s: _Slot) -> Decision:
         k = KNOWN.get(s.name)
-        lib = f" from {s.library}" if s.library else ""
+        lib, name = _shown_library(s.library), shown(s.name)
         if k is None:
-            return Decision(s.name, s.name, False, "import", f"{s.name} is imported{lib} and is not on the list "
+            return Decision(s.name, s.name, False, "import", f"{name} is imported{lib} and is not on the list "
                             "of library functions declared noreturn", library=s.library)
-        return Decision(s.name, s.name, True, "import", f"{s.name} is imported{lib} and declared noreturn ("
+        return Decision(s.name, s.name, True, "import", f"{name} is imported{lib} and declared noreturn ("
                         f"{k.citation()})", library=s.library, unwinds=k.unwinds)
 
     # ---- one walk over a region, given the callees assumed never to return
@@ -497,10 +525,10 @@ class Analysis:
             w.callees.add(key)
             if self.decisions[key].never_returns:
                 w.ends.append(PathEnd("call" if call else "tailcall", site,
-                                      f"the import {key} (through the slot at {v[1]:#x})", key))
+                                      f"{self._name(key)} (through the slot at {v[1]:#x})", key))
                 return True
             if not call:
-                w.blockers.append(f"the tail call at {site:#x} goes to the import {key}, which may return")
+                w.blockers.append(f"the tail call at {site:#x} goes to {self._name(key)}, which may return")
                 return True
             return False
 
@@ -818,6 +846,23 @@ class PathEnds:
 
     def why(self, addr: int) -> list[str]:
         return self.analysis.why(addr)
+
+    def describe(self, addr: int) -> str:
+        """The code at `addr` as refusal messages name it: its import or symbol name as `shown` allows, with
+        the address."""
+        try:
+            imp = self.analysis.import_of(addr)
+            r = None if imp else self.analysis._region(addr)
+        except Exception:  # noqa: BLE001
+            imp, r = "", None
+        if imp:
+            return f"{shown(imp)} ({addr:#x})"
+        if r is not None:
+            return r.label
+        name = self._symbols.get(addr, "")
+        return f"{shown(name, addr)} ({addr:#x})" if name else f"{addr:#x}"
+
+    shown_name = staticmethod(shown)       # for symex, which does not import this module
 
 
 def analyze(image: binfmt.Image, functions: Iterable[binfmt.Function] | None = None) -> Analysis:

@@ -1412,12 +1412,14 @@ class Executor:
             return False
         twice = self.ends.returns_twice(addr)
         if twice:
-            raise Unsupported(f"{how} to {twice}, which returns twice; the second return is not modelled")
+            # A name on noreturn.RETURNS_TWICE, so a plain one; shown as names from the binary are, all the same.
+            raise Unsupported(f"{how} to {self.ends.shown_name(twice, addr)}, which returns twice; the second "
+                              "return is not modelled")
         d = self.ends.decision(addr)
         if d is None:
             return False
         if d.unwinds:
-            raise Unsupported(f"{how} to {d.name} ({addr:#x}), which leaves by unwinding the stack through this "
+            raise Unsupported(f"{how} to {self.ends.describe(addr)}, which leaves by unwinding the stack through this "
                               "function; the unwind tables and saved registers it reads are not compared")
         if jump and not self.ends.function_at(addr):
             raise Unsupported(f"jump to {addr:#x}, which never returns but is not known to be a function's entry "
