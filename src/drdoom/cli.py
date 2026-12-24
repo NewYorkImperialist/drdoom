@@ -27,7 +27,12 @@ NO_SANDBOX_HELP = ("Run clang and lld without the OS sandbox (macOS sandbox-exec
 @click.version_option(__version__, "-V", "--version", prog_name="drdoom")
 @click.pass_context
 def main(ctx: click.Context, quiet: bool, json_mode: bool, no_sandbox: bool) -> None:
-    """drdoom: decompile with an LLM, then prove the C equals the machine code."""
+    """drdoom: decompile with an LLM, then prove the C equals the machine code.
+
+    Start with `drdoom setup`: it checks clang, lld, Java, Ghidra and the compiler sandbox, and prints the
+    command that fixes anything missing. The Claude Code plugin and `drdoom mcp` need no API key; `drdoom
+    prove` calls the Claude API itself, so it needs Claude API credentials (`ant auth login` or
+    ANTHROPIC_API_KEY)."""
     if quiet and json_mode:
         raise click.UsageError("--quiet and --json are mutually exclusive")
     if no_sandbox:
@@ -117,7 +122,7 @@ def _offer_ghidra_download(out: Output, yes: bool, instead: bool = False) -> tup
                 return None
         except click.Abort:
             return None
-    out.info(f"Downloading {asset.url}")
+    _say(out, f"Downloading {asset.url}")
     try:
         install, version = _setup.install_ghidra(asset)
     except _setup.SetupError as e:
@@ -126,7 +131,7 @@ def _offer_ghidra_download(out: Output, yes: bool, instead: bool = False) -> tup
     except Exception as e:  # noqa: BLE001
         out.error(f"Ghidra download failed: {e}")
         return None
-    out.info(f"Verified SHA-256 and installed Ghidra {version} at {install}")
+    _say(out, f"Verified SHA-256 and installed Ghidra {version} at {install}")
     return install, version
 
 
@@ -136,12 +141,12 @@ def _offer_ghidra_download(out: Output, yes: bool, instead: bool = False) -> tup
 @click.option("--yes", "-y", is_flag=True, help="Download Ghidra without asking if none is found.")
 @click.pass_context
 def setup(ctx: click.Context, ghidra_path: Path | None, yes: bool) -> None:
-    """Check the toolchain, credentials and Ghidra."""
+    """Start here: check the tools, Ghidra, sandbox and credentials."""
     out: Output = ctx.obj
     cfg = _config.load()
     out.banner()
     if out.normal:
-        out.console.print(Text(f"Config: {_config.config_path()}", style="dim"))
+        out.console.print(Text(f"Config: {_config.config_path()}", style="dim"), soft_wrap=True)
 
     checks, found = _setup.run_checks(str(ghidra_path) if ghidra_path else None, cfg)
 
@@ -221,6 +226,9 @@ def _make_analyzer(cfg: _config.Config, out: Output):
                      "(or set GHIDRA_INSTALL_DIR)")
     if not decompile.pyghidra_available():
         raise _Abort(f"pyghidra is not installed: run `{_setup.sync_command()}`")
+    problem = _setup.disk_space_problem(_setup.ghidra_work_folders())
+    if problem:
+        raise _Abort(problem)
     return partial(decompile.analyze, ghidra_dir=found.path,
                    project_dir=_config.ghidra_project_root())
 
@@ -241,7 +249,7 @@ def _check_credentials(out: Output) -> None:
                      "or set ANTHROPIC_API_KEY, then run this again.")
 
 
-@main.command()
+@main.command(short_help="Recover C for BINARY and prove it (needs an API key).")
 @click.argument("binary", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("--function", "-f", "functions", multiple=True, metavar="NAME",
               help="Only this function (repeatable; Ghidra name, symbol or hex address). "
@@ -259,7 +267,7 @@ def _check_credentials(out: Output) -> None:
 def prove(ctx: click.Context, binary: Path, functions: tuple[str, ...],
           out_dir: Path | None, model: str | None, loop_bound: int | None,
           max_functions: int | None) -> None:
-    """Recover C for BINARY and prove each function equivalent."""
+    """Recover C for BINARY and prove each function equivalent (needs Claude API credentials)."""
     from drdoom import binfmt, pipeline
 
     out: Output = ctx.obj
@@ -302,7 +310,7 @@ def prove(ctx: click.Context, binary: Path, functions: tuple[str, ...],
     ctx.exit(code)
 
 
-@main.command()
+@main.command(hidden=True)      # a stub: kept out of --help until whole-program mode is wired
 @click.argument("binary", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.pass_context
 def conquer(ctx: click.Context, binary: Path) -> None:
