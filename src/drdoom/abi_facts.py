@@ -742,13 +742,28 @@ def analyze_ir(ir: str, func: str, arch: Arch, abi: str = "", claimed: str | Non
 
 
 def facts_of(c_source: str, func: str, arch: Arch, abi: str = "", prototype: str | None = None,
-             workdir: Path | None = None) -> FunctionFacts:
-    """Compile `c_source` (plus the prototype field, declared under another name) to IR with recompile's
-    compiler, flags and checks, and read the facts. Raises build.BuildError, FactsError,
-    cproto.PrototypeError."""
-    src = c_source + (claimed_declaration(prototype) if prototype else "")
-    ir = build.emit_ir(src, arch, abi, workdir)
-    return analyze_ir(ir, func, arch, abi, CLAIMED if prototype else None)
+             workdir: Path | None = None, ir: str | None = None) -> FunctionFacts:
+    """The facts of `func` in `c_source`, and of the prototype field (declared under another name after the C).
+    Raises build.BuildError, FactsError, cproto.PrototypeError.
+
+    `ir`: the IR the code was built from (`build.Recompiled.ir`). The definition's and the calls' facts are
+    read from it, so they describe the object that is proven and tested, whatever the C's text does. Only the
+    prototype field needs a compile of its own (its declaration must not reach the object); that compile has
+    recompile's compiler, flags, checks and file name, and the definition it gives must be the same as in `ir`.
+    Without `ir`, everything comes from that one compile."""
+    if ir is None or prototype:
+        src = c_source + (claimed_declaration(prototype) if prototype else "")
+        own = analyze_ir(build.emit_ir(src, arch, abi, workdir, stem=func), func, arch, abi,
+                         CLAIMED if prototype else None)
+        if ir is None:
+            return own
+    facts = analyze_ir(ir, func, arch, abi)
+    if prototype:
+        if own.definition != facts.definition:
+            raise FactsError("the C compiles to a different definition when the prototype field is declared "
+                             "after it")
+        facts.claimed = own.claimed
+    return facts
 
 
 # --------------------------------------------------------------------------- prototype vs definition

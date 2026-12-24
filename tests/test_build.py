@@ -594,13 +594,11 @@ def test_what_attributes_make_is_refused_in_the_ir(src, no_attribute_text_check)
 
 
 # Plain C that puts something in every section clang -O2 makes for it: constants of each size, strings
-# (narrow and wide), a jump table, read-only pointers (relocated), data, bss, thread-locals, a variadic.
+# (narrow and wide), a jump table, read-only pointers (relocated), data, bss, a variadic. (Not thread-locals:
+# they are refused, tests/test_source_holes.py.)
 PLAIN_SECTIONS = r"""#include <stdint.h>
 #include <stddef.h>
 #include <stdarg.h>
-extern _Thread_local int tl;
-_Thread_local int tl2 = 3;
-_Thread_local int tl3;
 static const char *msg = "hello";
 const uint32_t *wide = (const uint32_t *)U"wide";
 const uint16_t *wide16 = (const uint16_t *)u"w16";
@@ -618,8 +616,7 @@ __int128 m(__int128 a, __int128 b) { return a * b; }
 long f(int i) {
     static const char *t[] = {"a", "bb", "ccc"};
     struct { long a[8]; } s = {{1, 2, 3, 4, 5, 6, 7, 8}};
-    tl3 = i;
-    return t[i & 1][0] + msg[0] + wide[0] + wide16[0] + tbl[i & 7] + s.a[i & 7] + *pp + gbss + tl + tl2 + sw(i)
+    return t[i & 1][0] + msg[0] + wide[0] + wide16[0] + tbl[i & 7] + s.a[i & 7] + *pp + gbss + sw(i)
            + v(1, i) + (long)fk((float)i) + (long)dk(i) + (long)m(i, 3);
 }
 """
@@ -630,7 +627,7 @@ def test_plain_c_sections_are_not_refused(arch_name, abi):
     from drdoom.arch import ARCHES
     try:
         # x86 -fno-pic code reaches its data with 32-bit absolute addresses: link it low
-        assert build.recompile(PLAIN_SECTIONS, "f", ARCHES[arch_name], {"tl": 0x1000}, base=0x40_0000,
+        assert build.recompile(PLAIN_SECTIONS, "f", ARCHES[arch_name], {}, base=0x40_0000,
                                abi=abi).code
     except build.Unsupported:
         assert abi

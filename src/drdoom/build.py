@@ -499,6 +499,9 @@ class Recompiled:
     # place: what changes is computed from the original's addresses, what stays is the C's own numbers and
     # addresses of its own objects (pipeline.address_literal_problems). None if that link differs otherwise.
     moved: bytes | None = None
+    # The frontend's IR the object was compiled from (value names kept): `abi_facts` reads the function's
+    # ABI from it, so the facts and the code come from one compile and no text can make them disagree.
+    ir: str = ""
 
 
 def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
@@ -523,16 +526,20 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
     if abi == "apple-arm64":
         if arch.name != "aarch64":
             raise ValueError(f"abi {abi!r} needs an aarch64 original, not {arch.name}")
-        unsupported = _compile_apple_arm64(src, obj, work, arch)
+        unsupported, ir = _compile_apple_arm64(src, obj, work, arch)
     else:
         cflags = frontend_flags(arch, abi)
         _check_preprocessed(cflags, src, c_source)
-        # The object can't show inline assembly (it is just instructions there): check the frontend's IR, at
-        # the cost of one more compile (frontend only: 50-100 ms with the sandbox). The object still comes
-        # from the C directly, so it is exactly what it was without the check.
-        _check_ir(_frontend_ir(cflags, src, work))
-        data, _ = _produce(work, obj.name, lambda out: [*cflags, "-c", "-o", str(out), str(src)],
-                           "compile recovered C", (src,), own=str(src))
+        # The object can't show inline assembly (it is just instructions there): check the frontend's IR. The
+        # object is compiled from that IR (the -O2 passes run there, as in a compile straight from the C), so
+        # the checks and the ABI facts (`Recompiled.ir`) see the very code that is linked.
+        ir = _frontend_ir(cflags, src, work, ("-fno-discard-value-names",))
+        _check_ir(ir)
+        ll = work / f"{src.stem}.ll"
+        _put(ll, ir.encode())
+        data, _ = _produce(work, obj.name, lambda out: [*cflags, "-Wno-unused-command-line-argument", "-c",
+                                                        "-o", str(out), str(ll)],
+                           "compile recovered C", (ll,), own=str(src))
         _check_object(data)
         _put(obj, data)
 
@@ -566,7 +573,7 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
         except Exception:  # noqa: BLE001 - no second view: the literal check falls back to the C's text
             moved = None
         moved_exe.unlink(missing_ok=True)
-    rec = Recompiled(image, code, addr, exe, moved)
+    rec = Recompiled(image, code, addr, exe, moved, ir)
     if unsupported:
         raise Unsupported(unsupported, rec)
     return rec
@@ -611,7 +618,29 @@ def _clean_source(c_source: str) -> str:
     bad = _refused_directive(scribe._directive_text(c_source))
     if bad:
         raise BuildError(bad, "")
+    bad = _build_dependent(c_source) or _thread_local(c_source)
+    if bad:
+        raise BuildError(bad, "")
     return c_source
+
+
+def _build_dependent(text: str, after: str = "") -> str | None:
+    """`__FILE__`, `__DATE__`, `__TIME__` and the like (scribe.BUILD_DEPENDENT_WORD) outside comments and
+    literals: C that tests one can be proven for drdoom's build (its long file path, today's date) and differ
+    in the user's own build with the same compiler and flags."""
+    m = scribe.BUILD_DEPENDENT_WORD.search(scribe._code_text(text))
+    if m:
+        return (f"{after}the C uses {m.group(0)}, which is not allowed: its value depends on where or when the C "
+                "is built, not on the C")
+    return None
+
+
+def _thread_local(text: str, after: str = "") -> str | None:
+    """`_Thread_local`, `__thread`, ... (scribe.THREAD_LOCAL_WORD) outside comments and literals."""
+    m = scribe.THREAD_LOCAL_WORD.search(scribe._code_text(text))
+    if m:
+        return f"{after}the C uses {m.group(0)} (thread-local storage), which is not allowed: {scribe.THREAD_LOCAL_WHY}"
+    return None
 
 
 # Directives that open a file (#import, #include_next, #embed) or put the C's text into the object (#ident,
@@ -743,6 +772,11 @@ def _check_preprocessed(cflags: list[str], src: Path, c_source: str) -> None:
     if m:
         raise BuildError(f"after preprocessing, the C uses {m.group(0)!r}, which is not allowed "
                          "(no inline assembly, include probes or pragmas)", "")
+    # The macros are gone after preprocessing (`_clean_source` checks the raw text); __PRETTY_FUNCTION__ and
+    # __builtin_FILE() are not.
+    bad = _build_dependent(pre, "after preprocessing, ") or _thread_local(pre, "after preprocessing, ")
+    if bad:
+        raise BuildError(bad, "")
     _check_attributes(pre, c_source)
 
 
@@ -774,14 +808,21 @@ def _check_attributes(pre: str, c_source: str) -> None:
 # through a lexer that imitates clang's, and a disagreement hid attributes from them before).
 # The sections clang -O2 puts plain C in, in an ELF relocatable object (sections a function or variable is
 # given its own, by `section` or `retain`, have other names). The merge sections are named by entry size.
-_OBJECT_SECTION = re.compile(r"|\.(?:text|data|bss|rodata|tdata|tbss)|\.rodata\.(?:cst\d+|str\d+\.\d+)"
-                             r"|\.rela?\.(?:text|data|rodata|tdata)"
+_OBJECT_SECTION = re.compile(r"|\.(?:text|data|bss|rodata)|\.rodata\.(?:cst\d+|str\d+\.\d+)"
+                             r"|\.rela?\.(?:text|data|rodata)"
                              r"|\.(?:comment|note\.GNU-stack|llvm_addrsig|symtab|strtab|shstrtab)")
 _SHF_GNU_RETAIN = 0x200000
+# Thread-local storage (scribe.THREAD_LOCAL_WORD says why it is refused): its relocations on x86-64 (TPOFF32,
+# GOTTPOFF, TLSGD, TLSLD, DTPOFF32, GOTPC32_TLSDESC, TLSDESC_CALL, ...) and arm64 (TLSLE_*, TLSIE_*, TLSDESC_*,
+# TLSGD_*, TLSLD_*), by lief's names.
+_TLS_RELOCATION = re.compile(r"TLS|TPOFF|TPREL|DTPMOD|DTPOFF|DTPREL")
 # In the frontend's IR (before any pass: -O2 drops a constructor that does nothing): a section, the lists
 # that keep or run a function (`used`, `constructor`, `destructor`), an alias or ifunc.
 _IR_ATTRIBUTE = re.compile(r'\bsection "|^@llvm\.(?:used|compiler\.used|global_ctors|global_dtors)\b|'
                            r"^@(?:\"[^\"\n]*\"|[-\w.$]+)\s*=\s*(?:\w+\s+)*?(?:alias|ifunc)\b", re.M)
+# A thread-local global (`@t = internal thread_local global i64 0`, `thread_local(initialexec)`), defined or
+# declared: the keyword comes before `global`/`constant` and any initializer, so a string can't fake it.
+_IR_THREAD_LOCAL = re.compile(r"^@(?:\"[^\"\n]*\"|[-\w.$]+)\s*=\s*(?:\w+\s+)*?thread_local\b", re.M)
 
 
 def _check_object(data: bytes) -> None:
@@ -797,6 +838,13 @@ def _check_object(data: bytes) -> None:
         if sym.type == lief.ELF.Symbol.TYPE.GNU_IFUNC:
             raise BuildError("the compiled object has an ifunc, which is not allowed (recovered C needs no "
                              "attributes)", "")
+        if sym.type == lief.ELF.Symbol.TYPE.TLS:
+            raise BuildError(f"the compiled object has a thread-local variable, which is not allowed: "
+                             f"{scribe.THREAD_LOCAL_WHY}", "")
+    for rel in obj.relocations:
+        if _TLS_RELOCATION.search(str(rel.type).rpartition(".")[2]):
+            raise BuildError(f"the compiled object has a thread-local storage relocation, which is not allowed: "
+                             f"{scribe.THREAD_LOCAL_WHY}", "")
 
 
 def _frontend_ir(front: list[str], src: Path, work: Path, extra: tuple[str, ...] = (),
@@ -817,6 +865,9 @@ def _check_ir(ir: str) -> None:
     if m:
         raise BuildError(f"the compiled C has {m.group(0).strip()[:40]!r}, which plain C doesn't make and is not "
                          "allowed (recovered C needs no attributes)", "")
+    if _IR_THREAD_LOCAL.search(ir):
+        raise BuildError(f"the compiled C has a thread-local variable, which is not allowed: {scribe.THREAD_LOCAL_WHY}",
+                         "")
 
 
 def frontend_flags(arch: Arch, abi: str = "") -> list[str]:
@@ -865,12 +916,12 @@ _IR_ASM = re.compile(r'^module asm\b|\basm\s+(?:sideeffect\s+|alignstack\s+|inte
                      re.M)
 
 
-def _compile_apple_arm64(src: Path, obj: Path, work: Path, arch: Arch) -> str | None:
+def _compile_apple_arm64(src: Path, obj: Path, work: Path, arch: Arch) -> tuple[str | None, str]:
     """C -> Apple-target IR (frontend only) -> retargeted IR -> ELF object (optimised once, here).
-    Returns why the code can't follow Apple's ABI, or None."""
+    Returns (why the code can't follow Apple's ABI, or None; the Apple-target IR)."""
     front = frontend_flags(arch, APPLE_ARM64)
     _check_preprocessed(front, src, _take(src).decode())
-    ir = _frontend_ir(front, src, work)
+    ir = _frontend_ir(front, src, work, ("-fno-discard-value-names",))
     _check_ir(ir)
     problem = apple_abi_problem(ir)
     ll = work / f"{src.stem}.ll"
@@ -881,7 +932,7 @@ def _compile_apple_arm64(src: Path, obj: Path, work: Path, arch: Arch) -> str | 
         "-c", "-o", str(out), str(ll)], "compile recovered C (retargeted IR)", (ll,))
     _check_object(data)
     _put(obj, data)
-    return problem
+    return problem, ir
 
 
 @dataclass(frozen=True)

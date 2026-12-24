@@ -984,6 +984,26 @@ def _layout_problems(code: str) -> list[str]:
 # build refuses it, so no check has to guess which text it joins (build.SPLICE_WITH_SPACE).
 _SPLICE_WITH_SPACE = re.compile(r"\\[ \t\v\f]+(?:\r\n|\n|\r)")
 
+# Predefined macros (and the builtins behind two of them) whose value is not fixed by the C, the compiler and
+# the flags a certificate records: the file name and path drdoom compiles the C under (a long absolute path,
+# where the user's own build says "f.c"), the date and time of the build. C that tests one is proven for
+# drdoom's build only. __PRETTY_FUNCTION__ is not a macro but carries the path too: it spells an unnamed
+# struct, union or enum in the signature as `(unnamed at <full path>:line:col)`. __FUNCSIG__ and __FUNCDNAME__
+# (Microsoft's, undeclared in gnu17) would print the same signature, so they go with it. __func__ and
+# __FUNCTION__ give only the function's name, and __LINE__, __COUNTER__ and __INCLUDE_LEVEL__ are fixed by the
+# text: those stay allowed. Searched as words outside comments and literals; with `##` refused
+# (build._clean_source) no macro can paste one together. build refuses them too.
+BUILD_DEPENDENT_WORD = re.compile(r"\b(?:__FILE__|__FILE_NAME__|__BASE_FILE__|__DATE__|__TIME__|__TIMESTAMP__"
+                                  r"|__PRETTY_FUNCTION__|__FUNCSIG__|__FUNCDNAME__"
+                                  r"|__builtin_FILE|__builtin_FILE_NAME|__builtin_FUNCSIG)\b")
+# Thread-local storage. A thread-local variable has no address the prover can pin, only an offset from the
+# thread pointer, which the proof gives both versions as one value; lld gives the C's own variable the offset
+# the original's linker gave the program's, so C updating a private copy was PROVEN to update the program's.
+# build refuses these words too, and what they make in the IR and the object.
+THREAD_LOCAL_WORD = re.compile(r"\b(?:_Thread_local|thread_local|__thread|tls_model)\b")
+THREAD_LOCAL_WHY = ("drdoom can't tell a thread-local variable of the C's own from the original's (both are an "
+                    "offset from the thread pointer), so a proof would not mean anything")
+
 
 def check(request: ScribeRequest, result: ScribeOutput) -> list[str]:
     """Rule violations visible without compiling. Pass a non-empty list to `repair` as feedback."""
@@ -1014,4 +1034,8 @@ def check(request: ScribeRequest, result: ScribeOutput) -> list[str]:
                                               r"__hip_atomic)_\w+")):
         if re.search(pattern, code):
             problems.append(f"c_source uses {word}, which is not allowed")
+    problems += [f"c_source uses {w}, which is not allowed: its value depends on where or when the C is built, "
+                 "not on the C" for w in dict.fromkeys(BUILD_DEPENDENT_WORD.findall(code))]
+    problems += [f"c_source uses {w} (thread-local storage), which is not allowed: {THREAD_LOCAL_WHY}"
+                 for w in dict.fromkeys(THREAD_LOCAL_WORD.findall(code))]
     return problems + _literal_problems(result.c_source) + _attribute_problems(code) + _layout_problems(code)

@@ -760,10 +760,14 @@ DrDoom reads untrusted binaries and compiles C written by a language model, so:
   own, and DrDoom reads back only the one file it expects from there, refusing links and
   anything that isn't a regular file. As a second layer, DrDoom checks the C: only
   `<stdint.h>`, `<stddef.h>`, `<stdbool.h>` and `<stdarg.h>` may be included, inline assembly,
-  `.incbin`, include probes, pragmas (`#pragma`, `_Pragma`), attributes, token pasting in macros
-  and stray carriage returns are refused, clang's list of the files it opened must name nothing
+  `.incbin`, include probes, pragmas (`#pragma`, `_Pragma`), attributes, token pasting in macros,
+  stray carriage returns, the names whose value depends on where or when the C is built
+  (`__FILE__`, `__FILE_NAME__`, `__BASE_FILE__`, `__DATE__`, `__TIME__`, `__TIMESTAMP__`, and
+  `__PRETTY_FUNCTION__`, which spells an unnamed type with the file's full path) and
+  thread-local storage (`_Thread_local`, `thread_local`, `__thread`; the prover can't tell a thread-local
+  variable of the C's own from the original's) are refused, clang's list of the files it opened must name nothing
   but the C and those headers, the compiled object may hold only the sections plain C makes
-  (no `section`, constructor, `retain` or ifunc), and lld ignores libraries named inside object
+  (no `section`, constructor, `retain`, ifunc or thread-local data), and lld ignores libraries named inside object
   files. These checks give
   the model useful feedback; the sandbox is the boundary. If no sandbox works, DrDoom refuses
   to compile (see [Sandbox](#sandbox)). Compiler messages about any file other than the C itself are dropped before they reach the

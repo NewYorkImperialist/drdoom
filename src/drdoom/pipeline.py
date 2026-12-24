@@ -1251,7 +1251,7 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
     # field (what callers will be shown) must say the same as the definition.
     try:
         facts = abi_facts.facts_of(result.c_source, result.name, ctx.image.arch, ctx.abi, result.prototype,
-                                   workdir=work / "facts")
+                                   workdir=work / "facts", ir=rec.ir)
     except build.BuildError as e:
         log = build.summarize_log(e.log)
         return _reject(rep, rnd, [f"the prototype field {result.prototype!r} does not compile as a declaration "
