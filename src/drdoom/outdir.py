@@ -14,6 +14,7 @@ link at the same moment; that is outside the threat model (files planted before 
 from __future__ import annotations
 
 import errno
+import fcntl
 import os
 import re
 import secrets
@@ -28,6 +29,15 @@ MAX_STEM = 64                  # file stems derived from function names (plus an
 
 class OutputError(Exception):
     """An output path drdoom refuses to use; the message says what to do instead."""
+
+
+class OutputLocked(OutputError):
+    """Another process (or another open file in this one) holds the folder's lock; `holder` is what its lock
+    file says (printable ASCII, cut short)."""
+
+    def __init__(self, path: Path, holder: str):
+        super().__init__(f"{path} is locked by another drdoom session ({holder or 'no details'})")
+        self.path, self.holder = path, holder
 
 
 def check_name(name: str, what: str = "file name") -> str:
@@ -167,12 +177,12 @@ class OutDir:
             raise
         return d / name
 
-    def read_text(self, name: str, max_bytes: int = 64 << 20) -> str | None:
+    def read_text(self, name: str, max_bytes: int = 64 << 20, sub: str | None = None) -> str | None:
         """`name`'s text, or None if it is missing, a link, not a regular file, or larger than `max_bytes`.
         Opened with O_NONBLOCK, so a FIFO planted under the name can't hang the read (security review S8);
         any other failure to read it is an OutputError."""
         check_name(name)
-        d = self._dir(create=False)
+        d = self._dir(sub, create=False)
         if d is None:
             return None
         path = d / name
@@ -194,6 +204,34 @@ class OutDir:
             raise OutputError(f"could not read {path}: {e.strerror or e}") from None
         finally:
             os.close(fd)
+
+    def lock(self, name: str, text: str) -> int:
+        """An exclusive lock on the folder: `name` in it, created if missing and never opened through a link,
+        locked with flock and holding `text` (who holds it). The lock lasts until the returned descriptor is
+        closed (or the process ends). OutputLocked if another open file holds it."""
+        check_name(name)
+        d = self.ensure()
+        try:
+            fd = os.open(d / name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
+                         0o644)
+        except OSError as e:
+            raise OutputError(f"could not open {d / name} to lock the folder ({e.strerror or e}); if it is a link "
+                              "or not a file, remove it") from None
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OutputError(f"{d / name} is not a regular file; remove it")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raw = os.pread(fd, 400, 0).decode("ascii", "replace")
+                holder = ", ".join(" ".join(ln.split()) for ln in raw.splitlines() if ln.strip())
+                raise OutputLocked(d, "".join(ch for ch in holder if " " <= ch <= "~")[:200]) from None
+            os.ftruncate(fd, 0)
+            os.pwrite(fd, text.encode("ascii", "replace"), 0)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
 
     def unlink(self, name: str, sub: str | None = None) -> None:
         """Remove `name` if present (a link is removed itself, never its target)."""

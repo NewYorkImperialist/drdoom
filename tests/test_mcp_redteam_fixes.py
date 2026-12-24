@@ -5,6 +5,9 @@ its own text in drdoom's voice."""
 from __future__ import annotations
 
 import json
+import os
+import shutil
+from pathlib import Path
 
 import pytest
 
@@ -97,3 +100,77 @@ def test_a_stem_with_files_another_session_left_is_not_reused(x86, tmp_path):
     r = call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
     assert r.structured_content["verdict"] == "COUNTEREXAMPLE"
     assert (tmp_path / "o" / "clamp.c").read_text() == "/* not this session's */\n"
+
+
+# -- R2: one session per output folder; restore checks the files -------------------------------------
+
+
+def test_a_second_session_in_the_same_output_folder_is_refused(x86, tmp_path):
+    for d in ("A", "B"):
+        (tmp_path / d).mkdir()
+        shutil.copy(x86.path, tmp_path / d / "prog")
+    a, b = str(tmp_path / "A" / "prog"), str(tmp_path / "B" / "prog")
+
+    async def steps(c):
+        first = await c.call_tool("drdoom_open", {"binary": a})
+        same_name = await c.call_tool("drdoom_open", {"binary": b})
+        same_dir = await c.call_tool("drdoom_open", {"binary": b, "out_dir": "prog"})
+        other_dir = await c.call_tool("drdoom_open", {"binary": b, "out_dir": "progB"})
+        return first, same_name, same_dir, other_dir
+    first, same_name, same_dir, other_dir = call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
+    assert not first.is_error and not other_dir.is_error
+    for r in (same_name, same_dir):
+        assert r.is_error and "is in use by another drdoom session" in text(r)
+        assert f"pid {os.getpid()}" in text(r) and "Pass a different out_dir" in text(r)
+
+
+def test_another_server_cannot_use_a_folder_a_live_session_holds(x86, tmp_path):
+    b = str(x86.path)
+    held = store_for(x86, root=tmp_path)
+    held.open(b, "o")                       # a live session (another server process, as far as the lock goes)
+
+    async def steps(c):
+        return await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+    r = call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
+    assert r.is_error and "is in use by another drdoom session" in text(r)
+    held.release()
+    r = call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
+    assert not r.is_error
+
+
+def _proven_then_reopened(x86, tmp_path, damage):
+    b = str(x86.path)
+
+    async def first(c):
+        await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+        return await prove(c, b, "clamp", c_of("clamp", 1), prototype("clamp"))
+    assert call(mcp_server.create_server(store_for(x86, root=tmp_path)), first).structured_content["verdict"] == "PROVEN"
+    damage(tmp_path / "o")
+
+    async def reopen(c):
+        return await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+    r = call(mcp_server.create_server(store_for(x86, root=tmp_path)), reopen).structured_content
+    return next(f for f in r["functions"] if f["ghidra_name"] == "clamp"), r["notes"]
+
+
+def test_restore_keeps_a_record_whose_files_match(x86, tmp_path):
+    row, _ = _proven_then_reopened(x86, tmp_path, lambda o: None)
+    assert (row["status"], row["restored"]) == ("proven", True)
+
+
+@pytest.mark.parametrize("damage", ["delete_c", "edit_c", "delete_cert", "other_function"])
+def test_restore_drops_a_record_whose_files_are_missing_or_changed(x86, tmp_path, damage):
+    def do(o: Path) -> None:
+        c = o / "clamp.c"
+        if damage == "delete_c":
+            c.unlink()
+        elif damage == "edit_c":
+            c.write_text(c.read_text().replace("return", "return 1 +", 1))
+        elif damage == "delete_cert":
+            (o / "clamp.smt2").unlink()
+        else:                                   # another function's C under this name
+            head, _, body = c.read_text().partition("\n")
+            c.write_text(head.replace(f"{x86.functions['clamp'].addr:#x}", "0x1234") + "\n" + body)
+    row, notes = _proven_then_reopened(x86, tmp_path, do)
+    assert (row["status"], row["restored"], row["name"]) == ("todo", False, None)
+    assert any("were not used, because their files" in n and "clamp" in n for n in notes)

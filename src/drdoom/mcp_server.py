@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import ast
 import concurrent.futures
+import contextlib
 import dataclasses
 import difflib
 import hashlib
@@ -50,7 +51,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import BaseModel, Field
 
-from drdoom import __version__, binfmt, build, contract, cproto, gaps, outdir, pipeline, sandbox
+from drdoom import __version__, binfmt, build, contract, cproto, equiv, gaps, outdir, pipeline, sandbox
 from drdoom import config as _config
 from drdoom import scribe as _scribe
 from drdoom import decompile as _decompile
@@ -231,6 +232,7 @@ class Session:
     states: dict[int, FunctionState] = field(default_factory=dict)
     started: float = field(default_factory=time.monotonic)
     rounds_made: dict[tuple[int, int], None] = field(default_factory=dict)   # (entry, round) scratch, oldest first
+    lock_fd: int | None = None              # the output folder's lock (LOCK_FILE), held while the session is open
 
     def __post_init__(self) -> None:
         self.base = build.recompile_base(self.image)
@@ -243,6 +245,17 @@ class Session:
     @property
     def out_dir(self) -> Path:
         return self.out.path
+
+    def take_lock(self) -> None:
+        """Hold the output folder's lock (Store.lock_out) unless this session already does."""
+        if self.lock_fd is None:
+            self.lock_fd = lock_out(self.out, self.sha256)
+
+    def release(self) -> None:
+        """Let go of the output folder's lock: another session may then use the folder."""
+        if self.lock_fd is not None:
+            os.close(self.lock_fd)
+            self.lock_fd = None
 
     def rel(self, path: str | Path | None) -> str | None:
         """`path` as tool results give it: relative to out_dir (out_dir itself is given once, by drdoom_open
@@ -658,11 +671,19 @@ class Session:
         status = doc.get("status") if isinstance(doc.get("status"), dict) else {}
         functions = doc.get("functions") if isinstance(doc.get("functions"), list) else []
         n = 0
+        dropped: list[str] = []
         for d in functions:
             rep = _restored_report(d)
             if rep is None or rep.entry not in self.states:
                 continue
             e, st = rep.entry, self.states[rep.entry]
+            if st.restored:
+                dropped.append(f"{self.shown(e)} @ {e:#x} (listed twice)")
+                self.states[e] = FunctionState()
+                self.pipe.recovered.pop(e, None)
+                self.pipe.sigs.pop(e, None)
+                n -= 1
+                continue
             rep.orig_name = self.shown(e)           # an older report may hold the raw symbol
             st.rep, st.attempts, st.restored = rep, rep.attempts, True
             if rep.verdict in FINAL:
@@ -683,6 +704,13 @@ class Session:
                                          if k in pipeline.CERT_SUFFIXES[1:]}
             else:
                 rep.certificate, rep.certificate_extra = None, {}
+            problem = self.files_problem(e, rep)
+            if problem:
+                # Not this function's files (another session or function wrote over them), or gone: the
+                # record says nothing that can be shown, and the stem is not claimed.
+                dropped.append(f"{self.shown(e)} @ {e:#x} ({problem})")
+                self.states[e] = FunctionState()
+                continue
             if rep.verdict in FINAL and _NAME_OK.fullmatch(rep.name) and _plain_prototype(rep.prototype):
                 try:
                     if cproto.prototype_name(rep.prototype) == rep.name:
@@ -693,7 +721,39 @@ class Session:
                 except cproto.PrototypeError:
                     pass
             n += 1
+        if dropped:
+            shown = "; ".join(dropped[:10]) + (f"; and {len(dropped) - 10} more" if len(dropped) > 10 else "")
+            self.restore_note = (f"{len(dropped)} result(s) in report.json were not used, because their files in "
+                                 f"the output folder are missing or do not match the record: {shown}. Those "
+                                 "functions start again as todo.")
+            log.warning("restore: %s", self.restore_note)
         return n
+
+    def files_problem(self, e: int, rep: FunctionReport) -> str:
+        """Why a restored record's files don't back it ("" if they do): its .c must exist with the header drdoom
+        wrote for this function, and each certificate file must exist and carry the sha256 of that C."""
+        st = self.states[e]
+        if not st.stem or not rep.c_file:
+            return "no file name"
+        sub = None if rep.verdict in pipeline.ACCEPTED else pipeline.ATTEMPTS
+        text = self.out.read_text(f"{st.stem}.c", sub=sub)
+        if text is None:
+            return f"{st.stem}.c is missing"
+        head, _, body = text.partition("\n")
+        if not (head.startswith("/* drdoom: ") and head.endswith(f" @ {e:#x}. */")):
+            return f"{st.stem}.c is not this function's"
+        if rep.verdict in pipeline.CERTIFIED:
+            if not rep.certificate:
+                return "no certificate"
+            line = equiv.source_sha256_line(body)
+            for path in (rep.certificate, *rep.certificate_extra.values()):
+                name = Path(path).name
+                cert = self.out.read_text(name)
+                if cert is None:
+                    return f"{name} is missing"
+                if line not in cert.split("\n"):
+                    return f"{name} is not about the C in {st.stem}.c"
+        return ""
 
 
 CALLEES_LIBRARY = "library function (declare it with its standard C prototype, e.g. from the C library headers):"
@@ -1080,6 +1140,24 @@ def build_setup_problem(check: pipeline.Check, c_source: str,
             "Stop and tell the user.")
 
 
+LOCK_FILE = "drdoom.lock"       # in the output folder: one session at a time uses it
+
+
+def lock_out(out: OutDir, sha: str) -> int:
+    """Lock `out` for one session of the binary with this sha256 (OutDir.lock); ToolError if another session,
+    in this server or another process, holds it: two sessions in one folder would delete and overwrite each
+    other's files and report.json."""
+    try:
+        return out.lock(LOCK_FILE, f"sha256 {sha}\npid {os.getpid()}\n")
+    except outdir.OutputLocked as err:
+        raise ToolError(f"the output folder {out.path} is in use by another drdoom session ({err.holder}). Two "
+                        "sessions in one folder would overwrite each other's results, so this one was not opened. "
+                        "Pass a different out_dir, or close the other session (another drdoom server, e.g. a second "
+                        "Claude Code window, or another binary opened with this out_dir).") from None
+    except OutputError as err:
+        raise ToolError(str(err)) from None
+
+
 def _other_binary(out: OutDir, sha: str) -> str | None:
     """The sha256 of a different binary whose results are already in `out`'s report.json, else None."""
     try:
@@ -1207,6 +1285,7 @@ class Store:
         s = self.sessions.get(path)
         sha = _decompile.sha256_file(path)
         if s is not None and s.sha256 == sha and (out is None or out == s.out):
+            s.take_lock()                   # given up when a client disconnected (create_server's lifespan)
             return s
         out_note = ""
         if out is None:
@@ -1236,7 +1315,11 @@ class Store:
             raise ToolError(str(e)) from None
         provable = set(pipeline.select(funcs, image, ()))
         order = [e for e in _decompile.call_graph_order(funcs) if e in provable]
-        s = Session(path, out, image, sha, funcs, order, self.options, scratch_cap=self.work_cap)
+        old = self.sessions.pop(path, None)
+        if old is not None:
+            old.release()                   # replaced: the file changed, or another out_dir was asked for
+        lock = lock_out(out, sha)
+        s = Session(path, out, image, sha, funcs, order, self.options, scratch_cap=self.work_cap, lock_fd=lock)
         s.out_note = out_note
         restored = s.restore()
         if restored:
@@ -1247,6 +1330,12 @@ class Store:
     def get(self, binary: str, progress: ProgressFn | None = None) -> Session:
         """The session for `binary`, opening it (with the default output directory) if needed."""
         return self.open(binary, progress=progress)
+
+    def release(self) -> None:
+        """Give up every session's output-folder lock (the client went away). A later call takes it again."""
+        with self.lock:
+            for s in self.sessions.values():
+                s.release()
 
 
 def progress_reporter(ctx: Context | None) -> ProgressFn | None:
@@ -1457,7 +1546,15 @@ def split_parts(body: str, limit: int = FUNCTION_PART_CHARS, fence: tuple[str, s
 
 def create_server(store: Store | None = None) -> MCPServer:
     store = store or Store()
-    server = MCPServer("drdoom", instructions=INSTRUCTIONS, version=__version__)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_server):
+        try:
+            yield {}
+        finally:
+            store.release()             # the client is gone: its output folders are free again
+
+    server = MCPServer("drdoom", instructions=INSTRUCTIONS, version=__version__, lifespan=lifespan)
     ro = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 
     @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
