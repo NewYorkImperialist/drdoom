@@ -219,8 +219,11 @@ class Inputs:
 
 
 
-# Lowest entry stack pointer (assumption A2; equiv.STACK_LO).
+# Where replay places the stack (equiv.STACK_LO), and where counterexamples prefer it. Not an assumption any
+# more: A2 allows any aligned stack pointer outside the images (main review 5, F4).
 STACK_FLOOR = 0x7000_0000_0000
+# Bytes above the entry stack pointer A2 keeps clear of the images too: the caller's frame, stack arguments.
+STACK_ABOVE = 0x10000
 
 
 def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -1732,10 +1735,10 @@ class Executor:
                 st.ro_faults.append((z3.BoolVal(True), len(st.events)))
             return
         base, off = _split(addr)
-        if base is not None and base == self._sp_base and ranges[-1][1] + 2**32 < STACK_FLOOR:
+        if base is not None and base == self._sp_base:
             off = off - 2**64 if off >= 2**63 else off
-            if abs(off) < 2**32:        # sp + small constant: above every range (assumption A2)
-                return
+            if -self.inputs.stack_max <= off and off + n <= STACK_ABOVE:
+                return                  # in the stack window or just above it: no image there (assumption A2)
         hit = simplify(z3.Or(*[z3.ULT(addr - start, size) for start, size in spans]))
         if not z3.is_false(hit):
             st.ro_faults.append((hit, len(st.events)))

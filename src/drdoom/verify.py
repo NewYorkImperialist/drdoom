@@ -216,6 +216,7 @@ class Pair:
             rodata=binfmt.merged_rodata(self.original, self.rec.image),
             timeout_ms=timeout_ms, loop_bound=loop_bound, readonly=self.readonly, rlimit=rlimit,
             call_refusal=self.call_refusal,
+            images=[(s.addr, s.addr + len(s.data)) for im in (self.original, self.rec.image) for s in im.segments],
         )
 
     def run(self, sc: replay.Scenario) -> tuple[list[str], bool]:

@@ -395,9 +395,12 @@ A proof is only as good as what it rests on. DrDoom assumes:
   number would be right only at that address, so DrDoom sends such C back before
   proving it and asks for the symbol instead (unless the original function uses the
   same absolute address itself).
-- The stack pointer is ABI-aligned on entry, and the stack frame does not overlap
-  the binary's own memory. DrDoom takes the frame to be the 64 KiB below the entry
-  stack pointer.
+- The stack pointer is ABI-aligned on entry, and that is all that is assumed of where
+  it is: the 64 KiB below it (the function's frame, as DrDoom takes it) and the 64 KiB
+  above it (the caller's frame and stack arguments) don't wrap around either end of
+  the address space and overlap no segment of the original binary or of the
+  recompiled code. Any other address is allowed (arm64 macOS stacks near 0x16f...,
+  Linux ones near 0xffff..., a thread stack on the heap).
 - Pointer arguments do not point into the callee's own stack frame, or (on x86-64)
   at the return address its call pushed. The same holds for every address the
   function did not compute from its own stack pointer: pointers loaded from memory

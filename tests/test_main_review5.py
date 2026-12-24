@@ -184,7 +184,6 @@ def test_f3_twin_loop_in_both_is_bounded(target):
 F4_ORIG = "unsigned long f(void) { volatile char c = 0; return (unsigned long)&c >> 46; }\n"
 
 
-@pytest.mark.xfail(strict=True, reason="review5 F4: the assumed stack range fixes the stack address's high bits")
 @pytest.mark.parametrize("target", ALL)
 def test_f4_high_bits_of_a_stack_address_are_not_known(target):
     img = original(F4_ORIG, target)

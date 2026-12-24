@@ -16,8 +16,11 @@ see symex.Signature.)
 
 Assumptions (part of the trusted base, recorded in every certificate):
   A1. Ghidra's SLEIGH semantics for the instruction set are correct.
-  A2. The stack pointer at entry is ABI-aligned and lies in [STACK_LO, STACK_HI); the stack window
-      [sp - stack_max, sp) does not overlap either binary image.
+  A2. The stack pointer at entry is ABI-aligned; the stack window [sp - stack_max, sp) and the STACK_ABOVE
+      bytes above sp (the caller's frame, stack arguments) don't wrap past either end of the address space
+      and overlap no segment of either binary image (equiv.check's `images`; without them, the read-only
+      ranges). Nothing more: a real stack may sit anywhere else (arm64 macOS 0x16f..., Linux 0xffff...,
+      a thread stack on the heap; main review 5 F4).
   A3. No integer argument register points into the stack window (callers don't pass pointers into a
       callee's future frame), nor, on x86-64, at the return address the call pushed.
   A4. Callees behave as functions of what they can observe (same inputs -> same results). Of a callee's
@@ -119,9 +122,10 @@ import z3
 
 from drdoom import contract
 from drdoom.arch import Arch
-from drdoom.symex import (BACKSTOP_MS, CLOBBER, CLOBBER2, ENTRY, RESULT2, SET, SRET_PTR, STACK_FLOOR, STATIC_CHAIN,
-                          STATIC_CHAIN_REG, Executor, Inputs, LoopFound, PathResult, Program, Signature, Unsupported,
-                          _work, args_by_signature, budget, clear_caches, hit_backstop, simplify, site_register_count)
+from drdoom.symex import (BACKSTOP_MS, CLOBBER, CLOBBER2, ENTRY, RESULT2, SET, SRET_PTR, STACK_ABOVE, STACK_FLOOR,
+                          STATIC_CHAIN, STATIC_CHAIN_REG, Executor, Inputs, LoopFound, PathResult, Program, Signature,
+                          Unsupported, _merge_ranges, _work, args_by_signature, budget, clear_caches, hit_backstop,
+                          simplify, site_register_count)
 
 STACK_LO = STACK_FLOOR
 STACK_HI = 0x7FFF_FFFF_0000
@@ -201,7 +205,7 @@ class Result:
     relaxed_detail: list[str] = field(default_factory=list)
 
 
-def assumptions(arch: Arch, inputs: Inputs) -> list[z3.BoolRef]:
+def assumptions(arch: Arch, inputs: Inputs, images: list[tuple[int, int]] | None = None) -> list[z3.BoolRef]:
     """Facts about the inputs every proof rests on (README, "Trusted base and assumptions").
 
     A6, addresses not computed from the entry stack pointer stay out of the frame, is added per memory
@@ -236,11 +240,17 @@ def assumptions(arch: Arch, inputs: Inputs) -> list[z3.BoolRef]:
         in memory.
     Nothing here trusts the recovered C."""
     sp0 = inputs.sp0
+    # A2: aligned; [sp0 - stack_max, sp0 + STACK_ABOVE) doesn't wrap and misses every image segment.
+    lo, above = inputs.stack_max, STACK_ABOVE
     a = [
         (sp0 & (arch.stack_align - 1)) == arch.sp_mod_at_entry,
-        z3.UGE(sp0, STACK_LO),
-        z3.ULT(sp0, STACK_HI),
+        z3.UGE(sp0, lo),
+        z3.ULE(sp0, 2**64 - above),
     ]
+    if images is None:
+        images = list(inputs.readonly) + [(r, r + len(d)) for r, d in inputs.rodata if d]
+    for start, end in _merge_ranges(images):
+        a.append(z3.Or(z3.ULE(end, sp0 - lo), z3.ULE(sp0 + above, start)))
     for name in arch.arg_regs:
         v = inputs.named[name]
         a.append(z3.Not(inputs.in_stack_window(v)))
@@ -769,7 +779,8 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
           rodata: list[tuple[int, bytes]] | None = None,
           timeout_ms: int | None = None, loop_bound: int = DEFAULT_LOOP_BOUND,
           readonly: list[tuple[int, int]] | None = None, rlimit: int = MAIN_RLIMIT,
-          site_sigs: dict[int, Signature] | None = None, call_refusal=None) -> Result:
+          site_sigs: dict[int, Signature] | None = None, call_refusal=None,
+          images: list[tuple[int, int]] | None = None) -> Result:
     """PROVEN, BOUNDED (loops: proven for inputs within the loop bound), COUNTEREXAMPLE, UNKNOWN,
     UNSUPPORTED, or LOOP (only with loop_bound=0).
 
@@ -794,19 +805,19 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     clear_caches()              # each proof builds its terms in the same order, whatever came before
     try:
         return _check(arch, a, b, sig, callee_sigs, rodata, timeout_ms, loop_bound, readonly, rlimit, site_sigs,
-                      call_refusal)
+                      call_refusal, images)
     finally:
         clear_caches()
 
 
 def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, rodata, timeout_ms: int | None,
-           loop_bound: int, readonly, rlimit: int, site_sigs=None, call_refusal=None) -> Result:
+           loop_bound: int, readonly, rlimit: int, site_sigs=None, call_refusal=None, images=None) -> Result:
     t0 = time.monotonic()
     if sig.has_float:
         return Result(UNSUPPORTED, "the prototype has floating-point or vector values, which the prover "
                       "does not compare yet", seconds=0.0)
     inputs = Inputs(arch, rodata or [], readonly=readonly)
-    assume = assumptions(arch, inputs)
+    assume = assumptions(arch, inputs, images)
     # The bounds are tried bottom-up (1, 2, 4, ..., loop_bound) and the first one that is too big ends the
     # search. Path counts only grow with K: a path either finishes within K, and then exists unchanged at
     # every larger K, or is cut and continues there. So a bound above a too-big one is too big as well and
@@ -1177,10 +1188,13 @@ def _friendly_model(s: z3.Solver, arch: Arch, inputs: Inputs, sig: Signature | N
     regs = [r for r in arch.arg_regs if r.lower() in named]
     low = [z3.ULT(named[r.lower()], 1 << 47) for r in regs]
     narrow = [z3.ULT(named[r.lower()], 1 << 32) for r, n in zip(regs, sig.arg_bytes if sig else []) if n <= 4]
+    # The stack where replay puts it, if the difference shows there too (A2 allows any stack outside the images).
+    usual = [z3.UGE(inputs.sp0, STACK_LO), z3.ULT(inputs.sp0, STACK_HI)]
     s.set("rlimit", FRIENDLY_RLIMIT)
     try:
         tries = ([*low, *narrow, *keep], [*low, *keep], keep) if keep else ()
-        for prefs in (*tries, [*low, *narrow], low):
+        plain = (*tries, [*low, *narrow], low)
+        for prefs in (*([*usual, *p] for p in plain), *plain):
             if not prefs:
                 continue
             s.push()
