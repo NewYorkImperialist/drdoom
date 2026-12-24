@@ -181,6 +181,10 @@ class Scenario:
     args_out: dict[int, dict[int, int]] = field(default_factory=dict)
     ret_junk: dict[str, dict[int, int]] = field(default_factory=dict)
     ret_hi_junk: dict[str, dict[int, int]] = field(default_factory=dict)
+    # Fuzzing: the part of a random scenario that depends on the code under test (constants from both
+    # versions, see Sampler), drawn by the first execute() and then None, so every run of the scenario, in
+    # either version, sees the same inputs. None for a counterexample.
+    sampler: Sampler | None = None
 
     def result(self, k: int) -> int:
         return self._lazy(self.call_results, k, "call")
@@ -318,6 +322,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
 
     floats: where the float arguments of calls are (FloatLayout.callee_args): recorded with the call.
     """
+    if sc.sampler is not None:
+        _draw_from_code(arch, sc, segments, entry, protect)
     if arch.name == "aarch64":
         mu = uc.Uc(uc.UC_ARCH_ARM64, uc.UC_MODE_ARM)
         # The default CPU lacks LRCPC, LSE atomics and more that Apple cores have (ldapr, casal, ldadd...).
@@ -420,11 +426,28 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     # unmapped-memory error, the emulator could not serve that fetch (see the restarts).
     fetch_failed: list[int | None] = [None]
     new_page = [False]                          # on_unmapped mapped a page for a load or store since a restart
+    # arm64: the load on_unmapped just mapped a page for, (address, size). Unicorn 2.1 then calls the read hook
+    # with address 0xFFFF_FFFF_FFFF_FFFF instead of the real one when the load is in the last KiB of the
+    # address space (2^64 - 1024 and up: where small negative pointers land); on_read takes it from here.
+    unmapped_load: list[tuple[int, int] | None] = [None]
+    # A memory hook of ours raised (the Python binding then stops the emulator and emu_start raises the hook's
+    # exception, after the instruction may have completed: see the access restarts).
+    hook_raised = [False]
+
+    def ours(hook):
+        def guarded(*args):
+            try:
+                return hook(*args)
+            except BaseException:
+                hook_raised[0] = True
+                raise
+        return guarded
 
     def on_unmapped(mu_, access, address, size, value, user):
         # An access may wrap around the top of the address space: its last byte is then on page 0.
         pages = {address & ~(PAGE - 1), ((address + size - 1) & MASK64) & ~(PAGE - 1)}
         fetch = access == uc.UC_MEM_FETCH_UNMAPPED
+        unmapped_load[0] = (address, size) if access == uc.UC_MEM_READ_UNMAPPED else None
         if fetch:
             fetch_failed[0] = address
         if x86 and X86_TOP_ALIAS in pages:
@@ -443,7 +466,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         except uc.UcError:
             return False
 
-    mu.hook_add(uc.UC_HOOK_MEM_UNMAPPED, on_unmapped)
+    mu.hook_add(uc.UC_HOOK_MEM_UNMAPPED, ours(on_unmapped))
 
     # x86: the hooks see only the 52-bit cut of an address (Unicorn's CPU runs without paging). A full address
     # at or above 2^52 is fine on its own: the cut is then its stand-in, used consistently by this run. It
@@ -518,12 +541,16 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             if not win_lo <= b < sp0:
                 own[key] = v
 
-    mu.hook_add(uc.UC_HOOK_MEM_WRITE, on_write)
+    mu.hook_add(uc.UC_HOOK_MEM_WRITE, ours(on_write))
 
     if effects:
         def on_read(mu_, access, address, size, value, user):
             if x86:
                 full_address(mu_, address, size, "load")
+            else:
+                pending, unmapped_load[0] = unmapped_load[0], None
+                if address == MASK64 and pending is not None and pending[1] == size:
+                    address = pending[0]
             g = k[0]
             for b in range(address, address + size):
                 b &= MASK64                     # an access may wrap around the top of the address space
@@ -548,10 +575,10 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                         and not any(lo <= b < hi for lo, hi in protect):
                     mu_.mem_write(b, bytes([sc.mem(b) & 0xFF]))
 
-        mu.hook_add(uc.UC_HOOK_MEM_READ, on_read)
+        mu.hook_add(uc.UC_HOOK_MEM_READ, ours(on_read))
     elif x86:
-        mu.hook_add(uc.UC_HOOK_MEM_READ, lambda mu_, access, address, size, value, user:
-                    full_address(mu_, address, size, "load") and None)
+        mu.hook_add(uc.UC_HOOK_MEM_READ, ours(lambda mu_, access, address, size, value, user:
+                    full_address(mu_, address, size, "load") and None))
 
     frame_seen = [False]                        # a callee was given a pointer into the frame (prover: F2)
     # {vector register: (the value the emulator last put there, whether it means anything to the function)}:
@@ -890,14 +917,20 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 continue
             if err.errno in _UNMAPPED_ERRORS and run.error is None and run.emulator_limit is None \
                     and fetch_failed[0] is None and new_page[0] and access_restarts < MAX_ACCESS_RESTARTS \
-                    and any(lo <= pc < hi for lo, hi in code):
+                    and any(lo <= pc < hi for lo, hi in code) \
+                    and (not hook_raised[0] or _rerun_safe(arch.sleigh, pc, _insn_bytes(mu, pc))):
                 # A load or store that Unicorn refused though on_unmapped mapped its page: one crossing into a
                 # page mapped in the middle of the access (arm64 ldp/stp q in clang's vectorised copies). The
                 # page is there now and the CPU state is the faulting instruction's: run it again (checked
                 # byte for byte, test_vector_copy_across_pages_runs_to_the_end). Mapping the far page from the
                 # read or write hook instead crashes Unicorn.
+                #   When the error is one our hook raised (on_read seeding a byte of the far page before it is
+                # mapped), the instruction may have completed: run it again only if that can't change what it
+                # does (_rerun_safe). Otherwise the run is inconclusive (LIMIT_MAP below), never a difference: a
+                # load into its own base register run twice loads from the value it loaded.
                 access_restarts += 1
                 new_page[0] = False
+                hook_raised[0] = False
                 if steps_left[0] is None:
                     steps_left[0] = max_insns
                     for lo, hi in code:
@@ -1084,6 +1117,41 @@ def _insn_bytes(mu, pc: int) -> bytes:
 
 
 _PCODE: dict[str, object] = {}
+_RERUN_SAFE: dict[tuple[str, int, bytes], bool] = {}
+
+
+def _rerun_safe(sleigh: str, pc: int, code: bytes) -> bool:
+    """Whether running the instruction at pc again after it completed gives what running it once did: it
+    writes no register it reads (a load into its base register, writeback, push / pop, adc), and doesn't both
+    load and store (add [rax], 1). False when it can't be decoded."""
+    key = (sleigh, pc, code)
+    hit = _RERUN_SAFE.get(key)
+    if hit is None:
+        try:
+            ops = _pcode_context(sleigh).translate(code, pc, max_instructions=1).ops
+        except Exception:  # noqa: BLE001 - undecodable: not safe to run again
+            ops = None
+        hit = ops is not None
+        if ops is not None:
+            written: list[tuple[int, int]] = []
+            read: list[tuple[int, int]] = []
+            names = set()
+            for op in ops:
+                names.add(op.opcode.name)
+                for v in op.inputs:
+                    # A register read before this instruction wrote it: an input of the instruction.
+                    if v.space.name == "register" and not any(lo <= v.offset and v.offset + v.size <= hi
+                                                              for lo, hi in written):
+                        read.append((v.offset, v.offset + v.size))
+                v = op.output
+                if v is not None and v.space.name == "register":
+                    written.append((v.offset, v.offset + v.size))
+            hit = not ({"LOAD", "STORE"} <= names) and not any(
+                a < d and c < b for a, b in read for c, d in written)
+        _RERUN_SAFE[key] = hit
+        if len(_RERUN_SAFE) > 1 << 16:
+            _RERUN_SAFE.clear()
+    return hit
 _ADDR_PROGRAMS: dict[tuple[int, bytes], list | None] = {}
 
 
@@ -1599,6 +1667,27 @@ def _hash_mem(seed: int) -> Callable[[int], int]:
     return f
 
 
+@functools.lru_cache(maxsize=1 << 14)
+def _filled_block(seed: int, block: int, word: bytes) -> bytes:
+    """_mem_block with about half of its eight words replaced by `word` (which words: from the seed)."""
+    d = bytearray(_mem_block(seed, block))
+    pick = hashlib.blake2b(f"{seed}:fill:{block}".encode(), digest_size=8).digest()
+    for w in range(8):
+        if pick[w] < 128:
+            d[8 * w:8 * w + 8] = word
+    return bytes(d)
+
+
+def _sampled_mem(seed: int, fill: list[bytes | None]) -> Callable[[int], int]:
+    """Memory nobody wrote: _hash_byte, or, once fill[0] is set (Sampler), _filled_block with that word."""
+    def f(addr: int) -> int:
+        word = fill[0]
+        if word is None:
+            return _mem_block(seed, addr >> 6)[addr & 63]
+        return _filled_block(seed, addr >> 6, word)[addr & 63]
+    return f
+
+
 def _call_value(seed: int, tag: str, k: int) -> int:
     """A generated callee result: often 0 (so loops that call until 0 end), small, pointer-like or random."""
     r = random.Random(f"{seed}:{tag}:{k}")
@@ -1645,7 +1734,249 @@ HEAP = 0x1000_0000_0000
 RET_SENTINEL = 0x5FFF_FFFF_0000
 
 
+# Register values random_scenario picks often: edges of the integer types.
+SPECIAL_VALUES = (0, 1, 2, 7, 31, 32, 63, 255, 0x7FFF, 0x8000, 0x7FFFFFFF,
+                  0x80000000, 0xFFFFFFFF, 2**63 - 1, 2**63, 2**64 - 1, 2**64 - 2)
+
+# How often a scenario uses each sampling mode (Sampler), independently of the others.
+P_CONST_ARGS = 0.3          # argument registers (and the first callee results) from the code's constants
+P_RELATED_PTRS = 0.3        # two or more argument registers pointing into one heap region, near each other
+P_FILL = 0.4                # about half of the memory words zero, all ones, or a constant from the code
+# Byte offsets between two related pointer arguments, with an offset from the code (a struct size, say) added
+# twice each way when it has one.
+PTR_DELTAS = (0, 0, 0, 0, 8, 8, -8, -8, 1, -1, 4, -4, 16, -16)
+
+
+@dataclass
+class Sampler:
+    """What random testing draws only once the code is known: random_scenario leaves it on the scenario and the
+    first execute() draws it (_draw_from_code), from this seed, random_scenario's own values and the constants
+    in both versions' code (code_constants), so a difference that shows only at a constant of either version
+    is found too.
+
+    Each mode is used in some runs only, on top of random_scenario's values:
+      * constants as argument values (each argument register with probability 1/2), and as the first callee
+        results: a constant c, c + 1 or c - 1, at the constant's width, zero- or sign-extended;
+      * related pointers: the second argument register (and sometimes the third and fourth) set to an earlier
+        one plus a small offset (0, +-1, +-4, +-8, +-16, or an offset from the code such as a struct size), the
+        first a heap pointer: arguments that alias, or point at neighbouring objects;
+      * memory fill: about half the 8-byte words of memory nobody wrote are zero, all ones, or a constant from
+        the code (repeated at its width, so a narrow field anywhere in the word can match), not hashed bytes;
+        and about half the argument registers 8-byte-aligned heap pointers, so a field lines up with a word.
+    """
+    seed: int
+    fill: list[bytes | None]                  # read by the scenario's memory (_sampled_mem)
+    regs: dict[str, int] = field(default_factory=dict)      # random_scenario's registers and first callee
+    results: list[int] = field(default_factory=list)        # results, which the modes start from
+
+
+def _variant(rng: random.Random, value: int, size: int, steps=(0, 0, 1, -1)) -> int:
+    """value, or value plus one of `steps`, at `size` bytes, then zero- or sign-extended to 64 bits."""
+    bits = 8 * size
+    v = (value + rng.choice(steps)) & ((1 << bits) - 1)
+    if bits < 64 and v >> (bits - 1) & 1 and rng.random() < 0.5:
+        v |= MASK64 & ~((1 << bits) - 1)
+    return v
+
+
+def _draw_from_code(arch: Arch, sc: Scenario, segments: list[tuple[int, bytes]], entry: int,
+                    protect: list[tuple[int, int]]) -> None:
+    """Draw sc.sampler's part of the scenario (see Sampler) into sc. A function of the sampler and the code only,
+    so a copy of the scenario drawn separately gets the same values."""
+    s, sc.sampler = sc.sampler, None
+    ranges = _merge(protect) or [(lo, lo + len(d)) for lo, d in segments if lo <= entry < lo + len(d)]
+    consts, offsets = code_constants(arch, segments, ranges)
+    rng = random.Random(f"sampler:{s.seed}")
+    use_consts, related, fill = (rng.random() < P_CONST_ARGS, rng.random() < P_RELATED_PTRS,
+                                 rng.random() < P_FILL)
+    regs, results = dict(s.regs), list(s.results)
+    args = [r for r in arch.arg_regs if r in regs]
+    if fill:
+        if consts and rng.random() < 0.5:
+            value, size = rng.choice(consts)
+            v = _variant(rng, value, size, (0, 0, 0, 0, 1, -1)) & ((1 << (8 * size)) - 1)
+            s.fill[0] = (v.to_bytes(size, "little") * 8)[:8]
+        else:
+            s.fill[0] = bytes(8) if rng.random() < 0.5 else b"\xff" * 8
+        for r in args:
+            if rng.random() < 0.5:
+                v = regs[r] if HEAP <= regs[r] < HEAP + (1 << 20) else HEAP + rng.randrange(0, 1 << 20)
+                regs[r] = v & ~7
+    if use_consts and consts:
+        for r in args:
+            if rng.random() < 0.5:
+                regs[r] = _variant(rng, *rng.choice(consts))
+        for k in range(len(results)):
+            if rng.random() < 0.5:
+                results[k] = _variant(rng, *rng.choice(consts))
+    if related and len(args) >= 2:
+        deltas = PTR_DELTAS + ((o := rng.choice(offsets), o, -o, -o) if offsets else (0, 0, 8, -8))
+        regs[args[0]] = HEAP + (rng.randrange(0, 1 << 20) & ~7)
+        for j in range(1, min(4, len(args))):
+            if j == 1 or rng.random() < 1 / 3:
+                regs[args[j]] = (regs[args[rng.randrange(j)]] + rng.choice(deltas)) & MASK64
+    sc.regs = regs
+    sc.call_results[:len(results)] = results
+
+
+# Ops whose constant input is a value the code tests its data against (x86 cmp / test / sub / and lift to these,
+# arm64 cmp / tst / subs / and too).
+_CONST_OPS = {"INT_EQUAL", "INT_NOTEQUAL", "INT_LESS", "INT_SLESS", "INT_LESSEQUAL", "INT_SLESSEQUAL",
+              "INT_SUB", "INT_SBORROW", "INT_AND"}
+_BLOCK_ENDS = {"BRANCH", "CBRANCH", "BRANCHIND", "CALL", "CALLIND", "RETURN"}
+MAX_CODE_CONSTANTS = 64
+MAX_CODE_OFFSETS = 16
+_CODE_CONSTANTS: dict[tuple, tuple[tuple[tuple[int, int], ...], tuple[int, ...]]] = {}
+
+
+def code_constants(arch: Arch, segments: list[tuple[int, bytes]], ranges: list[tuple[int, int]]
+                   ) -> tuple[tuple[tuple[int, int], ...], tuple[int, ...]]:
+    """((value, bytes), ...) of the constants the code in `ranges` compares, tests, subtracts or masks its data
+    with, and loads from the image (constant pools, arm64 literals), as their P-code shows them, with constants
+    built in registers first (arm64 mov / movk, adrp + add) followed within a basic block; and the small byte
+    offsets (up to 4096) it adds or scales by, for related pointers. Values in SPECIAL_VALUES, and operations
+    on the stack or frame pointer, are left out. A light linear sweep: what it misses or makes up only changes
+    which inputs are tried."""
+    code = []
+    for lo, hi in ranges:
+        for base, data in segments:
+            a, b = max(lo, base), min(hi, base + len(data))
+            if a < b:
+                code.append((a, data[a - base:b - base]))
+    key = (arch.sleigh, tuple(code))
+    hit = _CODE_CONSTANTS.get(key)
+    if hit is not None:
+        return hit
+    ctx = _pcode_context(arch.sleigh)
+    frame = [ctx.registers[n] for n in (arch.sp, "RBP" if arch.name == "x86_64" else "x29")]
+    frame = [(v.offset, v.offset + v.size) for v in frame]
+    consts: dict[tuple[int, int], None] = {}
+    offsets: dict[int, None] = {}
+    special = set(SPECIAL_VALUES)
+
+    def image(addr: int, size: int) -> int | None:
+        for base, data in segments:
+            if base <= addr and addr + size <= base + len(data):
+                return int.from_bytes(data[addr - base:addr - base + size], "little")
+        return None
+
+    def note(v: int, size: int) -> None:
+        if size <= 8 and v & ((1 << (8 * size)) - 1) not in special and len(consts) < MAX_CODE_CONSTANTS:
+            consts.setdefault((v & ((1 << (8 * size)) - 1), size))
+
+    step = 1 if arch.name == "x86_64" else 4
+    for start, data in code:
+        off = 0
+        while off < len(data):
+            try:
+                ops = ctx.translate(data, start, offset=off).ops
+            except Exception:  # noqa: BLE001 - undecodable bytes (padding, data): skip them
+                off += step
+                continue
+            env: dict[tuple, int] = {}             # (space, offset, size) -> known value
+            tainted: set[tuple] = set()            # varnodes computed from the stack or frame pointer
+            last = off
+            for op in ops:
+                name = op.opcode.name
+                if name == "IMARK":
+                    last = op.inputs[0].offset - start + op.inputs[0].size
+                    continue
+                ins = list(op.inputs)
+                vals = [_known(env, v, image) for v in ins]
+                frm = any((v.space.name, v.offset, v.size) in tainted or
+                          v.space.name == "register" and any(a <= v.offset < b for a, b in frame) for v in ins)
+                out = op.output
+                result = None
+                if name == "LOAD" and vals[1] is not None and out is not None:
+                    result = image(vals[1], out.size)
+                    if result is not None:
+                        note(result, out.size)
+                elif not frm and len(ins) == 2 and (vals[0] is None) != (vals[1] is None):
+                    c, size = (vals[1], ins[1].size) if vals[0] is None else (vals[0], ins[0].size)
+                    if name in _CONST_OPS:
+                        note(c, size)
+                    if name in ("INT_ADD", "INT_SUB", "INT_MULT"):
+                        neg = c - (1 << (8 * size)) if c >> (8 * size - 1) & 1 else c
+                        if name == "INT_ADD" and neg < 0:
+                            note(-neg, size)            # x + -5: x compared with 5 (lea / add)
+                        if 1 < abs(neg) <= 4096 and len(offsets) < MAX_CODE_OFFSETS:
+                            offsets.setdefault(abs(neg))
+                elif name not in _BLOCK_ENDS:
+                    for v in ins:
+                        if v.space.name == "ram" and v.size <= 8:
+                            r = image(v.offset, v.size)
+                            if r is not None:
+                                note(r, v.size)
+                if out is not None:
+                    result = _fold(name, vals, ins, out) if result is None else result
+                    _set(env, out, result)
+                    k = (out.space.name, out.offset, out.size)
+                    tainted.discard(k)
+                    if frm:
+                        tainted.add(k)
+                if name in _BLOCK_ENDS:
+                    env.clear()
+                    tainted.clear()
+            off = max(last, off + step)
+    out = (tuple(consts), tuple(offsets))
+    if len(_CODE_CONSTANTS) > 256:
+        _CODE_CONSTANTS.clear()
+    _CODE_CONSTANTS[key] = out
+    return out
+
+
+def _known(env: dict[tuple, int], v, image) -> int | None:
+    """The value of varnode v if the sweep knows it: a constant, or a register or temporary set from constants
+    (a register also from a wider one holding it, at the same offset: both ISAs are little-endian)."""
+    sp = v.space.name
+    if sp == "const":
+        return v.offset
+    hit = env.get((sp, v.offset, v.size))
+    if hit is not None or sp != "register":
+        return hit
+    for (s, o, n), val in env.items():
+        if s == "register" and o <= v.offset and v.offset + v.size <= o + n:
+            return (val >> (8 * (v.offset - o))) & ((1 << (8 * v.size)) - 1)
+    return None
+
+
+def _set(env: dict[tuple, int], out, value: int | None) -> None:
+    sp = out.space.name
+    if sp == "register":
+        for k in [k for k in env if k[0] == "register" and k[1] < out.offset + out.size and out.offset < k[1] + k[2]]:
+            del env[k]
+    else:
+        env.pop((sp, out.offset, out.size), None)
+    if value is not None:
+        env[(sp, out.offset, out.size)] = value & ((1 << (8 * out.size)) - 1)
+
+
+def _fold(name: str, vals: list, ins: list, out) -> int | None:
+    """The result of a P-code op on known inputs, for the few ops that build constants; else None."""
+    if None in vals or not vals:
+        return None
+    a = vals[0]
+    b = vals[1] if len(vals) > 1 else 0
+    if name in ("COPY", "INT_ZEXT"):
+        return a
+    if name == "INT_SEXT":
+        n = 8 * ins[0].size
+        return a - (1 << n) if a >> (n - 1) & 1 else a
+    if name == "SUBPIECE":
+        return a >> (8 * b)
+    if name == "PIECE":
+        return a << (8 * ins[1].size) | b
+    ops = {"INT_ADD": lambda: a + b, "INT_SUB": lambda: a - b, "INT_AND": lambda: a & b,
+           "INT_OR": lambda: a | b, "INT_XOR": lambda: a ^ b, "INT_MULT": lambda: a * b,
+           "INT_LEFT": lambda: a << b if b < 128 else 0, "INT_RIGHT": lambda: a >> b,
+           "INT_NEGATE": lambda: ~a, "INT_2COMP": lambda: -a}
+    f = ops.get(name)
+    return None if f is None else f()
+
+
 def random_scenario(arch: Arch, rng: random.Random, ncalls: int = 4) -> Scenario:
+    """Random inputs for one run: registers, memory, callee results. Part of it is drawn later, from the code
+    (Scenario.sampler): random_scenario's draws from `rng` are the same with or without it."""
     sp0 = rng.randrange(STACK_LO + STACK_MAX, STACK_HI - PAGE * 4) & ~0xF
     sp0 += arch.sp_mod_at_entry
     regs = {}
@@ -1658,8 +1989,7 @@ def random_scenario(arch: Arch, rng: random.Random, ncalls: int = 4) -> Scenario
             continue
         choice = rng.random()
         if choice < 0.35:
-            regs[name] = rng.choice([0, 1, 2, 7, 31, 32, 63, 255, 0x7FFF, 0x8000, 0x7FFFFFFF,
-                                     0x80000000, 0xFFFFFFFF, 2**63 - 1, 2**63, 2**64 - 1, 2**64 - 2])
+            regs[name] = rng.choice(SPECIAL_VALUES)
         elif choice < 0.6:
             regs[name] = rng.randrange(-1000, 1000) & (2**64 - 1)
         elif choice < 0.85:
@@ -1669,7 +1999,8 @@ def random_scenario(arch: Arch, rng: random.Random, ncalls: int = 4) -> Scenario
     if arch.link_reg:
         regs[arch.link_reg] = 0x5000_0000_0000 + rng.randrange(0, 1 << 16) * 4
     seed = rng.getrandbits(32)
-    mem = _hash_mem(seed)
+    sampler = Sampler(seed, [None])
+    mem = _sampled_mem(seed, sampler.fill)
     if arch.link_reg is None:                     # x86: return address lives on the stack
         ret = (0x5000_0000_0000 + rng.randrange(0, 1 << 16)).to_bytes(8, "little")
         base = mem
@@ -1678,10 +2009,11 @@ def random_scenario(arch: Arch, rng: random.Random, ncalls: int = 4) -> Scenario
             return _ret[addr - _sp] if _sp <= addr < _sp + 8 else _b(addr)
     vregs = {n: float_value(rng) for n in range(16)}     # arguments in 0-7; arm64 d8-d15 are callee-saved
     sc = Scenario(regs, mem, [], frame_seed=seed ^ 0xF4A3, call_seed=seed ^ 0xCA11,
-                  call_mem_seed=seed ^ 0xC0DE, vregs=vregs)
+                  call_mem_seed=seed ^ 0xC0DE, vregs=vregs, sampler=sampler)
     for i in range(ncalls):           # every call gets a result (Scenario.result); list the first ones now
         sc.result(i)
         sc.result_hi(i)
+    sampler.regs, sampler.results = dict(regs), list(sc.call_results)
     return sc
 
 

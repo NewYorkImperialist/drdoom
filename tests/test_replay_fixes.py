@@ -545,3 +545,78 @@ def test_junk_above_a_narrow_result_replays_per_version():
     want = (cx.ret_junk["original"][0] & 0xFFFFFFFF) << 32 | low
     rr = p.replay_report(cx)
     assert rr.conclusive and rr.diffs and f"original {want:#x}, recovered {low:#x}" in rr.diffs[0], (want, rr)
+
+
+# ------------------------------------------------------------------------- arm64 loads at the top of memory
+
+# GCC's `ldr w0, [x0]; add w0, w0, #1; ret` (assert_nonnull) and clang's `ldr w8, [x0]; add w0, w8, #1; ret`.
+LOAD_INTO_BASE = bytes.fromhex("000040b9" "00040011" "c0035fd6")
+LOAD_ELSEWHERE = bytes.fromhex("080040b9" "00050011" "c0035fd6")
+A64_CODE = 0x210000
+
+
+def _a64_load(code: bytes, x0: int, mem) -> replay.Run:
+    from drdoom.arch import AARCH64
+    regs = {n: 0 for n in AARCH64.seeded}
+    regs.update(sp=0x7FF0_0000_0000, x0=x0, x30=0x5000_0000_0000)
+    return replay.execute(AARCH64, [(A64_CODE, code)], A64_CODE, replay.Scenario(regs, mem, []), {}, set(),
+                          protect=[(A64_CODE, A64_CODE + len(code))], fixed=[(A64_CODE, A64_CODE + len(code))])
+
+
+def test_arm64_load_in_the_last_kib_reads_its_own_address():
+    """Unicorn 2.1 gives the read hook address 0xFFFF_FFFF_FFFF_FFFF for a load in the last KiB of the address
+    space whose page the unmapped-memory hook maps during the load. on_read then seeded page 0, raised there,
+    and the access restart ran the load again: `ldr w0, [x0]` loaded from the value it had loaded, a false
+    difference from fuzzing a PROVEN pair (spike/patches/fuzzwrap/min_repro.py)."""
+    def mem(a):
+        return (a * 0x9E3779B1 >> 13) & 0xFF
+    for x0 in (0xFFFF_FFFF_FFFF_FEDD, 0xFFFF_FFFF_FFFF_FC00, 0xFFFF_FFFF_FFFF_FFF0, 0xFFFF_FFFF_FFFF_FFFC):
+        want = (int.from_bytes(bytes(mem((x0 + i) % 2**64) for i in range(4)), "little") + 1) & 0xFFFF_FFFF
+        for code in (LOAD_INTO_BASE, LOAD_ELSEWHERE):
+            run = _a64_load(code, x0, mem)
+            assert run.error is None and run.emulator_limit is None, (hex(x0), run.error)
+            assert run.regs["x0"] & 0xFFFF_FFFF == want, hex(x0)
+
+
+def test_no_access_restart_that_would_run_a_completed_load_again():
+    """When one of our memory hooks raised, the instruction may have completed: the access restart runs it again
+    only when that changes nothing (replay._rerun_safe). Here the scenario's memory raises once inside on_read,
+    as on_read's seeding of an unmapped page does: the load into another register is run again and is right,
+    the load into its own base register is not run again and the run is inconclusive, not a wrong value."""
+    import unicorn as uc
+    x0 = replay.HEAP + 0x40
+    seen: set[int] = set()
+    raised: list[int] = []
+
+    def mem(a):
+        if a == x0 and a in seen and not raised:
+            raised.append(a)
+            raise uc.UcError(uc.UC_ERR_WRITE_UNMAPPED)
+        seen.add(a)
+        return a & 0xFF
+
+    want = (int.from_bytes(bytes((x0 + i) & 0xFF for i in range(4)), "little") + 1) & 0xFFFF_FFFF
+    for code, rerun in ((LOAD_ELSEWHERE, True), (LOAD_INTO_BASE, False)):
+        seen.clear()
+        raised.clear()
+        run = _a64_load(code, x0, mem)
+        assert raised, "the scenario's memory never raised inside the read hook"
+        if rerun:
+            assert run.error is None and run.emulator_limit is None and run.regs["x0"] & 0xFFFF_FFFF == want
+        else:
+            assert run.emulator_limit is not None and run.limit_kind == replay.LIMIT_MAP, run.error
+            assert not replay.conclusive(run, run)
+
+
+def test_rerun_safe():
+    a64, x86 = "AARCH64:LE:64:v8A", "x86:LE:64:default"
+    cases = [(a64, "000040b9", False),      # ldr w0, [x0]
+             (a64, "080040b9", True),       # ldr w8, [x0]
+             (a64, "208440f8", False),      # ldr x0, [x1], #8 (writeback)
+             (a64, "200440ad", True),       # ldp q0, q1, [x1]
+             (x86, "8b07", True),           # mov eax, [rdi]
+             (x86, "488b3f", False),        # mov rdi, [rdi]
+             (x86, "830001", False),        # add dword [rax], 1
+             (x86, "53", False)]            # push rbx
+    for sleigh, code, safe in cases:
+        assert replay._rerun_safe(sleigh, 0x1000, bytes.fromhex(code)) is safe, code
