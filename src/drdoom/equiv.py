@@ -113,6 +113,7 @@ sret callee, arm64 compares x8, and x86-64 compares RDI as the first argument.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import sys
 import time
@@ -194,6 +195,12 @@ class Result:
     lemmas_smt2: str | None = None
     # PROVEN one path pair at a time (the whole query ran out of budget): one block per pair, see check_pairs.
     pairs_smt2: str | None = None
+    # PROVEN / BOUNDED (format 2): the assumptions alone (must be sat), the feasibility queries the verdict
+    # rests on (paths past the loop bound unreachable; must be unsat), and with the normaliser, the lemma
+    # instances that tie the normalised query to the original (link_certificate). See certificate_files.
+    assumptions_smt2: str | None = None
+    feasible_smt2: str | None = None
+    link_smt2: str | None = None
     assumptions: list[str] = field(default_factory=list)
     # Some solver call stopped at the wall-clock backstop instead of its work budget: the outcome may depend on
     # machine load (the reason says so when it decided the verdict). Never set when budgets decide.
@@ -206,7 +213,8 @@ class Result:
 
 
 def assumptions(arch: Arch, inputs: Inputs, images: list[tuple[int, int]] | None = None) -> list[z3.BoolRef]:
-    """Facts about the inputs every proof rests on (README, "Trusted base and assumptions").
+    """Facts about the inputs every proof rests on (README, "Trusted base and assumptions"); named_assumptions
+    gives each its name in the certificates.
 
     A6, addresses not computed from the entry stack pointer stay out of the frame, is added per memory
     access by the executor (symex.Executor._assume_outside_frame), since it constrains values the function
@@ -239,27 +247,50 @@ def assumptions(arch: Arch, inputs: Inputs, images: list[tuple[int, int]] | None
         to), never the caller's accesses at an offset from it (review H0), and say nothing of pointers left
         in memory.
     Nothing here trusts the recovered C."""
+    return [f for _, f in named_assumptions(arch, inputs, images)]
+
+
+def named_assumptions(arch: Arch, inputs: Inputs,
+                      images: list[tuple[int, int]] | None = None) -> list[tuple[str, z3.BoolRef]]:
+    """assumptions(), each with the name its assertion gets in a certificate (`assume_A2_align`,
+    `assume_A3_RDI`, `assume_rodata_0x1000`: the assumption in this module's docstring it states; rodata:
+    initial memory holds the binaries' read-only data). Names are unique."""
     sp0 = inputs.sp0
     # A2: aligned; [sp0 - stack_max, sp0 + STACK_ABOVE) doesn't wrap and misses every image segment.
     lo, above = inputs.stack_max, STACK_ABOVE
     a = [
-        (sp0 & (arch.stack_align - 1)) == arch.sp_mod_at_entry,
-        z3.UGE(sp0, lo),
-        z3.ULE(sp0, 2**64 - above),
+        ("A2_align", (sp0 & (arch.stack_align - 1)) == arch.sp_mod_at_entry),
+        ("A2_low", z3.UGE(sp0, lo)),
+        ("A2_high", z3.ULE(sp0, 2**64 - above)),
     ]
     if images is None:
         images = list(inputs.readonly) + [(r, r + len(d)) for r, d in inputs.rodata if d]
     for start, end in _merge_ranges(images):
-        a.append(z3.Or(z3.ULE(end, sp0 - lo), z3.ULE(sp0 + above, start)))
+        a.append((f"A2_image_{start:#x}", z3.Or(z3.ULE(end, sp0 - lo), z3.ULE(sp0 + above, start))))
     for name in arch.arg_regs:
         v = inputs.named[name]
-        a.append(z3.Not(inputs.in_stack_window(v)))
+        a.append((f"A3_{name}", z3.Not(inputs.in_stack_window(v))))
         if arch.call_pushes_return:     # the return-address slot only exists once the call is made
-            a.append(z3.Not(z3.And(z3.UGE(v, sp0), z3.ULT(v, sp0 + arch.pointer_bytes))))
+            a.append((f"A3_{name}_return_address",
+                      z3.Not(z3.And(z3.UGE(v, sp0), z3.ULT(v, sp0 + arch.pointer_bytes)))))
     if "DF" in inputs.named:
-        a.append(inputs.named["DF"] == 0)
-    a.extend(inputs.facts)              # initial memory holds both binaries' read-only data
-    return a
+        a.append(("A5_DF", inputs.named["DF"] == 0))
+    # initial memory holds both binaries' read-only data
+    addrs = [f"{addr + i:#x}" for addr, data in inputs.rodata for i in range(len(data))]     # Inputs.facts' order
+    if len(addrs) != len(inputs.facts):
+        addrs = [str(i) for i in range(len(inputs.facts))]
+    a += [(f"rodata_{x}", f) for x, f in zip(addrs, inputs.facts)]
+    out, seen = [], set()
+    for tag, f in a:
+        name = "assume_" + re.sub(r"[^A-Za-z0-9_]", "_", tag)
+        if name in seen:
+            i = 2
+            while f"{name}_{i}" in seen:
+                i += 1
+            name = f"{name}_{i}"
+        seen.add(name)
+        out.append((name, f))
+    return out
 
 
 # Parts of a difference that mean "the two frames are laid out differently where a callee can see them": the
@@ -817,7 +848,9 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         return Result(UNSUPPORTED, "the prototype has floating-point or vector values, which the prover "
                       "does not compare yet", seconds=0.0)
     inputs = Inputs(arch, rodata or [], readonly=readonly)
-    assume = assumptions(arch, inputs, images)
+    named = named_assumptions(arch, inputs, images)
+    assume = [f for _, f in named]
+    names = [n for n, _ in named]
     # The bounds are tried bottom-up (1, 2, 4, ..., loop_bound) and the first one that is too big ends the
     # search. Path counts only grow with K: a path either finishes within K, and then exists unchanged at
     # every larger K, or is cut and continues there. So a bound above a too-big one is too big as well and
@@ -876,7 +909,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     s = budget(z3.Solver(), rlimit, timeout_ms)
     s.add(*(normalised or query))
     note = k if cuts else None
-    smt2 = _certificate(s, arch, a, b, normalised is not None, note, rlimit)
+    smt2 = _certificate(s, arch, a, b, normalised is not None, note, rlimit, names)
     t1 = time.monotonic()
     res = _main_check(s)
     main_secs = time.monotonic() - t1
@@ -886,7 +919,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         # original query.
         s = budget(z3.Solver(), rlimit, timeout_ms)
         s.add(*query)
-        smt2 = _certificate(s, arch, a, b, False, note, rlimit)
+        smt2 = _certificate(s, arch, a, b, False, note, rlimit, names)
         used_norm = False
         t1 = time.monotonic()
         res = _main_check(s)
@@ -912,7 +945,16 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     paths = (len(paths_a), len(paths_b))
     if res == z3.unsat:
         extra = {}
+        about = f"{a.label} vs {b.label} ({arch.name})"
+        # An unsat answer means nothing if the assumptions alone already rule out every input: check that some
+        # entry state satisfies them all, and export the query (it must answer sat).
+        consistent, why, cons_backstop = _assumptions_hold(assume, timeout_ms)
+        backstop = backstop or cons_backstop
+        if not consistent:
+            return Result(UNKNOWN, why, paths=paths, seconds=time.monotonic() - t0, smt2=smt2,
+                          assumptions_smt2=assumptions_certificate(named, about), backstop=backstop)
         verdict, reason, bound = PROVEN, "", None
+        unreachable: list[z3.BoolRef] | None = None       # the cut paths, when no input reaches one
         if ex_b.cuts and not ex_a.cuts:
             # BOUNDED leaves out the inputs on which either version loops past K. When the original has no loop
             # there at all, those are inputs only the recovered C's own loop picks out, and the bound would hide
@@ -925,21 +967,34 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                               "the original has no loop), so a bounded proof would leave out exactly the inputs "
                               "its loop picks out", paths=(len(paths_a), len(paths_b)),
                               seconds=time.monotonic() - t0, backstop=backstop)
-        if cuts:
+            unreachable = [z3.Or(*[z3.And(*c) for c in ex_b.cuts])]     # the same query as the cut check below
+        elif cuts:
             reach, cut_backstop = _feasible(assume, cuts, timeout_ms)
             backstop = backstop or cut_backstop
             if reach:
                 verdict, reason, bound = BOUNDED, bound_text(k), k
+            else:
+                unreachable = [z3.Or(*[z3.And(*c) for c in cuts])]
+        if unreachable is not None:
+            # PROVEN although paths were cut: the claim rests on no input reaching them. Say so in the header
+            # (not BOUNDED) and export the query that shows it.
+            smt2 = _unrolled(smt2, k)
+            extra["feasible_smt2"] = feasible_certificate(
+                [(f"an input reaches a path past the loop bound K={k}", [*assume, *unreachable])], names, about)
         if used_norm and norm is not None:
             o = z3.Solver()
             o.add(*query)
-            extra = dict(original_smt2=_certificate(o, arch, a, b, False, note, rlimit),
-                         lemmas_smt2=lemma_certificate(norm, f"{a.label} vs {b.label} ({arch.name})"))
+            ls, inst = _lemma_set(norm)
+            original = _certificate(o, arch, a, b, False, note, rlimit, names)
+            extra.update(original_smt2=_unrolled(original, k) if unreachable is not None else original,
+                         lemmas_smt2=lemma_certificate(norm, about, ls),
+                         link_smt2=link_certificate(norm, query, normalised, about, inst, ls))
         relaxed, detail, twin_backstop = _relaxations(assume, twins, arch, sig, rlimit, timeout_ms)
         backstop = backstop or twin_backstop
         return Result(verdict, reason, paths=paths, seconds=time.monotonic() - t0, smt2=smt2,
                       pairs_smt2=pairs_smt2, assumptions=_assumption_text(arch), bound=bound, backstop=backstop,
-                      relaxed=relaxed, relaxed_detail=detail, **extra)
+                      relaxed=relaxed, relaxed_detail=detail,
+                      assumptions_smt2=assumptions_certificate(named, about), **extra)
     if res == z3.unknown:
         if main_backstop:
             return Result(UNKNOWN, backstop_text(timeout_ms), paths=paths, seconds=secs, smt2=smt2, backstop=True)
@@ -1220,15 +1275,92 @@ def _feasible(assume: list[z3.BoolRef], cuts: list[list[z3.BoolRef]],
     return r != z3.unsat, r == z3.unknown and hit_backstop(s, time.monotonic() - t0, timeout_ms)
 
 
+def _assumptions_hold(assume: list[z3.BoolRef], timeout_ms: int | None = None) -> tuple[bool, str, bool]:
+    """(some entry state satisfies every assumption, why not, the answer came from the wall-clock backstop).
+    Unknown counts as no: a proof is only as good as the assumptions it rests on being possible at all."""
+    s = budget(z3.Solver(), CUT_RLIMIT, timeout_ms)
+    s.add(*assume)
+    t0 = time.monotonic()
+    r = _assumption_check(s)
+    if r == z3.sat:
+        return True, "", False
+    if r == z3.unsat:
+        return False, ("the prover's assumptions about the entry state contradict each other (no input satisfies "
+                       "them all), so the equivalence query's unsat answer proves nothing"), False
+    bs = hit_backstop(s, time.monotonic() - t0, timeout_ms)
+    return False, ((backstop_text(timeout_ms) + "; ") if bs else "") + (
+        "the solver could not show that any input satisfies the prover's assumptions about the entry state, so "
+        "the equivalence query's unsat answer may prove nothing"), bs
+
+
+def _assumption_check(s: z3.Solver):
+    """Whether the assumptions alone are satisfiable (a seam for tests)."""
+    return s.check()
+
+
 def _satisfies(m: z3.ModelRef, fs: list[z3.BoolRef]) -> bool:
     return all(z3.is_true(m.eval(f, model_completion=True)) for f in fs)
 
 
+def _top_level_spans(text: str) -> list[tuple[int, int]]:
+    """[start, end) of each top-level S-expression of an SMT-LIB script (comments, strings, |symbols| skipped)."""
+    spans, depth, start, i, n = [], 0, 0, 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == ";":
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if c == '"':
+            j = i + 1
+            while j < n and not (text[j] == '"' and (j + 1 >= n or text[j + 1] != '"')):
+                j += 2 if text[j] == '"' else 1
+            i = j + 1
+            continue
+        if c == "|":
+            j = text.find("|", i + 1)
+            i = n if j < 0 else j + 1
+            continue
+        if c == "(":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                spans.append((start, i + 1))
+        i += 1
+    return spans
+
+
+def _name_assumptions(smt2: str, names: list[str]) -> str | None:
+    """The script with its first len(names) assertions (the assumptions, which every query here asserts
+    first) wrapped as (assert (! ... :named NAME)), so a re-checker can tell them from the question; None if
+    the script has fewer assertions than that."""
+    spans = [(x, y) for x, y in _top_level_spans(smt2) if smt2.startswith("(assert", x)]
+    if len(spans) < len(names):
+        return None
+    out, pos = [], 0
+    for (x, y), name in zip(spans, names):
+        out += [smt2[pos:x], "(assert (! ", smt2[x + len("(assert"):y - 1].strip(), f" :named {name}))"]
+        pos = y
+    out.append(smt2[pos:])
+    return "".join(out)
+
+
+CERT_FORMAT = 2     # 2: named assumptions, code hashes, .assumptions/.feasible/.link companions (none: format 1)
+
+
 def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: bool,
-                 bound: int | None = None, rlimit: int = MAIN_RLIMIT) -> str:
+                 bound: int | None = None, rlimit: int = MAIN_RLIMIT, names: list[str] | None = None) -> str:
+    """The query in s as a certificate. names: the assumptions' names (s asserts the assumptions first, then
+    the question), see _name_assumptions."""
     header = [
         f"; drdoom equivalence certificate ({arch.name})",
+        f"; drdoom certificate format {CERT_FORMAT}",
         f"; A = {a.label} @ {a.base:#x} ({len(a.code)} bytes), B = {b.label} @ {b.base:#x} ({len(b.code)} bytes)",
+        f"; sha256 A (original bytes): {hashlib.sha256(a.code).hexdigest()}",
+        f"; sha256 B (recompiled bytes): {hashlib.sha256(b.code).hexdigest()}",
         "; The query asks for an entry state where A and B behave differently.",
         "; unsat = no such state exists = equivalent (under the assumptions in drdoom/equiv.py).",
         f"; Asked of z3 {z3.get_version_string()} with a work budget of {rlimit:,} rlimit units (counts differ "
@@ -1239,11 +1371,69 @@ def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: b
                    "; Paths past that bound are left out, so unsat covers exactly the inputs within it."]
     if normalised:
         header += ["; Bit-vector arithmetic is in drdoom's linear normal form (equiv._Normaliser: identities only).",
-                   "; <name>.lemmas.smt2 proves each rewrite; <name>.original.smt2 is the query before them."]
+                   "; <name>.lemmas.smt2 proves each rewrite; <name>.original.smt2 is the query before them;",
+                   "; <name>.link.smt2 instantiates the lemmas so that this query follows from the original."]
+    body = s.to_smt2()
+    named = _name_assumptions(body, names) if names is not None else None
+    if named is not None:
+        body = named
+        header += [f"; The {len(names)} assertions named assume_* are the assumptions (equiv.named_assumptions); the",
+                   "; unnamed one is the question. <name>.assumptions.smt2 asks for an input they all allow (sat)."]
     header += [
         "(set-logic QF_ABV)",
     ]
-    return "\n".join(header) + "\n" + s.to_smt2()
+    return "\n".join(header) + "\n" + body
+
+
+def _unrolled(smt2: str | None, k: int) -> str | None:
+    """A certificate whose paths past the loop bound K turned out unreachable: its header says the query
+    covers every input, and points at the query that shows it (<name>.feasible.smt2)."""
+    if smt2 is None:
+        return None
+    lines = smt2.split("\n")
+    out = []
+    for ln in lines:
+        if ln.startswith("; BOUNDED: "):
+            out += [f"; UNROLLED: K={k}. Paths past that bound are left out, and no input reaches one:",
+                    "; <name>.feasible.smt2 asks for such an input (unsat), so unsat here covers every input."]
+        elif not ln.startswith("; Paths past that bound are left out"):
+            out.append(ln)
+    return "\n".join(out)
+
+
+def _query_smt2(fs: list[z3.BoolRef], names: list[str]) -> str:
+    """One query (assumptions first, named) as a script body without (set-info) lines."""
+    q = z3.Solver()
+    q.add(*fs)
+    text = _name_assumptions(q.to_smt2(), names) or q.to_smt2()
+    return "\n".join(ln for ln in text.splitlines() if not ln.startswith("(set-info"))
+
+
+def assumptions_certificate(named: list[tuple[str, z3.BoolRef]], about: str) -> str:
+    """The assumptions alone: must be sat. If no input satisfies them, every certificate resting on them is
+    unsat for no reason (vacuous); drdoom checks this before it calls a proof PROVEN or BOUNDED."""
+    return "\n".join([
+        f"; drdoom assumptions for the certificate of {about}",
+        f"; drdoom certificate format {CERT_FORMAT}",
+        f"; {len(named)} assumptions, named as in <name>.smt2. Must answer sat: some entry state satisfies them all.",
+        "(set-logic QF_ABV)",
+        _query_smt2([f for _, f in named], [n for n, _ in named]),
+    ]) + "\n"
+
+
+def feasible_certificate(blocks: list[tuple[str, list[z3.BoolRef]]], names: list[str], about: str) -> str:
+    """The feasibility queries a verdict depends on, one (push)/(pop) block each: (title, assumptions + what
+    must be unreachable). Every answer must be unsat."""
+    lines = [
+        f"; drdoom feasibility queries for the certificate of {about}",
+        f"; drdoom certificate format {CERT_FORMAT}",
+        f"; {len(blocks)} queries. Each asks for an input the assumptions allow (named as in <name>.smt2) that",
+        "; reaches what the verdict says no input reaches; every answer must be unsat.",
+        "(set-logic QF_ABV)",
+    ]
+    for title, fs in blocks:
+        lines += [f"; query: {title}", "(push 1)", _query_smt2(fs, names), "(pop 1)"]
+    return "\n".join(lines) + "\n"
 
 
 def _decode_array(expr) -> tuple[int, dict[int, int]]:
@@ -1662,6 +1852,14 @@ def _maximal_leaves(n: _Normaliser, root: z3.ExprRef, inside: bool = True) -> li
 def _abstract(n: _Normaliser, leaves: list[z3.BitVecRef],
               exprs: list[z3.ExprRef]) -> tuple[list[z3.ExprRef], list[z3.BoolRef]]:
     """Replace the given leaf terms by fresh variables (in every expr); hypotheses: their bit masks."""
+    out, hyps, _ = _abstract_binds(n, leaves, exprs)
+    return out, hyps
+
+
+def _abstract_binds(n: _Normaliser, leaves: list[z3.BitVecRef], exprs: list[z3.ExprRef]
+                    ) -> tuple[list[z3.ExprRef], list[z3.BoolRef], list[tuple[z3.ExprRef, z3.ExprRef]]]:
+    """_abstract, also returning [(leaf term, the variable that replaced it)]: the instance of the lemma that
+    gives back the statement about the query's own terms (link_certificate)."""
     pairs, hyps, seen = [], [], set()
     for t in leaves:
         if t.get_id() in seen:
@@ -1673,8 +1871,8 @@ def _abstract(n: _Normaliser, leaves: list[z3.BitVecRef],
         if m != (1 << t.size()) - 1:
             hyps.append(v & z3.BitVecVal(~m & ((1 << t.size()) - 1), t.size()) == 0)
     if not pairs:
-        return exprs, hyps
-    return [z3.substitute(x, *pairs) for x in exprs], hyps
+        return exprs, hyps, pairs
+    return [z3.substitute(x, *pairs) for x in exprs], hyps, pairs
 
 
 def _pow2(k: int, w: int) -> z3.BitVecRef:
@@ -1702,13 +1900,13 @@ def _lift(n: _Normaliser, f: _Lin, w: int, signed: bool, val: _Lin) -> z3.BitVec
     return n.build(_Lin(w, {k: n._signed(c, f.w) for k, c in f.coef.items()}, f.const))
 
 
-_Split = tuple[list[z3.BoolRef], z3.BoolRef, list[tuple[str, z3.BoolRef]]]
+_Split = tuple[list[z3.BoolRef], z3.BoolRef, list[tuple[str, z3.BoolRef]], list[tuple[z3.ExprRef, z3.ExprRef]]]
 
 
 def _node_steps(n: _Normaliser, e: z3.BitVecRef, val: _Lin) -> _Split | None:
     """A width-changing rewrite e = op(c1..ck) -> N(e) as three kinds of smaller lemmas, or None (no split).
 
-    Returns (rule hypotheses, rule conclusion, [(name, step)]):
+    Returns (rule hypotheses, rule conclusion, [(name, step)], [(rule variable, the term it stands for here)]):
       * rule: P(x, y) -> op(x1..xk) == R(y1..), for fresh variables x_i (the children's values) and y_i;
         no leaves at all, so it is a statement about the operator alone.
       * links: P(N(c1).., L1..) for chosen terms L_i (the children's forms re-written at another width),
@@ -1751,7 +1949,7 @@ def _node_steps(n: _Normaliser, e: z3.BitVecRef, val: _Lin) -> _Split | None:
             if i > 0:
                 link(f"bound {i}", z3.ULT(L, _pow2(f.w, W)))
         link("recombine", _shifted_sum(ls, offs) == nfe)
-        return hyps, rule, steps
+        return hyps, rule, steps, [*zip(xs, [n.build(f) for f in fs]), *zip(ys, ls)]
     if kind == z3.Z3_OP_ZERO_EXT:
         f, = fs
         x, y = z3.BitVec("x0", f.w), z3.BitVec("y0", W)
@@ -1760,7 +1958,7 @@ def _node_steps(n: _Normaliser, e: z3.BitVecRef, val: _Lin) -> _Split | None:
         link("link 0", n.build(f) == z3.Extract(f.w - 1, 0, L))
         link("bound 0", z3.ULT(L, _pow2(f.w, W)))
         link("recombine", L == nfe)
-        return hyps, rule, steps
+        return hyps, rule, steps, [(x, n.build(f)), (y, L)]
     if kind in (z3.Z3_OP_EXTRACT, z3.Z3_OP_BLSHR):
         f = fs[0]
         if kind == z3.Z3_OP_EXTRACT:
@@ -1776,7 +1974,7 @@ def _node_steps(n: _Normaliser, e: z3.BitVecRef, val: _Lin) -> _Split | None:
         if not val.coef and val.const == 0 and n.bounds(f)[1] < (1 << l):
             # x < 2**l, so the bits from l up are 0
             link("bound 0", z3.ULT(n.build(f), _pow2(l, f.w)))
-            return [z3.ULT(x, _pow2(l, f.w))], op(x) == 0, steps
+            return [z3.ULT(x, _pow2(l, f.w))], op(x) == 0, steps, [(x, n.build(f))]
         sc = {k: n._signed(c, f.w) for k, c in f.coef.items()}
         if any(c % (1 << l) for c in sc.values()) or f.const % (1 << l):
             return None
@@ -1793,7 +1991,7 @@ def _node_steps(n: _Normaliser, e: z3.BitVecRef, val: _Lin) -> _Split | None:
             link("bound 0", z3.ULT(n.build(r), _pow2(f.w - l, f.w)))
         rb = z3.Extract(h - l, 0, n.build(r)) if kind == z3.Z3_OP_EXTRACT else n.build(r)
         link("recombine", rb == nfe)
-        return hyps, op(x) == rhs, steps
+        return hyps, op(x) == rhs, steps, [(x, n.build(f)), (y, n.build(r))]
     return None
 
 
@@ -1816,15 +2014,28 @@ def lemmas(n: _Normaliser) -> list[Lemma]:
     iff the original one does. Abstracting leaves only makes a lemma stronger, so a lemma that checks
     unsat is sound whatever drdoom got wrong.
     """
+    return _lemma_set(n)[0]
+
+
+Instance = tuple[str, list[tuple[z3.ExprRef, z3.ExprRef]]]     # (lemma name, [(its variable, a query term)])
+
+
+def _lemma_set(n: _Normaliser) -> tuple[list[Lemma], list[Instance]]:
+    """lemmas(n), and the instances that turn them back into statements about the query's own terms: each
+    mask and node lemma once, with its variables bound to the leaves they abstract, and each rule lemma
+    once per node that uses it, with its variables bound to that node's terms (link_certificate)."""
     out: list[Lemma] = []
+    inst: list[Instance] = []
     for k, (t, m) in sorted(n.leaves.items()):
         w = t.size()
         if m == (1 << w) - 1:
             continue
-        (tt,), hyps = _abstract(n, _maximal_leaves(n, t), [t])
+        (tt,), hyps, binds = _abstract_binds(n, _maximal_leaves(n, t), [t])
         out.append(Lemma(f"mask of leaf {k}", hyps, tt & z3.BitVecVal(~m & ((1 << w) - 1), w) == 0))
+        inst.append((out[-1].name, [(v, x) for x, v in binds]))
 
     rules: dict[str, int] = {}
+    rule_names: dict[int, str] = {}
 
     def nf(c: z3.ExprRef) -> z3.ExprRef:
         hit = n.memo.get(c.get_id())
@@ -1850,28 +2061,33 @@ def lemmas(n: _Normaliser) -> list[Lemma]:
         name = f"node {k} ({e.decl().name()})"
         split = _node_steps(n, e, val) if z3.is_bv(e) else None
         if split is None:
-            (lhs, rhs), hyps = _abstract(n, leaves, [lhs, rhs])
+            (lhs, rhs), hyps, binds = _abstract_binds(n, leaves, [lhs, rhs])
             if not lhs.eq(rhs):
                 out.append(Lemma(name, hyps, lhs == rhs))
+                inst.append((name, [(v, x) for x, v in binds]))
             continue
-        rule_hyps, rule, steps = split
+        rule_hyps, rule, steps, rule_binds = split
         r = z3.Solver()                         # a rule lemma is written once, for every node of its shape
         r.add(*rule_hyps, z3.Not(rule))
         text = r.to_smt2()
         j = rules.get(text)
         if j is None:
             j = rules[text] = len(rules)
-            out.append(Lemma(f"rule {j} ({e.decl().name()})", rule_hyps, rule))
+            rule_names[j] = f"rule {j} ({e.decl().name()})"
+            out.append(Lemma(rule_names[j], rule_hyps, rule))
+        inst.append((rule_names[j], rule_binds))
         for step, concl in steps:
-            (concl,), hyps = _abstract(n, leaves, [concl])
+            (concl,), hyps, binds = _abstract_binds(n, leaves, [concl])
             if not (z3.is_eq(concl) and concl.arg(0).eq(concl.arg(1))):
                 out.append(Lemma(f"node {k} ({e.decl().name()}, rule {j}) {step}", hyps, concl))
-    return out
+                inst.append((out[-1].name, [(v, x) for x, v in binds]))
+    return out, inst
 
 
-def lemma_certificate(n: _Normaliser, about: str) -> str:
-    """One SMT-LIB script, a (push)/(pop) block per lemma; every (check-sat) must answer unsat."""
-    ls = lemmas(n)
+def lemma_certificate(n: _Normaliser, about: str, ls: list[Lemma] | None = None) -> str:
+    """One SMT-LIB script, a (push)/(pop) block per lemma; every (check-sat) must answer unsat. ls: lemmas(n),
+    if already made."""
+    ls = lemmas(n) if ls is None else ls
     lines = [
         f"; drdoom normalisation lemmas for the certificate of {about}",
         f"; {len(ls)} lemmas. Each block asks for a counterexample to one rewrite (or one step of a split one,",
@@ -1891,9 +2107,30 @@ def lemma_certificate(n: _Normaliser, about: str) -> str:
 def check_lemmas(text: str, timeout_ms: int | None = None, rlimit: int = LEMMA_RLIMIT) -> tuple[int, list[str]]:
     """Re-check a lemma certificate block by block; returns (lemmas checked, the ones not unsat, each named
     with its answer: "... (sat)" is a refuted lemma, "... (unknown)" one the solver could not decide within
-    its work budget of rlimit units; timeout_ms is only a wall-clock backstop)."""
-    blocks = re.findall(r"; lemma: (.*?)\n\(push 1\)\n(.*?)\n\(pop 1\)", text, re.S)
+    its work budget of rlimit units; timeout_ms is only a wall-clock backstop). The file's shape is checked
+    as spike/recheck does: the lemma count in its header, the blocks and the (check-sat) commands agree, and
+    no command sits outside a block (a block the pattern misses would otherwise go unchecked)."""
+    pat = r"^; lemma: (.*?)\n\(push 1\)\n(.*?)\n\(pop 1\)$"
+    matches = list(re.finditer(pat, text, re.S | re.M))
+    blocks = [(m.group(1), m.group(2)) for m in matches]
     bad = []
+    m = re.search(r"^; (\d+) lemmas\b", text, re.M)
+    if m is None:
+        bad.append("the header gives no lemma count")
+    elif int(m.group(1)) != len(blocks):
+        bad.append(f"the header says {m.group(1)} lemmas, the file has {len(blocks)} blocks")
+    n_check = len(re.findall(r"^\(check-sat\)", text, re.M))
+    if n_check != len(blocks):
+        bad.append(f"{n_check} (check-sat) commands but {len(blocks)} blocks")
+    rest, pos = [], 0
+    for x in matches:
+        rest.append(text[pos:x.start()])
+        pos = x.end()
+    rest.append(text[pos:])
+    stray = [ln for ln in "".join(rest).split("\n")
+             if ln.strip() and not ln.startswith(";") and not ln.startswith("(set-logic")]
+    if stray:
+        bad.append(f"{len(stray)} command line(s) outside the blocks, e.g. {stray[0][:60]!r}")
     for name, body in blocks:
         s = budget(z3.Solver(), rlimit, timeout_ms)
         s.from_string(body)
@@ -1901,3 +2138,123 @@ def check_lemmas(text: str, timeout_ms: int | None = None, rlimit: int = LEMMA_R
         if r != z3.unsat:
             bad.append(f"{name} ({r})")
     return len(blocks), bad
+
+
+def _constants(fs: list[z3.ExprRef]) -> set[int]:
+    """The ids of the uninterpreted constants in fs."""
+    out, seen, todo = set(), set(), list(fs)
+    while todo:
+        e = todo.pop()
+        if e.get_id() in seen:
+            continue
+        seen.add(e.get_id())
+        if z3.is_const(e) and e.decl().kind() == z3.Z3_OP_UNINTERPRETED:
+            out.add(e.get_id())
+        elif z3.is_app(e):
+            todo.extend(e.children())
+    return out
+
+
+def _leaf_name(k: int) -> str:
+    return f"drdoom_leaf_{k}"
+
+
+def _named_leaves(n: _Normaliser, t: z3.ExprRef, inside: bool = False) -> z3.ExprRef:
+    """t with each maximal leaf in it (t itself too, unless `inside`) replaced by its link-file name."""
+    pairs, seen = [], set()
+    for leaf in _maximal_leaves(n, t, inside=inside):
+        if leaf.get_id() not in seen:
+            seen.add(leaf.get_id())
+            pairs.append((leaf, z3.Const(_leaf_name(leaf.get_id()), leaf.sort())))
+    return z3.substitute(t, *pairs) if pairs else t
+
+
+def link_certificate(n: _Normaliser, query: list[z3.BoolRef], normalised: list[z3.BoolRef], about: str,
+                     instances: list[Instance] | None = None, ls: list[Lemma] | None = None) -> str:
+    """How the lemmas of lemma_certificate tie the normalised query to the original one: each lemma
+    instantiated, its variables bound (a `let`) to terms of the query, with the normaliser's leaves named by
+    zero-argument define-funs. A lemma valid for all values of its variables holds for any terms, and a
+    definition only names a term, so nothing here can add a fact. With the instances, each node of the
+    original query equals its normal form by congruence (node by node, the induction in lemmas()), so every
+    assertion of the normalised query follows from the original's: a model of the original is a model of the
+    normalised query, and the normalised query being unsat shows the original is.
+
+    Not a query: spike/recheck checks it by congruence closure, taking the lemma bodies from
+    <name>.lemmas.smt2 (each block checked unsat there), not from this file, and the assertions from
+    <name>.original.smt2 and <name>.smt2. (A solver is no help: z3's rewriting, splitting an OR of
+    concatenations for one, breaks the term structure the argument follows, and the combined query is as hard
+    as the original.)"""
+    if instances is None or ls is None:
+        ls, instances = _lemma_set(n)
+    flat = z3.get_param("pp.flat_assoc")
+    z3.set_param("pp.flat_assoc", False)    # print terms as they are, as to_smt2 does: the check is syntactic
+    try:
+        return _link_text(n, query, normalised, about, instances, ls)
+    finally:
+        z3.set_param("pp.flat_assoc", flat)
+
+
+def _link_text(n: _Normaliser, query: list[z3.BoolRef], normalised: list[z3.BoolRef], about: str,
+               instances: list[Instance], ls: list[Lemma]) -> str:
+    by_name = {lem.name: lem for lem in ls}
+    d = z3.Solver()
+    d.add(*query, *normalised)
+    decls = [ln for ln in d.to_smt2().splitlines() if ln.startswith(("(declare-fun", "(declare-const",
+                                                                     "(declare-sort", "(define-sort"))]
+    # Leaves in an order where a leaf's inner leaves come first (a define-fun may only use earlier names).
+    order: list[int] = []
+    done: set[int] = set()
+    for k0 in sorted(n.leaves):
+        todo = [(k0, False)]
+        while todo:
+            k, expanded = todo.pop()
+            if k in done:
+                continue
+            if expanded:
+                done.add(k)
+                order.append(k)
+                continue
+            todo.append((k, True))
+            for inner in _maximal_leaves(n, n.leaves[k][0]):
+                if inner.get_id() not in done:
+                    todo.append((inner.get_id(), False))
+    lines = [
+        f"; drdoom normalisation link for the certificate of {about}",
+        f"; {len(instances)} instances of the lemmas in <name>.lemmas.smt2: each binds a lemma's variables (let) to",
+        "; terms of the query (the define-funs name the normaliser's leaves). With them every assertion of the",
+        "; normalised query (<name>.smt2) follows from those of the original (<name>.original.smt2) by congruence",
+        "; alone. Not a query: a re-checker takes the lemma bodies from <name>.lemmas.smt2 (each checked unsat",
+        "; there), not from here (spike/recheck: link_check).",
+        "(set-logic ALL)",
+        *decls,
+    ]
+    for k in order:
+        t = n.leaves[k][0]
+        lines.append(f"(define-fun {_leaf_name(k)} () {t.sort().sexpr()} {_named_leaves(n, t, inside=True).sexpr()})")
+    for name, binds in instances:
+        lem = by_name[name]
+        used = _constants([*lem.hyps, lem.concl])
+        bind = " ".join(f"({v.sexpr()} {_named_leaves(n, x).sexpr()})" for v, x in binds if v.get_id() in used)
+        body = z3.Not(z3.And(*lem.hyps, z3.Not(lem.concl))) if lem.hyps else lem.concl
+        lines += [f"; instance: {name}", f"(assert (let ({bind}) {body.sexpr()}))" if binds
+                  else f"(assert {body.sexpr()})"]
+    return "\n".join(lines) + "\n"
+
+
+def certificate_files(res: Result) -> dict[str, str]:
+    """A proof's certificate companions by file suffix (pipeline.certificate_extra writes them next to
+    <name>.smt2): the ones a re-checker needs besides the main query."""
+    out = {}
+    for suffix, text in ((".original.smt2", res.original_smt2), (".lemmas.smt2", res.lemmas_smt2),
+                         (".link.smt2", res.link_smt2), (".pairs.smt2", res.pairs_smt2),
+                         (".assumptions.smt2", res.assumptions_smt2), (".feasible.smt2", res.feasible_smt2)):
+        if text:
+            out[suffix] = text
+    return out
+
+
+def source_sha256_line(c_source: str) -> str:
+    """The header line tying a certificate to the recovered C: sha256 of the source exactly as saved in
+    <name>.c after drdoom's one-line comment (c_source.rstrip() + newline)."""
+    return f"; sha256 recovered C: {hashlib.sha256((c_source.rstrip() + chr(10)).encode()).hexdigest()}"
+
