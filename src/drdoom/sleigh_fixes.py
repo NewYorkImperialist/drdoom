@@ -50,7 +50,7 @@ M1, Unicorn and, for x86-64, Rosetta 2 on edge inputs):
                                              the rounding direction, unsigned range, saturation, NaN -> 0
                                              (6.3); Ghidra truncates as signed
   AArch64 FMIN/FMAX/FMINNM/FMAXNM (S, D)     -0 < +0 and the NaN rules (6.5)
-  x86-64  CVT(T)SD2SI/CVT(T)SS2SI (+VEX)     round half to even (MXCSR under A8) instead of FLOAT_ROUND (6.6);
+  x86-64  CVT(T)SD2SI/CVT(T)SS2SI (+VEX)     round half to even (MXCSR under A13) instead of FLOAT_ROUND (6.6);
                                              NaN and out of range give 0x80..0 explicitly
 
 Everything else that is a float instruction is checked against a list of instructions verified on the
@@ -64,7 +64,7 @@ checked. A float fix whose P-code shape is not the one checked is refused too
 (leaving Ghidra's float P-code in place would be wrong, not just slow).
 
 The float fixes use only ordinary P-code ops plus drdoom_fma, with this meaning (which the executor must
-give them; spike/floats/PLAN.md sections 4-5): IEEE 754 binary32/binary64 with round-to-nearest-even (A8);
+give them; spike/floats/PLAN.md sections 4-5): IEEE 754 binary32/binary64 with round-to-nearest-even (A13);
 FLOAT_FLOOR / FLOAT_CEIL round to integral toward -inf / +inf, keep the sign of zero, and return the
 quieted input for a NaN; FLOAT_ABS / FLOAT_NEG only touch the sign bit; comparisons are IEEE (false
 with a NaN, -0 == +0). FLOAT_TRUNC is only reached with NaN-free, in-range operands on any path whose
@@ -700,7 +700,7 @@ def _is_zeroing(o) -> bool:
 
 _A64_FMA = {"fmadd": (False, False), "fmsub": (True, False), "fnmadd": (True, True), "fnmsub": (False, True)}
 _A64_FRINT = {"frintz": "z", "frintm": "m", "frintp": "p", "frinta": "a", "frintn": "n",
-              "frintx": "n", "frinti": "n"}      # x and i: FPCR's rounding mode, nearest-even under A8
+              "frintx": "n", "frinti": "n"}      # x and i: FPCR's rounding mode, nearest-even under A13
 _A64_FCVT = re.compile(r"fcvt([zamnp])([su])$")
 _A64_MINMAX = ("fmin", "fmax", "fminnm", "fmaxnm")
 # Checked on the M1 against Ghidra's P-code (spike/floats/PLAN.md 6.7), scalar forms only.
@@ -737,7 +737,7 @@ def _fixed_point_refusal(m: str, b: str, ops: list, fbits: int) -> str | None:
 def _float_arm64(m: str, b: str, ops: list, registers: dict) -> list:
     if _touches(ops, registers.get("fpcr"), reads=False, writes=True):
         return _refuse("writes fpcr (rounding mode, flush-to-zero, default NaN): the prover assumes "
-                       "FPCR = 0 throughout (A8)")
+                       "FPCR = 0 throughout (A13)")
     if _touches(ops, registers.get("fpsr"), reads=True, writes=True):
         # Writes too (msr fpsr): the caller sees the cumulative flags (and QC) this function leaves.
         return _refuse("reads or writes fpsr (the float exception flags and QC, which the prover does not "
@@ -928,7 +928,7 @@ _X87_STATE = ("C0", "C1", "C2", "C3", "FPUControlWord", "FPUStatusWord", "FPUTag
 def _float_x86(m: str, b: str, ops: list, registers: dict) -> list:
     if m in _X86_MXCSR or _touches(ops, registers.get("MXCSR"), reads=True, writes=True):
         return _refuse(f"{m} reads or writes MXCSR (rounding mode and exception flags): the prover assumes "
-                       "MXCSR = 0x1F80 throughout (A8) and does not model the flags")
+                       "MXCSR = 0x1F80 throughout (A13) and does not model the flags")
     if m.startswith(("vfm", "vfnm")):
         return _refuse(f"{m}: x86 FMA3/FMA4 fused multiply-add; the chip's NaN-propagation order is not "
                        "verified on Intel/AMD hardware (Rosetta 2 disagrees with the documented order), so it "
@@ -961,7 +961,7 @@ def _float_x86(m: str, b: str, ops: list, registers: dict) -> list:
 
 def _x86_cvt_int(ops: list, mnem: str, truncate: bool) -> list:
     """CVTSD2SI/CVTSS2SI (+VEX): SLEIGH's `t = round(x); dst = trunc(t)` rounds halves away from zero;
-    the chip rounds by MXCSR, to nearest even under A8 (Rosetta 2: cvtsd2si(2.5) = 2). vcvtsd2si r64 is
+    the chip rounds by MXCSR, to nearest even under A13 (Rosetta 2: cvtsd2si(2.5) = 2). vcvtsd2si r64 is
     even lifted as `RAX = round(x)`, a float result in an integer register. CVTTSD2SI/CVTTSS2SI truncate.
     Both give the integer indefinite 0x80..0 for NaN and out-of-range inputs, written out here so that
     FLOAT_TRUNC never sees an out-of-range value."""
