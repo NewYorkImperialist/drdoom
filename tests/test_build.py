@@ -5,7 +5,7 @@ import subprocess
 import pytest
 from pathlib import Path
 
-from drdoom import build, sandbox
+from drdoom import build, pipeline, sandbox
 from drdoom.arch import AARCH64
 
 OK = "#include <stdint.h>\nint32_t f(int32_t a) { return a + 1; }\n"
@@ -262,3 +262,109 @@ def test_header_folder_lookup_needs_no_sandbox(monkeypatch):
         assert "-nostdinc" in build.frontend_flags(AARCH64)
     finally:
         build._resource_include.cache_clear()
+
+
+# -- the C dialect is pinned (security review 7, S2; rd11b): scribe's lexer assumes gnu17 ----------------
+
+@pytest.mark.parametrize("arch_name,abi", [("x86_64", ""), ("aarch64", ""), ("aarch64", "apple-arm64")])
+def test_recompile_pins_gnu17(arch_name, abi):
+    from drdoom.arch import ARCHES
+    flags = build.frontend_flags(ARCHES[arch_name], abi)
+    assert [f for f in flags if f.startswith("-std=")] == ["-std=gnu17"]
+
+
+def test_gnu17_has_no_digit_separators():
+    # As scribe's lexer reads it: `0'a'` is the number 0 and then the character literal 'a' (in C23 the `'`
+    # would be a digit separator and the next `'` would open a literal running to the end of the line).
+    src = "#define SECOND(a, b) b\nint f(int x) { return SECOND(0'a', x) + 1; }\n"
+    assert build.recompile(src, "f", AARCH64, {}).code
+
+
+# -- of clang's own headers only the three allowed ones open (security review 7, S3) ----------------------
+
+@pytest.mark.parametrize("header,arch_name", [("emmintrin.h", "x86_64"), ("immintrin.h", "x86_64"),
+                                              ("arm_neon.h", "aarch64"), ("stdatomic.h", "aarch64"),
+                                              ("float.h", "aarch64")])
+def test_other_compiler_headers_are_refused(header, arch_name, text_checks_only):
+    from drdoom.arch import ARCHES
+    with pytest.raises(build.BuildError, match="opened a file other than itself"):
+        build.recompile(f"#include <{header}>\n" + OK, "f", ARCHES[arch_name], {})
+
+
+def test_the_allowed_headers_and_what_they_include_open():
+    src = ("#define __need_wint_t\n#include <stddef.h>\n#include <stdint.h>\n#include <stddef.h>\n"
+           "#include <stdbool.h>\nstruct s { int a; int b; };\n"
+           "int32_t f(int32_t a) { bool t = a > 0; return a + (int32_t)offsetof(struct s, b) + t; }\n")
+    assert build.recompile(src, "f", AARCH64, {}).code
+
+
+# -- a backslash, then spaces or tabs, then a newline is a line splice to clang (it only warns), but the text
+# checks joined only a backslash right before the newline (security review 7, S4). Refused outright. -------
+
+SPLICE_WS = [
+    '_Pra\\ \ngma("GCC dependency \\"/etc/hosts\\"")\n' + OK,
+    '#if __has_inc\\ \nlude("/etc/hosts")\nint f(int a) { return 1; }\n#else\nint f(int a) { return 0; }\n#endif\n',
+    "#define CAT(a,b) a#\\ \n#b\n" + OK,
+    "#define X 1 \\\t\n+ 2\n" + OK,
+    "#define X 1 \\\v\n+ 2\n" + OK,
+    "#define X 1 \\ \r\n+ 2\n" + OK,
+]
+
+
+@pytest.mark.parametrize("src", SPLICE_WS, ids=["_Pragma", "__has_include", "paste", "tab", "vtab", "crlf"])
+def test_splice_with_white_space_is_refused(src, text_checks_only):
+    with pytest.raises(build.BuildError, match="backslash followed by spaces or tabs"):
+        build.recompile(src, "f", AARCH64, {})
+
+
+def test_splice_with_white_space_is_no_existence_oracle(outside, tmp_path, text_checks_only):
+    errors = []
+    for i, p in enumerate((outside, outside.with_name("missing.h"))):
+        with pytest.raises(build.BuildError) as e:
+            build.recompile(f'_Pra\\ \ngma("GCC dependency \\"{p}\\"")\n' + OK, "f", AARCH64, {},
+                            workdir=tmp_path / f"w{i}")
+        errors.append(str(e.value))
+    assert errors[0] == errors[1]
+
+
+def test_plain_line_splices_still_build():
+    src = "#include <stdint.h>\n#define ADD(a, b) \\\n    ((a) + \\\n     (b))\nint32_t f(int32_t a) { return ADD(a, 1); }\n"
+    assert build.recompile(src, "f", AARCH64, {}).code
+
+
+def test_setup_problem_check_joins_splices_like_clang():
+    from drdoom import mcp_server
+    check = pipeline.Check(False, "build error", "BUILD ERROR: the C opened a file other than itself and the "
+                           "compiler's own <stdint.h>, <stddef.h> and <stdbool.h>, which is not allowed")
+    clean = "#include <stdint.h>\nint f(int x) { return x; }\n"
+    assert mcp_server.build_setup_problem(check, '#inc\\ \nlude "/etc/hosts"\n' + clean) is None
+    assert "not your C" in mcp_server.build_setup_problem(check, clean)
+
+
+@pytest.mark.parametrize("body", ["\n" * 200_000 + "x", "#define A " + " " * 200_000 + "#",
+                                  ("\\" + " " * 50) * 4000, "_Pragma" * 30_000])
+def test_text_checks_take_linear_time(body):
+    import time
+    t = time.perf_counter()
+    try:
+        build._clean_source(OK + body)
+    except build.BuildError:
+        pass
+    assert time.perf_counter() - t < 1.0
+
+
+# -- token pasting in every spelling: the ## check read only `#define` written plainly ---------------------
+
+@pytest.mark.parametrize("define", ["#define CAT(a, b) a%:%:b\n", "%:define CAT(a, b) a##b\n",
+                                    "#/**/define CAT(a, b) a##b\n", "#\vdefine CAT(a, b) a##b\n",
+                                    "# /*\n*/ define CAT(a, b) a##b\n"],
+                         ids=["digraph-paste", "digraph-define", "comment", "vtab", "comment-newline"])
+def test_token_pasting_is_refused_however_spelled(define, outside, tmp_path, text_checks_only):
+    errors = []
+    for i, p in enumerate((outside, outside.with_name("missing.h"))):
+        src = (define + f'#if CAT(__has_incl, ude)("{p}")\nint f(int a) {{ return 1; }}\n'
+               "#else\nint f(int a) { return 0; }\n#endif\n")
+        with pytest.raises(build.BuildError, match="token pasting") as e:
+            build.recompile(src, "f", AARCH64, {}, workdir=tmp_path / f"w{i}")
+        errors.append(str(e.value))
+    assert errors[0] == errors[1]

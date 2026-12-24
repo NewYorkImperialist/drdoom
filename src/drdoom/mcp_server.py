@@ -705,7 +705,7 @@ def build_setup_problem(check: pipeline.Check, c_source: str) -> str | None:
         return compile_setup_problem() or check.feedback
     if "opened a file other than itself" not in check.feedback:
         return None
-    if _FILE_DIRECTIVE.search(_ALLOWED_INCLUDE.sub("", c_source.replace("\\\n", ""))):
+    if _FILE_DIRECTIVE.search(_ALLOWED_INCLUDE.sub("", re.sub(r"\\[ \t\v\f]*\r?\n", "", c_source))):
         return None                     # the C itself asks for another file
     return ("drdoom's build setup is wrong on this machine, not your C: the C includes only <stdint.h>, "
             "<stddef.h> or <stdbool.h>, yet compiling it opened a header outside clang's own folder, which "

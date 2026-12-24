@@ -257,3 +257,29 @@ def test_asserts_written_through_a_macro_are_not_second_guessed():
     src = (HEAD + S + "#define AT(T, f, o) _Static_assert(offsetof(T, f) == (o), #f)\n"
            + "AT(struct hdr, magic, 0);\nAT(struct hdr, len, 4);\n" + USE)
     assert layout(problems(src)) == []
+
+
+# --- volatile, inline assembly and builtins in their other spellings (security review 7, S9) -------------
+
+
+@pytest.mark.parametrize("src, word", [
+    ("uint32_t f(uint32_t x) { __volatile__ uint32_t y = x; return y; }\n", "volatile"),
+    ("uint32_t f(uint32_t x) { __volatile uint32_t y = x; return y; }\n", "volatile"),
+    ("uint32_t f(uint32_t x) { __asm(\"nop\"); return x; }\n", "inline assembly"),
+    ("uint32_t f(uint32_t x) { __asm__ __volatile__(\"nop\"); return x; }\n", "inline assembly"),
+    ("uint32_t f(uint32_t x) { return __sync_fetch_and_add(&x, 1); }\n", "atomic builtins"),
+    ("uint32_t f(uint32_t x) { __sync_synchronize(); return x; }\n", "atomic builtins"),
+    ("uint32_t f(uint32_t x) { return __atomic_load_n(&x, 5); }\n", "atomic builtins"),
+    ("uint32_t f(uint32_t x) { __atomic_thread_fence(5); return x; }\n", "atomic builtins"),
+    ("uint32_t f(_Atomic uint32_t *p) { return __c11_atomic_load(p, 5); }\n", "atomic builtins"),
+    ("uint32_t f(uint32_t x) { return __scoped_atomic_load_n(&x, 5, 0); }\n", "atomic builtins"),
+])
+def test_other_spellings_of_volatile_asm_and_atomic_builtins_are_refused(src, word):
+    p = problems(HEAD + src)
+    assert f"c_source uses {word}, which is not allowed" in p, p
+
+
+def test_names_like_volatile_or_atomic_that_are_not_them_pass():
+    src = HEAD + ("uint32_t f(uint32_t x) { uint32_t volatile_count = x, sync_flag = 1, atomic_x = 2, "
+                  "my__atomic_y = 3; return volatile_count + sync_flag + atomic_x + my__atomic_y; }\n")
+    assert problems(src) == []

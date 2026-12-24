@@ -566,22 +566,20 @@ class Scribe:
 
 # --- cheap local checks -------------------------------------------------------------------
 
-_COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
-
-
-_DIRECTIVE = re.compile(r"^\s*#\s*(\w*)(.*)$", re.M)
+# White space within the line only, possessive: `\s*` ran on through newlines (from every line start, so
+# quadratic in the number of lines) and read the line after a lone `#` as that null directive's text.
+_DIRECTIVE = re.compile(r"^[ \t\v\f]*+#[ \t\v\f]*+(\w*+)(.*)$", re.M)
 # No #pragma: some make clang or lld open files (build._clean_source refuses them, _Pragma too).
 _ALLOWED_DIRECTIVES = {"", "include", "define", "undef", "if", "ifdef", "ifndef", "elif", "elifdef",
                        "elifndef", "else", "endif"}
 
 
 def _directive_problems(c_source: str) -> list[str]:
-    """Every preprocessor line, after joining continued lines and removing comments, must be an allowed
-    directive, and an #include must name an allowed header literally (no macro, #embed, #import, ...)."""
-    code = c_source.replace("\\\n", "").replace("%:", "#")
-    code = _COMMENT.sub(" ", code)
+    """Every preprocessor line, after joining continued lines and removing comments (as clang's tokenizer
+    finds them, so a "/*" in a string starts none), must be an allowed directive, and an #include must name
+    an allowed header literally (no macro, #embed, #import, ...)."""
     problems = []
-    for name, rest in _DIRECTIVE.findall(code):
+    for name, rest in _DIRECTIVE.findall(_directive_text(c_source)):
         if name not in _ALLOWED_DIRECTIVES:
             problems.append(f"#{name} is not allowed")
         elif name == "include":
@@ -593,15 +591,29 @@ def _directive_problems(c_source: str) -> list[str]:
     return problems
 
 
+# The C dialect the build compiles candidates in (build.RECOMPILE_CFLAGS pins -std=gnu17). The lexer below
+# follows it: no digit separators (C23 only: in gnu17 `0'a'` is the number 0 and then the literal 'a'), raw
+# strings (a GNU-mode extension), no trigraphs (off in GNU modes).
+C_STD = "gnu17"
+
 # One token-level pass, left to right: a pp-number, a raw string, a string or character literal, or a comment.
 # Literals are emptied and comments become a space, so a word inside them is not code, and a "/*" inside a
-# string can't hide the code after it. Raw strings: clang accepts R"d(...)d" in its default C mode.
+# string can't hide the code after it. Raw strings: clang accepts R"d(...)d" in gnu17. A string or character
+# literal ends at the end of its line, as in clang, even after a backslash (a backslash and a newline that
+# were a line splice are already gone); one that ends there unclosed is refused (`_literal_problems`).
+# The lookahead (the characters a lexeme can start with) only makes it quicker.
 _LEXEME = re.compile(
-    r"(?P<num>(?<![\w.])\.?\d(?:[eEpP][+-]|'\w|[\w.])*)"
+    r"(?=[\d.'\"/uULR])(?:"
+    r"(?P<num>(?<![\w.])\.?\d(?:[eEpP][+-]|[\w.])*+)"
     r"|(?P<raw>(?<!\w)(?:u8|[uUL])?R\"(?P<delim>[^\s()\\\"]{0,16})\(.*?(?:\)(?P=delim)\"|\Z))"
-    r"|(?P<str>\"(?:\\.|[^\"\\\n])*\"?)"
-    r"|(?P<chr>'(?:\\.|[^'\\\n])*'?)"
-    r"|(?P<com>/\*.*?(?:\*/|\Z)|//[^\n]*)", re.S)
+    r"|(?P<str>\"(?:\\[^\n]|[^\"\\\n])*+(?P<str_end>\")?)"
+    r"|(?P<chr>'(?:\\[^\n]|[^'\\\n])*+(?P<chr_end>')?)"
+    r"|(?P<com>/\*.*?(?:\*/|\Z)|//[^\n]*))", re.S)
+
+
+def _spliced(c_source: str) -> str:
+    """c_source with clang's line ends (a lone carriage return ends a line too) and its lines spliced."""
+    return re.sub(r"\\[ \t\v\f]*\n", "", c_source.replace("\r\n", "\n").replace("\r", "\n"))
 
 
 def _code_text(c_source: str) -> str:
@@ -613,7 +625,28 @@ def _code_text(c_source: str) -> str:
         if m.group("com"):
             return " "
         return "0" if m.group("chr") else '""'
-    return _LEXEME.sub(sub, re.sub(r"\\[ \t]*\n", "", c_source.replace("\r\n", "\n")))
+    return _LEXEME.sub(sub, _spliced(c_source))
+
+
+def _directive_text(c_source: str) -> str:
+    """c_source as clang's tokenizer sees it, for finding directives: spliced lines joined, comments one
+    space, raw strings (which can span lines) empty, `%:` (the digraph for `#`) as `#`. Other literals stay:
+    one never spans a line, and an #include's quoted header name is one."""
+    def sub(m: re.Match) -> str:
+        if m.group("com"):
+            return " "
+        return '""' if m.group("raw") else m.group(0)
+    return _LEXEME.sub(sub, _spliced(c_source)).replace("%:", "#")
+
+
+def _literal_problems(c_source: str) -> list[str]:
+    """A string or character literal with no closing quote on its line: clang warns and reads on, and a check
+    that guessed differently where it ends would search the wrong text."""
+    for m in _LEXEME.finditer(_spliced(c_source)):
+        if (m.group("str") and not m.group("str_end")) or (m.group("chr") and not m.group("chr_end")):
+            return ["c_source has an unterminated string or character literal (a \" or ' with no closing quote "
+                    "on its line), which is not allowed; close it"]
+    return []
 
 
 # Rule 8: no attributes in any spelling. Callee prototypes reach the model with attributes stripped
@@ -659,7 +692,7 @@ _C_KEYWORDS = frozenset(
     "auto bool break case char const continue default do double else enum extern float for goto if inline int "
     "long register restrict return short signed sizeof static struct switch typedef union unsigned void "
     "volatile while _Alignas _Atomic _Bool _Complex _Noreturn _Thread_local alignas __restrict".split())
-_AGGREGATE_HEAD = re.compile(r"\b(struct|union|enum)\b\s*(\w*)\s*\{")
+_AGGREGATE_HEAD = re.compile(r"\b(struct|union|enum)\b\s*+(\w*+)\s*+\{")    # possessive: else quadratic
 _STATIC_ASSERT = re.compile(r"\b(?:_Static_assert|static_assert)\s*\(")
 _OFFSETOF = re.compile(r"\boffsetof\s*\(")
 _MEMBER_USE = re.compile(r"(?:\.|->)\s*([A-Za-z_]\w*)")
@@ -868,9 +901,17 @@ def _layout_problems(code: str) -> list[str]:
     return problems
 
 
+# clang splices a line at a backslash followed by spaces or tabs and then a newline (it warns). Refused, as the
+# build refuses it, so no check has to guess which text it joins (build.SPLICE_WITH_SPACE).
+_SPLICE_WITH_SPACE = re.compile(r"\\[ \t\v\f]+(?:\r\n|\n|\r)")
+
+
 def check(request: ScribeRequest, result: ScribeOutput) -> list[str]:
     """Rule violations visible without compiling. Pass a non-empty list to `repair` as feedback."""
     problems = _directive_problems(result.c_source)
+    if _SPLICE_WITH_SPACE.search(result.c_source):
+        problems.append("c_source has a backslash followed by spaces or tabs at the end of a line, which is not "
+                        "allowed; to continue a line, end it with the backslash, else remove the backslash")
     if not re.search(rf"\b{re.escape(result.name)}\s*\(", result.c_source):
         problems.append(f"c_source does not define the function {result.name!r}")
     callee_names = {c.name for c in request.callees}
@@ -884,8 +925,14 @@ def check(request: ScribeRequest, result: ScribeOutput) -> list[str]:
         if g.addr not in known:
             problems.append(f"global {g.name!r} at {g.address} is not a listed data or string address")
     code = _code_text(result.c_source)
-    for word, pattern in (("volatile", r"\bvolatile\b"), ("inline assembly", r"\b(?:__asm__|asm)\b"),
-                          ("compiler builtins", r"\b__builtin_\w+")):
+    # Every spelling clang accepts: `__volatile__`/`__volatile` and `__asm` are its GNU alternates, and the
+    # atomic builtins (`__sync_*`, `__atomic_*`, `__c11_atomic_*`, `__scoped_atomic_*`, ...) have no
+    # `__builtin_` prefix.
+    for word, pattern in (("volatile", r"\b(?:volatile|__volatile__|__volatile)\b"),
+                          ("inline assembly", r"\b(?:__asm__|__asm|asm)\b"),
+                          ("compiler builtins", r"\b__builtin_\w+"),
+                          ("atomic builtins", r"\b(?:__sync|__atomic|__c11_atomic|__scoped_atomic|__opencl_atomic|"
+                                              r"__hip_atomic)_\w+")):
         if re.search(pattern, code):
             problems.append(f"c_source uses {word}, which is not allowed")
-    return problems + _attribute_problems(code) + _layout_problems(code)
+    return problems + _literal_problems(result.c_source) + _attribute_problems(code) + _layout_problems(code)
