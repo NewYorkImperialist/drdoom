@@ -1,0 +1,105 @@
+"""Holes in what the recovered C may say (spike/patches/burn/merge3-redteam.md F2-F4).
+
+F2: C that reads the build's file name, date or time can be PROVEN for drdoom's build (a long absolute path,
+today's date) and behave differently when the user compiles the saved `.c` with the same clang and flags.
+"""
+
+from __future__ import annotations
+
+import pytest
+from rich.console import Console
+
+from drdoom import build, pipeline, scribe
+from drdoom.arch import AARCH64, X86_64
+from drdoom.persona import Output
+from tests.fakes import FakeScribe, answer, fake_analyze
+from tests.helpers import TARGETS, original
+
+OPTIONS = pipeline.Options(max_repairs=0, timeout_ms=60000, fuzz_proven=50, fuzz_tested=200)
+
+
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("DRDOOM_HOME", str(tmp_path / "home"))
+
+
+def run(target: str, orig_c: str, rec_c: str, tmp_path) -> pipeline.FunctionReport:
+    img = original(orig_c, target)
+    con = Console(record=True, width=200, color_system=None)
+    rep = pipeline.run(img.path, tmp_path / "out", FakeScribe({"f": [answer("f", rec_c)]}),
+                       Output("quiet", console=con, err_console=con), functions=["f"],
+                       analyze=fake_analyze(img, ["f"], calls={}, data={}), options=OPTIONS)
+    return next(x for x in rep.functions if x.orig_name == "f")
+
+
+def scribe_problems(c_source: str) -> list[str]:
+    req = scribe.ScribeRequest(arch="aarch64", entry=0x1000, decompiled="", disassembly="", callees=(),
+                               data_refs=(), strings=(), original_name="f")
+    out = scribe.ScribeOutput.model_validate({"name": "f", "prototype": "long f(long x)", "c_source": c_source,
+                                              "globals": [], "callees_used": [], "notes": ""})
+    return scribe.check(req, out)
+
+
+# -- F2: __FILE__, __DATE__, __TIME__ and the like ---------------------------------------------------------
+
+BUILD_DEPENDENT = {
+    "file-length": "long f(long x) { return sizeof(__FILE__) > 8 ? x + 1 : 0; }\n",
+    "file-absolute": "long f(long x) { return __FILE__[0] == '/' ? x + 1 : 0; }\n",
+    "file-name": "long f(long x) { return sizeof(__FILE_NAME__) == 4 ? x + 1 : 0; }\n",
+    "base-file": "long f(long x) { return sizeof(__BASE_FILE__) > 20 ? x + 1 : 0; }\n",
+    "date": "long f(long x) { return (__DATE__[0] == 'D' && __DATE__[1] == 'e') ? x + 1 : x - 1; }\n",
+    "time": "long f(long x) { return __TIME__[0] <= '2' ? x + 1 : x - 1; }\n",
+    "timestamp": "long f(long x) { return sizeof(__TIMESTAMP__) == 25 ? x + 1 : 0; }\n",
+    "through-macro": "#define WHERE __FILE__\nlong f(long x) { return sizeof(WHERE) > 8 ? x + 1 : 0; }\n",
+    "in-directive": "#ifdef __DATE__\nlong f(long x) { return x + 1; }\n#endif\n",
+    "spliced": "long f(long x) { return sizeof(__FI\\\nLE__) > 8 ? x + 1 : 0; }\n",
+    "builtin": "long f(long x) { return sizeof(*__builtin_FILE()) ? x + 1 : 0; }\n",
+    "builtin-name": "long f(long x) { return __builtin_FILE_NAME()[0] == 'f' ? x + 1 : 0; }\n",
+}
+ORIG_PLUS_ONE = "long f(long x) { return x + 1; }\n"
+
+
+@pytest.mark.parametrize("src", BUILD_DEPENDENT.values(), ids=BUILD_DEPENDENT)
+def test_build_dependent_words_are_refused_by_scribe(src):
+    assert any("depends on where or when the C is built" in p for p in scribe_problems(src)), scribe_problems(src)
+
+
+@pytest.mark.parametrize("src", BUILD_DEPENDENT.values(), ids=BUILD_DEPENDENT)
+def test_build_dependent_words_are_refused_by_the_build(src):
+    """Again in the build (and so in `pipeline.lint`, which runs `_clean_source`), whatever scribe says."""
+    with pytest.raises(build.BuildError, match="depends on where or when the C is built"):
+        build._clean_source(src)
+    with pytest.raises(build.BuildError, match="depends on where or when the C is built"):
+        build.recompile(src, "f", X86_64, {})
+
+
+def test_builtin_file_is_refused_after_preprocessing(monkeypatch):
+    """The macros vanish in clang's -E output, the builtins don't: the preprocessed check sees them even if
+    the raw-text check missed one."""
+    real = build._build_dependent
+    monkeypatch.setattr(build, "_build_dependent", lambda text, after="": real(text, after) if after else None)
+    with pytest.raises(build.BuildError, match="after preprocessing, the C uses __builtin_FILE"):
+        build.emit_ir(BUILD_DEPENDENT["builtin"], AARCH64)
+
+
+@pytest.mark.parametrize("src", [
+    '/* __FILE__ and __DATE__ */ long f(long x) { return x + 1; }\n',
+    '// built on __DATE__ at __TIME__\nlong f(long x) { return x + 1; }\n',
+    'static const char *s = "__FILE__ __TIMESTAMP__";\nlong f(long x) { return x + s[0]; }\n',
+    "long my__FILE__(void);\nlong __FILE__x;\nlong f(long x) { return x + 1; }\n",   # other words
+    # Fixed by the text, so allowed: the line, the counter, the include level.
+    "long f(long x) { return x + __LINE__ + __COUNTER__ + __INCLUDE_LEVEL__; }\n",
+])
+def test_comments_strings_and_deterministic_macros_pass(src):
+    assert not any("depends on where" in p for p in scribe_problems(src))
+    assert build.recompile(src, "f", X86_64, {}).code
+
+
+@pytest.mark.parametrize("target", list(TARGETS))
+@pytest.mark.parametrize("case", ["file-length", "date"])
+def test_build_dependent_c_is_not_proven(target, case, tmp_path):
+    """The red team's reproducer (p/macros.py): PROVEN on every route before the refusal. Built by the user
+    as `clang -c f.c`, the file-length version returns 0."""
+    f = run(target, ORIG_PLUS_ONE, BUILD_DEPENDENT[case], tmp_path)
+    assert f.verdict == pipeline.REJECTED, (f.verdict, f.detail)
+    assert "depends on where or when the C is built" in f.detail

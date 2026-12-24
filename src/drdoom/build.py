@@ -611,7 +611,21 @@ def _clean_source(c_source: str) -> str:
     bad = _refused_directive(scribe._directive_text(c_source))
     if bad:
         raise BuildError(bad, "")
+    bad = _build_dependent(c_source)
+    if bad:
+        raise BuildError(bad, "")
     return c_source
+
+
+def _build_dependent(text: str, after: str = "") -> str | None:
+    """`__FILE__`, `__DATE__`, `__TIME__` and the like (scribe.BUILD_DEPENDENT_WORD) outside comments and
+    literals: C that tests one can be proven for drdoom's build (its long file path, today's date) and differ
+    in the user's own build with the same compiler and flags."""
+    m = scribe.BUILD_DEPENDENT_WORD.search(scribe._code_text(text))
+    if m:
+        return (f"{after}the C uses {m.group(0)}, which is not allowed: its value depends on where or when the C "
+                "is built, not on the C")
+    return None
 
 
 # Directives that open a file (#import, #include_next, #embed) or put the C's text into the object (#ident,
@@ -743,6 +757,10 @@ def _check_preprocessed(cflags: list[str], src: Path, c_source: str) -> None:
     if m:
         raise BuildError(f"after preprocessing, the C uses {m.group(0)!r}, which is not allowed "
                          "(no inline assembly, include probes or pragmas)", "")
+    # The macros are gone after preprocessing (`_clean_source` checks the raw text); __builtin_FILE() is not.
+    bad = _build_dependent(pre, "after preprocessing, ")
+    if bad:
+        raise BuildError(bad, "")
     _check_attributes(pre, c_source)
 
 

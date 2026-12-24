@@ -984,6 +984,15 @@ def _layout_problems(code: str) -> list[str]:
 # build refuses it, so no check has to guess which text it joins (build.SPLICE_WITH_SPACE).
 _SPLICE_WITH_SPACE = re.compile(r"\\[ \t\v\f]+(?:\r\n|\n|\r)")
 
+# Predefined macros (and the builtins behind two of them) whose value is not fixed by the C, the compiler and
+# the flags a certificate records: the file name and path drdoom compiles the C under (a long absolute path,
+# where the user's own build says "f.c"), the date and time of the build. C that tests one is proven for
+# drdoom's build only. __LINE__, __COUNTER__ and __INCLUDE_LEVEL__ are fixed by the text, and stay allowed.
+# Searched as words outside comments and literals; with `##` refused (build._clean_source) no macro can paste
+# one together. build refuses them too.
+BUILD_DEPENDENT_WORD = re.compile(r"\b(?:__FILE__|__FILE_NAME__|__BASE_FILE__|__DATE__|__TIME__|__TIMESTAMP__"
+                                  r"|__builtin_FILE|__builtin_FILE_NAME)\b")
+
 
 def check(request: ScribeRequest, result: ScribeOutput) -> list[str]:
     """Rule violations visible without compiling. Pass a non-empty list to `repair` as feedback."""
@@ -1014,4 +1023,6 @@ def check(request: ScribeRequest, result: ScribeOutput) -> list[str]:
                                               r"__hip_atomic)_\w+")):
         if re.search(pattern, code):
             problems.append(f"c_source uses {word}, which is not allowed")
+    problems += [f"c_source uses {w}, which is not allowed: its value depends on where or when the C is built, "
+                 "not on the C" for w in dict.fromkeys(BUILD_DEPENDENT_WORD.findall(code))]
     return problems + _literal_problems(result.c_source) + _attribute_problems(code) + _layout_problems(code)

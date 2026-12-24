@@ -760,8 +760,9 @@ DrDoom reads untrusted binaries and compiles C written by a language model, so:
   own, and DrDoom reads back only the one file it expects from there, refusing links and
   anything that isn't a regular file. As a second layer, DrDoom checks the C: only
   `<stdint.h>`, `<stddef.h>`, `<stdbool.h>` and `<stdarg.h>` may be included, inline assembly,
-  `.incbin`, include probes, pragmas (`#pragma`, `_Pragma`), attributes, token pasting in macros
-  and stray carriage returns are refused, clang's list of the files it opened must name nothing
+  `.incbin`, include probes, pragmas (`#pragma`, `_Pragma`), attributes, token pasting in macros,
+  stray carriage returns and the macros whose value depends on where or when the C is built
+  (`__FILE__`, `__FILE_NAME__`, `__BASE_FILE__`, `__DATE__`, `__TIME__`, `__TIMESTAMP__`) are refused, clang's list of the files it opened must name nothing
   but the C and those headers, the compiled object may hold only the sections plain C makes
   (no `section`, constructor, `retain` or ifunc), and lld ignores libraries named inside object
   files. These checks give
