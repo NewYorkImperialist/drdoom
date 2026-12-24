@@ -323,6 +323,27 @@ def test_old_lemma_files_still_check():
     assert h.format == 1 and h.normalised and h.sha_a is None
 
 
+
+def _deep(depth: int, lets: bool) -> str:
+    """A term nested depth levels deep: (bvadd (bvadd ... x ...) #x01), or the same as a chain of nested lets
+    (how z3 prints a large term)."""
+    if not lets:
+        return "(bvadd " * depth + "x" + " #x01)" * depth
+    binds = "".join(f"(let ((a!{i} (bvadd {'x' if i == 0 else f'a!{i - 1}'} #x01))) " for i in range(depth))
+    return binds + f"a!{depth - 1}" + ")" * depth
+
+
+@pytest.mark.parametrize("lets", [False, True])
+def test_link_check_reads_terms_deeper_than_the_recursion_limit(lets):
+    """The walk certificate's original query nests lets far deeper than Python's recursion limit: the link
+    check must read it (not fail with "could not read the link"), and still find what does not follow."""
+    depth = 3 * sys.getrecursionlimit()
+    decls = "(declare-fun x () (_ BitVec 8))\n(declare-fun y () (_ BitVec 8))\n"
+    query = decls + f"(assert (= y {_deep(depth, lets)}))\n(check-sat)\n"
+    assert recheck.link_check(query, query, "", "") == ""
+    other = decls + f"(assert (= y {_deep(depth + 1, lets)}))\n(check-sat)\n"
+    assert "do not follow" in recheck.link_check(query, other, "", "")
+
 # -- 6. a proof split one path pair, or one compared part, at a time ----------------------------------------
 
 
