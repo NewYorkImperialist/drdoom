@@ -118,6 +118,13 @@ def test_x86_repeated_operand_size_prefix(hexbytes, llvm):
     assert len(p) == 1 and "byte(s) where Ghidra reads" in p[0].why and p[0].llvm == llvm
 
 
+@pytest.mark.parametrize("hexbytes", ["660fae51ab", "660f77", "f30fae11", "660fae01"])  # ldmxcsr, emms, fxsave
+def test_x86_prefix_on_no_prefix_instructions(hexbytes):
+    """`66 0f ae /2` and `66 0f 77` trap on an x86-64 CPU (the survey on ubuntu-latest); both decoders accept."""
+    p = problems(X86_64, hexbytes)
+    assert len(p) == 1 and "which allows none" in p[0].why
+
+
 def test_x86_mov_to_cs():
     probs = problems(X86_64, "8e0e")
     assert len(probs) == 1 and "CS" in probs[0].why
@@ -147,6 +154,7 @@ def test_problem_text_and_reason():
     (X86_64, "6601f0"), (X86_64, "66896701"), (X86_64, "f348ab"), (X86_64, "a7"),  # add ax,si; mov; rep stosq
     (X86_64, "62f27e08350424"), (X86_64, "62f2fd29a10c18"),                        # vpmovqd [rsp]; vpscatterqq
     (X86_64, "62f27d49910c0500000000"), (X86_64, "d9c9"),                          # vpgatherqd; fxch
+    (X86_64, "0f77"), (X86_64, "0fae5424fc"), (X86_64, "480fae00"),                # emms, ldmxcsr, fxsave64
     (AARCH64, "42000054"), (AARCH64, "43000054"),                                  # b.cs/b.hs, b.cc/b.lo
     (AARCH64, "e97f40b2"), (AARCH64, "00a4082f"), (AARCH64, "54a6086f"),           # orr/mov, uxtl/ushll(2)
     (AARCH64, "21a4084f"), (AARCH64, "28791f33"), (AARCH64, "ff0308eb"),           # sxtl2, bfm/bfi, negs/cmp

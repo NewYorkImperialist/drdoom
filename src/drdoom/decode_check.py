@@ -142,9 +142,10 @@ class Unavailable(Exception):
 # The LLVM major versions this module's parsers and alias table were tested with (inclusive). Another version
 # may print other text, accept other encodings or word its warnings differently (a SoftFail warning that is
 # not recognised would pass), so the check refuses with any other. To widen it: run tests/test_decode_check.py
-# and spike/rd/decode-check.md's corpus and sweep scripts with that LLVM's llvm-objdump and llvm-mc, and fix
-# whatever they show, before changing this.
-LLVM_TESTED = (23, 23)
+# and spike/rd/decode_check_survey.py with that LLVM's llvm-objdump and llvm-mc (the decode-check-survey CI
+# workflow does it on ubuntu-latest), and fix whatever they show, before changing this. 21: Ubuntu 26.04's
+# LLVM 21.1.8, surveyed on ubuntu-latest (spike/rd/decode-check.md); 23: Homebrew's 23.1.1.
+LLVM_TESTED = (21, 23)
 _MAJORS: dict[str, int | str] = {}
 
 
@@ -446,7 +447,7 @@ def check_many(arch, jobs: Sequence[tuple[Chunks, Iterable[tuple[int, int]] | No
             out[j].append(Problem(first, "", "", f"{UNAVAILABLE} ({e})"))
         return out
     for (j, addr, length, raw, sl, stext), g in zip(rows, got):
-        why = _compare(arch, length, sl, g)
+        why = _compare(arch, length, sl, g, raw)
         if why:
             out[j].append(Problem(addr, stext, g.text, why, raw))
     for probs in out:
@@ -454,7 +455,7 @@ def check_many(arch, jobs: Sequence[tuple[Chunks, Iterable[tuple[int, int]] | No
     return out
 
 
-def _compare(arch, length: int, sl, g: _Llvm) -> str | None:
+def _compare(arch, length: int, sl, g: _Llvm, raw: bytes = b"") -> str | None:
     if g.status == "invalid":
         return "LLVM's disassembler rejects the encoding"
     if g.status == "softfail":
@@ -471,7 +472,7 @@ def _compare(arch, length: int, sl, g: _Llvm) -> str | None:
         why = _x86_widths(sl, g)
         if why:
             return why
-    return _reserved(arch, sl, g)
+    return _reserved(arch, sl, g, raw)
 
 
 # Operand widths (x86). SLEIGH reads each 0x66 prefix as a toggle (66 66 01 f0 is ADD EAX,ESI to it, add ax, si
@@ -535,7 +536,27 @@ _X86_BRANCH = re.compile(r"^(?:ret|retq|jmp|call|j[a-z]+)$")      # rep ret, bnd
 _A64_WRITEBACK = re.compile(r"^(?:st|ld)\w*\s+([wx])(\d+)(?:,\s*[wx](\d+))?,\s*\[x(\d+)(?:,[^\]]*\]!|\],)", re.I)
 
 
-def _reserved(arch, sl, g: _Llvm) -> str | None:
+# Instructions the SDM encodes "NP" (no 66, F2 or F3 prefix allowed: #UD with one), that SLEIGH and LLVM both
+# decode with the prefix: `66 0f ae /2` and `66 0f 77` trap on an x86-64 CPU (the decode_check survey on
+# ubuntu-latest; Rosetta 2 runs them).
+_X86_NP = frozenset("ldmxcsr stmxcsr emms fxsave fxsave64 fxrstor fxrstor64 xsave xsave64 xsaveopt xsaveopt64 "
+                    "xsavec xsavec64 xsaves xsaves64 xrstor xrstor64 xrstors xrstors64".split())
+_X86_LEGACY = frozenset(b"\x66\xf2\xf3\xf0\x2e\x36\x3e\x26\x64\x65\x67")
+
+
+def _x86_np_prefix(raw: bytes) -> int | None:
+    """The first 66/F2/F3 among the legacy prefixes in front of a 0F opcode (no VEX/EVEX), or None."""
+    i, seen = 0, None
+    while i < len(raw) and raw[i] in _X86_LEGACY:
+        if seen is None and raw[i] in (0x66, 0xf2, 0xf3):
+            seen = raw[i]
+        i += 1
+    if i < len(raw) and 0x40 <= raw[i] <= 0x4f:
+        i += 1
+    return seen if i < len(raw) and raw[i] == 0x0f else None
+
+
+def _reserved(arch, sl, g: _Llvm, raw: bytes = b"") -> str | None:
     mnem, body = sl[0].lower(), sl[1].lower()
     if arch.name == "aarch64":
         m = _A64_WRITEBACK.match(f"{mnem} {body}")
@@ -549,6 +570,8 @@ def _reserved(arch, sl, g: _Llvm) -> str | None:
                 f"Rosetta 2 traps)")
     if g.mnem == "mov" and re.match(r"^cs\s*,", body):
         return "it moves into CS, which raises #UD"
+    if g.mnem in _X86_NP and (pre := _x86_np_prefix(raw)) is not None:
+        return f"it has a {pre:02x} prefix on {g.mnem}, which allows none (#UD in the Intel SDM)"
     return None
 
 

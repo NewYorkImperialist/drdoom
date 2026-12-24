@@ -24,6 +24,11 @@ jobs:
       # it fails if build.tool can't find llvm-mc or llvm-objdump.
       - uses: ./.github/actions/setup
 
+      # aarch64 Linux headers, so the corpus builds the aarch64-linux-gnu configs too (the script passes
+      # /usr/aarch64-linux-gnu/include to clang).
+      - name: Install the arm64 cross headers
+        run: sudo apt-get install -y libc6-dev-arm64-cross
+
       - name: The LLVM tools decode_check runs
         run: |
           uv run python -c "
