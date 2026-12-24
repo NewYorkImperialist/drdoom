@@ -87,12 +87,12 @@ MAX_NOTES = 8000
 MAX_LIST = 512            # entries in globals / callees_used
 MAX_PATH = 4096           # binary, out_dir
 PAGE_SIZE = 50            # function rows per drdoom_open / drdoom_status result unless `limit` says otherwise
-MAX_PAGE = 1000
+MAX_PAGE = 200
 # drdoom_function splits longer material into parts: Claude Code warns about results over about 10,000 tokens
 # and moves very long ones to a file instead of showing them.
 FUNCTION_PART_CHARS = 24_000      # one part, head included (about 7,000 tokens)
 PART_NOTE_CHARS = 250             # room kept for the "part k of n" line
-MAX_GAP_ROWS = 200        # gaps between functions listed in a result's `gaps` (the text names at most 20)
+MAX_GAP_ROWS = 200        # runs of unlisted code in a result's `gaps` (the text names at most 20)
 
 
 def _check_sizes(**fields: Any) -> None:
@@ -290,14 +290,32 @@ class Session:
         rec = self.pipe.recovered.get(e)
         rep = st.rep
         return {"entry": f"{e:#x}", "ghidra_name": self.shown(e), "size": size, "status": st.status,
-                "verdict_text": status_text(st), "label": (rep.label or None) if rep else None,
-                "bound": (rep.prover or {}).get("bound") if rep and st.status.startswith("bounded") else None,
-                "attempts": st.attempts, "name": rec[0] if rec else None,
-                "prototype": rec[1] if rec else None, "restored": st.restored}
+               "verdict_text": status_text(st), "label": (rep.label or None) if rep else None,
+               "bound": (rep.prover or {}).get("bound") if rep and st.status.startswith("bounded") else None,
+               "attempts": st.attempts, "name": rec[0] if rec else None,
+               "prototype": rec[1] if rec else None, "restored": st.restored}
 
     def coverage(self) -> tuple[str, list[dict[str, Any]]]:
         """What of the code sections the listed functions don't hold: a sentence for the agent, and each gap
         (padding or unlisted code). ("", []) when the file's section table can't be read."""
+        return self._coverage_all()
+
+    def gap_fields(self, page: "Page") -> dict[str, Any]:
+        """`gaps` (each run of unlisted code: start, end, size) and `padding_gaps` (how many gaps hold only
+        padding, and their bytes), on the first page of a function list only."""
+        if page.offset != 0:
+            return {}
+        rows = self.coverage()[1]
+        code = [{k: g[k] for k in ("start", "end", "size")} for g in rows if g["kind"] != "padding"]
+        pad = [g for g in rows if g["kind"] == "padding"]
+        out: dict[str, Any] = {"gaps": code[:MAX_GAP_ROWS]}
+        if len(code) > MAX_GAP_ROWS:
+            out["gaps_not_shown"] = len(code) - MAX_GAP_ROWS
+        if pad:
+            out["padding_gaps"] = {"count": len(pad), "bytes": sum(g["size"] for g in pad)}
+        return out
+
+    def _coverage_all(self) -> tuple[str, list[dict[str, Any]]]:
         cached = getattr(self, "_coverage", None)
         if cached is None:
             try:
@@ -976,7 +994,9 @@ class Page:
 
     def fields(self, s: Session) -> dict[str, Any]:
         return {"offset": self.offset, "limit": self.limit, "total": self.total, "next_offset": self.next_offset,
-                "functions": [s.function_row(e) for e in s.order[self.offset:self.stop]]}
+                # Fields with no value are left out, so a todo row is short.
+                "functions": [{k: v for k, v in s.function_row(e).items() if v is not None}
+                              for e in s.order[self.offset:self.stop]]}
 
     def note(self, tool: str) -> str:
         """"" when the whole list fits, else which rows are shown and how to get the next ones."""
@@ -1093,8 +1113,9 @@ def create_server(store: Store | None = None) -> MCPServer:
         _assuming ones are proven only if callers and callees use values as the declared types say. A
         SETUP ERROR (Ghidra, Java) is not a problem with the binary: show the user the command it names.
         Long lists come in pages (`offset`, `limit`, `next_offset`); file paths in other results are relative
-        to `out_dir`. `gaps` lists the code-section bytes outside every listed function: padding (nop, int3,
-        zero fill), or unlisted code that no result covers; the notes say which."""
+        to `out_dir`. On the first page, `gaps` lists each run of code-section bytes outside every listed
+        function that is not padding (unlisted code no result covers), and `padding_gaps` counts the gaps
+        that are only padding (nop, int3, zero fill); the notes say which."""
         _check_sizes(binary=binary, out_dir=out_dir)
         limit = _page_limit(offset, limit)
         with store.lock:
@@ -1108,7 +1129,7 @@ def create_server(store: Store | None = None) -> MCPServer:
                 notes.append(f"{restored} result(s) marked restored were read back from report.json (signed by "
                              "drdoom on this machine); they were not re-checked in this session. Resubmit a "
                              "function to check it again.")
-            covered, gap_rows = s.coverage()
+            covered, _ = s.coverage()
             notes.append(covered)
             notes = [n for n in notes if n]
             note = "".join(f"{n}\n" for n in notes)
@@ -1118,7 +1139,7 @@ def create_server(store: Store | None = None) -> MCPServer:
             return _result(f"{head}\n{_table(s, page.offset, page.stop)}\n\n{nxt_text}",
                            {"binary": str(s.binary), "arch": s.image.arch.name,
                             "out_dir": str(s.out_dir), "counts": counts, "notes": notes,
-                            "gaps": gap_rows[:MAX_GAP_ROWS],
+                            **s.gap_fields(page),
                             "next": f"{nxt:#x}" if nxt is not None else None, "next_step": nxt_text,
                             **page.fields(s)},
                            message=f"{head}{nxt_text}")
@@ -1281,7 +1302,7 @@ def create_server(store: Store | None = None) -> MCPServer:
             except OutputError as err:
                 raise ToolError(f"could not write the report: {err}") from None
             counts = _counts(s)
-            covered, gap_rows = s.coverage()
+            covered, _ = s.coverage()
             head = (f"{s.binary}: {len(s.order)} functions; {_counts_line(counts)}\n"
                     f"Output: {s.out_dir} (report: {path.name}, summary: {summary.name})\n"
                     + (f"{covered}\n" if covered else "") + f"{page.note('drdoom_status')}")
@@ -1289,7 +1310,7 @@ def create_server(store: Store | None = None) -> MCPServer:
                 f"{head}\n{_table(s, page.offset, page.stop)}\n\n{CAVEAT}",
                 {"binary": str(s.binary), "out_dir": str(s.out_dir), "report": s.rel(path),
                  "summary": s.rel(summary), "counts": counts, "coverage": covered or None,
-                 "gaps": gap_rows[:MAX_GAP_ROWS], "caveat": CAVEAT, **page.fields(s)},
+                 **s.gap_fields(page), "caveat": CAVEAT, **page.fields(s)},
                 f"{head}{CAVEAT}", []))
 
     return server

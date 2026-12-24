@@ -152,3 +152,32 @@ def test_every_part_is_capped_with_its_head_and_repeats_the_preamble(x86, tmp_pa
         assert p.index("Everything between") < p.index(f"BEGIN-BINARY-DATA-{nonce}\n")
         got += [ln for ln in p.splitlines() if ln.startswith("  x")]
     assert len(got) == 1500
+
+
+# -- MCP 4: short pages: unlisted gaps once, padding counted, no null fields ----------------------------
+
+
+def test_gaps_list_only_unlisted_code_on_the_first_page(x86, tmp_path):
+    every = sorted(x86.functions, key=lambda n: x86.functions[n].addr)
+    listed = [n for n in every if n not in ("is_pow2", "sat16")]
+    binary = str(x86.path)
+
+    async def steps(c):
+        return (await c.call_tool("drdoom_open", {"binary": binary, "out_dir": "o", "limit": 2}),
+                await c.call_tool("drdoom_open", {"binary": binary, "offset": 2, "limit": 2}),
+                await c.call_tool("drdoom_status", {"binary": binary}),
+                await c.call_tool("drdoom_status", {"binary": binary, "offset": 2}))
+    first, later, status, status2 = call(mcp_server.create_server(store(x86, tmp_path, fake_analyze(x86, listed))),
+                                         steps)
+    for r in (first, status):
+        d = r.structured_content
+        assert d["gaps"] and all(set(g) == {"start", "end", "size"} for g in d["gaps"])
+        pow2 = x86.functions["is_pow2"].addr
+        assert any(int(g["start"], 16) <= pow2 < int(g["end"], 16) for g in d["gaps"])
+        assert d["padding_gaps"]["count"] > 0 and d["padding_gaps"]["bytes"] > 0
+    for r in (later, status2):
+        assert "gaps" not in r.structured_content and "padding_gaps" not in r.structured_content
+    assert mcp_server.MAX_PAGE <= 200
+    rows = first.structured_content["functions"]
+    assert rows and all(v is not None for row in rows for v in row.values())
+    assert "label" not in rows[0] and "name" not in rows[0]

@@ -316,7 +316,7 @@ def test_a_planted_unsigned_report_is_ignored(x86, tmp_path):
     (tmp_path / "o").mkdir()
     (tmp_path / "o" / "report.json").write_text(json.dumps(_planted_report(x86)))
     opened, row = _open_row(x86, tmp_path)
-    assert (row["status"], row["name"], row["prototype"]) == ("todo", None, None)
+    assert (row["status"], row.get("name"), row.get("prototype")) == ("todo", None, None)
     assert "ignored report.json" in text(opened).lower()
 
 
