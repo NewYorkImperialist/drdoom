@@ -499,6 +499,9 @@ class Recompiled:
     # place: what changes is computed from the original's addresses, what stays is the C's own numbers and
     # addresses of its own objects (pipeline.address_literal_problems). None if that link differs otherwise.
     moved: bytes | None = None
+    # The frontend's IR the object was compiled from (value names kept): `abi_facts` reads the function's
+    # ABI from it, so the facts and the code come from one compile and no text can make them disagree.
+    ir: str = ""
 
 
 def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
@@ -523,16 +526,20 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
     if abi == "apple-arm64":
         if arch.name != "aarch64":
             raise ValueError(f"abi {abi!r} needs an aarch64 original, not {arch.name}")
-        unsupported = _compile_apple_arm64(src, obj, work, arch)
+        unsupported, ir = _compile_apple_arm64(src, obj, work, arch)
     else:
         cflags = frontend_flags(arch, abi)
         _check_preprocessed(cflags, src, c_source)
-        # The object can't show inline assembly (it is just instructions there): check the frontend's IR, at
-        # the cost of one more compile (frontend only: 50-100 ms with the sandbox). The object still comes
-        # from the C directly, so it is exactly what it was without the check.
-        _check_ir(_frontend_ir(cflags, src, work))
-        data, _ = _produce(work, obj.name, lambda out: [*cflags, "-c", "-o", str(out), str(src)],
-                           "compile recovered C", (src,), own=str(src))
+        # The object can't show inline assembly (it is just instructions there): check the frontend's IR. The
+        # object is compiled from that IR (the -O2 passes run there, as in a compile straight from the C), so
+        # the checks and the ABI facts (`Recompiled.ir`) see the very code that is linked.
+        ir = _frontend_ir(cflags, src, work, ("-fno-discard-value-names",))
+        _check_ir(ir)
+        ll = work / f"{src.stem}.ll"
+        _put(ll, ir.encode())
+        data, _ = _produce(work, obj.name, lambda out: [*cflags, "-Wno-unused-command-line-argument", "-c",
+                                                        "-o", str(out), str(ll)],
+                           "compile recovered C", (ll,), own=str(src))
         _check_object(data)
         _put(obj, data)
 
@@ -566,7 +573,7 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
         except Exception:  # noqa: BLE001 - no second view: the literal check falls back to the C's text
             moved = None
         moved_exe.unlink(missing_ok=True)
-    rec = Recompiled(image, code, addr, exe, moved)
+    rec = Recompiled(image, code, addr, exe, moved, ir)
     if unsupported:
         raise Unsupported(unsupported, rec)
     return rec
@@ -883,12 +890,12 @@ _IR_ASM = re.compile(r'^module asm\b|\basm\s+(?:sideeffect\s+|alignstack\s+|inte
                      re.M)
 
 
-def _compile_apple_arm64(src: Path, obj: Path, work: Path, arch: Arch) -> str | None:
+def _compile_apple_arm64(src: Path, obj: Path, work: Path, arch: Arch) -> tuple[str | None, str]:
     """C -> Apple-target IR (frontend only) -> retargeted IR -> ELF object (optimised once, here).
-    Returns why the code can't follow Apple's ABI, or None."""
+    Returns (why the code can't follow Apple's ABI, or None; the Apple-target IR)."""
     front = frontend_flags(arch, APPLE_ARM64)
     _check_preprocessed(front, src, _take(src).decode())
-    ir = _frontend_ir(front, src, work)
+    ir = _frontend_ir(front, src, work, ("-fno-discard-value-names",))
     _check_ir(ir)
     problem = apple_abi_problem(ir)
     ll = work / f"{src.stem}.ll"
@@ -899,7 +906,7 @@ def _compile_apple_arm64(src: Path, obj: Path, work: Path, arch: Arch) -> str | 
         "-c", "-o", str(out), str(ll)], "compile recovered C (retargeted IR)", (ll,))
     _check_object(data)
     _put(obj, data)
-    return problem
+    return problem, ir
 
 
 @dataclass(frozen=True)

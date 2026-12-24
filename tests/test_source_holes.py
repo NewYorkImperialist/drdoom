@@ -2,6 +2,8 @@
 
 F2: C that reads the build's file name, date or time can be PROVEN for drdoom's build (a long absolute path,
 today's date) and behave differently when the user compiles the saved `.c` with the same clang and flags.
+F3: the ABI facts came from a second compile of the C, which C could tell apart from the one that built the
+object.
 """
 
 from __future__ import annotations
@@ -9,7 +11,7 @@ from __future__ import annotations
 import pytest
 from rich.console import Console
 
-from drdoom import build, pipeline, scribe
+from drdoom import abi_facts, build, pipeline, scribe
 from drdoom.arch import AARCH64, X86_64
 from drdoom.persona import Output
 from tests.fakes import FakeScribe, answer, fake_analyze
@@ -103,3 +105,41 @@ def test_build_dependent_c_is_not_proven(target, case, tmp_path):
     f = run(target, ORIG_PLUS_ONE, BUILD_DEPENDENT[case], tmp_path)
     assert f.verdict == pipeline.REJECTED, (f.verdict, f.detail)
     assert "depends on where or when the C is built" in f.detail
+
+
+# -- F3: the ABI facts and the code come from one compile ---------------------------------------------------
+# The facts were read from a second compile of the C under the name facts.c. With F2's macros the C could be
+# `double f(double)` there and `long f(long)` in the object: random testing then compared only the float
+# registers, and C returning x where the original returns 3x was TESTED (500 of 500 runs agree).
+
+SPLIT = ("typedef __typeof__(_Generic((char (*)[sizeof(__FILE_NAME__)])0, char (*)[8]: (double)0, "
+         "default: (long)0)) T;\nT f(T x) { return x; }\n")
+
+
+@pytest.fixture
+def no_build_dependent_check(monkeypatch):
+    """As if a way to see the file name got past F2's refusal."""
+    monkeypatch.setattr(scribe, "BUILD_DEPENDENT_WORD", __import__("re").compile(r"(?!)"))
+
+
+@pytest.mark.parametrize("arch", [X86_64, AARCH64], ids=lambda a: a.name)
+def test_facts_describe_the_built_object(arch, tmp_path, no_build_dependent_check):
+    rec = build.recompile(SPLIT, "f", arch, {}, workdir=tmp_path / "w")
+    facts = abi_facts.facts_of(SPLIT, "f", arch, "", "T f(T x)", workdir=tmp_path / "w" / "facts", ir=rec.ir)
+    assert facts.definition.ret.cls == "int" and not facts.definition.has_float, facts.definition
+    assert facts.claimed is not None and not abi_facts.mismatches(facts.claimed, facts.definition)
+
+
+def test_facts_refuse_a_definition_the_prototype_compile_does_not_reproduce(tmp_path):
+    """The prototype field's own compile must give the definition the object was built from."""
+    rec = build.recompile("long f(long x) { return x; }\n", "f", X86_64, {}, workdir=tmp_path / "w")
+    with pytest.raises(abi_facts.FactsError, match="different definition"):
+        abi_facts.facts_of("double f(double x) { return x; }\n", "f", X86_64, "", "double f(double x)",
+                           workdir=tmp_path / "facts", ir=rec.ir)
+
+
+@pytest.mark.parametrize("target", list(TARGETS))
+def test_c_that_tells_the_compiles_apart_is_not_tested(target, tmp_path, no_build_dependent_check):
+    """The red team's reproducer (p/split.py): TESTED on both ELF routes before."""
+    f = run(target, "long f(long x) { return x * 3; }\n", SPLIT, tmp_path)
+    assert f.verdict == pipeline.COUNTEREXAMPLE, (f.verdict, f.detail)
