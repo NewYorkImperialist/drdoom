@@ -49,12 +49,20 @@ PAGE = 0x1000
 STACK_MAX = 0x10000
 MASK64 = 2**64 - 1
 
+# The last page of the 64-bit address space (0xFFFF_FFFF_FFFF_F000 and up), where small negative pointers land.
+# Unicorn 2.1 can't serve it once the unmapped-memory hook has mapped it: an empty TLB entry has all-ones tags,
+# and all-ones cut to a page is this page, so after the hook the load/store helper (cputlb.c, the "handled"
+# branch) takes the stale entry for a hit, skips the refill and goes down the I/O path with whatever iotlb entry
+# sits at that index. The access is then dropped (an arm64 store just vanishes and the run looks fine), or stops
+# with UC_ERR_MAP (x86); and when the hook's mem_map has also made QEMU resize the TLB (tlb_mmu_resize_locked, at
+# a flush once 100 ms of wall-clock time have passed in the TLB's window, so mostly on a busy machine) the helper
+# reads freed and out-of-bounds arrays and the process segfaults in io_writex (the full-suite crash in
+# test_outparams). So on_unmapped never maps this page: a jump to it is a call; an arm64 load or store there
+# stops the run at that instruction, and the restart loop maps the page between runs and runs it again; on x86 it
+# is an emulator limit. Mapping it outside the emulator is fine: the first access then fills a real entry.
+TOP_PAGE = MASK64 & ~(PAGE - 1)
 # Unicorn's x86-64 CPU runs without paging and truncates every address to its 52-bit physical address
-# space; memory hooks see the truncated address. The last virtual page (0xFFFF_FFFF_FFFF_F000 and up)
-# truncates to this page, and Unicorn 2.1 can't serve it reliably: the unmapped-memory hook maps the
-# page, then the access almost always stops with UC_ERR_MAP, and very rarely (a few times in a few
-# thousand runs, depending on process state) the identical access succeeds. Small negative pointers land
-# there.
+# space; memory hooks see the truncated address. TOP_PAGE truncates to this page.
 X86_TOP_ALIAS = (1 << 52) - PAGE
 MASK52 = (1 << 52) - 1
 
@@ -71,7 +79,7 @@ MAX_FETCH_RESTARTS = 64
 MAX_ACCESS_RESTARTS = 4096
 
 # Short names for why a run is inconclusive (FuzzReport.inconclusive counts runs per name).
-LIMIT_TOP_PAGE = "x86 top page the emulator can't serve"
+LIMIT_TOP_PAGE = "top page of memory the emulator can't serve"
 LIMIT_HIGH = "memory above the emulator's 52-bit addresses"
 LIMIT_MAP = "emulator could not use a page it mapped"
 LIMIT_EXCEPTION = "memory access raised a CPU exception in the emulator"
@@ -355,6 +363,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         mu.mem_write(addr, data)
 
     x86 = arch.name != "aarch64"
+    top_page = X86_TOP_ALIAS if x86 else TOP_PAGE    # where the hooks see TOP_PAGE
     # x86: bytes pinned at or above 2^52 (a solver model lists every entry of its memory array, read or not).
     # The CPU only reaches their 52-bit cut, so they aren't written; a run that touches the cut page of one is
     # inconclusive (full_address), one that never does is unaffected.
@@ -447,6 +456,10 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 raise
         return guarded
 
+    # arm64: pages of a load or store at TOP_PAGE, which on_unmapped declines to map: the restart loop maps them
+    # outside the emulator and runs the faulting instruction again.
+    top_pending: set[int] = set()
+
     def on_unmapped(mu_, access, address, size, value, user):
         # An access may wrap around the top of the address space: its last byte is then on page 0.
         pages = {address & ~(PAGE - 1), ((address + size - 1) & MASK64) & ~(PAGE - 1)}
@@ -454,13 +467,18 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         unmapped_load[0] = (address, size) if access == uc.UC_MEM_READ_UNMAPPED else None
         if fetch:
             fetch_failed[0] = address
-        if x86 and X86_TOP_ALIAS in pages:
-            if fetch:
-                # A jump there is a call (never executed), finished by the restart in the loop below. Mapping
-                # the page for the fetch sometimes crashes Unicorn outright (a segfault, not an error).
-                return False
-            limit(LIMIT_TOP_PAGE, f"access at {address:#x} is in the page Unicorn can't serve reliably "
-                                  "(x86-64 top of memory)")
+        if top_page in pages:
+            # Never mapped from here (TOP_PAGE). A jump there is a call (never executed), finished by the restart
+            # in the loop below. arm64: a load or store there stops at the faulting instruction with nothing done
+            # yet; the restart loop maps the page outside the emulator and runs it again. x86: an emulator limit
+            # (the page is the 52-bit cut of TOP_PAGE, and Unicorn can't serve it either way).
+            if not fetch and run.error is None:
+                if x86:
+                    limit(LIMIT_TOP_PAGE, f"access at {address:#x} is in the top page of memory, which Unicorn "
+                                          "can't serve")
+                else:
+                    top_pending.update(pages)
+            return False
         try:
             for p in pages:
                 map_page(p, fill=not fetch)     # a fetch outside the code is a call: never executed
@@ -914,7 +932,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                     and fetch_failed[0] is not None and pc != ret_target \
                     and not any(lo <= pc < hi for lo, hi in code):
                 fetch_failed[0] = None
-                # A jump out of the code to an address the emulator can't fetch from (the x86 top page):
+                # A jump out of the code to an address the emulator can't fetch from (TOP_PAGE):
                 # still a call, and the target is never executed. Finish it as the code hook would, go on.
                 on_callee(mu, pc, 0, None)
                 start, e = mu.reg_read(pc_id), None
@@ -922,18 +940,25 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                     break
                 continue
             if err.errno in _UNMAPPED_ERRORS and run.error is None and run.emulator_limit is None \
-                    and fetch_failed[0] is None and new_page[0] and access_restarts < MAX_ACCESS_RESTARTS \
-                    and any(lo <= pc < hi for lo, hi in code) \
+                    and fetch_failed[0] is None and (new_page[0] or top_pending) \
+                    and access_restarts < MAX_ACCESS_RESTARTS and any(lo <= pc < hi for lo, hi in code) \
                     and (not hook_raised[0] or _rerun_safe(arch.sleigh, pc, _insn_bytes(mu, pc))):
                 # A load or store that Unicorn refused though on_unmapped mapped its page: one crossing into a
                 # page mapped in the middle of the access (arm64 ldp/stp q in clang's vectorised copies). The
                 # page is there now and the CPU state is the faulting instruction's: run it again (checked
                 # byte for byte, test_vector_copy_across_pages_runs_to_the_end). Mapping the far page from the
-                # read or write hook instead crashes Unicorn.
+                # read or write hook instead crashes Unicorn. Or one whose pages on_unmapped left in
+                # `top_pending`: map them now, between runs, where the emulator's TLB flush is safe.
                 #   When the error is one our hook raised (on_read seeding a byte of the far page before it is
                 # mapped), the instruction may have completed: run it again only if that can't change what it
                 # does (_rerun_safe). Otherwise the run is inconclusive (LIMIT_MAP below), never a difference: a
                 # load into its own base register run twice loads from the value it loaded.
+                try:
+                    for p in sorted(top_pending):
+                        map_page(p)
+                except uc.UcError:
+                    break
+                top_pending.clear()
                 access_restarts += 1
                 new_page[0] = False
                 hook_raised[0] = False
