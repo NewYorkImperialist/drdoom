@@ -25,10 +25,11 @@ def _compare(a: replay.Run, b: replay.Run) -> list[str]:
 
 
 def test_x86_top_page_is_an_emulator_limit():
-    # p = -155 puts every field in the last virtual page, which Unicorn can't serve (UC_ERR_MAP).
+    # p = -155 puts every field in the last virtual page, which Unicorn can't serve (replay.TOP_PAGE): the
+    # unmapped-memory hook leaves it unmapped and the run stops there, inconclusive.
     run = _x86(MOVE, 2**64 - 155)
-    assert run.error is not None and "UC_ERR_MAP" in run.error
-    assert run.emulator_limit is not None
+    assert run.error is not None and "UNMAPPED" in run.error
+    assert run.limit_kind == replay.LIMIT_TOP_PAGE
 
 
 def test_one_version_failing_on_the_top_page_is_not_a_difference():
@@ -67,6 +68,54 @@ def test_access_wrapping_past_the_top_of_memory():
                          protect=[(CODE, CODE + 8)], fixed=[(CODE, CODE + 8)])
     assert run.error is None, run.error
     assert run.regs["x0"] == 0x44332211
+
+
+# str w1, [x0]; ldr w0, [x0]; ret
+STORE_A64 = b"".join(w.to_bytes(4, "little") for w in (0xB9000001, 0xB9400000, 0xD65F03C0))
+
+
+def _a64_top_store() -> replay.Run:
+    sc = replay.Scenario({"sp": 0x7100_0000_0000, "x0": 2**64 - 0xA0, "x1": 0x1234_5678, "x30": 0},
+                         lambda a: 0, [])
+    return replay.execute(AARCH64, [(CODE, STORE_A64)], CODE, sc, {}, set(),
+                          protect=[(CODE, CODE + 12)], fixed=[(CODE, CODE + 12)])
+
+
+def test_arm64_store_to_the_top_page_is_stored():
+    """A store to the last page of memory (p[-k] with p = 0), read back. Unicorn's empty TLB entries alias that
+    page, so when the unmapped-memory hook mapped it the store went to the unassigned region: the run finished,
+    conclusive, with the bytes never stored (replay.TOP_PAGE). The page is now mapped between runs."""
+    run = _a64_top_store()
+    assert run.error is None and run.emulator_limit is None, (run.error, run.emulator_limit)
+    assert run.regs["x0"] == 0x1234_5678
+    assert run.writes == {2**64 - 0xA0 + i: b for i, b in enumerate((0x78, 0x56, 0x34, 0x12))}
+
+
+def test_top_page_stores_survive_a_tlb_resize():
+    """The full-suite segfault in test_outparams (replay.TOP_PAGE): when 100 ms of wall-clock time have passed
+    in a TLB's window, QEMU frees and reallocates the TLB at the flush that a mem_map in the hook makes, and the
+    store helper went on with the freed arrays (SIGSEGV in io_writex). A loaded machine gets there by itself;
+    the child sleeps before each mem_map to get there every time. It runs in a child because the bug kills the
+    process."""
+    import subprocess
+    import sys
+    import textwrap
+    child = textwrap.dedent("""
+        import time
+        import unicorn
+        from tests import test_replay as T
+        map_ = unicorn.Uc.mem_map
+        def slow_map(self, *a, **k):
+            time.sleep(0.12)
+            return map_(self, *a, **k)
+        unicorn.Uc.mem_map = slow_map
+        for _ in range(2):
+            T._a64_top_store()
+            T._x86(T.MOVE, 2**64 - 155)
+        print("survived")
+    """)
+    r = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0 and "survived" in r.stdout, (r.returncode, r.stderr[-2000:])
 
 
 def test_x86_pinned_bytes_above_52_bits_make_the_run_inconclusive():
