@@ -127,14 +127,14 @@ Every finished function has exactly one verdict:
 
 | Verdict | Meaning |
 |---|---|
-| **PROVEN** | Full SMT proof of equivalence, with a certificate: loop-free code, or loops that always end within the bound. Holds under the [trusted base and assumptions](#trusted-base-and-assumptions). |
+| **PROVEN** | Full SMT proof of equivalence, with a certificate: loop-free code, loops that always end within the bound, or recursion proven for any depth (see [Recursive functions](#recursive-functions)). Holds under the [trusted base and assumptions](#trusted-base-and-assumptions). |
 | **BOUNDED (K=8)** | Proven for every input on which each loop runs at most K iterations (no instruction runs more than K+1 times), with a certificate; inputs that loop longer are not covered by the proof. Default K = 8. The verdict always states K. |
 | **PROVEN (assumes …)** / **BOUNDED (K=…, assumes …)** | Proven only if each named label holds: most say callers and callees use values as the declared types say (for example the return type's width); some rest on the calling convention and on what the compiler kept in registers, on no argument having been passed on the stack, or on callees reading no floating-point argument that the recovered C doesn't pass. Compared in full, the two can differ in what a label leaves out. Never shown as plain PROVEN. In `report.json` and the plugin's `verdict` field these are PROVEN_ASSUMING and BOUNDED_ASSUMING, with the readable form in `label`. |
 | **TESTED** | No proof. The two versions agreed under differential testing on fuzzed inputs, with at least 50 runs that ran to completion. |
-| **UNKNOWN** | No proof, and either fewer than 50 random runs ran to completion (the rest faulted, ran out of steps, or touched memory the emulator can't model; the detail says which), or the runs agreed but left a floating-point value uncompared ("floating-point values not compared"). Not checked. Its C is kept under `attempts/`, not next to the accepted files. |
+| **UNKNOWN** | No proof, and either fewer than 50 random runs ran to completion (the rest faulted, ran out of steps, or touched memory the emulator can't model; the detail says which), or the runs agreed but left a floating-point value uncompared ("floating-point values not compared"), or random testing can't stand in for a proof here: some runs reached code the prover refused to take for a C function, which random testing doesn't run, or the code uses machine state, or instructions that machines run differently, the emulator being one of them (see [How it works](#how-it-works)). Not checked. Its C is kept under `attempts/`, not next to the accepted files. |
 | **COUNTEREXAMPLE** | The two versions behave differently. Comes with a concrete input that shows the difference on both. |
 | **PROVER_BUG** | The prover said PROVEN, or BOUNDED and the input stayed within the bound, but testing found a difference. A DrDoom bug: nothing is recorded as proven. |
-| **REJECTED** | DrDoom's own checks turned the C down before compiling it (for example a call to a function that isn't in the callee list, a prototype that doesn't match the name, or too much C), and the repair rounds ran out. Its C is kept under `attempts/`. |
+| **REJECTED** | DrDoom's own checks turned the C down, before compiling it or before accepting a result for it (for example a call to a function that isn't in the callee list, a prototype that doesn't match the name, too much C, a number that is an address in the original binary, or C that matches the original only where DrDoom links it), and the repair rounds ran out. Its C is kept under `attempts/`. |
 | **BUILD_ERROR** | clang or the linker couldn't build the C, and the repair rounds ran out. Its C is kept under `attempts/`. The plugin shows it as BUILD ERROR. |
 | **FAILED** | Not a problem with the C: DrDoom hit an internal error, or (CLI) the call to Claude's API failed. |
 | **REFUSED** | CLI only: Claude declined to write C for the function. |
@@ -149,7 +149,10 @@ two versions in at least one completed run, the verdict says what it rests on, w
 the prover has a label for it, e.g. TESTED (no proof; 500/500 random runs completed and agree; assumes callees
 with no known signature read no argument register the original leaves untouched past this function's 1
 declared parameter(s)). The same label is in `report.json` (`label`, `assumes`, and `fuzz.skipped`) and in the
-plugin's result. No label means nothing left out ever differed.
+plugin's result. No label means nothing left out ever differed. Two things are not seen at all: on Apple
+arm64, which packs stack arguments, a call's stack arguments past those its callee's signature declares are
+not compared; and a signed return address that the original stores outside its frame goes unnoticed (only
+the prover refuses it: the emulator runs pointer authentication with the keys off).
 
 The plugin also shows these while a function isn't done:
 
@@ -194,8 +197,8 @@ is only valid if the original's behaviour depends on nothing but its declared
 arguments and ordinary memory, so DrDoom checks that for each proof (not on where
 its stack is, on leftover stack bytes or on other registers; callee-saved
 registers restored, and on x86-64 the direction flag clear; nothing written into
-the caller's frame). A function with a floating-point parameter or result isn't
-proven this way. If a check fails,
+the caller's frame). A function with a floating-point parameter or result, or with
+an argument wider than 8 bytes, isn't proven this way. If a check fails,
 or the function passes a pointer to one of its locals to itself, there is no
 proof and the function is tested instead. The checks are saved as
 `<name>.recursion.smt2`.
@@ -345,23 +348,51 @@ to trust DrDoom's own solver run: re-check any certificate with the
 re-check confirms the solver's answer to the query; that the query encodes "these two
 behave the same" still rests on DrDoom's lifting and symbolic execution.
 
+[`spike/recheck/recheck.py`](spike/recheck/README.md) re-checks a whole certificate set
+without DrDoom's code (it needs Python's standard library and z3, and uses cvc5 too if it
+is installed): it runs every query and block, checks each file's shape and that the files
+belong together, and for a DrDoom output folder checks that `report.json` agrees with the
+certificates. The certificate's header holds the sha256 of the original function's bytes
+(and of each of its cold parts), of the recompiled bytes and of the recovered C, so
+`recheck.py --code-a`, `--code-b` and `--source` can tie it to the code it is about. In the
+certificate each assumption is a named assertion (`assume_A3_RDI` and so on), and the one
+unnamed assertion is the question. Where the proof places the C's own sections symbolically
+(A16), `recheck.py` rebuilds that assumption from the header's `; A16` lines, and with
+`--object` recomputes those lines from DrDoom's build files.
+
+A pass shows that the solvers give the answers the files claim. It doesn't show that the
+files hold the question DrDoom asked about this code: a set someone edited to add an
+assumption, or to change the question, still passes. Some edits also get past checks meant
+to catch them. The link file's lemma instances (see below) are not checked against the value
+widths their lemmas declare, so a lemma that holds only for 1-bit values can be applied to
+32-bit ones. The loop bound and the use of the recursion rule are written only in comment
+lines, so deleting those lines (and the recursion file) turns BOUNDED into PROVEN, or
+makes a recursive proof look like an ordinary one, without the side conditions it rests
+on. In an output folder, `report.json` can point a function at another function's
+certificate. And `--object` compares the placement lines
+loosely, while the build files it needs stay in DrDoom's temporary build folder.
+
 Before solving, DrDoom rewrites bit-vector arithmetic into a canonical linear form,
 so two adder trees that compute the same sum in a different order become the same
 term. Without this step, solvers often time out on proofs that are easy once
-normalised. Normalisation means `<name>.smt2` is a rewritten query, so two more
-files sit next to it, and nothing about the rewriting has to be taken on trust:
+normalised. Normalisation means `<name>.smt2` is a rewritten query, so more files
+sit next to it, and the rewriting is checked rather than taken on trust:
 
 | File | What it is | Expected answer |
 |---|---|---|
 | `<name>.smt2` | The normalised query: is there an input where the two versions differ? | `unsat` |
 | `<name>.original.smt2` | The same query before normalisation. | `unsat` (may be slow; this is why normalisation exists) |
 | `<name>.lemmas.smt2` | One small lemma per rewrite, each in its own `(push)`/`(pop)` block. | `unsat` for every block |
-| `<name>.recursion.smt2` | Only for a proof that treats recursive calls as calls of the original: the side conditions that makes necessary, and the stripping lemmas they rest on, one block each. | `unsat` for every block |
+| `<name>.link.smt2` | An instance of each lemma, its variables bound to terms of the query, from which every assertion of `<name>.smt2` follows from those of `<name>.original.smt2` (see below). | Not a query: `recheck.py` checks it |
+| `<name>.assumptions.smt2` | The certificate's assumptions alone, named as in `<name>.smt2`. | `sat`: the assumptions don't contradict each other, so the `unsat` doesn't come for free |
+| `<name>.feasible.smt2` | Only when unrolling cut paths at the loop bound but no input reaches them (the verdict is then PROVEN, and the header says `; UNROLLED:`): the queries that show it, one block each. | `unsat` for every block |
+| `<name>.recursion.smt2` | Only for a proof that treats recursive calls as calls of the original: the side conditions that makes necessary, and the stripping lemmas they rest on, one block each. It adds premises rather than standing in for the main query, so it is tied to the certificate by its header, code hashes and named assumptions. | `unsat` for every block |
 | `<name>.pairs.smt2` | Only when the whole query ran out of its work budget and was then proven one path pair at a time: the shared assumptions once, then one `(push)`/`(pop)` block per pair of paths (the parts of the query's final `or`, in order). A pair too hard to prove whole is proven one compared part at a time: one block per part, then one block asserting the pair and the negation of its parts' `or` (the parts cover the pair). | `unsat` for every block |
 
 ```bash
 z3 clamp.smt2                         # unsat
 z3 clamp.lemmas.smt2 | sort | uniq -c # "46 unsat", and nothing else
+uv run python spike/recheck/recheck.py examples/   # every file of every example
 ```
 
 [`examples/`](examples/) has real certificate sets to try this on.
@@ -382,8 +413,11 @@ width. Together they give the rewrite's identity.
 
 If every lemma holds, induction over the formula shows that each term equals its
 normal form. So the normalised query is `unsat` only if the original query is.
-The induction itself is the one step done by hand rather than by a solver; it is
-spelled out in `lemmas()` in `src/drdoom/equiv.py`.
+The induction is spelled out in `lemmas()` in `src/drdoom/equiv.py`. For each
+certificate, `recheck.py` checks the step itself, without a solver: it rebuilds each
+lemma instance in `<name>.link.smt2` from the lemma's own block in `<name>.lemmas.smt2`
+and derives by congruence closure that every assertion of `<name>.smt2` follows from
+those of `<name>.original.smt2` (the value widths are not checked, as said above).
 
 ## What "equivalent" means
 
@@ -632,6 +666,10 @@ A proof is only as good as what it rests on. DrDoom assumes:
   is not proven. In a stripped binary, where a cold part has no name, a target with
   no symbol is also not proven when that check can't follow all its paths (an
   indirect jump through a jump table, say).
+  Every jump to a constant address in the binary is checked this way, whatever the
+  target's name. The same check refuses a target that uses or changes a callee-saved
+  register other than to save and restore it, writes its caller's frame outside the
+  stack arguments, returns with the stack pointer moved, or writes system state.
 - Where no prototype says how many stack arguments a call has (no prototype, a
   function-pointer type, a variadic callee's extra arguments, or a prototype from
   Ghidra or from recovered C that was not proven, which may miss a parameter), the
@@ -691,6 +729,17 @@ A proof is only as good as what it rests on. DrDoom assumes:
   out of stack. In mutual recursion (f calls g calls f), g is an ordinary callee:
   its results are assumed, not checked, to depend only on what it can observe.
 - No other thread, signal handler or device changes memory while the function runs.
+- The processor implements every instruction the original uses. The prover takes each
+  instruction as Ghidra describes it and doesn't ask whether the processor the binary runs on
+  has it; an original that uses one its processor lacks stops there with an illegal-instruction
+  fault, while the proof says it runs on.
+- On arm64, in particular, the code runs on a core with pointer authentication (ARMv8.3 or
+  later) when the original signs and checks its return address: the prover models signing
+  and checking as they work there (see the pointer authentication item below). On a core
+  without it, `paciasp` and `autiasp` do nothing, but `retaa` and `retab` are undefined
+  instructions, so an original that returns with one of them crashes there, while the proof
+  says it returns (`pacibsp; ...; retab` is PROVEN equal to the same code ending in `ret`).
+  Neither assumption is yet among those numbered in `drdoom/equiv.py`.
 
 Where DrDoom can see that code would break one of these assumptions, it doesn't try a proof: the
 function is "not supported" and falls back to differential testing (TESTED at best). Besides the
@@ -715,7 +764,9 @@ hidden pointer, a frame the two versions lay out differently), that covers:
   stack registers and the arithmetic and direction flags (segment registers, `cli`, `popfq`,
   `xsetbv`, control and debug registers);
 - instructions Ghidra lifts to no effect that are not no-ops: x86-64 `hlt`, `wbinvd`,
-  `invd`, `fwait`, arm64 memory tagging (`stg`, `ldg` and the rest of MTE) and pointer
+  `invd`, `fwait`, `lar` (it reads the descriptor tables), NOPs with a register operand
+  (newer cores run some of them as other instructions, such as `rdsspd`), arm64 memory
+  tagging (`stg`, `ldg` and the rest of MTE) and pointer
   authentication of anything but the return address (`pacia`, `autda`, `xpaci`, `braa`,
   `ldraa`). The return address's own signing (`paciasp`, `pacibsp`, `paciaz`, `pacibz`) is
   modelled as an opaque signed value, and its authentication (`autiasp`, `autibsp`, `autiaz`,
@@ -732,8 +783,18 @@ hidden pointer, a frame the two versions lay out differently), that covers:
 - arm64 saturating multiplies that Ghidra lifts without the saturation (`sqdmull`, `sqdmlal`,
   `sqdmlsl`, and `sqdmulh` and `sqrdmulh` by element).
 
+For some of these, random testing can't stand in for the proof either, and the verdict is
+UNKNOWN instead of TESTED. A run that reaches a call or jump target refused here (a function
+that returns twice, a part of a function, code that breaks the calling convention, a jump
+target that uses what its jumper left) is not counted, because random testing models that
+code as an ordinary callee and doesn't run it. And system registers, privileged instructions
+and instructions that machines run differently (pointer authentication, memory tagging,
+`rdsspd`) rule out TESTED (see [How it works](#how-it-works)).
+
 Certificates refer to "the assumptions in drdoom/equiv.py": that file's docstring lists
-them, numbered A1-A16, in the prover's own terms.
+them, numbered A1-A16, in the prover's own terms. A certificate lists those that apply to its
+architecture: an arm64 certificate leaves out A5 and the x86-64 parts of the others, and an
+x86-64 certificate the arm64 parts.
 
 The proof is about the recovered C **as compiled by clang with the recorded
 flags**. A different compiler, different flags, or undefined behavior that another
@@ -744,44 +805,97 @@ a function proven equal can still be badly named.
 
 > **Known gaps (December 2026).** An internal audit and five independent reviews found
 > more than 30 ways the prover could say PROVEN when the two versions differ. Each one
-> has a regression test and is now fixed or ends as "not supported" (tested only),
-> except three: crashes on bad pointers are not modelled (see the memory assumption
-> above); a store that writes back the value already there (`*p = *p`), into
-> memory that is read-only only on some systems, can be PROVEN equal to no store; and
-> on x86-64, Ghidra's instruction semantics never update the AF flag (the "auxiliary
-> carry" flag, a carry out of the low 4 bits, which C code never asks for), so code
-> that reads it with `lahf` sees a stale value, and two functions that differ only in
-> the AF they read can be PROVEN equal (`tests/test_liftfuzz_findings.py` keeps this
-> as an expected failure).
-> Two narrower cases are not caught either. A result of 9-16 bytes comes back in two
-> registers; when the recovered C declares 8 bytes or less, Ghidra's prototype doesn't
-> say the result is wider, and no caller in the binary reads the second register, a
-> difference in the second register goes unseen (see [What "equivalent" means](#what-equivalent-means)).
-> And calls and jumps to GCC's `.cold` parts are refused by their name, so in a stripped
-> binary, where that name is gone and Ghidra turns the cold part into a function of its
-> own (`FUN_...`), the refusal doesn't see it.
-> A number in the recovered C can equal the address of something in the original. DrDoom
-> tells the two apart by linking the C again with the original's symbols moved, and
-> places the C's own sections symbolically (A16), which three cases still get past, all
-> needing deliberately crafted C. Where the image can move (a shared library, a dylib or
-> a PIE), two numbers, neither of them an address, added at run time to make one
-> (`(A + 2**32) + t[(x*x+x)&1]` with `t[0] = -2**32`) are not seen: closing that needs the
-> original image at an unknown base too (`tests/test_x86_literals.py` keeps it as an
-> expected failure). Each output section of the C's link gets one unknown distance, not
-> each input section: the linker merges the C's constants and string literals into one
-> section, so the proof takes the distance between a string literal and a constant
-> table as fixed, though a real link may place them apart. C whose result depends on
-> where one of its objects lies relative to another of its objects in the same output
-> section (a difference, or a comparison, of their addresses) can be PROVEN. Each
-> distance is aligned only as much as the least aligned input section of its kind (a
-> page at most), so the low bits of one object's own address are not taken from its
-> neighbours. And the C's tables are checked for numbers only in aligned 4- and 8-byte
-> words.
-> A16 covers user address space only up to 2**47 (x86-64) and 2**48 (arm64): a system
-> with 5-level paging or 52-bit virtual addresses can place the C above that. And it
-> takes the C's function to stay apart from all other code: a link with `--icf=all` (not
-> lld's default, and not DrDoom's) may fold it into identical code elsewhere, so that its
-> address equals another function's.
+> has a regression test and is now fixed or ends as "not supported" (tested only).
+> These are still open:
+>
+> - Crashes on bad pointers are not modelled (see the memory assumption above).
+> - A store that writes back the value already there (`*p = *p`), into memory that is
+>   read-only only on some systems, can be PROVEN equal to no store.
+> - On x86-64, Ghidra's instruction semantics never update the AF flag (the "auxiliary
+>   carry" flag, a carry out of the low 4 bits, which C code never asks for), so code
+>   that reads it with `lahf` sees a stale value, and two functions that differ only in
+>   the AF they read can be PROVEN equal (`tests/test_liftfuzz_findings.py` keeps this
+>   as an expected failure).
+> - A result of 9-16 bytes comes back in two registers; when the recovered C declares 8
+>   bytes or less, Ghidra's prototype doesn't say the result is wider, and no caller in the
+>   binary reads the second register, a difference in the second register goes unseen (see
+>   [What "equivalent" means](#what-equivalent-means)).
+> - Ghidra and the processor can read the same bytes as different instructions, and nothing
+>   checks Ghidra's decoding against a second decoder. On x86-64, Ghidra reads `66 66 01 f0`
+>   (a doubled operand-size prefix) as a 32-bit add where the processor runs a 16-bit one,
+>   takes the 32-bit address of an instruction with an address-size prefix (0x67) as signed
+>   where the processor takes it as unsigned, and accepts prefixes in front of a VEX
+>   instruction that make the processor trap; on both architectures some invalid encodings
+>   that trap on the processor are lifted as ordinary instructions. Code like that can be
+>   PROVEN equal to C that behaves differently.
+> - On x86-64, a 32-bit `cmpxchg` whose comparison fails leaves the upper half of its
+>   destination register unchanged in Ghidra's semantics; the processor writes the
+>   destination back and clears that half. Code whose result depends on that half can be
+>   PROVEN equal to C that behaves differently.
+> - On arm64, the prover takes x18 to keep its value across a call. It doesn't: on Apple
+>   platforms the kernel clears it at any system call or preemption, and on Linux any callee
+>   may use it as scratch. An original that keeps a value in x18 across a call can be PROVEN
+>   equal to C that keeps the value safely, though the original then reads junk. So can a
+>   recursive function whose inner calls change x18, against one whose calls don't (random
+>   testing usually catches that one, as a PROVER_BUG).
+> - On arm64, a tail call doesn't compare x30, the register that holds the return address:
+>   `mov x30, x1; b g` can be PROVEN equal to `b g`, though g then returns to the address in
+>   x1 instead of to the caller. A return address that is still signed (pointer
+>   authentication) gets past the same way through a tail call made with a conditional
+>   branch or through a register (`br`).
+> - The check that a jump out of the function goes to code using nothing its jumper left
+>   behind (see the trusted base) misses some leftovers, so a target that uses one can be
+>   PROVEN equal to a real tail call. It doesn't count R10 or the AVX-512 mask registers
+>   (K0-K7) on x86-64, or x18 and the SVE predicate registers on arm64, as left behind (and
+>   the prover doesn't compare R10 or x18 at calls either; GCC's split-off cold code in a
+>   stripped binary can have this shape). It looks for a leftover handed back only in the
+>   first result register, not in the second (RDX, x1) or the floating-point one. It
+>   follows a leftover into the target's frame but not out of it: through a pointer to
+>   that frame passed to another function, as a stack argument, or as a divisor (which
+>   faults when it is 0). And it loses a leftover that an instruction overwrites only on
+>   some paths (`cmov`, `cmpxchg`, arm64 `fcsel`).
+> - The recursion rule (see [Recursive functions](#recursive-functions)) applies only to
+>   direct calls of the function's own entry. A function that calls itself through a
+>   function pointer is compared as if the call went to another function, which gets the
+>   same result for the same arguments, a rule that is not sound for a call of the function
+>   itself: such a function can be PROVEN equal to one that differs at depth (through its
+>   stack addresses, say).
+> - BOUNDED counts loop iterations in both versions, and the recovered C chooses its own:
+>   C with an extra loop of its own, or one that takes more trips than the original's,
+>   leaves out of the proof inputs on which the original stays well within K, and a
+>   difference there can be BOUNDED. And "each loop runs at most K iterations" overstates
+>   the claim for nested loops: the bound counts each instruction's runs over the whole
+>   call, so a 2-by-2 nest is already outside K = 2.
+> - On Apple arm64, a call to a variadic function whose stack-passed arguments the recovered
+>   C drops is PROVEN with the label that callees read no stack argument where
+>   the original leaves its last argument register unset. The label's text names other
+>   cases (a struct passed in memory, an `__int128` or `long double`, a floating-point
+>   argument past the vector registers) but not this one, and where Ghidra's prototype
+>   says the callee is variadic, the label is wrong whenever the original stored a stack
+>   argument.
+> - A number in the recovered C can equal the address of something in the original. DrDoom
+>   tells the two apart by linking the C again with the original's symbols moved, and
+>   places the C's own sections symbolically (A16), which three cases still get past, all
+>   needing deliberately crafted C. Where the image can move (a shared library, a dylib or
+>   a PIE), two numbers, neither of them an address, added at run time to make one
+>   (`(A + 2**32) + t[(x*x+x)&1]` with `t[0] = -2**32`) are not seen: closing that needs the
+>   original image at an unknown base too (`tests/test_x86_literals.py` keeps it as an
+>   expected failure). Each output section of the C's link gets one unknown distance, not
+>   each input section: the linker merges the C's constants and string literals into one
+>   section, so the proof takes the distance between a string literal and a constant
+>   table as fixed, though a real link may place them apart. C whose result depends on
+>   where one of its objects lies relative to another of its objects in the same output
+>   section (a difference, or a comparison, of their addresses) can be PROVEN. Each
+>   distance is aligned only as much as the least aligned input section of its kind (a
+>   page at most), so the low bits of one object's own address are not taken from its
+>   neighbours. And the C's tables are checked for numbers only in aligned 4- and 8-byte
+>   words.
+> - A16 covers user address space only up to 2**47 (x86-64) and 2**48 (arm64): a system
+>   with 5-level paging or 52-bit virtual addresses can place the C above that. And it
+>   takes the C's function to stay apart from all other code: a link with `--icf=all` (not
+>   lld's default, and not DrDoom's) may fold it into identical code elsewhere, so that its
+>   address equals another function's.
+>
 > Details: `spike/SOUNDNESS-AUDIT.md`, `spike/SEMANTICS-VALIDATION.md`, `spike/review/`
 > and the status table in `spike/launch/READINESS.md`.
 
@@ -818,14 +932,19 @@ DrDoom reads untrusted binaries and compiles C written by a language model, so:
   own, and DrDoom reads back only the one file it expects from there, refusing links and
   anything that isn't a regular file. As a second layer, DrDoom checks the C: only
   `<stdint.h>`, `<stddef.h>`, `<stdbool.h>` and `<stdarg.h>` may be included, inline assembly,
-  `.incbin`, include probes, pragmas (`#pragma`, `_Pragma`), attributes, token pasting in macros,
-  stray carriage returns, the names whose value depends on where or when the C is built
-  (`__FILE__`, `__FILE_NAME__`, `__BASE_FILE__`, `__DATE__`, `__TIME__`, `__TIMESTAMP__`, and
-  `__PRETTY_FUNCTION__`, which spells an unnamed type with the file's full path) and
-  thread-local storage (`_Thread_local`, `thread_local`, `__thread`; the prover can't tell a thread-local
-  variable of the C's own from the original's) are refused, clang's list of the files it opened must name nothing
+  `.incbin`, include probes, the directives that open a file or put text into the object
+  (`#import`, `#include_next`, `#embed`, `#ident`, `#sccs`), pragmas (`#pragma`, `_Pragma`),
+  attributes (keyword ones such as `__stdcall` too), token pasting in macros,
+  stray carriage returns, Unicode spaces anywhere and other non-ASCII characters outside
+  comments and string literals, the names whose value depends on where or when the C is built
+  (`__FILE__`, `__FILE_NAME__`, `__BASE_FILE__`, `__DATE__`, `__TIME__`, `__TIMESTAMP__`,
+  `__builtin_FILE`, `__builtin_FILE_NAME`, and `__PRETTY_FUNCTION__`, which spells an unnamed
+  type with the file's full path, with Microsoft's `__FUNCSIG__` family; `__func__` stays
+  allowed) and thread-local storage (`_Thread_local`, `thread_local`, `__thread`, `tls_model`;
+  the prover can't tell a thread-local variable of the C's own from the original's) are
+  refused, clang's list of the files it opened must name nothing
   but the C and those headers, the compiled object may hold only the sections plain C makes
-  (no `section`, constructor, `retain`, ifunc or thread-local data), and lld ignores libraries named inside object
+  (no `section`, constructor, `retain`, ifunc, thread-local data or thread-local relocations), and lld ignores libraries named inside object
   files. These checks give
   the model useful feedback; the sandbox is the boundary. If no sandbox works, DrDoom refuses
   to compile (see [Sandbox](#sandbox)). Compiler messages about any file other than the C itself are dropped before they reach the
