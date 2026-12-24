@@ -5,8 +5,9 @@ observable behaviour:
   * the same sequence of calls (target, arguments at the widths the callee's Signature gives, every byte of
     memory the callee can see outside the caller's stack window, and the part of the frame it can reach;
     a callee with no Signature gets every argument register compared at 8 bytes, except what A10 says it
-    can't use and what a labelled relaxation leaves out, Result.relaxed; on x86-64 also AL, the vector-register
-    count, where the callee may be variadic: Differ._al_parts),
+    can't use and what a labelled relaxation leaves out, Result.relaxed, and so does a variadic one past its
+    named parameters, only with the label "varargs"; on x86-64 also AL, the vector-register count, where the
+    callee may be variadic: Differ._al_parts),
   * the same exit kind (return, tail call, or a call that never returns) and return target; on a path that
     ends in a call that never returns, the calls up to and including it, with what each callee sees, and
     nothing after it,
@@ -136,6 +137,12 @@ Relaxations (only with a label: Result.relaxed names them, the certificate heade
   "clobber": a register the original left untouched across earlier calls is not compared (at a call whose
       callee has no signature, or past a call-site type's count; the second result register; x8; also at a
       tail call), and its values from before those calls differ between the versions (A10).
+  "varargs": at a call whose callee's signature (or the recovered C's function-pointer type) is variadic, an
+      argument register past its named parameters is left out where it would be at a callee with no signature
+      (what an earlier call left there, under A10 and "clobber"; the second result register as "ret2" says;
+      the caller's value past this function's parameters, "entry"), when the versions can differ there: the
+      callee is assumed to read no more variadic arguments than the original passes (its arguments, such as a
+      format string or a count, decide that at run time, and no signature bounds it).
   "result": a direct callee's result register is taken to hold its result after the call, and the versions held
       different values there before it (A10).
   "fargs": at a call (direct, through a pointer, or a tail call), a vector argument register (XMM0-7, v0-v7)
@@ -579,8 +586,10 @@ class Differ:
             self.twins[n:] = [Twin(t.key, t.detail, z3.And(before, t.cond), t.who) for t in self.twins[n:]]
         return out
 
-    def _skip(self, k: int, ea, i: int, eb=None, y=None) -> tuple[bool, list[tuple[str, str, z3.BoolRef | None]]]:
-        """Whether argument register i of the original's call event ea (a callee with no signature) is left out
+    def _skip(self, k: int, ea, i: int, eb=None, y=None, varargs: bool = False
+              ) -> tuple[bool, list[tuple[str, str, z3.BoolRef | None]]]:
+        """Whether argument register i of the original's call event ea (a callee with no signature; varargs: or
+        register i is past the named parameters of a variadic callee, _vararg_twin) is left out
         of the comparison (y: the rewrite's value there): (leave it out, [(label key, detail, condition or None
         for "it differs")]: the
         labelled relaxations leaving it out rests on, checked by _relaxations).
@@ -601,11 +610,12 @@ class Differ:
             ABI, if the declared parameter count is right (unchecked): labelled "entry".
         Everything else is compared: registers the original writes, and its parameters passed straight
         through."""
-        o = ea.reg_origin
+        o = ea.reg_origin if ea.reg_origin is not None or not varargs else ea.var_origin
         if o is None or i >= len(o):
             return False, []
         reg = self.arch.arg_regs[i]
-        ob = eb.reg_origin[i] if eb is not None and eb.reg_origin is not None and i < len(eb.reg_origin) else None
+        obs = None if eb is None else eb.reg_origin if eb.reg_origin is not None or not varargs else eb.var_origin
+        ob = obs[i] if obs is not None and i < len(obs) else None
         by_b = eb.clobbered_by.get(i) if eb is not None else None
         if o[i] in (CLOBBER, CLOBBER2, RESULT2):
             kept = self._kept(k, reg, ea.clobbered_by.get(i), by_b, y)
@@ -685,6 +695,11 @@ class Differ:
                 out.extend(self._frame_pointer_parts(k, i, pa.get(i), pb.get(i), declared=True))
                 continue
             if site is not None:
+                skip, why = self._skip(k, ea, i, eb, y, varargs=True) if self._past_named(site, i) else (False, [])
+                if skip:
+                    self._skip_twins(why, x, y)
+                    self._vararg_twin(k, ea, site, i, x, y)
+                    continue
                 out.append((f"call {k} argument {i}", x != y))
                 w = site.arg_bytes[i] if i < len(site.arg_bytes) else 8
                 if i < len(self.arch.arg_regs) and w < 8 and not ea.raw[i].eq(eb.raw[i]):
@@ -692,14 +707,13 @@ class Differ:
                                            f"are compared (its function-pointer type declares a {w}-byte argument)",
                                            ea.raw[i] != eb.raw[i]))
                 continue
-            skip, why = self._skip(k, ea, i, eb, y)
+            varargs = ea.reg_origin is None and self._past_named(ea.sig, i)
+            skip, why = self._skip(k, ea, i, eb, y, varargs)
             if not skip:
                 out.append((f"call {k} argument {i}", x != y))
-            for key, detail, cond in why:
-                if cond is not None:
-                    self.twins.append(Twin(key, detail, cond))
-                elif not x.eq(y):
-                    self.twins.append(Twin(key, detail, x != y))
+            self._skip_twins(why, x, y)
+            if skip and varargs:
+                self._vararg_twin(k, ea, ea.sig, i, x, y)
         if eb.site is not None and site is None:
             # The original's callee has a signature of its own: what the rewrite's type leaves out of it is read
             # from the rewrite's registers and stack by that signature, and left out only with the label "site"
@@ -743,6 +757,40 @@ class Differ:
         out.extend(self._frame_parts(k, ea, eb))
         out.append((f"call {k} memory seen by callee", self.mem_differs(ea.mem, eb.mem, self.event_probe(k))))
         return out
+
+    def _skip_twins(self, why, x, y) -> None:
+        """The Twins of what _skip says leaving out argument (x, y) rests on."""
+        for key, detail, cond in why:
+            if cond is not None:
+                self.twins.append(Twin(key, detail, cond))
+            elif not x.eq(y):
+                self.twins.append(Twin(key, detail, x != y))
+
+    def _past_named(self, view: Signature | None, i: int) -> bool:
+        """Whether argument register i is past the named parameters of `view`, a variadic signature or call-site
+        type."""
+        return view is not None and view.variadic and len(view.arg_bytes) <= i < len(self.arch.arg_regs)
+
+    def _vararg_twin(self, k: int, ea, view: Signature, i: int, x, y) -> None:
+        """Argument register i of call k, past the named parameters of a variadic callee (`view`), left out by
+        _skip's rules: the original leaves junk there (what an earlier call left, or its caller's value past
+        this function's parameters). Whether the callee reads it is decided at run time by its arguments (a
+        format string, a count), which no signature bounds; a callee that reads more variadic arguments than the
+        original passes reads that junk (a bug in the original, such as printf("%d %d", x)). So the label
+        "varargs" wherever the versions can pass different values there."""
+        if x.eq(y):
+            return
+        reg = self.arch.arg_regs[i]
+        o = (ea.reg_origin if ea.reg_origin is not None else ea.var_origin)[i]
+        t = ea.target
+        to = f" (to {t.as_long():#x})" if z3.is_bv_value(t) else ""
+        by = ea.clobbered_by.get(i)
+        what = (f"what call {by[0]} left there" if o != ENTRY and by is not None and by[0] is not None
+                else "its value at entry")
+        n = len(view.arg_bytes)
+        self.twins.append(Twin("varargs", f"call {k}{to}: {reg} is not compared (past the {n} named parameter(s) of "
+                               f"a variadic callee, and the original leaves {what} in it), so the callee is assumed "
+                               "not to read it as a variadic argument", x != y))
 
     def _al_parts(self, k: int, ea, eb, site) -> list[tuple[str, z3.BoolRef]]:
         """x86-64 AL at call k: a variadic or unprototyped callee reads it as the number of vector registers the
@@ -1292,6 +1340,9 @@ def _relaxation_labels(arch: Arch, sig: Signature) -> dict[str, str]:
         "clobber": ("a register the original left untouched across earlier calls holds nothing the next callee "
                     "reads, as the C calling convention says (wrong if the compiler kept a value there across "
                     "those calls, as GCC's -fipa-ra does)"),
+        "varargs": ("variadic callees read no more variadic arguments than the original passes them (wrong if a "
+                    "format string or count in the original asks for more: the callee then reads what an earlier "
+                    "call, or this function's caller, left in an argument register)"),
         "al entry": ("this function is not variadic, as its declared prototype says (so AL, which a variadic "
                      "function's caller sets to its vector-register count, holds nothing its callees read)"),
         "al": ("{who} {verb} not variadic, as declared, so {pron} {reads} no AL (the vector-register count of a "

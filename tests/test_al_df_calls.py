@@ -131,7 +131,8 @@ CB = "typedef long (*vf)(long, ...);\ntypedef long (*nf)(long, long);\nstruct S 
 ], ids=["call", "tail-call"])
 def test_clang_variadic_extern_call_proves(sig, body, rec):
     """clang -O2: `xor eax, eax; call logv` (or `jmp logv`) in both versions. (One call each: at a second call
-    the registers logv doesn't take hold the first call's junk, which a variadic signature compares.)"""
+    the registers logv doesn't take hold the first call's junk, left out with the label "varargs":
+    test_variadic_junk.)"""
     orig = original(VARIADIC_DEF + body, X86)
     callees = {orig.symbols["logv"]: sig} if sig is not None else {}
     r = prove(orig, "f", VARIADIC_DECL + rec, S(8, [8]), callees, ["logv"])

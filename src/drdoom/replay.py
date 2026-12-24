@@ -140,10 +140,14 @@ class Run:
     tail: bool = False
     # The run ended at a call to a callee that never returns (never_returns): the last event.
     noreturn: bool = False
-    # Of each call to a callee with no Signature: where each argument register's value comes from, one
-    # (kind, index of the call that left it) per register of Arch.arg_regs, kind as symex.CallEvent.reg_origin
-    # (ENTRY / CLOBBER / CLOBBER2 / RESULT2 / SET). compare() leaves out what equiv.Differ._skip does.
+    # Of each call to a callee with no Signature, or with a variadic one: where each argument register's value
+    # comes from, one (kind, index of the call that left it) per register of Arch.arg_regs, kind as
+    # symex.CallEvent.reg_origin (ENTRY / CLOBBER / CLOBBER2 / RESULT2 / SET). compare() leaves out what
+    # equiv.Differ._skip does.
     origins: dict[int, tuple[tuple[str, int | None], ...]] = field(default_factory=dict)
+    # Of each call to a callee with a variadic Signature: its named parameter count. Only the argument registers
+    # past it are left out by origin (equiv.Differ._vararg_twin, "varargs").
+    var_fixed: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -782,8 +786,10 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         back = mu_.reg_read(ids[arch.link_reg]) if arch.name == "aarch64" else \
             int.from_bytes(mu_.mem_read(sp_now, 8), "little")
         run.tail = sp_now == sp0 and back == ret_target
-        if sig is None:
+        if sig is None or sig.variadic:
             run.origins[kk] = tuple(origin(n, f) for n, f in zip(arch.arg_regs, full))
+            if sig is not None:
+                run.var_fixed[kk] = len(sig.arg_bytes)
         run.events.append((address, args))
         run.seen.append(dict(own))
         nstack = max(0, len(sig.arg_bytes) - len(arch.arg_regs)) if sig is not None else 0
@@ -1425,7 +1431,8 @@ SKIPPED = ("not compared",)
 # (skips_that_mattered): the prover's relaxation keys for left-out argument registers (equiv._relaxation_labels),
 # a float argument the original never set, and the bits of NaN results.
 SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_UNSET, SKIP_NAN = "clobber", "ret2", "entry", "unset", "nan"
-SKIP_ORDER = (SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_UNSET, SKIP_NAN)
+SKIP_VARARGS = "varargs"
+SKIP_ORDER = (SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_VARARGS, SKIP_UNSET, SKIP_NAN)
 
 
 def _skip_reason(sig: Signature, i: int, o: tuple[str, int | None], ob: tuple[str, int | None] | None
@@ -1456,22 +1463,28 @@ def _skip_arg(sig: Signature, i: int, o: tuple[str, int | None], ob: tuple[str, 
 
 def _events_skipped(sig: Signature, a: Run, b: Run, ea: list, eb: list,
                     differed: set[str] | None = None) -> tuple[list, list]:
-    """ea, eb (_events_by_place of a, b) with SKIPPED in both wherever _skip_arg leaves an argument out.
-    A frame pointer in either version is still compared by place. differed: gets the _skip_reason of every
-    left-out argument whose values differ between the versions."""
+    """ea, eb (_events_by_place of a, b) with SKIPPED in both wherever _skip_arg leaves an argument out (at a
+    callee with a variadic Signature, only past its named parameters: Run.var_fixed). A frame pointer in either
+    version is still compared by place. differed: gets the _skip_reason of every left-out argument whose values
+    differ between the versions (and SKIP_VARARGS for one past a variadic callee's named parameters)."""
     ea, eb = list(ea), list(eb)
     for k, oa in a.origins.items():
         if k >= len(ea) or k >= len(eb) or ea[k][0] != eb[k][0] or len(ea[k][1]) != len(eb[k][1]):
             continue
         ob = b.origins.get(k)
+        fixed = a.var_fixed.get(k)
         xa, xb = list(ea[k][1]), list(eb[k][1])
         for i, o in enumerate(oa[:len(xa)]):
             if isinstance(xa[i], tuple) or isinstance(xb[i], tuple):
                 continue                        # a frame pointer (or UNSET): compared as it is
+            if fixed is not None and i < fixed:
+                continue                        # a variadic callee's named parameter: compared
             why = _skip_reason(sig, i, o, ob[i] if ob is not None and i < len(ob) else None)
             if why is not None:
                 if differed is not None and xa[i] != xb[i]:
                     differed.add(why)
+                    if fixed is not None:
+                        differed.add(SKIP_VARARGS)
                 xa[i] = xb[i] = SKIPPED
         ea[k], eb[k] = (ea[k][0], tuple(xa)), (eb[k][0], tuple(xb))
     return ea, eb

@@ -500,7 +500,11 @@ A proof is only as good as what it rests on. DrDoom assumes:
   goes for the second result register when both versions pass on what the same earlier
   call left there, for registers past a function-pointer type's count, for tail calls,
   and on arm64 for x8 (where a function returning a struct takes the address to
-  fill). Likewise a callee's result register is taken to hold its result
+  fill). At a call to a variadic callee whose prototype is known, the argument registers
+  past its named parameters are left out the same way, with a label wherever the two
+  versions can pass different values there: the callee is assumed to read no more
+  variadic arguments than the original passes (one whose format string asks for more
+  would read that junk). Likewise a callee's result register is taken to hold its result
   after the call; a callee that returns nothing may have left the value from before the
   call there instead, so if the proof uses that result and the two versions held
   different values in the register before the call, the proof is labelled.

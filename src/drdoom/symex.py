@@ -503,6 +503,11 @@ class CallEvent:
     #   SET      anything else.
     # Only the original's entries matter (equiv.Differ): they say what the callee can rely on.
     reg_origin: tuple[str, ...] | None = None
+    # A call whose callee's signature (or call-site type) is variadic: the same origins, for every argument
+    # register (reg_origin stays None). Of the registers past the named parameters only the ones the callee
+    # is passed are arguments, which its arguments decide at run time (a format string, a count): equiv.Differ
+    # leaves junk there out with the label "varargs".
+    var_origin: tuple[str, ...] | None = None
     # Of a CLOBBER/CLOBBER2/RESULT2 register: {argument register index: (index of the call that left it, target,
     # chain)}. chain: the calls the register has stayed untouched across, oldest first, each as (call index,
     # the register's value just before that call, whether the call is direct). A callee may leave such a
@@ -1321,16 +1326,17 @@ class Executor:
     def _callee_sig(self, t: z3.BitVecRef) -> Signature | None:
         return self.callee_sigs.get(t.as_long()) if z3.is_bv_value(t) else None
 
-    def _reg_origins(self, st: State, sig: Signature | None) -> tuple[tuple[str, ...] | None, dict]:
-        """CallEvent.reg_origin (None when the callee has a signature) and .clobbered_by for a call to a callee
-        with signature `sig`."""
+    def _reg_origins(self, st: State, sig: Signature | None) -> tuple[tuple[str, ...] | None, dict,
+                                                                         tuple[str, ...] | None]:
+        """CallEvent.reg_origin (None when the callee has a signature), .clobbered_by and .var_origin (None
+        unless `sig` is variadic) for a call to a callee with signature `sig`."""
         out, by = [], {}
         for i, name in enumerate(self.arch.arg_regs):
             kind, who = self._origin(st, name)
             out.append(kind)
             if who is not None:
                 by[i] = who
-        return (tuple(out) if sig is None else None), by
+        return (tuple(out) if sig is None else None), by, (tuple(out) if sig is not None and sig.variadic else None)
 
     def _origin(self, st: State, name: str) -> tuple[str, tuple | None]:
         """(ENTRY / CLOBBER / CLOBBER2 / RESULT2 / SET, (call index, target, chain) of the call that left it) for
@@ -1450,7 +1456,7 @@ class Executor:
         args = self._call_args(st, target, site)
         # A jump frees this function's frame, so it is checked as a tail call is.
         self._check_call(st, t, k, args, tail=noreturn_tail, site=site)
-        origin, clobbered_by = self._reg_origins(st, csig or site)
+        origin, clobbered_by, var_origin = self._reg_origins(st, csig or site)
         x8, x8_declared, x8_origin, x8_by = self._sret_ptr(st, csig or site)
         sp_call = self.reg(st, self.arch.sp)
         at = sp_call + (self.arch.pointer_bytes if self.arch.call_pushes_return else 0)
@@ -1482,7 +1488,7 @@ class Executor:
             st.frame_visible = True
         st.events.append(CallEvent(simplify(target), args, st.mem, frame_ptrs=ptrs, frame=frame,
                                    frame_stored_only=stored, reg_origin=origin, clobbered_by=clobbered_by,
-                                   site=site, raw=raw, al=al, stack_at=simplify(at), sret_ptr=x8,
+                                   var_origin=var_origin, site=site, raw=raw, al=al, stack_at=simplify(at), sret_ptr=x8,
                                    sret_declared=x8_declared, sret_origin=x8_origin, stack_bytes=stack_bytes,
                                    stack_last=stack_last, stack_full=stack_full, sret_by=x8_by, sig=csig,
                                    vraw=self._vector_args(st), noreturn=noreturn,
@@ -1905,11 +1911,12 @@ class Executor:
         t = simplify(target)
         self._check_call(st, t, len(st.events), args, tail=True)
         csig = self._callee_sig(t)
-        origin, clobbered_by = self._reg_origins(st, csig)
+        origin, clobbered_by, var_origin = self._reg_origins(st, csig)
         x8, x8_declared, x8_origin, x8_by = self._sret_ptr(st, csig)
         raw = tuple(self.reg(st, n) for n in self.arch.arg_regs)
         al = z3.ZeroExt(56, self.reg(st, "AL")) if self.arch.name == "x86_64" else None
         st.events.append(CallEvent(t, args, st.mem, tail=True, reg_origin=origin, clobbered_by=clobbered_by,
+                                   var_origin=var_origin,
                                    sret_ptr=x8, sret_declared=x8_declared, sret_origin=x8_origin, sret_by=x8_by,
                                    sig=csig, vraw=self._vector_args(st), raw=raw, al=al))
         return self._exit(st, "tailcall", None)

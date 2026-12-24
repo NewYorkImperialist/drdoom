@@ -32,7 +32,7 @@ from drdoom.symex import Signature
 MIN_CONCLUSIVE = 50
 
 # Label texts for what random testing leaves out that the prover has no label for (replay.SKIP_UNSET,
-# SKIP_NAN); left-out argument registers ("clobber", "ret2", "entry") use the prover's own texts
+# SKIP_NAN); left-out argument registers ("clobber", "ret2", "entry", "varargs") use the prover's own texts
 # (Pair.skip_labels).
 SKIP_LABELS = {
     replay.SKIP_UNSET: ("callees read no floating-point argument register the original leaves unset (random "
@@ -545,7 +545,8 @@ class Pair:
         """{replay.SKIP_* key: label text}: the prover's texts for left-out argument registers, SKIP_LABELS for
         the rest."""
         text = equiv._relaxation_labels(self.arch, self.sig)
-        return {**{k: text[k] for k in (replay.SKIP_CLOBBER, replay.SKIP_RET2, replay.SKIP_ENTRY)}, **SKIP_LABELS}
+        return {**{k: text[k] for k in (replay.SKIP_CLOBBER, replay.SKIP_RET2, replay.SKIP_ENTRY,
+                                        replay.SKIP_VARARGS)}, **SKIP_LABELS}
 
     def fuzz(self, runs: int = 200, seed: str | None = None) -> FuzzReport:
         rng = random.Random(seed or f"{self.arch.name}:{self.entry:#x}")
