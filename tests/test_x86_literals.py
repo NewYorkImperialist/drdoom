@@ -354,10 +354,183 @@ def _own_plus_opaque(img, target):
     raise AssertionError("the layout keeps moving")
 
 
-@pytest.mark.xfail(strict=True, reason="limit: an address of the C's own plus a constant added at run time is "
-                                       "not seen; the check reads the constants the code computes, and the "
-                                       "prover models the recompiled object at one base")
-def test_limit_own_symbol_plus_constant_added_at_run_time():
+# ------------------------------------------------------------------ the C's own sections, placed symbolically
+# (placement.py, assumption A16): its own objects may be anywhere a linker puts them, so a sum that lands on
+# the original only at drdoom's layout is a difference, wherever it is formed, and the C is sent back.
+
+OWN_TARGETS = {"x86_64-so": None, "x86_64-elf": "x86_64-elf", "aarch64-elf": "aarch64-elf",
+               "aarch64-macho": "aarch64-macho"}
+
+
+def _img(target: str, src: str) -> binfmt.Image:
+    return _so(src) if target == "x86_64-so" else original(src, OWN_TARGETS[target])
+
+
+def placed_elsewhere(rep, c):
+    not_certified(rep, c)
+    assert c.kind == "lint" and "placed elsewhere" in c.feedback, (c.kind, c.feedback, rep.detail)
+
+
+def test_own_symbol_plus_constant_added_at_run_time_is_not_certified():
+    """Was the strict xfail `test_limit_own_symbol_plus_constant_added_at_run_time`."""
     img = _so(GV + "long f(long x) { return (long)&gv[1]; }\n")
     rep, c = check(img, _own_plus_opaque(img, img.symbols["gv"] + 4), "long f(long x)")
     not_certified(rep, c)
+
+
+@pytest.mark.parametrize("target", sorted(OWN_TARGETS))
+def test_own_address_plus_run_time_constant_is_sent_back(target):
+    img = _img(target, GV + "long f(long x) { return (long)&gv[1]; }\n")
+    rep, c = check(img, _own_plus_opaque(img, img.symbols["gv"] + 4), "long f(long x)")
+    placed_elsewhere(rep, c)
+
+
+def _own_pointer_in_rodata(img, target):
+    """C whose own read-only table holds `buf + K`, K chosen so that is the original's `target`."""
+    k = 0
+    for _ in range(4):
+        c = (f"static char buf[16];\nstatic char *const p[2] = {{buf + {k:#x}L, buf}};\n"
+             "long f(long x) { return (long)p[(x * x + x) & 1]; }\n")
+        rec = build.recompile(c, "f", img.arch, {}, base=build.recompile_base(img), abi=contract.abi_of(img))
+        if rec.image.symbols["buf"] + k == target:
+            return c
+        k = target - rec.image.symbols["buf"]
+    raise AssertionError("the layout keeps moving")
+
+
+@pytest.mark.parametrize("target", ["x86_64-so", "x86_64-elf"])
+def test_own_pointer_plus_constant_in_own_rodata_is_sent_back(target):
+    img = _img(target, GV + "long f(long x) { return (long)&gv[1]; }\n")
+    rep, c = check(img, _own_pointer_in_rodata(img, img.symbols["gv"] + 4), "long f(long x)")
+    placed_elsewhere(rep, c)
+
+
+# ------------------------------------------------------------------ numbers in the C's own read-only data
+# (placement.own_rodata_problems): checked like the numbers in its code, where the image can move.
+
+PTR_TABLE = GV + "static int *const t[2] = {&gv[0], &gv[1]};\nlong f(long i) { return (long)t[i & 1]; }\n"
+GV_LOAD = GV + "int f(long i) { return gv[i & 1]; }\n"
+
+
+def _numbers(g: int) -> str:
+    return f"static const long t[2] = {{{g:#x}L, {g + 4:#x}L}};\n"
+
+
+def test_own_rodata_number_for_original_pointer_table_is_sent_back():
+    img = _so(PTR_TABLE)
+    g = img.symbols["gv"]
+    rep, c = check(img, _numbers(g) + "long f(long i) { return t[i & 1]; }\n", "long f(long i)")
+    sent_back(rep, c, g)
+
+
+@pytest.mark.parametrize("target", ["x86_64-so", "aarch64-macho"])
+def test_own_rodata_numbers_used_as_addresses_are_sent_back(target):
+    img = _img(target, GV_LOAD)
+    g = img.symbols["gv"]
+    rep, c = check(img, _numbers(g) + "int f(long i) { return *(const int *)t[i & 1]; }\n", "int f(long i)")
+    sent_back(rep, c, g)
+
+
+@pytest.mark.parametrize("target", ["x86_64-so", "aarch64-macho"])
+def test_own_rodata_symbol_for_original_numbers_is_sent_back(target):
+    """R4 in data: the original's table holds gv's addresses as numbers, the C's table names gv."""
+    first = _img(target, GV + "long f(long i) { static const long t[2] = {0x1000, 0x1004}; return t[i & 1]; }\n")
+    g = first.symbols["gv"]
+    img = _img(target, GV + f"long f(long i) {{ static const long t[2] = {{{g:#x}, {g + 4:#x}}}; return t[i & 1]; }}\n")
+    assert img.symbols["gv"] == g
+    rep, c = check(img, "extern int gv[4];\nstatic int *const t[2] = {&gv[0], &gv[1]};\n"
+                        "long f(long i) { return (long)t[i & 1]; }\n", "long f(long i)", ["gv"])
+    sent_back(rep, c, g)
+
+
+@pytest.mark.parametrize("case", ["pointer-table", "load"])
+def test_twin_own_rodata_numbers_in_a_fixed_executable_are_proven(case):
+    """In an ET_EXEC the numbers and the addresses are equal on every run."""
+    img = original(PTR_TABLE if case == "pointer-table" else GV_LOAD, "x86_64-elf")
+    g = img.symbols["gv"]
+    body = ("long f(long i) { return t[i & 1]; }\n" if case == "pointer-table" else
+            "int f(long i) { return *(const int *)t[i & 1]; }\n")
+    rep, c = check(img, _numbers(g) + body, "long f(long i)" if case == "pointer-table" else "int f(long i)")
+    proven(rep, c)
+
+
+@pytest.mark.parametrize("target", ["x86_64-so", "aarch64-macho"])
+def test_twin_copied_table_of_in_range_numbers_is_proven(target):
+    """A table copied from the original whose numbers lie in the image's range (based at 0) is kept: the
+    original holds them as plain words of its data."""
+    def src(v):
+        return f"static const long t[4] = {{{v:#x}, {v + 0x10:#x}, 7, 9}};\nlong f(long i) {{ return t[i & 3]; }}\n"
+    first = _img(target, src(0x1100))
+    v = next(max(lo, 0x1000) + 0x10 for lo, hi in sorted(first.ranges()) if max(lo, 0x1000) + 0x20 < hi)
+    img = _img(target, src(v))
+    assert img.ranges() == first.ranges()
+    rep, c = check(img, src(v), "long f(long i)")
+    proven(rep, c)
+
+
+@pytest.mark.xfail(strict=True, reason="limit: numbers only, none in the image, added at run time; needs the "
+                                       "original image at a symbolic base (x86-literal-gaps design, part 4)")
+def test_limit_numbers_only_added_at_run_time():
+    img = _so(GV + "long f(long x) { return (long)&gv[1]; }\n")
+    a = img.symbols["gv"] + 4
+    rep, c = check(img, "static const long t[2] = {-0x100000000L, 5L};\n"
+                        f"long f(long x) {{ return {a + 0x100000000:#x}L + t[(x * x + x) & 1]; }}\n",
+                   "long f(long x)")
+    not_certified(rep, c)
+
+
+# ------------------------------------------------------------------ from the review of the placement prototype
+
+def test_linker_defined_symbol_is_refused():
+    """__ehdr_start is defined by the linker where drdoom links, and moves with no section (review finding 2)."""
+    img = _so(GV + "long f(long x) { return (long)&gv[1]; }\n")
+    rep, c = check(img, "extern char __ehdr_start[];\nstatic const long k[2] = {0x10L, 0x5L};\n"
+                        "long f(long x) { return (long)__ehdr_start + k[(x * x + x) & 1]; }\n", "long f(long x)")
+    not_certified(rep, c)
+    assert c.kind == "build error" and "__ehdr_start" in c.feedback, (c.kind, c.feedback)
+
+
+@pytest.mark.parametrize("target", ["x86_64-so", "x86_64-elf"])
+def test_word_load_past_a_short_own_section_is_not_certified(target):
+    """An 8-byte load from a 3-byte .rodata reads past it (review finding 5)."""
+    img = _img(target, "long f(long i) { return 0; }\n")
+    rep, c = check(img, "long f(long i) { return *(const long *)(\"ab\" + 8 * i); }\n", "long f(long i)")
+    not_certified(rep, c)
+
+
+@pytest.mark.parametrize("target", ["x86_64-elf", "x86_64-so"])
+def test_twin_own_strings_through_a_32_bit_absolute_address_are_proven(target):
+    """`movl $.L.str, %eax` (a zero-extended 32-bit own address) reads the C's own string (review finding 6)."""
+    src = "int f(int c, int i) { const char *s = c ? \"abcdefgh\" : \"ijklmnop\"; return s[i & 7]; }\n"
+    img = _img(target, src)
+    rep, c = check(img, src, "int f(int c, int i)")
+    proven(rep, c)
+
+
+@pytest.mark.parametrize("target", ["x86_64-elf", "aarch64-elf"])
+def test_placed_certificate_rechecks(target):
+    """A placed proof's certificate names the placement variables and the A16 assertions, and a fresh z3 still
+    answers unsat for the query and sat for the assumptions alone."""
+    import z3
+
+    from drdoom.symex import Signature
+    from tests.helpers import prove
+    img = original(SWITCH, target)
+    r = prove(img, "f", SWITCH, Signature(4, [4, 4]))
+    assert r.verdict == "PROVEN", (r.verdict, r.reason)
+    assert "assumption A16" in r.smt2 and "own0_text_shift" in r.smt2 and "assume_A16_0_text_align" in r.smt2
+    assert any(a.startswith("A16.") for a in r.assumptions)
+
+    def answers(text: str) -> list[str]:
+        ctx = z3.Context()              # kept alive while z3 runs the script
+        out = z3.Z3_eval_smtlib2_string(ctx.ref(), text)
+        return [ln.strip() for ln in out.splitlines() if ln.strip() in ("sat", "unsat", "unknown")]
+    assert answers(r.smt2) == ["unsat"]
+    assert answers(r.assumptions_smt2) == ["sat"]
+
+
+def test_thread_local_variables_are_not_proven():
+    """Thread-local offsets are no addresses: the placement refuses them (review finding 15)."""
+    img = original("long f(long x) { return x + 1; }\n", "x86_64-elf")
+    rep, c = check(img, "_Thread_local long t;\nlong f(long x) { t = x; return x + 1; }\n", "long f(long x)")
+    assert rep.verdict not in pipeline.CERTIFIED and "thread-local" in rep.detail, (rep.verdict, rep.detail)
