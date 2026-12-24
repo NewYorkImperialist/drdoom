@@ -618,7 +618,7 @@ def _clean_source(c_source: str) -> str:
     bad = _refused_directive(scribe._directive_text(c_source))
     if bad:
         raise BuildError(bad, "")
-    bad = _build_dependent(c_source)
+    bad = _build_dependent(c_source) or _thread_local(c_source)
     if bad:
         raise BuildError(bad, "")
     return c_source
@@ -632,6 +632,14 @@ def _build_dependent(text: str, after: str = "") -> str | None:
     if m:
         return (f"{after}the C uses {m.group(0)}, which is not allowed: its value depends on where or when the C "
                 "is built, not on the C")
+    return None
+
+
+def _thread_local(text: str, after: str = "") -> str | None:
+    """`_Thread_local`, `__thread`, ... (scribe.THREAD_LOCAL_WORD) outside comments and literals."""
+    m = scribe.THREAD_LOCAL_WORD.search(scribe._code_text(text))
+    if m:
+        return f"{after}the C uses {m.group(0)} (thread-local storage), which is not allowed: {scribe.THREAD_LOCAL_WHY}"
     return None
 
 
@@ -765,7 +773,7 @@ def _check_preprocessed(cflags: list[str], src: Path, c_source: str) -> None:
         raise BuildError(f"after preprocessing, the C uses {m.group(0)!r}, which is not allowed "
                          "(no inline assembly, include probes or pragmas)", "")
     # The macros are gone after preprocessing (`_clean_source` checks the raw text); __builtin_FILE() is not.
-    bad = _build_dependent(pre, "after preprocessing, ")
+    bad = _build_dependent(pre, "after preprocessing, ") or _thread_local(pre, "after preprocessing, ")
     if bad:
         raise BuildError(bad, "")
     _check_attributes(pre, c_source)
@@ -799,14 +807,21 @@ def _check_attributes(pre: str, c_source: str) -> None:
 # through a lexer that imitates clang's, and a disagreement hid attributes from them before).
 # The sections clang -O2 puts plain C in, in an ELF relocatable object (sections a function or variable is
 # given its own, by `section` or `retain`, have other names). The merge sections are named by entry size.
-_OBJECT_SECTION = re.compile(r"|\.(?:text|data|bss|rodata|tdata|tbss)|\.rodata\.(?:cst\d+|str\d+\.\d+)"
-                             r"|\.rela?\.(?:text|data|rodata|tdata)"
+_OBJECT_SECTION = re.compile(r"|\.(?:text|data|bss|rodata)|\.rodata\.(?:cst\d+|str\d+\.\d+)"
+                             r"|\.rela?\.(?:text|data|rodata)"
                              r"|\.(?:comment|note\.GNU-stack|llvm_addrsig|symtab|strtab|shstrtab)")
 _SHF_GNU_RETAIN = 0x200000
+# Thread-local storage (scribe.THREAD_LOCAL_WORD says why it is refused): its relocations on x86-64 (TPOFF32,
+# GOTTPOFF, TLSGD, TLSLD, DTPOFF32, GOTPC32_TLSDESC, TLSDESC_CALL, ...) and arm64 (TLSLE_*, TLSIE_*, TLSDESC_*,
+# TLSGD_*, TLSLD_*), by lief's names.
+_TLS_RELOCATION = re.compile(r"TLS|TPOFF|TPREL|DTPMOD|DTPOFF|DTPREL")
 # In the frontend's IR (before any pass: -O2 drops a constructor that does nothing): a section, the lists
 # that keep or run a function (`used`, `constructor`, `destructor`), an alias or ifunc.
 _IR_ATTRIBUTE = re.compile(r'\bsection "|^@llvm\.(?:used|compiler\.used|global_ctors|global_dtors)\b|'
                            r"^@(?:\"[^\"\n]*\"|[-\w.$]+)\s*=\s*(?:\w+\s+)*?(?:alias|ifunc)\b", re.M)
+# A thread-local global (`@t = internal thread_local global i64 0`, `thread_local(initialexec)`), defined or
+# declared: the keyword comes before `global`/`constant` and any initializer, so a string can't fake it.
+_IR_THREAD_LOCAL = re.compile(r"^@(?:\"[^\"\n]*\"|[-\w.$]+)\s*=\s*(?:\w+\s+)*?thread_local\b", re.M)
 
 
 def _check_object(data: bytes) -> None:
@@ -822,6 +837,13 @@ def _check_object(data: bytes) -> None:
         if sym.type == lief.ELF.Symbol.TYPE.GNU_IFUNC:
             raise BuildError("the compiled object has an ifunc, which is not allowed (recovered C needs no "
                              "attributes)", "")
+        if sym.type == lief.ELF.Symbol.TYPE.TLS:
+            raise BuildError(f"the compiled object has a thread-local variable, which is not allowed: "
+                             f"{scribe.THREAD_LOCAL_WHY}", "")
+    for rel in obj.relocations:
+        if _TLS_RELOCATION.search(str(rel.type).rpartition(".")[2]):
+            raise BuildError(f"the compiled object has a thread-local storage relocation, which is not allowed: "
+                             f"{scribe.THREAD_LOCAL_WHY}", "")
 
 
 def _frontend_ir(front: list[str], src: Path, work: Path, extra: tuple[str, ...] = (),
@@ -842,6 +864,9 @@ def _check_ir(ir: str) -> None:
     if m:
         raise BuildError(f"the compiled C has {m.group(0).strip()[:40]!r}, which plain C doesn't make and is not "
                          "allowed (recovered C needs no attributes)", "")
+    if _IR_THREAD_LOCAL.search(ir):
+        raise BuildError(f"the compiled C has a thread-local variable, which is not allowed: {scribe.THREAD_LOCAL_WHY}",
+                         "")
 
 
 def frontend_flags(arch: Arch, abi: str = "") -> list[str]:

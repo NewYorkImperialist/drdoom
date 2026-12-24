@@ -4,9 +4,13 @@ F2: C that reads the build's file name, date or time can be PROVEN for drdoom's 
 today's date) and behave differently when the user compiles the saved `.c` with the same clang and flags.
 F3: the ABI facts came from a second compile of the C, which C could tell apart from the one that built the
 object.
+F4: the prover gives both versions one thread pointer, and lld puts the C's own thread-local variable at the
+offset the original's has, so C updating a private copy was PROVEN to update the program's variable.
 """
 
 from __future__ import annotations
+
+import subprocess
 
 import pytest
 from rich.console import Console
@@ -143,3 +147,71 @@ def test_c_that_tells_the_compiles_apart_is_not_tested(target, tmp_path, no_buil
     """The red team's reproducer (p/split.py): TESTED on both ELF routes before."""
     f = run(target, "long f(long x) { return x * 3; }\n", SPLIT, tmp_path)
     assert f.verdict == pipeline.COUNTEREXAMPLE, (f.verdict, f.detail)
+
+
+# -- F4: thread-local storage -------------------------------------------------------------------------------
+
+TLS_ORIG = "__thread long counter;\nlong f(long x) { counter += x; return counter; }\n"
+THREAD_LOCAL = {
+    "c11": "static _Thread_local long t;\nlong f(long x) { t += x; return t; }\n",
+    "gnu": "static __thread long t;\nlong f(long x) { t += x; return t; }\n",
+    "c23": "static thread_local long t;\nlong f(long x) { t += x; return t; }\n",
+    "extern": "extern __thread long counter;\nlong f(long x) { counter += x; return counter; }\n",
+    "macro": "#define TL _Thread_local\nstatic TL long t;\nlong f(long x) { t += x; return t; }\n",
+    "model": 'static __attribute__((tls_model("local-exec"))) long t;\nlong f(long x) { t += x; return t; }\n',
+}
+TLS_WHY = "thread-local"
+
+
+@pytest.mark.parametrize("src", THREAD_LOCAL.values(), ids=THREAD_LOCAL)
+def test_thread_local_is_refused_by_scribe(src):
+    assert any("thread-local storage" in p for p in scribe_problems(src)), scribe_problems(src)
+
+
+@pytest.mark.parametrize("src", THREAD_LOCAL.values(), ids=THREAD_LOCAL)
+def test_thread_local_is_refused_by_the_build(src):
+    with pytest.raises(build.BuildError, match=TLS_WHY):
+        build._clean_source(src)
+
+
+@pytest.fixture
+def no_thread_local_text_check(monkeypatch):
+    """The IR and object checks on their own, as if a spelling got past the text checks."""
+    monkeypatch.setattr(scribe, "THREAD_LOCAL_WORD", __import__("re").compile(r"(?!)"))
+
+
+@pytest.mark.parametrize("abi", ["", "apple-arm64"])
+@pytest.mark.parametrize("case", ["c11", "extern"])
+def test_thread_local_is_refused_in_the_ir(case, abi, no_thread_local_text_check):
+    with pytest.raises(build.BuildError, match="compiled C has a thread-local variable"):
+        build.recompile(THREAD_LOCAL[case], "f", AARCH64, {}, abi=abi)
+    with pytest.raises(build.BuildError, match="compiled C has a thread-local variable"):
+        build.emit_ir(THREAD_LOCAL[case], X86_64)
+
+
+def test_a_string_naming_thread_local_is_not_refused():
+    src = 'static const char *s = "thread_local _Thread_local";\nlong f(long x) { return x + s[0]; }\n'
+    assert not any("thread-local" in p for p in scribe_problems(src))
+    assert build.recompile(src, "f", X86_64, {}).code
+
+
+@pytest.mark.parametrize("arch", [X86_64, AARCH64], ids=lambda a: a.name)
+@pytest.mark.parametrize("case", ["c11", "extern"])
+def test_thread_local_is_refused_in_the_object(arch, case, tmp_path):
+    """The last layer: an object with a thread-local symbol, section or relocation."""
+    src = tmp_path / "t.c"
+    src.write_text(THREAD_LOCAL[case])
+    obj = tmp_path / "t.o"
+    subprocess.run([build.clang(), f"--target={arch.clang_target_elf}", *build.COMMON_CFLAGS, "-fno-pic", "-c",
+                    "-o", str(obj), str(src)], check=True)
+    with pytest.raises(build.BuildError, match="thread-local variable" if case == "extern" else "'.tbss'"):
+        build._check_object(obj.read_bytes())
+
+
+@pytest.mark.parametrize("target", list(TARGETS))
+def test_private_thread_local_is_not_proven(target, tmp_path):
+    """The red team's reproducer (p/tlsrun.py): PROVEN on both ELF routes before (the Apple route gave a
+    counterexample: its TLS goes through a __tlv_get_addr call)."""
+    f = run(target, TLS_ORIG, THREAD_LOCAL["c11"], tmp_path)
+    assert f.verdict == pipeline.REJECTED, (f.verdict, f.detail)
+    assert "thread-local storage" in f.detail

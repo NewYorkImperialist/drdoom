@@ -992,6 +992,13 @@ _SPLICE_WITH_SPACE = re.compile(r"\\[ \t\v\f]+(?:\r\n|\n|\r)")
 # one together. build refuses them too.
 BUILD_DEPENDENT_WORD = re.compile(r"\b(?:__FILE__|__FILE_NAME__|__BASE_FILE__|__DATE__|__TIME__|__TIMESTAMP__"
                                   r"|__builtin_FILE|__builtin_FILE_NAME)\b")
+# Thread-local storage. A thread-local variable has no address the prover can pin, only an offset from the
+# thread pointer, which the proof gives both versions as one value; lld gives the C's own variable the offset
+# the original's linker gave the program's, so C updating a private copy was PROVEN to update the program's.
+# build refuses these words too, and what they make in the IR and the object.
+THREAD_LOCAL_WORD = re.compile(r"\b(?:_Thread_local|thread_local|__thread|tls_model)\b")
+THREAD_LOCAL_WHY = ("drdoom can't tell a thread-local variable of the C's own from the original's (both are an "
+                    "offset from the thread pointer), so a proof would not mean anything")
 
 
 def check(request: ScribeRequest, result: ScribeOutput) -> list[str]:
@@ -1025,4 +1032,6 @@ def check(request: ScribeRequest, result: ScribeOutput) -> list[str]:
             problems.append(f"c_source uses {word}, which is not allowed")
     problems += [f"c_source uses {w}, which is not allowed: its value depends on where or when the C is built, "
                  "not on the C" for w in dict.fromkeys(BUILD_DEPENDENT_WORD.findall(code))]
+    problems += [f"c_source uses {w} (thread-local storage), which is not allowed: {THREAD_LOCAL_WHY}"
+                 for w in dict.fromkeys(THREAD_LOCAL_WORD.findall(code))]
     return problems + _literal_problems(result.c_source) + _attribute_problems(code) + _layout_problems(code)
