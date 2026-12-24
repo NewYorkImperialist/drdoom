@@ -35,6 +35,7 @@ from __future__ import annotations
 import bisect
 import dataclasses
 import json
+import os
 import re
 import tempfile
 import time
@@ -262,7 +263,7 @@ def verdict_text(rep: FunctionReport) -> str:
     return v
 
 
-_ASSUMED = "and only if callers and callees use values as the named declared types say"
+_ASSUMED = "and only if what its label assumes holds (declared types, or the calling convention at calls)"
 _HEADER_MEANING = {
     PROVEN: "equal to the machine code on every input, under drdoom's stated assumptions",
     PROVEN_ASSUMING: "equal to the machine code on every input, " + _ASSUMED,
@@ -747,14 +748,27 @@ class Plan:
     fnarrow: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
 
 
-def _ret_type_text(prototype: str) -> str:
+# Words a return type may be spelled with whose width the label's text shows by itself: C's own type words and
+# <stdint.h>/<stddef.h> names. Any other name (a typedef the C defines) gets its width added.
+_PLAIN_TYPE_WORDS = {"void", "char", "short", "int", "long", "signed", "unsigned", "float", "double", "_Bool",
+                     "bool", "const", "volatile", "restrict", "size_t", "ssize_t", "ptrdiff_t", "intptr_t",
+                     "uintptr_t", "intmax_t", "uintmax_t", *(f"{u}int{n}_t" for u in ("", "u") for n in (8, 16, 32, 64))}
+
+
+def _ret_type_text(prototype: str, ret_bytes: int | None = None) -> str:
+    """The declared return type as a label shows it: the C text, plus its width from the IR (`ret_bytes`) when
+    the text alone does not say it (a typedef: "return type T (2 bytes)"), so two labels that read alike
+    assume the same thing."""
     try:
         ret = cproto.split_prototype(prototype)[0]
     except cproto.PrototypeError:
         return "?"
     ret = re.sub(r"\b(?:static|inline|__inline|__inline__|extern|_Noreturn|register)\b", " ", ret)
     ret = " ".join(ret.split()) or "int"
-    return build._printable(ret)[:60]
+    text = build._printable(ret)[:60]
+    if ret_bytes and "*" not in ret and not set(re.findall(r"[A-Za-z_]\w*", ret)) <= _PLAIN_TYPE_WORDS:
+        text += f" ({ret_bytes} byte{'s' if ret_bytes != 1 else ''})"
+    return text
 
 
 # <fenv.h>: functions that read (or set) the floating-point exception flags or the mode. The prover compares
@@ -884,7 +898,7 @@ def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[st
     if wide_ret and not own.sret and strict_ret <= 8 and arch.ret_reg2:
         strict_ret = 16
     strict_sig = dataclasses.replace(own, ret_bytes=strict_ret, float_ret=fret)
-    return Plan(sig, strict_sig, callees, strict, narrow, names, _ret_type_text(prototype),
+    return Plan(sig, strict_sig, callees, strict, narrow, names, _ret_type_text(prototype, own.ret_bytes),
                 list(dict.fromkeys(reasons)), nargs, narrow_ret, fnarrow)
 
 
@@ -1381,7 +1395,7 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
             rep.prover["assumes"] = list(proof.assumes)
         rep.verdict, rep.counterexample = verdict, None
         rep.assumes = list(proof.assumes)
-        rep.label = contract.label(verdict, proof.assumes) if proof.assumes else ""
+        rep.label = verdict_text(rep) if proof.assumes else ""      # with K for BOUNDED_ASSUMING
         rep.certificate = _with_header(res.smt2, proof.header)
         rep.certificate_extra = certificate_extra(res, proof.header)
         rep.detail = (f"assumes {'; '.join(proof.assumes)}; " if proof.assumes else "") + \
@@ -1501,6 +1515,23 @@ class Pipeline:
         self._files: set[str] = set()
 
     def run(self, functions: Sequence[str] = ()) -> RunReport:
+        """Prove `functions` (default: all), holding the output folder's lock (outdir.LOCK_FILE, the one the MCP
+        server's sessions take) for the whole run: two runs or sessions in one folder would overwrite each
+        other's files and report.json."""
+        try:
+            lock = self.outdir.lock(outdir.LOCK_FILE, f"drdoom cli: {_scribe.shown_name(self.binary.name, 0)}\n"
+                                    f"pid {os.getpid()}\n")
+        except outdir.OutputLocked as e:
+            raise PipelineError(f"the output folder {e.path} is in use by another drdoom session ({e.holder}). "
+                                "Choose another output folder (--out), or wait for that session to end.") from None
+        except OutputError as e:
+            raise PipelineError(str(e)) from None
+        try:
+            return self._run(functions)
+        finally:
+            os.close(lock)
+
+    def _run(self, functions: Sequence[str]) -> RunReport:
         t0 = time.monotonic()
         try:
             image = binfmt.load(self.binary)
@@ -1571,9 +1602,12 @@ class Pipeline:
         self.outdir.write_text("report.json", json.dumps(report.to_dict(), indent=2, default=str) + "\n")
 
     def _file_stem(self, name: str, entry: int) -> str:
-        stem = outdir.file_stem(name)
-        if stem.casefold() in self._files:      # Decode.c and decode.c are one file on a case-insensitive volume
-            stem = f"{stem}_{entry:x}"
+        """A stem no other function of this run has: `name`, else `name_<entry>`, `name_<entry>_2`, ..."""
+        base = outdir.file_stem(name)
+        stem, i = base, 1
+        while stem.casefold() in self._files:   # Decode.c and decode.c are one file on a case-insensitive volume
+            i += 1
+            stem = f"{base}_{entry:x}" if i == 2 else f"{base}_{entry:x}_{i - 1}"
         self._files.add(stem.casefold())
         return stem
 

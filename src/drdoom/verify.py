@@ -467,8 +467,9 @@ class Pair:
     def relax_labels(self, relaxed) -> list[str]:
         """The label texts for the declared types a TESTED verdict relied on, worded as pipeline._assumptions."""
         def name(a: int) -> str:
+            # A callee not recovered yet has the binary's name: shown only as scribe.shown_name allows.
             n = self.callee_names.get(a) or (self.floats.call_names.get(a) if self.floats is not None else None)
-            return build._printable(n or f"{a:#x}")[:60]
+            return shown_name(n, a) if n else f"{a:#x}"
         decl, strict = self.declared_callees, self.strict_callees
         out = []
         if "ret" in relaxed:

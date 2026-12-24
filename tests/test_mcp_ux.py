@@ -295,7 +295,7 @@ def test_verdict_text_and_headers_for_every_accepted_verdict():
     pa = R(1, "f", verdict="PROVEN_ASSUMING", assumes=["return type uint8_t"])
     h = pipeline.c_header("PROVEN_ASSUMING", "g", "FUN_1", 0x10, pa, "g")
     assert h.startswith("/* drdoom: PROVEN (assumes return type uint8_t): equal to the machine code on every "
-                        "input, and only if callers and callees use values") and "certificate g.smt2" in h
+                        "input, and only if what its label assumes holds") and "certificate g.smt2" in h
     assert h.count("*/") == 1 and h.endswith("*/\n")
 
 
