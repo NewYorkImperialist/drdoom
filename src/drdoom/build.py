@@ -499,6 +499,14 @@ class Recompiled:
     # place: what changes is computed from the original's addresses, what stays is the C's own numbers and
     # addresses of its own objects (pipeline.address_literal_problems). None if that link differs otherwise.
     moved: bytes | None = None
+    # The recompiled object's own sections, and the function's code linked a third time with each of them moved
+    # by its own distance (placement.py, assumption A16): what moves with a section is an address in it. None
+    # when that link failed or can't be read (own_error says why): then there is no proof.
+    own: "placement.OwnLayout | None" = None
+    own_error: str = ""
+    # The C's own read-only sections in the `moved` link: {name: bytes}. A word that differs from the first
+    # link by MOVED is an address of the original's (a pinned symbol) stored in the C's own data.
+    moved_rodata: dict[str, bytes] | None = None
 
 
 def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
@@ -536,8 +544,20 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
         _check_object(data)
         _put(obj, data)
 
-    def link(out: Path, pins: dict[str, int] = pinned) -> list[str]:
-        cmd = [tool("ld.lld"), *LLD_FLAGS, f"--entry={func}", f"-Ttext={base:#x}",
+    # Every undefined symbol must be pinned: one the linker defines itself (__ehdr_start, __executable_start,
+    # __bss_start, ...) sits where drdoom links, and moves with none of the sections (placement review
+    # finding 2), so an address computed from it would be one of the C's own that the prover can't place.
+    stray = sorted(set(_undefined(obj)) - set(pinned))
+    if stray:
+        raise BuildError(f"the C uses {_printable(stray[0])[:60]!r}, which is neither defined in it nor one of "
+                         "the original's symbols it was given (a symbol the linker makes up); use the "
+                         "original's symbols only", "")
+
+    def link(out: Path, pins: dict[str, int] = pinned, starts: dict[str, int] | None = None) -> list[str]:
+        # --no-relax: lld turns arm64 adrp+add into adr+nop when the target is near, which would make the
+        # links with moved sections (Recompiled.moved, .own) differ in instructions, not just constants.
+        place = [f"--section-start={n}={a:#x}" for n, a in starts.items()] if starts else [f"-Ttext={base:#x}"]
+        cmd = [tool("ld.lld"), *LLD_FLAGS, "--no-relax", f"--entry={func}", *place,
                f"--image-base={base - 0x1000:#x}", "-o", str(out), str(obj)]
         return cmd + [f"--defsym={name}={addr:#x}" for name, addr in sorted(pins.items())]
     data, _ = _produce(work, exe.name, link, "link recovered C", (obj,), own=str(src))
@@ -550,26 +570,113 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
         _put(moved_exe, mdata)
     except BuildError:
         moved_exe = None
-    for f in (obj, work / f"{func}.ll"):  # intermediates (MCP sessions keep every round's folder)
-        f.unlink(missing_ok=True)
     image = binfmt.load(exe)
     if func not in image.functions:
         raise BuildError(f"function {func!r} not found after linking", "")
     addr, code = image.function_bytes(func)
-    moved = None
+    own, own_error = _own_layout(work, exe, image, func, link, obj, src)
+    for f in (obj, work / f"{func}.ll"):  # intermediates (MCP sessions keep every round's folder)
+        f.unlink(missing_ok=True)
+    moved = moved_rodata = None
     if moved_exe is not None:
         try:
             other = binfmt.load(moved_exe)
             if func in other.functions and other.functions[func].addr == addr \
                     and other.functions[func].size == len(code):
                 moved = other.function_bytes(func)[1]
+                moved_rodata = {s.name: s.data for s in _sections(moved_exe) if s.data is not None}
         except Exception:  # noqa: BLE001 - no second view: the literal check falls back to the C's text
-            moved = None
+            moved = moved_rodata = None
         moved_exe.unlink(missing_ok=True)
-    rec = Recompiled(image, code, addr, exe, moved)
+    rec = Recompiled(image, code, addr, exe, moved, own, own_error, moved_rodata)
     if unsupported:
         raise Unsupported(unsupported, rec)
     return rec
+
+
+def _undefined(obj: Path) -> list[str]:
+    """The names of the undefined (non-local) symbols of an object file."""
+    b = lief.ELF.parse(str(obj))
+    if b is None:
+        raise BuildError(f"could not read {obj.name}", "")
+    return [s.name for s in b.symbols if s.name and s.shndx == 0 and s.binding != lief.ELF.Symbol.BINDING.LOCAL]
+
+
+@dataclass(frozen=True)
+class _Section:
+    name: str
+    addr: int
+    size: int
+    align: int
+    writable: bool
+    executable: bool
+    tls: bool
+    data: bytes | None          # read-only contents (None: writable, code or NOBITS)
+
+
+_SHF_TLS = 0x400
+
+
+def _sections(path: Path) -> list[_Section]:
+    """Every allocated, non-empty section of a linked recompile, by address."""
+    b = lief.ELF.parse(str(path))
+    if b is None:
+        raise BuildError(f"could not read {path.name}", "")
+    F = lief.ELF.Section.FLAGS
+    out = []
+    for s in b.sections:
+        if not s.flags & F.ALLOC.value or not s.size:
+            continue
+        w, x = bool(s.flags & F.WRITE.value), bool(s.flags & F.EXECINSTR.value)
+        nobits = s.type == lief.ELF.Section.TYPE.NOBITS
+        out.append(_Section(s.name, s.virtual_address, s.size, s.alignment or 1, w, x, bool(s.flags & _SHF_TLS),
+                            None if (w or x or nobits) else bytes(s.content)))
+    return sorted(out, key=lambda s: s.addr)
+
+
+def _own_layout(work: Path, exe: Path, image: binfmt.Image, func: str, link, obj: Path, src: Path):
+    """placement.OwnLayout for the linked `exe`: its own sections, and the function's code from a link with
+    each moved by placement.section_delta(k). -> (layout or None, why not)."""
+    from drdoom import placement
+    try:
+        secs = _sections(exe)
+    except BuildError as e:
+        return None, e.msg
+    if any(s.tls for s in secs):
+        # Thread-local offsets are no addresses, and lld lays .tbss over the next section (review finding 15).
+        return None, "the recompiled C has thread-local variables, which the prover does not place"
+    if len(secs) > placement.MAX_SECTIONS:
+        return None, (f"the recompiled C has {len(secs)} sections of its own; the prover places at most "
+                      f"{placement.MAX_SECTIONS}")
+    starts = {s.name: s.addr + placement.section_delta(k) for k, s in enumerate(secs)}
+    if len(starts) != len(secs):
+        return None, "the recompiled C has two sections of the same name"
+    out = work / f"{func}.own.elf"
+    try:
+        data, _ = _produce(work, out.name, lambda o: link(o, starts=starts),
+                           "link recovered C with its sections moved", (obj,), own=str(src))
+        _put(out, data)
+        moved = {s.name: s for s in _sections(out)}
+        img = binfmt.load(out)
+    except (BuildError, ValueError) as e:
+        return None, f"linking the recompiled C with its own sections moved failed: {getattr(e, 'msg', e)}"
+    finally:
+        out.unlink(missing_ok=True)
+    own = []
+    for k, s in enumerate(secs):
+        m = moved.get(s.name)
+        if m is None or m.addr != starts[s.name] or m.size != s.size:
+            return None, f"the recompiled C's own {_printable(s.name)[:40]} did not move as asked"
+        own.append(placement.OwnSection(s.name, s.addr, s.size, s.align, placement.section_delta(k), s.writable,
+                                        s.executable, s.data, m.data))
+    first = image.functions[func]
+    text = next((o for o in own if o.executable and o.addr <= first.addr < o.addr + o.size), None)
+    if func not in img.functions or text is None:
+        return None, "the function is missing from the link with its sections moved"
+    maddr, mcode = img.function_bytes(func)
+    if maddr != first.addr + text.delta or len(mcode) != first.size:
+        return None, "the function did not move with its code section"
+    return placement.OwnLayout(own, mcode), ""
 
 
 SPLICE_WITH_SPACE = re.compile(r"\\[ \t\v\f]+(?:\r\n|\n|\r)")
