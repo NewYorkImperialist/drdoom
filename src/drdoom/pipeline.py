@@ -148,6 +148,8 @@ def certificate_extra(res: equiv.Result, header: list[str] = ()) -> dict[str, st
         out[".original.smt2"] = _with_header(res.original_smt2, list(header))
     if res.lemmas_smt2:
         out[".lemmas.smt2"] = res.lemmas_smt2
+    if res.recursion_smt2:            # the recursive-call rule's side conditions (equiv.py, A12)
+        out[".recursion.smt2"] = res.recursion_smt2
     if res.pairs_smt2:                # proven one path pair at a time (equiv.check_pairs re-checks it)
         out[".pairs.smt2"] = _with_header(res.pairs_smt2, list(header))
     return out
@@ -864,8 +866,10 @@ def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Rec
         return {a: (dataclasses.replace(s, ret_junk=not cret) if s.ret_junk == cret else s) for a, s in base.items()}
 
     def pair(ret: bool, args: bool, cret: bool | None = None) -> verify.Pair:
-        return verify.Pair(ctx.image, rep.entry, code, rec, plan.sig if ret else plan.strict_sig,
-                           callees(args, args if cret is None else cret), name)
+        p = verify.Pair(ctx.image, rep.entry, code, rec, plan.sig if ret else plan.strict_sig,
+                        callees(args, args if cret is None else cret), name)
+        p.self_sig = plan.sig       # recursive calls: the declared widths, which equiv checks (A12)
+        return p
 
     def attempt(relaxed: set) -> tuple[verify.Pair, equiv.Result]:
         p = pair("ret" in relaxed, "args" in relaxed, "cret" in relaxed)
@@ -876,7 +880,7 @@ def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Rec
     if r1.verdict in (equiv.PROVEN, equiv.BOUNDED, equiv.COUNTEREXAMPLE):
         if r1.verdict != equiv.COUNTEREXAMPLE:
             return Proof(r1, p1)
-    else:                             # no proof: test at the declared widths, as before U3
+    elif not r1.self_refused:         # no proof: test at the declared widths, as before U3
         return Proof(r1, pair(True, True))
     can = {"ret": plan.sig.ret_bytes != plan.strict_sig.ret_bytes, "args": bool(plan.narrow or plan.nargs),
            "cret": bool(plan.narrow_ret)}
@@ -890,7 +894,9 @@ def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Rec
             return relaxed | {"cret"}
         return None
 
-    relaxed = grow(r1.reason, set())
+    # A recursive function passes its callees registers its own callers leave junk in: comparing those at a
+    # self-call is what the strict pass can't do, so try the declared callee types (and label the proof).
+    relaxed = ({"args"} if can["args"] else None) if r1.self_refused else grow(r1.reason, set())
     if relaxed is None:
         return Proof(r1, p1)
     while True:

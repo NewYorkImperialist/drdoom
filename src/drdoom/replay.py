@@ -264,7 +264,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             callee_sigs: dict[int, Signature], callees: set[int], max_insns: int = 200_000,
             protect: list[tuple[int, int]] = (), fixed: list[tuple[int, int]] | None = None,
             readonly: list[tuple[int, int]] = (), count_visits: bool = False,
-            floats: FloatLayout | None = None, side: str = "original") -> Run:
+            floats: FloatLayout | None = None, side: str = "original", max_calls: int | None = None) -> Run:
     """Run one function on a scenario.
 
     side: "original" or "recompiled", the version this is (a counterexample's per-version junk, ret_junk).
@@ -667,8 +667,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         if address == ret_target:               # returned (emu_start stops here too)
             mu_.emu_stop()
             return
-        if k[0] >= MAX_CALLS:
-            run.error = f"more than {MAX_CALLS} calls (stopped at {address:#x})"
+        if k[0] >= (max_calls or MAX_CALLS):
+            run.error = f"more than {max_calls or MAX_CALLS} calls (stopped at {address:#x})"
             run.out_of_steps = True
             mu_.emu_stop()
             return
