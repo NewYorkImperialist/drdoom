@@ -305,7 +305,7 @@ def prove(ctx: click.Context, binary: Path, functions: tuple[str, ...],
     ctx.exit(code)
 
 
-@main.command()
+@main.command(hidden=True)      # a stub: kept out of --help until whole-program mode is wired
 @click.argument("binary", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.pass_context
 def conquer(ctx: click.Context, binary: Path) -> None:
