@@ -1,0 +1,46 @@
+name: decode_check survey
+
+# decode_check (src/drdoom/decode_check.py) against the LLVM Ubuntu installs: false refusals on clang output and
+# the random sweep, with the x86-64 encodings run on the runner's CPU (spike/rd/decode_check_survey.py). Its
+# numbers decide whether LLVM_TESTED may include that LLVM version (spike/rd/decode-check.md, "LLVM versions").
+# Runs only on pushes to decode-check* branches, or by hand.
+on:
+  push:
+    branches: ["decode-check*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  survey:
+    name: decode_check survey (Linux x86-64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      # clang, lld and the llvm package (llvm-mc, llvm-objdump), bubblewrap, Python and the locked dependencies;
+      # it fails if build.tool can't find llvm-mc or llvm-objdump.
+      - uses: ./.github/actions/setup
+
+      - name: The LLVM tools decode_check runs
+        run: |
+          uv run python -c "
+          from drdoom import build
+          import subprocess
+          for t in ('clang', 'llvm-objdump', 'llvm-mc'):
+              p = build.tool(t)
+              print(t, p, subprocess.run([p, '--version'], capture_output=True, text=True).stdout.strip().splitlines()[:2])
+          "
+          lscpu | grep -E 'Model name|Flags' | cut -c1-300
+
+      - name: Run the survey
+        run: uv run python spike/rd/decode_check_survey.py --examples 10 --out survey.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: decode-check-survey
+          path: survey.json
+          if-no-files-found: ignore
