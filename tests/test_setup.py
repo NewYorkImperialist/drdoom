@@ -36,7 +36,8 @@ def fast_checks(monkeypatch):
     ok = lambda name: (lambda *a, **k: dsetup.Check(name, True, "stub"))  # noqa: E731
     for fn, name in (("check_python", "Python 3.12"), ("check_clang", "clang"), ("check_lld", "ld.lld"),
                      ("check_macos_sdk", "macOS SDK"), ("check_java", "JDK 21+"),
-                     ("check_credentials", "Claude credentials"), ("check_z3_cli", "z3 command")):
+                     ("check_credentials", "Claude credentials"), ("check_z3_cli", "z3 command"),
+                     ("check_server_import", "MCP server imports")):
         monkeypatch.setattr(dsetup, fn, ok(name))
     monkeypatch.setattr(dsetup, "check_modules", lambda: [dsetup.Check("python module z3", True)])
     monkeypatch.setattr(dsetup, "sandbox_checks", lambda: [dsetup.Check("Compiler sandbox", True, "stub")])
