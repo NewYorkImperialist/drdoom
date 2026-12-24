@@ -364,10 +364,23 @@ def test_unreachable_cuts_are_exported_and_rechecked(tmp_path, str_len_orig, mon
     assert any("feasible.smt2 (which shows it) is missing" in p for p in results[0].problems), results[0].problems
 
 
-def test_reachable_cuts_stay_bounded_without_a_feasibility_file(str_len_orig):
+def test_reachable_cuts_stay_bounded_with_the_recovered_cs_cuts_shown_harmless(str_len_orig):
+    """BOUNDED is about the original's trip counts: the feasibility file shows that no input within the bound
+    reaches a cut of the recovered C (equiv._original_bound, loops-redteam F1); there is no UNROLLED line."""
     r = _pair(str_len_orig, "str_len", H + STR_LEN, S(8, [8]), {}, []).prove()
     assert r.verdict == BOUNDED and "; BOUNDED:" in r.smt2 and "; UNROLLED" not in r.smt2
-    assert r.feasible_smt2 is None
+    assert r.feasible_smt2 is not None and ".feasible.smt2 asks for an input on which the original" in r.smt2
+
+
+def test_bounded_feasibility_file_is_rechecked(tmp_path, str_len_orig):
+    r = _pair(str_len_orig, "str_len", H + STR_LEN, S(8, [8]), {}, []).prove()
+    main = _write(r, tmp_path)
+    results = recheck.check_set(main, _opts())
+    assert all(x.ok for x in results), _problems(results)
+    assert any(x.kind == "feasible" for x in results)
+    (tmp_path / "f.feasible.smt2").unlink()
+    results = recheck.check_set(main, _opts())
+    assert any("the bound rests on" in p for p in results[0].problems), results[0].problems
 
 
 # -- 5. drdoom's own lemma re-check counts blocks the way recheck does --------------------------------------

@@ -228,6 +228,41 @@ def test_signed_search_giving_up_answers_signed():
     assert r.verdict == UNSUPPORTED and "pointer authentication" in r.reason, (r.verdict, r.reason)
 
 
+# ---- loops F1 / F1b (loops-redteam): BOUNDED must cover every input on which the original stays within the
+# bound; the recovered C picks its own trip counts.
+
+LOOP_H = "#include <stdint.h>\n#include <stddef.h>\n"
+SUM = "int f(const int *p, unsigned n, unsigned m) { int s = 0; for (unsigned i = 0; i < n; i++) s += p[i]; return s; }"
+
+
+@pytest.mark.slow
+def test_bounded_does_not_hide_a_loop_only_the_recovered_c_has():
+    """F1: the recovered C's extra loop over m (which the original ignores) hides a difference at m = 20."""
+    from tests.helpers import original, prove
+    t = 0
+    for _ in range(20):
+        t = (t * 3 + 1) & 0xFFFFFFFF
+    rec = ("int f(const int *p, unsigned n, unsigned m) { int s = 0; for (unsigned i = 0; i < n; i++) s += p[i];\n"
+           f"  uint32_t t = 0; for (unsigned j = 0; j < m; j++) t = t * 3 + 1; if (t == {t}u) s += 1; return s; }}")
+    img = original(LOOP_H + SUM, "aarch64-macho")
+    r = prove(img, "f", LOOP_H + rec, S(4, [8, 4, 4]))
+    assert r.verdict not in ("PROVEN", "BOUNDED"), (r.verdict, r.bound, r.reason)
+
+
+@pytest.mark.slow
+def test_bounded_shrinks_when_the_recovered_c_loops_more_per_trip():
+    """F1b: four recovered-C trips per original trip, and a difference at n = 3: a bound of 3 or more for the
+    original would be a claim the proof doesn't back."""
+    from tests.helpers import original, prove
+    orig = "int f(const int *p, unsigned n) { int s = 0; for (unsigned i = 0; i < n; i++) s += p[i]; return s; }"
+    rec = ("int f(const int *p, unsigned n) { int s = 0; const unsigned char *b = (const unsigned char *)p;\n"
+           "  unsigned j = 0; while (j < 4 * n) { s += (int)((unsigned)b[j] << (8 * (j & 3))); j++;\n"
+           "    if (b[j - 1] == 0xA5 && j == 1000000) break; }\n  if (n == 3) s ^= 1; return s; }")
+    img = original(LOOP_H + orig, "aarch64-macho")
+    r = prove(img, "f", LOOP_H + rec, S(4, [8, 4]))
+    assert r.verdict != "PROVEN" and not (r.verdict == "BOUNDED" and r.bound >= 3), (r.verdict, r.bound, r.reason)
+
+
 # ------------------------------------------------- decode-check-review2 G3: cmpxchg writes its destination back
 
 CMPXCHG = "mov rcx, rdi; mov eax, esi; cmpxchg ecx, edx; mov rax, rcx; ret"

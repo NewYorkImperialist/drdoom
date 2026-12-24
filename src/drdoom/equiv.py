@@ -266,6 +266,7 @@ PROVEN, BOUNDED, COUNTEREXAMPLE, UNKNOWN, UNSUPPORTED, LOOP = (
 
 DEFAULT_LOOP_BOUND = 8
 MAX_LOOP_PAIRS = 1024           # path pairs (A x B) allowed before a loop proof retries with a smaller bound
+MAX_RECOVERED_BOUND = 127       # the most the recovered C is unrolled to keep a bound for the original (_check)
 
 # Work budgets (z3 rlimit units, see symex.FEASIBLE_RLIMIT; about 5M units per CPU second on an M1), so a
 # verdict does not depend on machine load. Margins over the largest use measured on the prover tests
@@ -1578,8 +1579,11 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     With loops, each version is unrolled until some instruction would run more than K+1 times; paths that
     go further are cut. Paths partition the inputs, so asking for a difference among the complete paths
     only is asking about exactly the inputs on which both versions stay within the bound. K is the largest of
-    loop_bound, loop_bound/2, ..., 1 whose path count does not explode (nor the pairs pass MAX_LOOP_PAIRS);
-    the verdict names the K used."""
+    loop_bound, loop_bound/2, ..., 1 whose path count does not explode (nor the pairs pass MAX_LOOP_PAIRS).
+    BOUNDED(K') is a claim about the original: every input on which it enters no instruction more than K'+1
+    times. K' is K unless an input within that reaches a cut of the recovered C, which picks its own trip counts;
+    then it is the largest smaller bound for which none does (_original_bound), or there is no claim (UNKNOWN).
+    The verdict names K'."""
     clear_caches()              # each proof builds its terms in the same order, whatever came before
     try:
         return _check(arch, a, b, sig, callee_sigs, rodata, timeout_ms, loop_bound, readonly, rlimit, site_sigs,
@@ -1672,6 +1676,31 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                       seconds=time.monotonic() - t0)
     assume = [f for _, f in named]
     names = [n for n, _ in named]
+    # BOUNDED is a claim about the original's trip counts (_original_bound). Where the recovered C is cut on
+    # inputs on which the original stays within K (a scalar loop against a vectorized one, say), unroll the
+    # recovered C further, while its paths stay few enough, so the claim keeps K for the original (else the
+    # answer is UNKNOWN below: a vectorized original against a scalar loop needs the C unrolled further than
+    # the pair budget allows, copy_bytes in tests/test_loops.py).
+    k_b, orig_bound = k, None
+    if ex_b.cuts and paths_a and paths_b:
+        orig_bound = _original_bound(assume, paths_a, ex_b.cuts, k, timeout_ms)
+        while orig_bound[0] != k and k_b < MAX_RECOVERED_BOUND:
+            kb2 = 2 * k_b + 1
+            ex_b2 = _Executor(Program(arch, b.code, b.base, b.parts), inputs, "B", callee_sigs, assume=assume,
+                              loop_bound=kb2, ret_two_regs=sig.ret_bytes > 8 and not sig.sret, site_sigs=site_sigs,
+                              call_refusal=call_refusal, ends=ends, self_sig=me, self_target=a.base,
+                              self_mode=self_mode, placement=placement, apple=apple)
+            try:
+                paths_b2 = ex_b2.run()
+            except (Unsupported, LoopFound):
+                rung_backstop = rung_backstop or ex_b2.backstop
+                break
+            rung_backstop = rung_backstop or ex_b2.backstop
+            if not paths_b2 or len(paths_a) * len(paths_b2) > MAX_LOOP_PAIRS or \
+                    (ex_b2.called & {a.base, b.base}):
+                break
+            ex_b, paths_b, k_b = ex_b2, paths_b2, kb2
+            orig_bound = _original_bound(assume, paths_a, ex_b.cuts, k, timeout_ms) if ex_b.cuts else (k, "", False, None)
     cuts = ex_a.cuts + ex_b.cuts
     facts = list(dict.fromkeys(line for t in sorted(ex_a.noreturn_targets | ex_b.noreturn_targets)
                                for line in ends.why(t)))
@@ -1770,26 +1799,32 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             smt2 = _note(smt2, "; The function calls itself in one version only: those calls are executed (unrolled).")
         verdict, reason, bound = PROVEN, "", None
         unreachable: list[z3.BoolRef] | None = None       # the cut paths, when no input reaches one
-        if ex_b.cuts and not ex_a.cuts:
-            # BOUNDED leaves out the inputs on which either version loops past K. When the original has no loop
-            # there at all, those are inputs only the recovered C's own loop picks out, and the bound would hide
-            # whatever it does on them: no claim (main review 5, F3). (With a loop in both, an input past K in
-            # either is outside the claim, as the label says.)
-            longer, long_backstop = _feasible(assume, ex_b.cuts, timeout_ms)
-            backstop = backstop or long_backstop
-            if longer:
-                return Result(UNKNOWN, f"only the recovered C loops (past the loop bound K={k} on some inputs, where "
-                              "the original has no loop), so a bounded proof would leave out exactly the inputs "
-                              "its loop picks out", paths=(len(paths_a), len(paths_b)),
-                              seconds=time.monotonic() - t0, backstop=backstop)
-            unreachable = [z3.Or(*[z3.And(*c) for c in ex_b.cuts])]     # the same query as the cut check below
-        elif cuts:
+        rebound: tuple[int, int] | None = None              # BOUNDED (K', K) resting on _original_bound's query
+        if cuts:
             reach, cut_backstop = _feasible(assume, cuts, timeout_ms)
             backstop = backstop or cut_backstop
-            if reach:
-                verdict, reason, bound = BOUNDED, bound_text(k), k
-            else:
+            if not reach:
                 unreachable = [z3.Or(*[z3.And(*c) for c in cuts])]
+            else:
+                # BOUNDED(K') is a claim about the original: proven for every input on which it runs no instruction
+                # more than K'+1 times. The proof leaves out the inputs on which either version is cut, and the
+                # recovered C picks its own trip counts: a loop only it has, or one taking more trips than the
+                # original's (loops-redteam F1, F1b; main review 5 F3, where the original has no loop at all), would
+                # hide whatever it does on inputs the original finishes within K. So K' is the largest bound at
+                # which no such input reaches a cut of the recovered C (none: no claim).
+                kk, why, guard_backstop, guard = orig_bound if ex_b.cuts else (k, "", False, None)
+                backstop = backstop or guard_backstop
+                if kk is None:
+                    return Result(UNKNOWN, f"the recovered C loops past the loop bound K={k} on inputs on which the "
+                                  f"original stays within it{why}, so a bounded proof would leave out inputs the "
+                                  "claim must cover", paths=(len(paths_a), len(paths_b)),
+                                  seconds=time.monotonic() - t0, backstop=backstop)
+                verdict, reason, bound = BOUNDED, bound_text(kk), kk
+                if guard is not None:
+                    extra["feasible_smt2"] = feasible_certificate(
+                        [(f"an input on which the original runs no instruction more than {kk + 1} times reaches a "
+                          f"path of the recovered C past its loop bound K={k_b}", [*assume, *guard])], names, about)
+                    rebound = (kk, k, k_b)
         if unreachable is not None:
             # PROVEN although paths were cut: the claim rests on no input reaching them. Say so in the header
             # (not BOUNDED) and export the query that shows it.
@@ -1802,9 +1837,12 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             ls, inst = _lemma_set(norm)
             original = _certificate(o, arch, a, b, False, note, rlimit, facts=facts, names=names, floats=floats,
                                     placement=placement)
-            extra.update(original_smt2=_unrolled(original, k) if unreachable is not None else original,
+            original = _unrolled(original, k) if unreachable is not None else original
+            extra.update(original_smt2=_rebounded(original, *rebound) if rebound else original,
                          lemmas_smt2=lemma_certificate(norm, about, ls),
                          link_smt2=link_certificate(norm, query, normalised, about, inst, ls))
+        if rebound:
+            smt2 = _rebounded(smt2, *rebound)
         relaxed, detail, twin_backstop = _relaxations(assume, twins, arch, sig, rlimit, timeout_ms)
         backstop = backstop or twin_backstop
         return Result(verdict, reason, paths=paths, seconds=time.monotonic() - t0, smt2=smt2,
@@ -2321,6 +2359,47 @@ def _friendly_model(s: z3.Solver, arch: Arch, inputs: Inputs, sig: Signature | N
     return m
 
 
+def _most_visits(p: PathResult) -> int:
+    """The most times this path entered any one instruction (symex counts every entry in its trace)."""
+    counts: dict[int, int] = {}
+    for a in p.trace:
+        counts[a] = counts.get(a, 0) + 1
+    return max(counts.values(), default=1)
+
+
+def _original_bound(assume: list[z3.BoolRef], paths_a: list[PathResult], cuts_b: list[list[z3.BoolRef]], k: int,
+                    timeout_ms: int | None = None) -> tuple[int | None, str, bool, list[z3.BoolRef] | None]:
+    """(K', why none, backstop, the unsat query): the largest K' <= k such that no input on which the original
+    completes with no instruction entered more than K'+1 times reaches one of the recovered C's cut paths
+    (cuts_b). None when there is none (the reason, when the solver gave up, in `why`). An unknown answer counts
+    as reaching (the bound then shrinks)."""
+    if not cuts_b:
+        return k, "", False, None
+    cut = z3.Or(*[z3.And(*c) for c in cuts_b])
+    most = [(_most_visits(p), p) for p in paths_a]
+    backstop, why, last = False, "", None
+    for kk in range(k, -1, -1):
+        within = [z3.And(*p.cond) for m, p in most if m <= kk + 1]
+        if not within:
+            break
+        if last == len(within):
+            continue                    # the same inputs as at kk + 1, which reach a cut
+        last = len(within)
+        guard = [cut, z3.Or(*within)]
+        s = budget(z3.Solver(), CUT_RLIMIT, timeout_ms)
+        s.add(*assume, *guard)
+        t0 = time.monotonic()
+        r = s.check()
+        if r == z3.unknown:
+            backstop = backstop or hit_backstop(s, time.monotonic() - t0, timeout_ms)
+            why = f" (or the solver could not tell: {s.reason_unknown()})"
+        if r == z3.unsat:
+            return (kk if kk > 0 else None), why, backstop, guard
+        if kk == 0:
+            break
+    return None, why, backstop, None
+
+
 def _feasible(assume: list[z3.BoolRef], cuts: list[list[z3.BoolRef]],
               timeout_ms: int | None = None) -> tuple[bool, bool]:
     """(can any input reach a cut path?, the answer came from the wall-clock backstop). Unknown counts as
@@ -2548,6 +2627,24 @@ def _unrolled(smt2: str | None, k: int) -> str | None:
         if ln.startswith("; BOUNDED: "):
             out += [f"; UNROLLED: K={k}. Paths past that bound are left out, and no input reaches one:",
                     "; <name>.feasible.smt2 asks for such an input (unsat), so unsat here covers every input."]
+        elif not ln.startswith("; Paths past that bound are left out"):
+            out.append(ln)
+    return "\n".join(out)
+
+
+def _rebounded(smt2: str | None, kk: int, k: int, k_b: int) -> str | None:
+    """A BOUNDED certificate whose claim is for the original at K' = kk, the query's paths unrolled to K = k (the
+    original) and k_b (the recovered C): its header says so, and points at the query the claim also rests on
+    (<name>.feasible.smt2)."""
+    if smt2 is None:
+        return None
+    out = []
+    for ln in smt2.split("\n"):
+        if ln.startswith("; BOUNDED: "):
+            out += [f"; BOUNDED: {bound_text(kk)}.",
+                    f"; Paths past K={k} are left out (the recovered C's past K={k_b}).",
+                    "; <name>.feasible.smt2 asks for an input on which the original stays within the bound",
+                    f"; (K={kk}) and the recovered C goes past its own (unsat), so unsat here covers those inputs."]
         elif not ln.startswith("; Paths past that bound are left out"):
             out.append(ln)
     return "\n".join(out)

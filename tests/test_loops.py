@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from drdoom import equiv
-from drdoom.equiv import BOUNDED, COUNTEREXAMPLE, LOOP, PROVEN, check_lemmas
+from drdoom.equiv import BOUNDED, COUNTEREXAMPLE, LOOP, PROVEN, UNKNOWN, check_lemmas
 from drdoom.symex import Signature as S
 from tests.helpers import _pair, original, prove_and_replay
 
@@ -41,7 +41,11 @@ def orig(request):
     return original(TARGET, request.param)
 
 
-@pytest.mark.parametrize("name", list(LOOP_CASES))
+# copy_bytes: the original is vectorized (16 to 64 bytes a trip), the recovered C's loop is not (below).
+BOUNDED_CASES = [n for n in LOOP_CASES if n != "copy_bytes"]
+
+
+@pytest.mark.parametrize("name", BOUNDED_CASES)
 def test_correct_loop_is_bounded(orig, name):
     sig, good, _ = LOOP_CASES[name]
     r, _, fuzz_fail = prove_and_replay(orig, name, H + good, sig, {}, [], fuzz=100)
@@ -53,6 +57,16 @@ def test_correct_loop_is_bounded(orig, name):
         # Every lemma checks, even on unrolled loops (whose width-changing rewrites are split, see lemmas()).
         n, bad = check_lemmas(r.lemmas_smt2, timeout_ms=2000)
         assert n and not bad, bad
+
+
+def test_vectorized_loop_against_a_byte_loop_is_not_bounded(orig):
+    """BOUNDED(K) is a claim about the original's trips (loops-redteam F1b). Where the vectorized original stays
+    within K (one trip copies 16 to 64 bytes), the recovered C's byte loop runs up to a trip a byte: unrolled as
+    far as the path budget allows (equiv.MAX_LOOP_PAIRS) it still stops short, so no bound is claimed (it was
+    BOUNDED before, leaving out inputs the claim covered)."""
+    sig, good, _ = LOOP_CASES["copy_bytes"]
+    r = _pair(orig, "copy_bytes", H + good, sig, {}, []).prove()
+    assert r.verdict == UNKNOWN and "loops past the loop bound" in r.reason, (r.verdict, r.reason)
 
 
 @pytest.mark.parametrize("name", list(LOOP_CASES))
@@ -156,9 +170,13 @@ def test_loop_bound_is_chosen_bottom_up(monkeypatch, name, k):
     monkeypatch.setattr(equiv.Differ, "parts", stop)
     with pytest.raises(_StopAfterSymex) as e:
         pair.prove()
-    tried = sorted({b for b, _, _ in runs})
+    tried = sorted({b for b, tag, _ in runs if tag == "A"})
     too_big = [b for b in tried if b > k]
     assert len(too_big) <= 1 and max(tried) <= 2 * k, runs
-    # the query is built from the paths of bound k
+    # Past the rungs, only the recovered C unrolled further, to keep K for the original (equiv._original_bound;
+    # copy_bytes' byte loop against the vectorized original).
+    deeper = {b for b, tag, _ in runs if tag == "B" and b not in tried}
+    assert all(b > k for b in deeper), runs
+    # the query is built from the original's paths of bound k
     ia, ib = e.value.args
-    assert ia in made[k, "A"] and ib in made[k, "B"], (runs, k)
+    assert ia in made[k, "A"] and any(ib in made.get((b, "B"), ()) for b in {k} | deeper), (runs, k)

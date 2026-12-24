@@ -52,7 +52,7 @@ class FuzzReport:
     # Why the other runs said nothing: {short reason (replay.LIMIT_*, replay.BOTH_FAILED): runs}.
     inconclusive: dict[str, int] = field(default_factory=dict)
     # The failing run: the most times any one instruction ran, (original, recovered). The prover's loop bound
-    # K covers runs where no instruction runs more than K + 1 times (within_bound).
+    # K covers runs where no instruction of the original runs more than K + 1 times (within_bound).
     max_visits: tuple[int, int] | None = None
     # A floating-point value the runs didn't compare (no float layout, an x87 value...): then no TESTED, however
     # many runs agree (review X1).
@@ -90,9 +90,10 @@ class FuzzReport:
             and not self.machine
 
     def within_bound(self, bound: int) -> bool:
-        """Whether the failing run stayed inside a loop bound of `bound` iterations in both versions: then a
-        BOUNDED proof covers it, and the difference is a prover bug, not an input past the bound."""
-        return self.max_visits is not None and max(self.max_visits) <= bound + 1
+        """Whether the failing run stayed inside a loop bound of `bound` iterations in the original: then a
+        BOUNDED proof covers it (the claim is about the original's trip counts, whatever the recovered C's,
+        equiv._original_bound), and the difference is a prover bug, not an input past the bound."""
+        return self.max_visits is not None and self.max_visits[0] <= bound + 1
 
     def to_dict(self) -> dict:
         d = {"runs": self.runs, "conclusive": self.conclusive, "failure": self.failure or None,
