@@ -1391,7 +1391,8 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
     # verdict rests on them as a labelled proof does, so it says so.
     labels = f"; assumes {'; '.join(fz.assumes)}" if fz.assumes else ""
     if fz.enough:
-        rep.verdict, rep.detail = TESTED, f"{why}; {agree}{labels}"
+        # The runs not counted, and why (a run that reached code the prover refused as no C function among them).
+        rep.verdict, rep.detail = TESTED, f"{why}; {agree}{inconclusive_text(fz.inconclusive)}{labels}"
     elif fz.float_blind:
         rep.verdict, rep.detail = UNKNOWN, f"{why}; {agree}, but {fz.float_blind}{labels}"
     else:

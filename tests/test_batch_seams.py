@@ -4,6 +4,8 @@ F1: the literal-address check read only a function's main part, while the prover
 number that only the cold part computes was not compared with the symbol the recovered C names.
 F2: the tail-jump target check (symex.borrowed_state) took only STORE ops as stores; x86 `mov [rip+g], eax`
 lifts to a COPY into ram, so a target that stores a leftover register into a global was not refused."""
+import dataclasses
+import random
 from pathlib import Path
 
 from drdoom import binfmt, build, contract, pipeline, verify
@@ -83,6 +85,46 @@ def test_f2_jump_target_storing_a_leftover_to_a_global_is_refused(tmp_path):
                           base=build.recompile_base(img), abi=contract.abi_of(img), workdir=tmp_path / "rec")
     res = verify.Pair(img, entry, code, rec, Signature(4, [4]), {}, "f").prove()
     assert res.verdict != "PROVEN", res.reason
+
+
+# F3: the prover refuses the jump to `frag` (it stores RAX, which f left there, through the pointer), so the
+# pipeline falls back to random testing. The runs modelled `frag` as a callee, as the prover would not, and
+# never ran it, so recovered C that calls it agreed on every run (200/200) though on hardware it stores junk.
+FRAG_PTR = FRAG.replace("movl %eax, err_code(%rip)", "movl %eax, (%rsi)")
+PTR_SIG = Signature(4, [4, 8])
+
+
+def _frag_pair(tmp_path, c: str) -> verify.Pair:
+    img = _link(FRAG_PTR, tmp_path / "o", pie=False)
+    entry, code = img.function_bytes("f")
+    rec = build.recompile(c, "f", img.arch, {"FRAG": entry + len(code)}, base=build.recompile_base(img),
+                          abi=contract.abi_of(img), workdir=tmp_path / "rec")
+    return verify.Pair(img, entry, code, rec, PTR_SIG, {}, "f")
+
+
+def test_f3_runs_reaching_a_refused_jump_target_are_not_counted(tmp_path):
+    from drdoom import replay
+    pair = _frag_pair(tmp_path, "extern int FRAG(int, int *);\n"
+                                "int f(int x, int *p) { if (x < 0) return FRAG(x, p); return x + 1; }\n")
+    res = pair.prove()
+    assert res.verdict == "UNSUPPORTED" and "not a C function" in res.reason, (res.verdict, res.reason)
+    rep = pair.fuzz(200)
+    assert rep.ok, rep.failure
+    dropped = rep.inconclusive.get(replay.LIMIT_REFUSED, 0)
+    assert dropped > 0 and rep.conclusive + sum(rep.inconclusive.values()) == rep.runs, rep.to_dict()
+    # The dropped runs are those with a negative x, where the original jumps to frag.
+    sc = replay.random_scenario(pair.arch, random.Random(1))
+    diffs, conclusive = pair.run(dataclasses.replace(sc, regs={**sc.regs, "RDI": 0xFFFFFFFF}, sampler=None))
+    assert not diffs and not conclusive
+    assert pipeline.inconclusive_text(rep.inconclusive).endswith(f"{replay.LIMIT_REFUSED} ({dropped})")
+
+
+def test_f3_a_difference_before_the_refused_target_still_counts(tmp_path):
+    """Recovered C that does not go to frag where the original does differs (in the calls), as before: a run
+    that differs is never dropped for reaching refused code."""
+    pair = _frag_pair(tmp_path, "int f(int x, int *p) { if (x < 0) { *p = 6; return 7; } return x + 1; }\n")
+    rep = pair.fuzz(200)
+    assert not rep.ok
 
 
 # Red team of the attribute checks (spike/patches/burn/attr-redteam.md, finding 1): a Unicode space before `#`

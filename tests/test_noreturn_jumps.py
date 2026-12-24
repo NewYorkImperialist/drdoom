@@ -340,6 +340,34 @@ def test_jump_to_an_unnamed_noreturn_fragment_is_refused(target):
     assert res.verdict == equiv.UNSUPPORTED and "not known to be a function" in res.reason, (res.verdict, res.reason)
 
 
+def test_runs_reaching_an_unnamed_noreturn_fragment_are_not_counted(target):
+    """Random testing after the refusal above (review F3): the runs stop at the fragment in both versions, as at
+    a call that never returns, so recovered C calling it agreed on every run, though the fragment stores a
+    register only the original sets. Those runs say nothing now."""
+    from drdoom import replay
+    # The fragment stores a register no call passes (x86: r10d for SPLIT's r8d), so the calls compare equal.
+    image = _build(_split_asm(target, ".Lfragment", False).replace("%r8d", "%r10d"), target, suffix=".s")
+    entry, code = image.function_bytes("f")
+    rec = build.recompile(REC_DECLS + "extern void FRAG(void);\nint f(int x) { if (x < 0) FRAG(); return x + 1; }",
+                          "f", image.arch, {"FRAG": entry + len(code)}, base=build.recompile_base(image),
+                          abi=contract.abi_of(image))
+    pair = verify.Pair(image, entry, code, rec, INT1, {}, "f")
+    assert pair.prove().verdict == equiv.UNSUPPORTED
+    rep = pair.fuzz(100)
+    assert rep.ok, rep.failure
+    assert rep.inconclusive.get(replay.LIMIT_REFUSED, 0) > 0, rep.to_dict()
+
+
+def test_runs_reaching_an_unwinding_callee_are_not_counted(target):
+    """pthread_exit unwinds through f, which the prover refuses; random testing stopped there and agreed."""
+    from drdoom import replay
+    src = "void f(int x) { if (x) pthread_exit(0); err_code = 1; }"
+    pair = _pair(_build(src, target), src, VOID1)
+    rep = pair.fuzz(60)
+    assert rep.ok, rep.failure
+    assert rep.inconclusive.get(replay.LIMIT_REFUSED, 0) > 0 and not rep.enough, rep.to_dict()
+
+
 @pytest.mark.parametrize("target", list(ARCHES))
 def test_gcc_cold_part(target):
     arch = ARCHES[target]

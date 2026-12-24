@@ -70,6 +70,18 @@ def test_enough_conclusive_runs_is_tested(x86, tmp_path, monkeypatch):
     assert f"{verify.MIN_CONCLUSIVE} of 60 random runs ran to completion and agree" in f.detail
 
 
+def test_tested_says_how_many_runs_reached_refused_code(x86, tmp_path, monkeypatch):
+    """Runs that reached code the prover refused as no C function are not counted (review F3); TESTED says how
+    many there were."""
+    no_proof(monkeypatch)
+    fuzz_gives(monkeypatch, runs=200, conclusive=175, inconclusive={replay.LIMIT_REFUSED: 25})
+    report, _, _ = run(x86, ["rotl32"], {"rotl32": [good("rotl32")]}, tmp_path)
+    (f,) = report.functions
+    assert f.verdict == pipeline.TESTED
+    assert f"175 of 200 random runs ran to completion and agree; the other runs said nothing: " \
+           f"{replay.LIMIT_REFUSED} (25)" in f.detail, f.detail
+
+
 # -- BOUNDED, then a random-testing difference --------------------------------------------------------------
 
 

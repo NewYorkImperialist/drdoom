@@ -84,6 +84,10 @@ LIMIT_HIGH = "memory above the emulator's 52-bit addresses"
 LIMIT_MAP = "emulator could not use a page it mapped"
 LIMIT_EXCEPTION = "memory access raised a CPU exception in the emulator"
 LIMIT_FRAME = "callee views of the two frames the emulator could not match"
+# A run reached code the prover refuses to take for a callee (execute's `refused`): a fragment of a function
+# rather than a C function, say. Modelling it as one hides what it does with what its jumper left (review F3),
+# so two runs that agree there say nothing (refused_reason).
+LIMIT_REFUSED = "reached code the prover refuses to take for a C function"
 BOTH_FAILED = "both versions faulted or ran out of steps"
 
 # Faults the prover models, so two runs that both stop with one are still compared (review F5).
@@ -148,6 +152,9 @@ class Run:
     tail: bool = False
     # The run ended at a call to a callee that never returns (never_returns): the last event.
     noreturn: bool = False
+    # The first address the run reached that the prover refuses to take for a callee (execute's `refused`), and
+    # why: the run modelled it as one all the same.
+    refused: str | None = None
     # Of each call to a callee with no Signature, or with a variadic one: where each argument register's value
     # comes from, one (kind, index of the call that left it) per register of Arch.arg_regs, kind as
     # symex.CallEvent.reg_origin (ENTRY / CLOBBER / CLOBBER2 / RESULT2 / SET). compare() leaves out what
@@ -295,6 +302,30 @@ _A64_FLAGS = {"NG": 31, "ZR": 30, "CY": 29, "OV": 28}
 _X86_FLAGS = {"CF": 0, "PF": 2, "AF": 4, "ZF": 6, "SF": 7, "DF": 10, "OF": 11}
 
 
+def _x86_call_ends(before: bytes, back: int, target: int) -> bool:
+    """Whether the 15 bytes `before` the address `back` end with an x86 call that can go to `target`: a direct
+    `call rel32` to it, or an indirect `call r/m64` (FF /2) of exactly the length that ends there."""
+    if before[-5] == 0xE8 and (back + int.from_bytes(before[-4:], "little", signed=True)) & MASK64 == target:
+        return True
+    for n in range(2, 8):                       # FF, ModRM, then SIB and displacement: 2 to 7 bytes
+        op, modrm = before[-n], before[-n + 1]
+        if op != 0xFF or (modrm >> 3) & 7 != 2:
+            continue
+        mod, rm = modrm >> 6, modrm & 7
+        size = 2
+        if mod != 3:
+            if rm == 4:
+                size += 1
+                if mod == 0 and n > 2 and before[-n + 2] & 7 == 5:
+                    size += 4
+            elif mod == 0 and rm == 5:
+                size += 4
+            size += 1 if mod == 1 else 4 if mod == 2 else 0
+        if size == n:
+            return True
+    return False
+
+
 def _merge(ranges) -> list[tuple[int, int]]:
     out: list[list[int]] = []
     for lo, hi in sorted(r for r in ranges if r[0] < r[1]):
@@ -310,11 +341,16 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             protect: list[tuple[int, int]] = (), fixed: list[tuple[int, int]] | None = None,
             readonly: list[tuple[int, int]] = (), count_visits: bool = False,
             floats: FloatLayout | None = None, side: str = "original",
-            never_returns: Callable[[int], bool] | None = None, max_calls: int | None = None) -> Run:
+            never_returns: Callable[[int], bool] | None = None, max_calls: int | None = None,
+            refused: Callable[[int, bool], str | None] | None = None) -> Run:
     """Run one function on a scenario.
 
     never_returns(address): the callee at address never returns (the prover's answer, noreturn.PathEnds, from
     the original): the run stops at a call to it.
+
+    refused(address, jump): why the prover would not take the code at address, reached by a call (jump False)
+    or by a jump out of the code (True), for a C function, or None (verify.Pair.target_refusal). The run still
+    models it as a callee, and notes the first such address in Run.refused (refused_reason).
 
     side: "original" or "recompiled", the version this is (a counterexample's per-version junk, ret_junk).
 
@@ -756,6 +792,31 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             return (hit[1], hit[2]) if hit[0] == value and hit[1] != SET else (SET, None)
         return (ENTRY, None) if value == entry_args[name] else (SET, None)
 
+    def in_code(a: int) -> bool:
+        return any(lo <= a < hi for lo, hi in code)
+
+    def called(mu_, address: int) -> bool:
+        """Whether control reached `address` by a call from the code: the return address the call left (x86: at
+        the stack pointer; arm64: in x30) is in the code, right after a call that can go there. Anything else
+        is a jump (as the prover takes it), which `refused` is asked about as one."""
+        try:
+            if x86:
+                back = int.from_bytes(mu_.mem_read(mu_.reg_read(ids["RSP"]), 8), "little")
+                return in_code(back) and _x86_call_ends(bytes(mu_.mem_read(back - 15, 15)), back, address)
+            back = mu_.reg_read(ids["x30"])
+            if not in_code(back):
+                return False
+            w = int.from_bytes(mu_.mem_read(back - 4, 4), "little")
+        except uc.UcError:
+            return False
+        if w & 0xFC000000 == 0x94000000:        # bl: the target is in the instruction
+            off = (w & 0x3FFFFFF) - ((w & 0x2000000) << 1)
+            return (back - 4 + 4 * off) & MASK64 == address
+        if w & 0xFFFFFC1F == 0xD63F0000:        # blr Xn: Xn still holds the target
+            n = (w >> 5) & 31
+            return n != 31 and mu_.reg_read(ids[f"x{n}"]) == address
+        return False
+
     def on_callee(mu_, address, size, user):
         fetch_failed[0] = None
         if address == ret_target:               # returned (emu_start stops here too)
@@ -766,6 +827,10 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             run.out_of_steps = True
             mu_.emu_stop()
             return
+        if refused is not None and run.refused is None:
+            why = refused(address, not called(mu_, address))
+            if why:
+                run.refused = f"the {side} version reached {address:#x}: {why}"
         sig = callee_sigs.get(address)
         sizes = sig.arg_bytes if sig else [8] * len(arch.arg_regs)
         if sig is not None and sig.variadic:            # as symex._call_args: all registers, and AL
@@ -1377,6 +1442,17 @@ def inconclusive_reason(a: Run, b: Run) -> tuple[str, str] | None:
             and not (a.fault_kind in _MODELLED_FAULTS and b.fault_kind in _MODELLED_FAULTS):
         return BOTH_FAILED, f"original: {a.error}; recovered: {b.error}"
     return None
+
+
+def refused_reason(a: Run, b: Run, diffs: list[str]) -> tuple[str, str] | None:
+    """(LIMIT_REFUSED, detail) when two runs that compare equal (no `diffs`) reached code the prover refuses
+    to take for a callee (Run.refused): both modelled it as one, so their agreement there says nothing (review
+    F3). A difference found all the same still counts: what the versions did up to that code, or one of them
+    not going there, is compared as the prover would (a wrong difference only rejects the C)."""
+    if diffs:
+        return None
+    why = a.refused or b.refused
+    return None if why is None else (LIMIT_REFUSED, why)
 
 
 def conclusive(a: Run, b: Run) -> bool:
