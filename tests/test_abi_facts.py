@@ -15,12 +15,14 @@ from drdoom import abi_facts as af
 from drdoom import build
 from drdoom.arch import AARCH64, X86_64
 from drdoom.symex import Signature
-from tests.helpers import clang_major
+from tests.helpers import clang_major, clang_marks_indirect_args
 
-# abi_facts knows "a pointer to the caller's copy" by the IR attribute dead_on_return, which LLVM 21 added.
-# On an older clang these struct arguments are reported as class "int": the same register, a wrong label.
-NEEDS_DEAD_ON_RETURN = clang_major() < 21
-NO_DEAD_ON_RETURN = "known gap: clang < 21 writes no dead_on_return, so the class reads as int, not indirect"
+# abi_facts knows "a pointer to the caller's copy" by the IR attribute dead_on_return. A clang that doesn't
+# write it there (Ubuntu's 18 to 21) gets these struct arguments reported as class "int": the same register
+# and width, so the same comparison, but a wrong label in report.json, and a call site that passes one loses
+# its "pointer to a copy" reason, so it is not refused up front (the prover's frame model still covers the copy).
+NEEDS_DEAD_ON_RETURN = not clang_marks_indirect_args()
+NO_DEAD_ON_RETURN = "known gap: this clang writes no dead_on_return, so the class reads as int, not indirect"
 
 X, A, APL = (X86_64, "sysv"), (AARCH64, "aapcs64"), (AARCH64, "apple-arm64")
 STRUCTS = """
