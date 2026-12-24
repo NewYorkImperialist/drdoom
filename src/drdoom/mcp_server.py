@@ -26,6 +26,7 @@ import dataclasses
 import difflib
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import os
@@ -136,6 +137,9 @@ _LABEL_OF_KIND = {"counterexample": "COUNTEREXAMPLE", "build error": "BUILD ERRO
 REJECTED, BUILD_ERROR = "REJECTED", "BUILD_ERROR"   # report.json verdicts of attempts drdoom's checks or clang refused
 _VERDICT_OF_KIND = {"build error": BUILD_ERROR, "lint": REJECTED}
 REPORT_VERDICTS = (*pipeline.VERDICTS, REJECTED, BUILD_ERROR)
+# A result's certificate files: <stem><suffix>. The recursion side conditions are listed in case CERT_SUFFIXES
+# does not name them.
+CERT_FILES = tuple(dict.fromkeys((*pipeline.CERT_SUFFIXES, ".recursion.smt2")))
 
 INSTRUCTIONS = """\
 drdoom recovers C from a stripped binary and checks it: for each function you write C, drdoom recompiles \
@@ -202,7 +206,8 @@ class FunctionState:
     status: str = "todo"                   # todo | proven | proven_assuming | bounded | ... | counterexample | build_error
     attempts: int = 0                      #   | rejected | blocked | prover_bug
     feedback: str = ""                     # the last attempt's repair feedback ("" if it passed)
-    stem: str | None = None                # file stem of <stem>.c / <stem>.smt2 in out_dir
+    stem: str | None = None                # file stem of <stem>.c / <stem>.smt2 in out_dir: this function owns
+                                           #   those files, and no other function writes or deletes them
     restored: bool = False                 # rep came from report.json, not checked in this session
     accepted_round: int | None = None      # the attempt behind the standing accepted result (its scratch is kept)
     unlisted: list[int] = field(default_factory=list)   # blocked: the calls with no listed callee
@@ -519,20 +524,41 @@ class Session:
         log.info("scratch trim: %s", note)
         return note
 
+    def stem_files(self, stem: str) -> list[Path]:
+        """Every file a result with this stem may have in out_dir."""
+        return [self.out.file(f"{stem}.c", pipeline.ATTEMPTS),
+                *(self.out.file(f"{stem}{ext}") for ext in (".c", *CERT_FILES))]
+
+    def free_stem(self, e: int, name: str) -> str:
+        """A file stem for function `e`: from `name`, owned by no other function of this session and with no
+        file on disk that `e` does not own (a file another session or binary left there). The first that is
+        free of `name`, `name_<entry>`, `name_<entry>_2`, ...; `e`'s own stem counts as free."""
+        own = (self.states[e].stem or "").casefold()
+        # casefold: on a case-insensitive volume (the macOS default) Decode.c and decode.c are one file.
+        taken = {s.stem.casefold() for k, s in self.states.items() if k != e and s.stem}
+        base = outdir.file_stem(name)
+        for i in itertools.count(1):
+            stem = base if i == 1 else f"{base}_{e:x}" if i == 2 else f"{base}_{e:x}_{i - 1}"
+            if stem.casefold() in taken:
+                continue
+            if stem.casefold() == own or not any(os.path.lexists(p) for p in self.stem_files(stem)):
+                return stem
+        raise AssertionError("unreachable")
+
+    def unlink_stem(self, stem: str) -> None:
+        """Delete the files of a stem the caller owns (`FunctionState.stem`)."""
+        self.out.unlink(f"{stem}.c", sub=pipeline.ATTEMPTS)
+        for ext in (".c", *CERT_FILES):
+            self.out.unlink(f"{stem}{ext}")
+
     def _save(self, e: int, rep: FunctionReport, cand: ScribeResult) -> None:
         """Write <stem>.c for an accepted verdict, else attempts/<stem>.c (and <stem>.smt2 when PROVEN or
         BOUNDED); callers get the recovered name and prototype."""
         f, st = self.funcs[e], self.states[e]
-        stem = outdir.file_stem(cand.name or self.shown(e))
-        # casefold: on a case-insensitive volume (the macOS default) Decode.c and decode.c are one file.
-        taken = {s.stem.casefold() for k, s in self.states.items() if k != e and s.stem}
-        if stem.casefold() in taken:
-            stem = f"{stem}_{e:x}"
+        stem = self.free_stem(e, cand.name or self.shown(e))
         if st.stem and st.stem != stem:
-            self.out.unlink(f"{st.stem}.c", sub=pipeline.ATTEMPTS)
-            for ext in (".c", *pipeline.CERT_SUFFIXES):
-                self.out.unlink(f"{st.stem}{ext}")
-        st.stem = stem
+            self.unlink_stem(st.stem)
+        st.stem = stem                       # e owns <stem>.* from now on: only e's results write or delete them
         accepted = rep.verdict in pipeline.ACCEPTED
         text = pipeline.c_header(rep.verdict, cand.name, self.shown(e), e, rep, stem) + cand.c_source.rstrip() + "\n"
         rep.c_file = str(self.out.write_text(f"{stem}.c", text, sub=None if accepted else pipeline.ATTEMPTS))
@@ -541,7 +567,7 @@ class Session:
             cert = pipeline.write_certificate(rep, self.out, stem, self.build(), cand.c_source)
             rep.detail = f"certificate {cert.name}; {rep.detail}"
         else:
-            for suffix in pipeline.CERT_SUFFIXES:
+            for suffix in CERT_FILES:
                 self.out.unlink(f"{stem}{suffix}")
         if rep.verdict not in FINAL:
             # A failed attempt's name and prototype are not given to callers: they would be told to call a
