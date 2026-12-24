@@ -156,6 +156,9 @@ def at_least_as_strong(new: FunctionReport, old: FunctionReport) -> bool:
         return isinstance(runs(new), int) and (not isinstance(runs(old), int) or runs(new) >= runs(old))
     return True
 DONE = tuple(v.lower() for v in FINAL)             # statuses that need no more work
+# A done function whose proof was against a callee name or prototype that no longer stands (a callee was
+# re-proven under another): it keeps its result and its own name and prototype, but needs resubmitting.
+STALE = "stale"
 _STATUS_OF_KIND = {"counterexample": "counterexample", "build error": "build_error", "lint": "rejected"}
 _LABEL_OF_KIND = {"counterexample": "COUNTEREXAMPLE", "build error": "BUILD ERROR", "lint": "REJECTED"}
 REJECTED, BUILD_ERROR = "REJECTED", "BUILD_ERROR"   # report.json verdicts of attempts drdoom's checks or clang refused
@@ -237,6 +240,10 @@ class FunctionState:
     unlisted: list[int] = field(default_factory=list)   # blocked: the calls with no listed callee
     hint: str = ""                         # the last attempt's closest callee names, for next_step
     session_attempts: int = 0              # this session's attempts that were the C's fault (the limit's count)
+    # The recovered callees' (name, prototype) the standing result was checked against, by address; and the
+    # callees whose name or prototype has changed since (status STALE).
+    contract: dict[int, tuple[str, str]] = field(default_factory=dict)
+    stale: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -416,7 +423,8 @@ class Session:
         prototype) or not yet (Ghidra's guess)."""
         f = self.funcs[e]
         callees = [dataclasses.replace(c, recovered=c.address in self.pipe.recovered
-                                       and c.address in self.states and self.states[c.address].status in DONE)
+                                       and c.address in self.states
+                                       and self.states[c.address].status in (*DONE, STALE))
                    for c in self.pipe._callees(f)]
         return pipeline.build_request(self.image.arch.name, f, callees), callees
 
@@ -498,7 +506,8 @@ class Session:
                 rep.verdict = _VERDICT_OF_KIND.get(check.kind, FAILED)
                 rep.detail = f"{check.kind}: {rep.rounds[-1].detail[:200] if rep.rounds else ''}"
         old = st.rep
-        keep_old = old is not None and old.verdict in FINAL and not at_least_as_strong(rep, old)
+        keep_old = (old is not None and old.verdict in FINAL and st.status != STALE
+                    and not at_least_as_strong(rep, old))
         if keep_old:
             old.rounds = rep.rounds          # the history still records the attempt
         else:
@@ -510,12 +519,26 @@ class Session:
                          else "blocked" if st.unlisted
                          else _STATUS_OF_KIND.get(check.kind, "failed"))
             st.hint = callee_hint(check, callees)
+            final = check.done and rep.verdict in FINAL
+            st.contract = {c.address: (c.name, c.prototype) for c in callees if c.recovered} if final else {}
+            st.stale = []
             self._save(e, rep, cand)
+            self.mark_stale_callers(e)
         self.write_report()
         if (Path(self.work.name) / f"{e:x}-{rnd}").is_dir():
             self.rounds_made[(e, rnd)] = None
         self.scratch_note = self.trim_scratch()
         return rep, check, st
+
+    def mark_stale_callers(self, e: int) -> None:
+        """Mark STALE every done function whose result was checked against a name or prototype of callee `e`
+        that is no longer e's standing one (e re-proven under another, or no longer done)."""
+        now = self.pipe.recovered.get(e) if self.states[e].status in (*DONE, STALE) else None
+        for k, other in self.states.items():
+            if k != e and other.status in DONE and e in other.contract and other.contract[e] != now:
+                other.status = STALE
+                if e not in other.stale:
+                    other.stale.append(e)
 
     def probe_build(self) -> str | None:
         """Compile PROBE_C the way candidates are compiled: None if it builds, else what failed."""
@@ -643,6 +666,8 @@ class Session:
                 fd.pop(k, None)
         d.update(source="drdoom mcp", sha256=self.sha256,
                  status={f"{e:#x}": self.states[e].status for e in self.order},
+                 callee_contracts={f"{e:#x}": {f"{a:#x}": list(np) for a, np in self.states[e].contract.items()}
+                                   for e in self.order if self.states[e].contract},
                  todo=[f"{e:#x}" for e in self.order if self.states[e].status == "todo"])
         return d
 
@@ -695,6 +720,7 @@ class Session:
             log.warning("ignored unsigned or modified %s", self.out.file("report.json"))
             return 0
         status = doc.get("status") if isinstance(doc.get("status"), dict) else {}
+        contracts = doc.get("callee_contracts") if isinstance(doc.get("callee_contracts"), dict) else {}
         functions = doc.get("functions") if isinstance(doc.get("functions"), list) else []
         n = 0
         dropped: list[str] = []
@@ -713,7 +739,8 @@ class Session:
             rep.orig_name = self.shown(e)           # an older report may hold the raw symbol
             st.rep, st.attempts, st.restored = rep, rep.attempts, True
             if rep.verdict in FINAL:
-                st.status = rep.verdict.lower()
+                st.status = STALE if status.get(f"{e:#x}") == STALE else rep.verdict.lower()
+                st.contract = _restored_contract(contracts.get(f"{e:#x}"))
             else:
                 old = status.get(f"{e:#x}")
                 st.status = old if old in _NONFINAL_STATUS else "failed"
@@ -747,6 +774,8 @@ class Session:
                 except cproto.PrototypeError:
                     pass
             n += 1
+        for e in self.order:                 # a callee whose record was not used no longer has that contract
+            self.mark_stale_callers(e)
         if dropped:
             shown = "; ".join(dropped[:10]) + (f"; and {len(dropped) - 10} more" if len(dropped) > 10 else "")
             self.restore_note = (f"{len(dropped)} result(s) in report.json were not used, because their files in "
@@ -1042,6 +1071,20 @@ def normal_prototype(prototype: str) -> str:
     if not _plain_prototype(out):
         raise ToolError("prototype must be one line of plain C: printable ASCII, no string or character literals, "
                         "no preprocessor text or backslashes (comments are dropped). Nothing was checked.")
+    return out
+
+
+def _restored_contract(raw: Any) -> dict[int, tuple[str, str]]:
+    """A FunctionState.contract from report.json's callee_contracts entry; entries of the wrong shape (or with a
+    name or prototype that is not plain) are left out."""
+    out: dict[int, tuple[str, str]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for addr, np in raw.items():
+        if (isinstance(addr, str) and re.fullmatch(r"0x[0-9a-f]{1,16}", addr) and isinstance(np, list)
+                and len(np) == 2 and all(isinstance(x, str) for x in np) and _NAME_OK.fullmatch(np[0])
+                and _plain_prototype(np[1])):
+            out[int(addr, 16)] = (np[0], np[1])
     return out
 
 
@@ -1474,6 +1517,8 @@ def status_text(st: FunctionState) -> str:
     """A function's status as shown: the verdict with its K or assumption when it is done."""
     if st.status in DONE and st.rep is not None:
         return pipeline.verdict_text(st.rep)
+    if st.status == STALE and st.rep is not None:
+        return f"STALE (was {pipeline.verdict_text(st.rep)}; a callee's name or prototype changed since: resubmit)"
     return _STATUS_TEXT.get(st.status, st.status)
 
 
@@ -1642,7 +1687,8 @@ def create_server(store: Store | None = None) -> MCPServer:
         prototypes. `next` is the function to do next. Status per function: todo; done: proven,
         proven_assuming, bounded, bounded_assuming, tested, unknown; not done: counterexample, build_error,
         rejected (another attempt, at most 4 in all), blocked (calls a function missing from <callees>: no C
-        can pass yet, move on), failed and prover_bug (drdoom problems: move on).
+        can pass yet, move on), failed and prover_bug (drdoom problems: move on), stale (was done, but a
+        callee it calls was re-proven under another name or prototype since: resubmit it).
         `verdict_text` is the status as it must be shown, with the loop bound K or the assumption: the
         _assuming ones are proven only if callers and callees use values as the declared types say. A
         SETUP ERROR (Ghidra, Java) is not a problem with the binary: show the user the command it names.
@@ -1710,6 +1756,11 @@ def create_server(store: Store | None = None) -> MCPServer:
                 head.append(f"Already {pipeline.verdict_text(st.rep)} as {st.rep.prototype}"
                             + (" (restored from report.json, not re-checked)" if st.restored else "")
                             + ". Resubmit only for a stronger verdict; a weaker result will not replace it.")
+            elif st.status == STALE and st.rep:
+                changed = ", ".join(f"{a:#x}" for a in st.stale) or "a callee"
+                head.append(f"Was {pipeline.verdict_text(st.rep)} as {st.rep.prototype}, but the callee(s) at "
+                            f"{changed} were re-proven under another name or prototype since, so that result no "
+                            "longer stands. Resubmit it calling them as <callees> lists them now.")
             elif st.feedback:
                 first = st.feedback.splitlines()[0][:300]
                 head.append(f"Last attempt ({st.rep.name if st.rep else '?'}): {first}")

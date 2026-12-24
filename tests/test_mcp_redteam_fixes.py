@@ -324,3 +324,60 @@ def test_a_file_swapped_during_open_does_not_change_what_is_proven(x86, tmp_path
     assert s.image.read(clamp.addr, clamp.size) == x86.read(clamp.addr, clamp.size)
     assert other.read(clamp.addr, clamp.size) != x86.read(clamp.addr, clamp.size)
     store.release()
+
+
+# -- R7: a callee re-proven under a new name or prototype makes its proven callers stale -----------------
+
+
+def _scaled(callee: str) -> str:
+    return c_of("scaled_clamp", 1).replace(" clamp(", f" {callee}(").replace("= clamp(", f"= {callee}(")
+
+
+def test_callers_of_a_renamed_callee_are_marked_stale(x86, tmp_path):
+    b = str(x86.path)
+    sc = {"callees_used": ["clamp"]}
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+        await prove(c, b, "clamp", c_of("clamp", 1), prototype("clamp"))
+        caller = await prove(c, b, "scaled_clamp", _scaled("clamp"), prototype("scaled_clamp"), **sc)
+        same = await prove(c, b, "clamp", c_of("clamp", 1), prototype("clamp"))         # same contract
+        st1 = await c.call_tool("drdoom_status", {"binary": b})
+        await prove(c, b, "clamp", *renamed("clamp", 1, "clampy"), name="clampy")
+        st2 = await c.call_tool("drdoom_status", {"binary": b})
+        fn = await c.call_tool("drdoom_function", {"binary": b, "function": "scaled_clamp"})
+        again = await prove(c, b, "scaled_clamp", _scaled("clampy"), prototype("scaled_clamp"),
+                            callees_used=["clampy"])
+        return caller, same, st1, st2, fn, again
+    caller, same, st1, st2, fn, again = call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
+    row = lambda st: next(f for f in st.structured_content["functions"] if f["ghidra_name"] == "scaled_clamp")  # noqa: E731
+    assert caller.structured_content["verdict"] == "PROVEN" and same.structured_content["verdict"] == "PROVEN"
+    assert row(st1)["status"] == "proven"
+    assert row(st2)["status"] == "stale" and row(st2)["verdict_text"].startswith("STALE (was PROVEN;")
+    assert st2.structured_content["counts"].get("stale") == 1         # not done: next_todo offers it again
+    assert "re-proven under another name or prototype" in text(fn)
+    assert again.structured_content["verdict"] == "PROVEN" and again.structured_content["status"] == "proven"
+
+    # A restart keeps the mark.
+    async def reopen(c):
+        return await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+    opened = call(mcp_server.create_server(store_for(x86, root=tmp_path)), reopen)
+    assert row(opened)["status"] == "proven"
+
+
+def test_stale_survives_a_restart(x86, tmp_path):
+    b = str(x86.path)
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+        await prove(c, b, "clamp", c_of("clamp", 1), prototype("clamp"))
+        await prove(c, b, "scaled_clamp", _scaled("clamp"), prototype("scaled_clamp"), callees_used=["clamp"])
+        await prove(c, b, "clamp", *renamed("clamp", 1, "clampy"), name="clampy")
+        return await c.call_tool("drdoom_status", {"binary": b})
+    call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
+
+    async def reopen(c):
+        return await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+    opened = call(mcp_server.create_server(store_for(x86, root=tmp_path)), reopen)
+    row = next(f for f in opened.structured_content["functions"] if f["ghidra_name"] == "scaled_clamp")
+    assert row["status"] == "stale"
