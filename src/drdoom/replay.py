@@ -502,12 +502,15 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                     saved_bytes.update(range(address, address + 8))
         g = k[0]
         for i in range(size):
-            b = (address + i) & MASK64
+            b = (address + i) & MASK64          # where the emulator holds it (x86: the 52-bit cut)
             v = (value >> (8 * i)) & 0xFF
-            writes[b] = v
+            # What the function wrote is keyed by the full address, so two versions writing addresses that
+            # differ only above bit 52 don't compare equal (review L1).
+            key = (full + i) & MASK64
+            writes[key] = v
             cur[b] = g
             if not win_lo <= b < sp0:
-                own[b] = v
+                own[key] = v
 
     mu.hook_add(uc.UC_HOOK_MEM_WRITE, on_write)
 

@@ -358,3 +358,18 @@ def test_m2_wrong_field_of_a_struct_result(target, tmp_path):
     f = check(target, M2_ORIG, B3_DECL + "struct B g(long);\n"
               "long f(long x) { struct B r[2]; r[1] = g(x); return r[1].a + r[1].b; }\n", ["g"], tmp_path)
     assert f.verdict == pipeline.COUNTEREXAMPLE, (f.verdict, f.detail)
+
+
+# -- L1: writes are keyed by the full address, not the emulator's 52-bit cut ----------------------------------
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_l1_stores_differing_above_bit_52_differ(target):
+    from drdoom import build, contract, verify
+    from drdoom.symex import Signature
+    orig = original("long f(long *p) { *p = 1; return 0; }\n", target)
+    rec_c = "long f(long *p) { *(long *)((unsigned long)p ^ (1UL << 53)) = 1; return 0; }\n"
+    rec = build.recompile(rec_c, "f", orig.arch, {}, base=build.recompile_base(orig), abi=contract.abi_of(orig))
+    a, code = orig.function_bytes("f")
+    fz = verify.Pair(orig, a, code, rec, Signature(8, [8]), {}, "f").fuzz(100)
+    assert not fz.ok, fz
+    assert fz.failure[0].startswith("memory at"), fz.failure
