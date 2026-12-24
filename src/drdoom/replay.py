@@ -479,6 +479,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         return full
 
     def on_write(mu_, access, address, size, value, user):
+        value &= MASK64                         # Unicorn passes it signed; register values are unsigned (M1)
         full = full_address(mu_, address, size, "store") if x86 else address
         if readonly and run.error is None and any((full - lo + size - 1) % 2**64 < hi - lo + size - 1
                                                   for lo, hi in readonly):     # as symex._readonly_store

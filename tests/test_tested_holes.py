@@ -279,3 +279,29 @@ def test_e7_float_struct_result_stays_tested(target, tmp_path):
     src = "struct P { double x, y; };\nstruct P f(double a) { struct P r = { a, a * 2 }; return r; }\n"
     f = check(target, src, src, [], tmp_path)
     assert f.verdict == pipeline.TESTED and plain(f), (f.verdict, f.label, f.detail)
+
+
+# -- M1: a saved register whose value has bit 63 set is still a saved-register slot ---------------------------
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_m1_saved_slot_found_for_a_negative_value(target):
+    from drdoom import build, contract, replay, verify
+    from drdoom.symex import Signature
+    import random
+    src = "long g(long *);\nlong f(long x) { long s = x; long r = g(&s); return r + x; }\n"
+    orig = original(src.replace("long g(long *);", W + "long g(long *p) { return *p; }"), target)
+    rec = build.recompile(src, "f", orig.arch, {"g": orig.symbols["g"]}, base=build.recompile_base(orig),
+                          abi=contract.abi_of(orig))
+    a, code = orig.function_bytes("f")
+    p = verify.Pair(orig, a, code, rec, Signature(8, [8]), {orig.symbols["g"]: Signature(8, [8])}, "f")
+    regs = ("RBX", "RBP") if target.startswith("x86") else ("x19", "x29")
+
+    def saved(value: int) -> frozenset[int]:
+        sc = replay.random_scenario(orig.arch, random.Random(1))
+        for r in regs:
+            sc.regs[r] = value
+        _, ra, _ = p._run(sc)
+        assert ra.frames, ra
+        return ra.frames[0].saved
+    # The slots holding the saved registers (the callee sees the frame through &s) don't depend on their values.
+    assert saved(0x8000_0000_0000_0001) == saved(0x1234) != frozenset()
