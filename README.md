@@ -558,6 +558,11 @@ a function proven equal can still be badly named.
 > And calls and jumps to GCC's `.cold` parts are refused by their name, so in a stripped
 > binary, where that name is gone and Ghidra turns the cold part into a function of its
 > own (`FUN_...`), the refusal doesn't see it.
+> On x86-64, a call to a function that takes a variable number of arguments (like
+> `printf`) also passes, in the AL register, how many floating-point arguments it carries.
+> AL isn't compared at calls, so a recovered C that drops a floating-point argument that
+> happens to be in the right register already can be PROVEN equal to the original, while
+> the callee reads a different argument on real hardware. This is being fixed.
 > Details: `spike/SOUNDNESS-AUDIT.md`, `spike/SEMANTICS-VALIDATION.md`, `spike/review/`
 > and the status table in `spike/launch/READINESS.md`.
 

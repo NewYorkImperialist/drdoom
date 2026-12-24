@@ -953,8 +953,10 @@ def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Rec
         return Proof(r, pair(True, True), full=r1)
 
 
-def _refuted_return_label(ctx: CheckContext, entry: int, plan: Plan, proof: Proof) -> str:
+def _refuted_return_label(ctx: CheckContext, entry: int, plan: Plan, proof: Proof, tested: bool = False) -> str:
     """Review M3: a proof that relies on the declared return type, checked against the original binary's code.
+    tested: the same for random testing that fell back to the declared return width (proof.relaxed holds what
+    the test relied on, verify.FuzzReport.relaxed), whatever the prover said.
 
     - Code in the binary (a caller's stores, compares, arithmetic that reaches one, calls...) depends on more
       bytes of the return register than the type defines: the assumption is checkable and false, so the
@@ -967,15 +969,16 @@ def _refuted_return_label(ctx: CheckContext, entry: int, plan: Plan, proof: Proo
       rejected.
     - No caller is known: the label alone states the assumption."""
     check = getattr(ctx.return_use, "return_label", None)
-    if "ret" not in proof.relaxed or check is None or proof.res.verdict not in (equiv.PROVEN, equiv.BOUNDED):
+    if "ret" not in proof.relaxed or check is None \
+            or not tested and proof.res.verdict not in (equiv.PROVEN, equiv.BOUNDED):
         return ""
     w = plan.sig.ret_bytes
     try:
         r = check(entry, w)
     except Exception:  # noqa: BLE001 - the analysis is a check on a label; no answer keeps the label
         return ""
-    head = (f"the proof holds only if callers use just {w} byte(s) of the return value (return type "
-            f"{plan.ret_type}), but ")
+    head = (f"the {'test passes' if tested else 'proof holds'} only if callers use just {w} byte(s) of the return "
+            f"value (return type {plan.ret_type}), but ")
     tail = (". Declare a return type of that width (4 bytes: int/uint32_t; 8 bytes: long/uint64_t/a pointer) "
             "and return the full value.")
 
@@ -1176,6 +1179,8 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
         if refuted:
             return _reject(rep, rnd, [refuted], "accepting the proof")
     res, pair = proof.res, proof.pair
+    # The label texts of the declared types random testing may fall back to (verify.Pair.relax_labels).
+    pair.ret_type, pair.callee_names = plan.ret_type, dict(plan.names)
     if res.relaxed:                   # what equiv itself left out on a declaration's word: labelled like U3's
         # equiv names a callee by its address ("fargs"): the C's name for it reads better.
         def named(text: str) -> str:
@@ -1249,6 +1254,15 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
                               "replay": fz.failure}
         rep.rounds.append(Round(rnd, "fuzz", COUNTEREXAMPLE, "; ".join(fz.failure)))
         return Check(False, "counterexample", fuzz_feedback(pair, fz, res))
+    if fz.relaxed:
+        # The test fell back to declared types (policy U3, as prove_u3): the return width is checked against
+        # the original's callers as a proof's is.
+        proof.relaxed = set(fz.relaxed)
+        before = list(proof.assumes)
+        refuted = _refuted_return_label(ctx, rep.entry, plan, proof, tested=True)
+        if refuted:
+            return _reject(rep, rnd, [refuted], "accepting the test")
+        fz.assumes = fz.assumes + [a for a in proof.assumes if a not in before and a not in fz.assumes]
     why = f"prover {res.verdict}" + (f" ({res.reason})" if res.reason else "")
     rep.counterexample = None
     agree = f"{fz.conclusive} of {fz.runs} random runs ran to completion and agree"
