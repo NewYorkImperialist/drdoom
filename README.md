@@ -394,7 +394,13 @@ A proof is only as good as what it rests on. DrDoom assumes:
   on aarch64 Linux). Recovered C that uses an address from the original as a plain
   number would be right only at that address, so DrDoom sends such C back before
   proving it and asks for the symbol instead (unless the original function uses the
-  same absolute address itself).
+  same absolute address itself). That covers an address the C computes (`0x2000 +
+  0x800 * 4`): every absolute constant in the recompiled code that falls in the image
+  counts, except where the linker filled in a symbol's address (x86-64, whose
+  recompiled code is not position-independent, tells the two apart by the linker's
+  relocations). The other way round, C that names a symbol where the original uses the
+  same value as a plain number (also one it compares with in pieces) is sent back too,
+  unless the image can't move (an x86-64 non-PIE executable).
 - The stack pointer is ABI-aligned on entry, and that is all that is assumed of where
   it is: the 64 KiB below it (the function's frame, as DrDoom takes it) and the 64 KiB
   above it (the caller's frame and stack arguments) don't wrap around either end of

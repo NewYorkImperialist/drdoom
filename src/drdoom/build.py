@@ -477,6 +477,9 @@ class Recompiled:
     code: bytes
     base: int
     path: Path
+    # x86-64: [(address, size, absolute)] of the relocated fields in `code` (binfmt.code_relocations), which
+    # tells a symbol's address from a number the C wrote; None where not read (arm64 code is PC-relative).
+    relocs: tuple[tuple[int, int, bool], ...] | None = None
 
 
 def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
@@ -510,7 +513,9 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
         _put(obj, data)
 
     def link(out: Path) -> list[str]:
-        cmd = [tool("ld.lld"), *LLD_FLAGS, f"--entry={func}", f"-Ttext={base:#x}",
+        # --emit-relocs keeps the relocations in the output: which code bytes the linker filled with a
+        # symbol's address (pipeline.address_literal_problems).
+        cmd = [tool("ld.lld"), *LLD_FLAGS, "--emit-relocs", f"--entry={func}", f"-Ttext={base:#x}",
                f"--image-base={base - 0x1000:#x}", "-o", str(out), str(obj)]
         return cmd + [f"--defsym={name}={addr:#x}" for name, addr in sorted(pinned.items())]
     data, _ = _produce(work, exe.name, link, "link recovered C", (obj,), own=str(src))
@@ -521,7 +526,10 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
     if func not in image.functions:
         raise BuildError(f"function {func!r} not found after linking", "")
     addr, code = image.function_bytes(func)
-    rec = Recompiled(image, code, addr, exe)
+    relocs = None
+    if arch.name == "x86_64":
+        relocs = tuple(r for r in binfmt.code_relocations(exe) if addr <= r[0] < addr + len(code))
+    rec = Recompiled(image, code, addr, exe, relocs)
     if unsupported:
         raise Unsupported(unsupported, rec)
     return rec

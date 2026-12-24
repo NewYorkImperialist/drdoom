@@ -109,8 +109,8 @@ def test_placed_constants_tells_absolute_from_pc_relative(arch, code, start, abs
 # ------------------------------------------------------------------ GCC red team R4: the other direction
 # The original returns a plain number that happens to equal g's link address (a PIE is modelled at its link
 # address, so small numbers do); the recovered C names g instead. Equal only at the link address. (A number the
-# original only compares with can be split across instructions, `sub x8, x0, #0x220, lsl #12; cmp x8, #0x168`,
-# and is not seen: retuse.placed_constants finds values the code builds, not ones it compares in pieces.)
+# original only compares with can be split across instructions, `sub x8, x0, #0x220, lsl #12; cmp x8, #0x168`:
+# placed_constants(split=True) puts it together, tests/test_x86_literals.py.)
 
 R4_REC = "extern char g[64];\nunsigned long f(void) { return (unsigned long)g; }\n"
 R4_PROTO = "unsigned long f(void)"
