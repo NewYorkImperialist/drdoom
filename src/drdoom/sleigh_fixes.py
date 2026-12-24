@@ -190,7 +190,10 @@ _NO_EFFECT = {
 # arm64 HINT immediates that are no-ops for the prover: dgh, esb, psb csync, tsb csync, gcsb dsync, csdb, clrbhb
 # (chkfeat, 0x28, writes x16 on a core with the feature; unallocated hints may mean something on a newer core).
 _A64_NOP_HINTS = frozenset({"0x6", "0x10", "0x11", "0x12", "0x13", "0x14", "0x16"})
-_EFFECTS = frozenset({OP.STORE, OP.BRANCH, OP.CBRANCH, OP.BRANCHIND, OP.CALL, OP.CALLIND, OP.CALLOTHER, OP.RETURN})
+# A LOAD counts: the executor runs it (its access and possible fault), as for clang's `ldr wzr, [x0]` for
+# `(void)*volatile_p`, whose loaded value Ghidra drops with the write to wzr.
+_EFFECTS = frozenset({OP.LOAD, OP.STORE, OP.BRANCH, OP.CBRANCH, OP.BRANCHIND, OP.CALL, OP.CALLIND, OP.CALLOTHER,
+                      OP.RETURN})
 
 # x86-64: halt, and cache invalidation (wbinvd and wbnoinvd disassemble as WBINVD), which trap in user mode;
 # lar, which Ghidra lifts as a mask of the selector's own bits and ZF = 1 (the CPU reads the access rights from

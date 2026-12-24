@@ -102,6 +102,14 @@ def test_real_no_ops_still_prove(arch, pre):
     assert r.verdict == PROVEN, (r.verdict, r.reason)
 
 
+@pytest.mark.parametrize("pre", ["ldr wzr, [x1]", "ldrb wzr, [x1, #3]", "ldar wzr, [x1]"])
+def test_arm64_discarded_load_still_proves(pre):
+    """clang compiles `(void)*volatile_p` to `ldr wzr, [x0]`: a load whose value Ghidra drops with the write to
+    wzr. The executor runs the load (its access and fault), so it is no "no effect" instruction."""
+    r = check(AARCH64, a64_asm(f"{pre}; {PLUS1_A64}"), a64_asm(PLUS1_A64))
+    assert r.verdict == PROVEN, (r.verdict, r.reason)
+
+
 def test_arm64_retab_is_a_return():
     """arm64e: pacibsp ... retab signs and authenticates the return address; without PAC, the same as ret."""
     r = check(AARCH64, a64_asm("pacibsp; add w0, w0, #1; retab"), a64_asm(PLUS1_A64))
