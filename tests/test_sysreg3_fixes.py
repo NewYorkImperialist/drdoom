@@ -210,3 +210,10 @@ def test_signed_slot_after_a_frame_seeing_call_still_proves(a, b, sig):
     r = check(AARCH64, a64_asm(a), a64_asm(b), sig, {G: S(4, [8])})
     assert r.verdict == PROVEN, (r.verdict, r.reason)
 
+
+def test_xpaclri_of_a_value_that_may_not_be_canonical_is_refused():
+    """C: on PAC hardware xpaclri clears the bits above the address size of any value, not only a signed one."""
+    r = check(AARCH64, a64_asm("mov x9, x30; mov x30, x0; xpaclri; mov x0, x30; mov x30, x9; ret"), a64_asm("ret"),
+              S(8, [8]))
+    assert r.verdict == UNSUPPORTED and "xpaclri" in r.reason, (r.verdict, r.reason)
+

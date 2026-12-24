@@ -1335,6 +1335,11 @@ class Executor:
         if m == "xpaclri":
             if _pac_term(x30):
                 self.set_reg(st, "x30", x30.arg(0))
+            elif not (x30.eq(self.inputs.named["x30"]) or (z3.is_bv_value(x30) and x30.as_long() < 1 << 48)):
+                # On PAC hardware xpaclri clears the bits above the address size of whatever x30 holds; it is a
+                # no-op only on a canonical address (sysreg2-review C).
+                raise Unsupported(f"xpaclri at {insn.addr:#x}: {_PAC_NO} (x30 is neither a signed return "
+                                  "address nor one known to be canonical)")
             return
         if not (sign or auth):
             return

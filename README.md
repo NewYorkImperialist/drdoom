@@ -780,7 +780,8 @@ hidden pointer, a frame the two versions lay out differently), that covers:
   core without it `retaa` and `retab` are undefined instructions. A function is refused the
   same way when a signed value is used before it is authenticated (computed with, compared,
   stored outside the frame, passed or returned, or left in x30 at a jump out of the function, conditional
-  or through a register).
+  or through a register), and when `xpaclri` strips a value that is neither a signed return address nor
+  one known to be canonical (on hardware with pointer authentication it clears that value's top bits).
   The signing and checking clang and GCC emit in
   prologues and epilogues pair up and still prove. A callee that can see the frame sees the
   saved return address as the unsigned one, as the recovered version saves it, and leaves the
