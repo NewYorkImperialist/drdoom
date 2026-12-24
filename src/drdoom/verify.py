@@ -178,17 +178,30 @@ class Pair:
 
     def call_refusal(self, addr: int) -> str | None:
         """Why the prover can't model a direct call to `addr` in the original binary, or None (equiv.check's
-        call_refusal): a function that returns twice, named by a symbol at that address (setjmp: main review 5,
-        F2)."""
+        call_refusal; also asked about every jump out of the function, which it takes for a tail call): a
+        function that returns twice, named by a symbol at that address (setjmp: main review 5, F2); a part of
+        a function rather than a function (GCC's `f.cold`, or an address inside a known function past its
+        entry: red team R1), which may read registers, flags and stack its parent left, none of them
+        compared."""
         if addr not in self._refusals:
             if self._names is None:
                 self._names = {}
                 for n, a in self.original.symbols.items():
                     self._names.setdefault(a, []).append(n)
             why = None
-            twice = sorted({t for n in self._names.get(addr, []) if (t := abi_facts.returns_twice_name(n))})
+            names = self._names.get(addr, [])
+            twice = sorted({t for n in names if (t := abi_facts.returns_twice_name(n))})
             if twice:
                 why = abi_facts.RETURNS_TWICE_TEXT.format(who=f"{twice[0]}")
+            cold = sorted(n for n in names if n.endswith(".cold") or ".cold." in n and n.rpartition(".cold.")[2].isdigit())
+            inside = [f for f in self.original.functions.values() if f.addr < addr < f.addr + f.size]
+            if why is None and cold:
+                why = (f"{cold[0]} is the cold part of a function split by the compiler, not a function: it may "
+                       "read registers, flags and stack its parent left, which the prover does not compare")
+            elif why is None and inside:
+                why = (f"the target is inside {inside[0].name} (past its entry at {inside[0].addr:#x}), not a "
+                       "function entry: that code may read registers, flags and stack the jump left, which the "
+                       "prover does not compare")
             self._refusals[addr] = why
         return self._refusals[addr]
 
