@@ -121,7 +121,8 @@ Assumptions (part of the trusted base, recorded in every certificate):
       or double argument or result in the low 4 or 8 bytes of its register (arguments XMM0-7 / v0-v7, results
       XMM0-1 / v0-v3), the rest of the register junk that the receiver doesn't read. A callee reads a vector
       argument register only where its signature declares a float or double (else it is compared, or left
-      out with the label "fargs"), or the whole of XMM i at an x86-64 variadic call when AL > i (compared). A
+      out with the label "fargs"), or the whole of XMM i at an x86-64 variadic call when AL > i (compared;
+      where AL <= i, left out with the label "varargs"). A
       caller of this function reads its vector result registers only as its declared return type says: one
       declared to return a float or double (or a struct with float parts) has the registers past those parts
       left out, with no label (as the second result register past an 8-byte integer result); one whose
@@ -170,7 +171,8 @@ Relaxations (only with a label: Result.relaxed names them, the certificate heade
       (what an earlier call left there, under A10 and "clobber"; the second result register as "ret2" says;
       the caller's value past this function's parameters, "entry"), when the versions can differ there: the
       callee is assumed to read no more variadic arguments than the original passes (its arguments, such as a
-      format string or a count, decide that at run time, and no signature bounds it).
+      format string or a count, decide that at run time, and no signature bounds it). Likewise (x86-64) XMM i at
+      a variadic call where AL <= i.
   "result": a direct callee's result register is taken to hold its result after the call, and the versions held
       different values there before it (A10).
   "fargs": at a call, a vector argument register the callee's signature declares no float or double in (or,
@@ -906,6 +908,14 @@ class Differ:
                     al = ea.al if ea.al is not None else eb.al
                     out.append((f"call {k} {name} (all 16 bytes: read by a variadic callee when AL > {i})",
                                 xa != xb if al is None else z3.And(z3.UGT(al, i), xa != xb)))
+                    if al is not None:
+                        # AL <= i: by the ABI the callee reads no variadic float from XMM i, unless it reads more
+                        # variadic arguments than the original passes (printf("%f %f", x)): as "varargs" for
+                        # the integer registers past the named parameters (_vararg_twin).
+                        self.twins.append(Twin("varargs", f"call {k} (to {who}): {name} is not compared where AL "
+                                               f"<= {i} (a variadic callee reads it only when AL > {i}), so the "
+                                               "callee is assumed not to read it as a variadic argument",
+                                               z3.And(z3.ULE(al, i), xa != xb)))
                 continue
             if i in decl or xa.eq(xb):
                 continue
@@ -1673,7 +1683,7 @@ _X86_ONLY_CLAUSES = (", nor, on x86-64, at the return address the call pushed", 
                      "anything else in AL, doesn't read AL.",
                      "MXCSR = 0x1F80 on x86-64; ", "the first NaN operand quieted, else the default NaN, on x86-64 "
                      "SSE; ", " and under Rosetta 2 (x86-64)", ", or the whole of XMM i at an x86-64 variadic call "
-                     "when AL > i (compared)", "XMM0-7 / ", "XMM0-1 / ", "XMM0-1, ")
+                     "when AL > i (compared; where AL <= i, left out with the label \"varargs\")", "XMM0-7 / ", "XMM0-1 / ", "XMM0-1, ")
 # Text in A13 and A14 that applies only to arm64, left out of x86-64 certificates.
 _ARM64_ONLY_CLAUSES = (" (and arm64's saturation flag QC, which saturating NEON integer ops set)", "; FPCR = 0 on arm64, so default-NaN and alternate handling are off", "; the first signalling "
                        "then the first quiet NaN on arm64", "on an Apple M1 (arm64) and ", " / v0-v7", " / v0-v3",

@@ -124,3 +124,32 @@ def test_variadic_function_passing_on_its_own_argument_differs():
     assert r.verdict == COUNTEREXAMPLE and "call 0 argument 3" in r.reason, (r.verdict, r.reason)
     r = check_asm(a, b, S(8, [8]), {G: LOGV})          # not variadic: RCX is f's caller's junk
     assert r.verdict == PROVEN and VARARGS in r.relaxed and len(r.relaxed) == 2, (r.verdict, r.reason, r.relaxed)
+
+
+# ------------------------------------------------------------------ vector registers at or past AL
+# A variadic callee reads XMM i only when AL > i, unless it reads more variadic arguments than the original
+# passes (printf("%f %f", x) with AL = 1 reads XMM1): left out where AL <= i only with the label "varargs".
+
+ENTER, LEAVE = "push rbx", "pop rbx; ret"
+G_VARIADIC = {G: S(8, [8], variadic=True)}
+
+
+def test_vector_register_past_al_at_a_variadic_call_is_labelled():
+    """AL = 1 in both; the rewrite zeroes XMM1, the original leaves the caller's value there."""
+    r = check_asm(f"{ENTER}; mov eax, 1; {CALL_G}; {LEAVE}",
+                  f"{ENTER}; mov eax, 1; pxor xmm1, xmm1; {CALL_G}; {LEAVE}", S(8, [8]), G_VARIADIC)
+    assert r.verdict == PROVEN and VARARGS in r.relaxed, (r.verdict, r.reason, r.relaxed)
+    assert any("XMM1 is not compared where AL <= 1" in d for d in r.relaxed_detail), r.relaxed_detail
+
+
+def test_vector_register_below_al_at_a_variadic_call_differs():
+    """AL = 1: XMM0 is a variadic argument, compared whole."""
+    r = check_asm(f"{ENTER}; mov eax, 1; {CALL_G}; {LEAVE}",
+                  f"{ENTER}; mov eax, 1; pxor xmm0, xmm0; {CALL_G}; {LEAVE}", S(8, [8]), G_VARIADIC)
+    assert r.verdict == COUNTEREXAMPLE and "XMM0" in r.reason, (r.verdict, r.reason)
+
+
+def test_same_vector_registers_at_a_variadic_call_need_no_label():
+    r = check_asm(f"{ENTER}; mov eax, 1; {CALL_G}; {LEAVE}", f"{ENTER}; mov eax, 1; {CALL_G}; {LEAVE}",
+                  S(8, [8]), G_VARIADIC)
+    assert r.verdict == PROVEN and r.relaxed == [], (r.verdict, r.reason, r.relaxed)

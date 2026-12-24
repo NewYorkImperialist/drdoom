@@ -353,11 +353,12 @@ match:
   original never writes past the function's own declared parameters, or the second
   result register after a callee declared to return at most 8 bytes (or a struct
   through memory). The vector registers that carry floating-point arguments (XMM0-7 on x86-64,
-  v0-v7 on arm64) are not compared. The prover refuses a callee declared with a floating-point
-  argument or result, so it takes each callee to read no floating-point argument the recovered C
-  doesn't pass; where the two versions can leave different values in those registers, the proof
-  is labelled, e.g. PROVEN (assumes the callee g reads no vector argument register
-  (floating-point argument) that the recovered C doesn't pass a value in ...). On x86-64 a call to a
+  v0-v7 on arm64) are compared where the callee's prototype declares a float or double (its low 4
+  or 8 bytes), and at a callee with no known prototype wherever the original writes them. Elsewhere
+  each callee is taken to read no floating-point argument its prototype doesn't declare; where the
+  two versions can leave different values in those registers, the proof is labelled, e.g. PROVEN
+  (assumes the callee g reads no vector register (XMM0, ...) as a floating-point argument unless its
+  signature declares a float or double there ...). On x86-64 a call to a
   variadic function (like `printf`) also passes, in AL, how many vector registers it uses. AL is compared
   wherever the callee may be variadic: its prototype says so, or it has no known prototype (a call through
   a function pointer, say) and the original sets AL to such a count (a constant from 0 to 8, which is what
@@ -589,7 +590,8 @@ A proof is only as good as what it rests on. DrDoom assumes:
   or 8 bytes of the vector argument and result registers, the rest of each register
   junk the receiver doesn't read; a callee reads a vector register as an argument
   only where its prototype declares a float or double (or, for an x86-64 variadic
-  callee, the whole of XMM i when AL > i, compared); callers read a function's vector result registers only
+  callee, the whole of XMM i when AL > i, compared; past that, only with the label for variadic
+  callees reading no more variadic arguments than the original passes); callers read a function's vector result registers only
   as its return type says (a return type with no float part, `void` or `long` say, is only the recovered
   C's word, so where the two versions can leave different values there the proof is labelled: assumes
   callers read no floating-point value from this function's vector result registers); after a call, every caller-saved vector register holds
@@ -599,7 +601,8 @@ A proof is only as good as what it rests on. DrDoom assumes:
 
 Where DrDoom can see that code would break one of these assumptions, it doesn't try a proof: the
 function is "not supported" and falls back to differential testing (TESTED at best). Besides the
-cases named above (a callee declared with a floating-point value, a struct returned through a
+cases named above (a floating-point value the prover doesn't model, such as a vector type or
+`long double`, a struct returned through a
 hidden pointer, a frame the two versions lay out differently), that covers:
 
 - a call to a function that can return twice (`setjmp`, `sigsetjmp`, `vfork`, `getcontext`):
