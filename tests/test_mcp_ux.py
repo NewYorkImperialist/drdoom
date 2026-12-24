@@ -65,7 +65,8 @@ def test_structured_results_carry_message_next_step_and_notes(x86, tmp_path):
     (tmp_path / "o" / "report.json").write_text(json.dumps({"source": "drdoom mcp", "sha256": "0" * 64}))
 
     async def steps(c):
-        opened = await c.call_tool("drdoom_open", {"binary": binary, "out_dir": "o"})
+        # (the report.json there is another binary's: replace_results says it may be replaced)
+        opened = await c.call_tool("drdoom_open", {"binary": binary, "out_dir": "o", "replace_results": True})
         wrong = await c.call_tool("drdoom_prove", prove_args(x86, which=2))
         right = await c.call_tool("drdoom_prove", prove_args(x86))
         fn = await c.call_tool("drdoom_function", {"binary": binary, "function": "clamp"})

@@ -1315,7 +1315,7 @@ def build_setup_problem(check: pipeline.Check, c_source: str,
             "Stop and tell the user.")
 
 
-LOCK_FILE = "drdoom.lock"       # in the output folder: one session at a time uses it
+LOCK_FILE = outdir.LOCK_FILE    # in the output folder: one session at a time uses it (the CLI takes it too)
 
 
 def read_binary(path: Path) -> bytes:
@@ -1457,7 +1457,8 @@ class Store:
         except OutputError as e:
             raise ToolError(str(e)) from None
 
-    def open(self, binary: str, out_dir: str | None = None, progress: ProgressFn | None = None) -> Session:
+    def open(self, binary: str, out_dir: str | None = None, progress: ProgressFn | None = None,
+             replace_results: bool = False) -> Session:
         path = Path(binary).expanduser()
         relative = not path.is_absolute()
         if relative:
@@ -1488,6 +1489,13 @@ class Store:
                 out_note = (f"{default.path} holds results for a different file with the same name (sha256 "
                             f"{other[:8]}...), so this binary's results go to {out.path}. Pass out_dir to choose "
                             "another folder.")
+        else:
+            other = _other_binary(out, sha)
+            if other and not replace_results:
+                raise ToolError(f"the output folder {out.path} holds results for another binary (sha256 "
+                                f"{other[:8]}...): this binary's report.json would replace them. Pass another "
+                                "out_dir, or, only if the user wants those results replaced, replace_results=true "
+                                "(their .c files and certificates stay in the folder).")
         try:
             out.check()                     # refuse a planted symlink before any analysis
         except OutputError as e:
@@ -1801,6 +1809,9 @@ def create_server(store: Store | None = None) -> MCPServer:
                         description="True gives every function a fresh attempt count (the 4-attempt limit) and "
                                     "makes blocked functions retryable. Only when the user asks for more "
                                     "attempts.")] = False,
+                    replace_results: Annotated[bool, Field(
+                        description="True lets this binary's results replace another binary's in an out_dir "
+                                    "that holds them (otherwise refused). Only when the user asks.")] = False,
                     ctx: Context | None = None) -> CallToolResult:
         """Load a binary and analyze it with Ghidra (first call per binary takes seconds to minutes; later
         calls are instant). Returns every function drdoom can prove, in call-graph order (callees before
@@ -1820,7 +1831,7 @@ def create_server(store: Store | None = None) -> MCPServer:
         _check_sizes(binary=binary, out_dir=out_dir)
         limit = _page_limit(offset, limit)
         with store.lock:
-            s = store.open(binary, out_dir, progress_reporter(ctx))
+            s = store.open(binary, out_dir, progress_reporter(ctx), replace_results=replace_results)
             if reset_attempts:
                 for st in s.states.values():
                     st.session_attempts = 0

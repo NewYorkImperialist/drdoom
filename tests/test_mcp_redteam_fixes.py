@@ -649,3 +649,26 @@ def test_an_open_refused_for_a_locked_folder_keeps_the_open_session(x86, tmp_pat
         store_for(x86, root=tmp_path).open(b, "o")      # "o" is still locked by s
     other.release()
     store.release()
+
+
+# -- review F4: an explicit out_dir holding another binary's results is refused unless asked --------------
+
+
+def test_an_out_dir_with_another_binarys_results_is_refused_unless_replace_results(x86, tmp_path):
+    other = original(TARGET.replace("return x < lo ? lo", "return x <= lo ? lo", 1), "x86_64-elf")
+    a, b = str(x86.path), str(other.path)
+
+    async def first(c):
+        await c.call_tool("drdoom_open", {"binary": a, "out_dir": "o"})
+        return await prove(c, a, "clamp", c_of("clamp", 1), prototype("clamp"))
+    call(mcp_server.create_server(store_for(x86, root=tmp_path)), first)
+    report = (tmp_path / "o" / "report.json").read_text()
+
+    async def second(c):                        # (opening writes no report.json: the first one is still there)
+        refused = await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+        replaced = await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o", "replace_results": True})
+        return refused, replaced
+    refused, replaced = call(mcp_server.create_server(store_for(other, root=tmp_path)), second)
+    assert refused.is_error and "holds results for another binary" in text(refused)
+    assert not replaced.is_error
+    assert (tmp_path / "o" / "clamp.c").exists() and (tmp_path / "o" / "report.json").read_text() == report

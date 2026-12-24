@@ -25,6 +25,7 @@ from typing import Sequence
 DEFAULT_ROOT = "drdoom-out"
 MAX_NAME_BYTES = 200           # a file or folder name (file systems allow 255)
 MAX_STEM = 64                  # file stems derived from function names (plus an address suffix if needed)
+LOCK_FILE = "drdoom.lock"      # the lock file one drdoom session (plugin or CLI) holds in an output folder
 
 
 class OutputError(Exception):
