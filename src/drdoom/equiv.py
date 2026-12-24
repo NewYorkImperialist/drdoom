@@ -164,12 +164,15 @@ Assumptions (part of the trusted base, recorded in every certificate):
       per output section of its link) may be anywhere a linker can put them, and the claim holds for every such
       placement (drdoom/placement.py; variables own<k>_<section>_shift, the distance from drdoom's address for
       the section, named assume_A16_* in certificates). As a linker places them, each section starts at a
-      multiple of its alignment, lies where the code model clang compiled for reaches (x86-64 non-PIC small
-      model: from 0x1000 to below 2 GiB when drdoom linked it there, else within 2 GiB of the original's lowest
-      address; arm64 small model: from 0x1000, within 4 GiB of the original's lowest address, below 2**48), and
-      overlaps no other, no segment of the original, and neither the stack window nor the bytes above it (A2);
-      a 4-byte own address in the C's read-only data stays below 4 GiB. The original's symbols the C names stay where
-      the original has them. The C's own read-only data is read as placed when the address is computed from
+      multiple of its alignment, lies in user address space (from 0x1000 and below 2**47 on x86-64; from 0x1000
+      and below 2**48 on arm64), lies where every field of the relocations lld applied to the C's object still
+      holds its value (assume_A16_fit_*; on x86-64 an R_X86_64_32 field below 4 GiB, an R_X86_64_32S field
+      below 2 GiB, a PC32 or PLT32 field within 2 GiB of itself; on arm64 an adrp within 4 GiB of its
+      instruction's page, a b or bl within 128 MiB, an adr, literal load or conditional branch within 1 MiB, an
+      ABS32 or PREL32 field in 32 bits; other relocations constrain nothing), and overlaps no other, no segment
+      of the original, and neither the stack window nor the bytes above it (A2). The certificate header lists
+      the sections, the relocations' fits, the segments and the stack window these are built from. The
+      original's symbols the C names stay where the original has them. The C's own read-only data is read as placed when the address is computed from
       one of its own addresses; other addresses that happen to land on it read unknown bytes, in both
       versions alike. drdoom's own layout satisfies all this (checked before each proof).
 Relaxations (only with a label: Result.relaxed names them, the certificate header lists each place):
@@ -2221,14 +2224,15 @@ _X86_ONLY_CLAUSES = (", nor, on x86-64, at the return address the call pushed", 
                      "when AL > i (compared; where AL <= i, left out with the label \"varargs\")", "XMM0-7 / ", "XMM0-1 / ", "XMM0-1, ",
                      ", on x86-64 the direction flag and AL at a callee with no signature or call-site type, and DF at "
                      "its exits", " (x86-64: and DF clear)", "at each self-call DF is clear (x86-64), ",
-                     "x86-64 non-PIC small model: from 0x1000 to below 2 GiB when drdoom linked it there, else within 2 "
-                     "GiB of the original's lowest address; ")
+                     "from 0x1000 and below 2**47 on x86-64; ", "; on x86-64 an R_X86_64_32 field below 4 GiB, an "
+                     "R_X86_64_32S field below 2 GiB, a PC32 or PLT32 field within 2 GiB of itself")
 # Text in A13, A14 and A16 that applies only to arm64, left out of x86-64 certificates.
 _ARM64_ONLY_CLAUSES = (" (and arm64's saturation flag QC, which saturating NEON integer ops set)", "; FPCR = 0 on arm64, so default-NaN and alternate handling are off", "; the first signalling "
                        "then the first quiet NaN on arm64", "on an Apple M1 (arm64) and ", " / v0-v7", " / v0-v3",
                        ", v0-v3", "; arm64 callees preserve d8-d15 (the low 8 bytes of v8-v15), and so must this "
-                       "function (compared at exit)", "; arm64 small model: from 0x1000, within 4 GiB of the "
-                       "original's lowest address, below 2**48")
+                       "function (compared at exit)", "; from 0x1000 and below 2**48 on arm64", "; on arm64 an adrp "
+                       "within 4 GiB of its instruction's page, a b or bl within 128 MiB, an adr, literal load or "
+                       "conditional branch within 1 MiB, an ABS32 or PREL32 field in 32 bits")
 
 
 def _assumption_text(arch: Arch) -> list[str]:
