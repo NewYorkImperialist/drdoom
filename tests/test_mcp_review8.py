@@ -179,8 +179,8 @@ def test_gaps_list_only_unlisted_code_on_the_first_page(x86, tmp_path):
         assert "gaps" not in r.structured_content and "padding_gaps" not in r.structured_content
     assert mcp_server.MAX_PAGE <= 200
     rows = first.structured_content["functions"]
-    keys = {"entry", "ghidra_name", "size", "status", "verdict_text", "label", "bound", "attempts", "name",
-            "prototype", "restored"}
+    keys = {"entry", "ghidra_name", "size", "status", "verdict_text", "label", "bound", "attempts", "counterexamples",
+            "name", "prototype", "restored"}
     assert rows and all(set(r) == keys for r in rows)            # one JSON shape: null fields are kept
     assert rows[0]["name"] is None and rows[0]["label"] is None
 

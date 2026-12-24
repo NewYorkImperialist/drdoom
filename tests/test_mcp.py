@@ -349,11 +349,12 @@ def test_a_signed_report_is_still_validated(x86, tmp_path):
     (tmp_path / "o" / "report.json").write_text(json.dumps(mcp_server.sign_report(doc)))
     s = store.open(str(x86.path), "o")
     clamp, absd = x86.functions["clamp"].addr, x86.functions["abs_diff"].addr
-    assert s.states[clamp].status == "failed"                   # a FAILED verdict can't be "proven"
+    # A FAILED verdict can't be "proven"; and its .c is not in the folder, so the record is not used at all.
+    assert s.states[clamp].status == "todo" and s.states[clamp].rep is None
+    assert "were not used, because their files" in s.restore_note
     assert clamp not in s.pipe.recovered                        # the commented prototype is not shown
     assert s.states[clamp].stem is None or not s.states[clamp].stem.startswith(".")
     assert s.states[absd].status == "todo"
-    assert all(not str(p).startswith("/anything") for p in [s.states[clamp].rep.c_file] if p)
 
 
 def test_restored_proofs_are_marked_as_not_rechecked(x86, tmp_path):

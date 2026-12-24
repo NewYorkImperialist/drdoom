@@ -345,15 +345,18 @@ class _Region:
     lo: int
     hi: int
     name: str                 # function name, "f+0x10" inside one, "stub for abort", "code at 0x..."
+    unnamed: bool = False     # code outside every known function: `name` is drdoom's own "code at 0x..."
+    stub_of: str = ""         # the import this code only jumps to: `name` is drdoom's own "stub for <import>"
 
     @property
     def label(self) -> str:
-        """The region as text shows it: names from the binary only as `shown` allows."""
+        """The region as text shows it: names from the binary only as `shown` allows (a symbol may be named
+        "code at ..." or "stub for ..." too: only the flags say the name is drdoom's)."""
         n = self.name
-        if n.startswith("code at"):
+        if self.unnamed:
             return n
-        if n.startswith("stub for "):
-            n = f"stub for {shown(n[len('stub for '):])}"
+        if self.stub_of:
+            n = f"stub for {shown(self.stub_of)}"
         elif (m := re.fullmatch(r"(.*)\+(0x[0-9a-f]+)", n, re.S)) and self.start - int(m.group(2), 16) == self.lo:
             n = f"{shown(m.group(1), self.lo)}+{m.group(2)}"
         else:
@@ -453,7 +456,7 @@ class Analysis:
                     hi = min(seg[1], t + STUB_BYTES)
                     if i + 1 < len(self._starts):
                         hi = min(hi, self._starts[i + 1])
-                    r = _Region(t, t, hi, f"code at {t:#x}")
+                    r = _Region(t, t, hi, f"code at {t:#x}", unnamed=True)
         if r is not None:
             self._regions[t] = r
         return r
@@ -660,7 +663,8 @@ class Analysis:
             imps = {k for k in w.callees if isinstance(k, str)}
             unnamed = t not in self._entries or re.fullmatch(r"sub_[0-9a-f]+", reg.name)
             if unnamed and w.callees == imps and len(imps) == 1 and w.insns <= 6:
-                reg.name = f"stub for {imps.pop()}"
+                reg.stub_of = imps.pop()
+                reg.name, reg.unnamed = f"stub for {reg.stub_of}", False
         for t in new:                     # again, now that the stubs have names
             self._final[t] = self._walk(t, never)
         # Which of them may leave by unwinding (least fixed point: only what an unwinding callee implies).
@@ -759,7 +763,7 @@ class Analysis:
         if self.decision(addr) is None:
             return ""
         r = self._regions.get(addr)
-        return r.name[len("stub for "):] if r is not None and r.name.startswith("stub for ") else ""
+        return r.stub_of if r is not None else ""
 
     def _source_name(self, key) -> str:
         """The name the C source calls: a function's own name, or for an import stub (code that is not a
