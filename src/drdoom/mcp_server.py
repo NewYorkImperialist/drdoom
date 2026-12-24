@@ -733,7 +733,8 @@ def compile_setup_problem() -> str | None:
                    "bubblewrap`), then restart Claude Code. If bwrap is installed and still fails, unprivileged "
                    "user namespaces are probably disabled.")
         else:
-            fix = f"On macOS: {_setup.sandbox_hint()}."
+            fix = (f"On macOS: {_setup.sandbox_hint()}. Ask the user to run `{setup_command()}` in a terminal and "
+                   "send its sandbox line (\"Compiler sandbox\"): it says why sandbox-exec can't run clang here.")
         return (f"drdoom cannot compile on this machine: no compiler sandbox works here (tried: {tried}). This is "
                 "a setup problem, not a problem with your C. Stop and tell the user: the compiler sandbox is "
                 f"unavailable (see README 'Sandbox'). {fix}")

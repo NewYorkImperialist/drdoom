@@ -305,3 +305,35 @@ def test_no_fifth_attempt_and_the_rule_is_said_the_same_everywhere(x86, tmp_path
     root = Path(__file__).parent.parent
     for doc in (root / "skills" / "prove" / "SKILL.md", root / "src" / "drdoom" / "prompts" / "agent_rules.md"):
         assert "drdoom_prove takes no more attempts" in doc.read_text(), doc
+
+
+# -- MCP 8: the sandbox SETUP_ERROR points at a section without the opt-out ------------------------------
+
+
+def readme_section(title: str) -> str:
+    from pathlib import Path
+    readme = (Path(__file__).parent.parent / "README.md").read_text()
+    m = re.search(rf"^#+ {re.escape(title)}\n(.*?)(?=^#+ )", readme, re.S | re.M)
+    assert m, title
+    return m.group(1)
+
+
+def test_the_sandbox_section_has_no_opt_out_and_the_opt_out_has_its_own():
+    sb = readme_section("Sandbox")
+    assert "--no-sandbox" not in sb and "DRDOOM_NO_SANDBOX" not in sb
+    alone = readme_section("Running without a sandbox (humans only)")
+    assert "--no-sandbox" in alone and "DRDOOM_NO_SANDBOX" in alone
+
+
+def test_macos_sandbox_setup_error_asks_for_the_setup_sandbox_line(monkeypatch):
+    import shutil as _shutil
+    from drdoom import build, sandbox
+    monkeypatch.setattr(mcp_server.sys, "platform", "darwin")
+    monkeypatch.setattr(build, "clang", lambda: _shutil.which("sh"))
+
+    def unavailable():
+        raise sandbox.SandboxUnavailable("none")
+    monkeypatch.setattr(sandbox, "current", unavailable)
+    msg = mcp_server.compile_setup_problem()
+    assert f"run `{mcp_server.setup_command()}` in a terminal and send its sandbox line" in msg
+    assert "--no-sandbox" not in msg and "DRDOOM_NO_SANDBOX" not in msg
