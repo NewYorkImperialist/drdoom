@@ -129,7 +129,7 @@ Every finished function has exactly one verdict:
 |---|---|
 | **PROVEN** | Full SMT proof of equivalence, with a certificate: loop-free code, or loops that always end within the bound. Holds under the [trusted base and assumptions](#trusted-base-and-assumptions). |
 | **BOUNDED (K=8)** | Proven for every input on which each loop runs at most K iterations (no instruction runs more than K+1 times), with a certificate; inputs that loop longer are not covered by the proof. Default K = 8. The verdict always states K. |
-| **PROVEN (assumes …)** / **BOUNDED (K=…, assumes …)** | Proven only if each named label holds: most say callers and callees use values as the declared types say (for example the return type's width); some rest on the calling convention and on what the compiler kept in registers, or on no argument having been passed on the stack. Compared in full, the two can differ in what a label leaves out. Never shown as plain PROVEN. |
+| **PROVEN (assumes …)** / **BOUNDED (K=…, assumes …)** | Proven only if each named label holds: most say callers and callees use values as the declared types say (for example the return type's width); some rest on the calling convention and on what the compiler kept in registers, on no argument having been passed on the stack, or on callees reading no floating-point argument that the recovered C doesn't pass. Compared in full, the two can differ in what a label leaves out. Never shown as plain PROVEN. |
 | **TESTED** | No proof. The two versions agreed under differential testing on fuzzed inputs, with at least 50 runs that ran to completion. |
 | **UNKNOWN** | No proof, and either fewer than 50 random runs ran to completion (the rest faulted, ran out of steps, or touched memory the emulator can't model; the detail says which), or the runs agreed but left a floating-point value uncompared ("floating-point values not compared"). Not checked. Its C is kept under `attempts/`, not next to the accepted files. |
 | **COUNTEREXAMPLE** | The two versions behave differently. Comes with a concrete input that shows the difference on both. |
@@ -352,7 +352,12 @@ match:
   says it can't use (see the trusted base) and, with a label, a register the
   original never writes past the function's own declared parameters, or the second
   result register after a callee declared to return at most 8 bytes (or a struct
-  through memory). On arm64 every callee is also given x8 (where a function
+  through memory). The vector registers that carry floating-point arguments (XMM0-7 on x86-64,
+  v0-v7 on arm64) are not compared. The prover refuses a callee declared with a floating-point
+  argument or result, so it takes each callee to read no floating-point argument the recovered C
+  doesn't pass; where the two versions can leave different values in those registers, the proof
+  is labelled, e.g. PROVEN (assumes the callee g reads no vector argument register
+  (floating-point argument) that the recovered C doesn't pass a value in ...). On arm64 every callee is also given x8 (where a function
   returning a struct takes the address to fill), whatever its prototype or proof
   says: compared for a callee declared to return a struct, otherwise left out with
   a label (a frame address in it counts as one in any argument register; x8 still
@@ -401,6 +406,11 @@ A proof is only as good as what it rests on. DrDoom assumes:
   the address space and overlap no segment of the original binary or of the
   recompiled code. Any other address is allowed (arm64 macOS stacks near 0x16f...,
   Linux ones near 0xffff..., a thread stack on the heap).
+  Alignment matters for crashes too: SSE instructions such as `movaps` fault on an address that
+  isn't 16-byte aligned, and the prover models no such fault (see the memory assumption below).
+  Compiled code relies on the aligned stack pointer to keep such stack accesses aligned, so the
+  proof is right that they never fault only because of this assumption. Entered with a misaligned stack, a version that uses `movaps`
+  on its frame could crash on real hardware where the proof says nothing goes wrong.
 - Pointer arguments do not point into the callee's own stack frame, or (on x86-64)
   at the return address its call pushed. The same holds for every address the
   function did not compute from its own stack pointer: pointers loaded from memory
@@ -466,6 +476,14 @@ A proof is only as good as what it rests on. DrDoom assumes:
   after the call; a callee that returns nothing may have left the value from before the
   call there instead, so if the proof uses that result and the two versions held
   different values in the register before the call, the proof is labelled.
+  The calling convention lets every callee overwrite the "caller-saved" registers, so code
+  normally treats what is left in them after a call as junk. GCC's `-fipa-ra` goes further:
+  when it can see that a direct callee doesn't touch some of those
+  registers, the caller keeps live values there across the call. DrDoom handles this by not
+  trusting such a register to be junk: when the original passes one on, untouched, to a later
+  callee and the two versions could hold different values there, the proof is labelled
+  "assumes a register the original left untouched across earlier calls holds nothing the next
+  callee reads ..." (`clobber` in `drdoom/equiv.py`).
 - Where no prototype says how many stack arguments a call has (no prototype, a
   function-pointer type, a variadic callee's extra arguments, or a prototype from
   Ghidra or from recovered C that was not proven, which may miss a parameter), the
@@ -490,6 +508,28 @@ A proof is only as good as what it rests on. DrDoom assumes:
 - On x86-64, the direction flag is clear at entry (the ABI requires it).
 - No other thread, signal handler or device changes memory while the function runs.
 
+Where DrDoom can see that code would break one of these assumptions, it doesn't try a proof: the
+function is "not supported" and falls back to differential testing (TESTED at best). Besides the
+cases named above (a callee declared with a floating-point value, a struct returned through a
+hidden pointer, a frame the two versions lay out differently), that covers:
+
+- a call to a function that can return twice (`setjmp`, `sigsetjmp`, `vfork`, `getcontext`):
+  its second return, after a `longjmp`, is a path the prover doesn't model;
+- a call or jump to a part of a function rather than a function: GCC's `f.cold` parts (code
+  it moved out of the function because it rarely runs), found by that name, or an address
+  inside a known function past its entry. Such code may read registers, flags and stack its
+  parent left, which the prover doesn't compare;
+- a call to code that breaks the C calling convention in its first straight-line
+  instructions: it changes a callee-saved register without saving it first, writes the
+  caller's stack frame, or reads it although it takes no stack arguments (LLVM's machine
+  outliner makes such fragments, named `OUTLINED_FUNCTION_N`);
+- reading a system register the prover doesn't model (a counter such as arm64's
+  `cntvct_el0`, an id such as `midr_el1`, all the arm64 flags at once through `mrs nzcv`):
+  one value shared by both versions would hide a difference. Writing any system register
+  with arm64's `msr` is refused too;
+- arm64 instructions that Ghidra's instruction semantics get wrong: the atomic instructions
+  added in ARMv8.1 (`ldadd`, `swp`, `cas` and the rest of that family) and `rmif`.
+
 Certificates refer to "the assumptions in drdoom/equiv.py": that file's docstring lists
 them, numbered A1-A11, in the prover's own terms.
 
@@ -503,9 +543,21 @@ a function proven equal can still be badly named.
 > **Known gaps (December 2026).** An internal audit and five independent reviews found
 > more than 30 ways the prover could say PROVEN when the two versions differ. Each one
 > has a regression test and is now fixed or ends as "not supported" (tested only),
-> except two: crashes on bad pointers are not modelled (see the memory assumption
-> above), and a store that writes back the value already there (`*p = *p`), into
-> memory that is read-only only on some systems, can be PROVEN equal to no store.
+> except three: crashes on bad pointers are not modelled (see the memory assumption
+> above); a store that writes back the value already there (`*p = *p`), into
+> memory that is read-only only on some systems, can be PROVEN equal to no store; and
+> on x86-64, Ghidra's instruction semantics never update the AF flag (the "auxiliary
+> carry" flag, a carry out of the low 4 bits, which C code never asks for), so code
+> that reads it with `lahf` sees a stale value, and two functions that differ only in
+> the AF they read can be PROVEN equal (`tests/test_liftfuzz_findings.py` keeps this
+> as an expected failure).
+> Two narrower cases are not caught either. A result of 9-16 bytes comes back in two
+> registers; when the recovered C declares 8 bytes or less, Ghidra's prototype doesn't
+> say the result is wider, and no caller in the binary reads the second register, a
+> difference in the second register goes unseen (see [What "equivalent" means](#what-equivalent-means)).
+> And calls and jumps to GCC's `.cold` parts are refused by their name, so in a stripped
+> binary, where that name is gone and Ghidra turns the cold part into a function of its
+> own (`FUN_...`), the refusal doesn't see it.
 > Details: `spike/SOUNDNESS-AUDIT.md`, `spike/SEMANTICS-VALIDATION.md`, `spike/review/`
 > and the status table in `spike/launch/READINESS.md`.
 
@@ -527,11 +579,13 @@ DrDoom reads untrusted binaries and compiles C written by a language model, so:
   to your home directory. On macOS this is `sandbox-exec` with a deny-by-default profile, and a
   file outside it looks like a missing file, so `__has_include` can't tell whether it exists.
   On Linux it is bubblewrap, or Landlock where user namespaces are unavailable (Landlock hides
-  what files contain but not whether they exist). The macOS sandbox is what the test suite
-  attacks (`tests/test_sandbox.py`: reads outside the work folder however the `#include` or
-  `#embed` is spelled, existence probes, `/dev/stdin`, a FIFO, devices and home-directory
-  files all fail with the text checks switched off); the Linux backends come from a prototype
-  tested on Linux and have not yet run in this test suite. The tools also run with no stdin,
+  what files contain but not whether they exist). The test suite attacks every sandbox the machine
+  has (`tests/test_sandbox.py`: reads outside the work folder however the `#include` or `#embed` is
+  spelled, existence probes, `/dev/stdin`, a FIFO, devices and home-directory files all fail with
+  the text checks switched off). On Linux it adds attacks from inside the sandbox (reading `/proc`,
+  SSH keys, writing outside the work folder, the network, signalling DrDoom). Both Linux sandboxes
+  passed it on Ubuntu 24.04 (`spike/rd16/LINUX-E2E.md`, `spike/linux-e2e2/REPORT.md`); on macOS the
+  Linux-only tests skip themselves. The tools also run with no stdin,
   a time limit and file-size limits, in a process group that is killed when the tool exits or
   times out, and a watchdog kills a tool whose memory passes 4 GiB (macOS ignores memory
   limits set the usual way). In case a bug in clang or lld lets the C take over the compiler,
@@ -655,8 +709,9 @@ claude plugin install drdoom@drdoom
 ```
 
 **Before the first run.** The plugin needs [uv](https://docs.astral.sh/uv/getting-started/installation/),
-clang and lld, and Ghidra with a JDK 21 (see [Prerequisites](#prerequisites); no Claude API key).
-If Ghidra or Java is missing, the first `drdoom_open` stops with a SETUP ERROR that gives the exact
+clang and lld, and Ghidra with the Java version that Ghidra needs (Java 25 for Ghidra 12.2; see
+[Prerequisites](#prerequisites); no Claude API key). If Ghidra is missing, or Java is missing or older
+than that Ghidra needs, the first `drdoom_open` stops with a SETUP ERROR that gives the exact
 `drdoom setup` command to paste into a terminal (it runs in the plugin's own environment). It checks
 the toolchain and the compiler sandbox, and offers to download Ghidra. It saves the Ghidra it finds or
 downloads to DrDoom's config, so the plugin finds it without `GHIDRA_INSTALL_DIR`. On Linux the
@@ -713,9 +768,14 @@ uvx --from z3-solver z3 examples/clamp-counterexample/clamp.query.smt2  # sat: t
   `sudo apk add bubblewrap`). Without it DrDoom falls back to Landlock (Linux 5.13+), which applies the
   same file rules but lets the compiler see which files exist outside its folder. With neither,
   DrDoom doesn't compile at all (see [Sandbox](#sandbox)).
-- **Ghidra with JDK 21.** `drdoom setup` offers to download Ghidra if it's missing. JDK 21:
-  macOS `brew install --cask temurin@21`; Debian/Ubuntu `sudo apt-get install -y openjdk-21-jdk`;
-  Fedora `sudo dnf install -y java-21-openjdk-devel`.
+- **Ghidra, and the Java (JDK) version it needs.** `drdoom setup` offers to download Ghidra if it's
+  missing. Each Ghidra release names the oldest Java it runs on, and `drdoom setup` reads that from the
+  installed Ghidra and asks for it (never less than Java 21; after downloading Ghidra it checks again for
+  the Ghidra it just got). Ghidra 12.2, the latest release in December 2026 and so the one setup
+  downloads, needs Java 25; Ghidra 12.1 runs on Java 21. Java 25:
+  macOS `brew install --cask temurin@25`; Debian/Ubuntu `sudo apt-get install -y openjdk-25-jdk`;
+  Fedora `sudo dnf install -y java-25-openjdk-devel` (setup prints the command for the version your
+  Ghidra needs).
 - **Claude API credentials**, through the `ant` CLI or `ANTHROPIC_API_KEY` (only for `drdoom prove`)
 
 ### Quick start
@@ -731,7 +791,7 @@ paste into a terminal.
 git clone https://github.com/NewYorkImperialist/drdoom.git
 cd drdoom
 uv sync --extra ghidra         # keep --extra ghidra: a plain uv sync removes pyghidra
-uv run drdoom setup            # checks Python, clang, Ghidra + JDK 21, the compiler sandbox and z3,
+uv run drdoom setup            # checks Python, clang, Ghidra + the JDK it needs, the compiler sandbox and z3,
                                # prints the command that fixes each missing one, then
                                # offers to download Ghidra if it's missing
 ```
