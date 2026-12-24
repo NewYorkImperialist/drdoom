@@ -60,15 +60,20 @@ def test_split_finds_a_replayable_counterexample(monkeypatch):
 
 
 def test_an_undecided_pair_is_never_proven(monkeypatch):
-    """Soundness: if any pair stays unknown, the verdict is UNKNOWN even when every other pair is unsat."""
+    """Soundness: if any pair stays unknown, the verdict is UNKNOWN even when every other pair is unsat. (The
+    third pair is unknown whole and in each of its parts.)"""
     orig = original(ORIG, "x86_64-elf")
     pair = _pair(orig, "str_len", GOOD, S(8, [8]), {}, [])
-    calls = {"n": 0}
+    calls = {"n": 0, "third": None}
     real_pair = equiv._pair_check
 
     def pair_check(s):
         calls["n"] += 1
-        return z3.unknown if calls["n"] == 3 else real_pair(s)
+        if calls["n"] == 3:
+            calls["third"] = s.assertions()[-1]
+        if calls["third"] is not None and _of_third(s.assertions()[-1], calls["third"]):
+            return z3.unknown
+        return real_pair(s)
     monkeypatch.setattr(equiv, "_main_check", lambda s: z3.unknown)
     monkeypatch.setattr(equiv, "_pair_check", pair_check)
     r = pair.prove()
@@ -94,3 +99,70 @@ def test_whole_query_answer_is_used_when_it_has_one(monkeypatch):
     r = _pair(orig, "str_len", GOOD, S(8, [8]), {}, []).prove()
     assert r.verdict == BOUNDED and calls["pairs"] == 0 and r.pairs_smt2 is None
     assert PROVEN != r.verdict
+
+
+def _of_third(f, third):
+    """f is the third pair, or one of its parts (equiv._pair_parts)."""
+    return f.eq(third) or any(f.eq(p) for p in equiv._pair_parts(third))
+
+
+def test_pair_parts_cover_the_pair():
+    x, y = z3.BitVecs("x y", 8)
+    d = z3.And(z3.ULT(x, 10), z3.Or(y == 1, y == 2, x == y))
+    parts = equiv._pair_parts(d)
+    assert len(parts) == 3
+    s = z3.Solver()
+    s.add(d != z3.Or(*parts))
+    assert s.check() == z3.unsat
+    assert equiv._pair_parts(x == 1)[0].eq(x == 1) and len(equiv._pair_parts(z3.And(x == 1, y == 2))) == 1
+
+
+def test_a_pair_too_hard_whole_is_proven_part_by_part(monkeypatch):
+    """A pair whose whole check is unknown is asked one compared part at a time; PROVEN needs every part unsat,
+    and the certificate has one block per part plus one showing the parts cover the pair."""
+    orig = original(ORIG, "x86_64-elf")
+    pair = _pair(orig, "str_len", GOOD, S(8, [8]), {}, [])
+    whole = set()
+    real_pair = equiv._pair_check
+
+    def pair_check(s):
+        f = s.assertions()[-1]
+        if len(equiv._pair_parts(f)) > 1:      # a whole pair with several parts: as if out of budget
+            whole.add(f.get_id())
+            return z3.unknown
+        return real_pair(s)
+    monkeypatch.setattr(equiv, "_main_check", lambda s: z3.unknown)
+    monkeypatch.setattr(equiv, "_pair_check", pair_check)
+    r = pair.prove()
+    assert r.verdict == BOUNDED, (r.verdict, r.reason)
+    assert whole and " part 0\n" in r.pairs_smt2 and "covered by its parts" in r.pairs_smt2
+    checked, bad = equiv.check_pairs(r.pairs_smt2)
+    assert checked > r.paths[0] * r.paths[1] and not bad, bad
+
+
+def test_a_part_left_undecided_is_never_proven(monkeypatch):
+    orig = original(ORIG, "x86_64-elf")
+    pair = _pair(orig, "str_len", GOOD, S(8, [8]), {}, [])
+    calls = {"parts": 0}
+    real_pair = equiv._pair_check
+
+    def pair_check(s):
+        f = s.assertions()[-1]
+        if len(equiv._pair_parts(f)) > 1:
+            return z3.unknown
+        calls["parts"] += 1
+        return z3.unknown if calls["parts"] == 2 else real_pair(s)
+    monkeypatch.setattr(equiv, "_main_check", lambda s: z3.unknown)
+    monkeypatch.setattr(equiv, "_pair_check", pair_check)
+    r = pair.prove()
+    assert r.verdict == UNKNOWN and r.pairs_smt2 is None, (r.verdict, r.reason)
+
+
+def test_check_pairs_catches_a_satisfiable_part():
+    x = z3.BitVec("x", 8)
+    s = z3.Solver()
+    d = z3.And(z3.ULT(x, 10), z3.Or(x == 20, x == 5))
+    s.add(z3.ULT(x, 100), d)
+    text = equiv.pairs_certificate(s.to_smt2(), [z3.ULT(x, 100)], [d], "toy", parted={0: 2})
+    n, bad = equiv.check_pairs(text)
+    assert n == 3 and len(bad) == 1 and "pair 0 part 1" in bad[0], bad

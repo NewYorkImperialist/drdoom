@@ -136,17 +136,10 @@ def _run(built, target, name, rec, level="-O2", fuzz=30):
     return r, [], failures
 
 
-# Correct pairs the solver cannot decide within the default work budget on x86-64 since the batch-2 merge (the
-# equivalence query, not the recursion checks): UNKNOWN, never a wrong verdict. Being looked into.
-BUDGET_LIMITED = {("tree", "x86_64-elf"), ("walk", "x86_64-elf")}
-
-
 @pytest.mark.parametrize("target", ELF)
 @pytest.mark.parametrize("name", list(CASES))
 def test_correct_recursion_is_proven(built, target, name):
     r, _, fuzz_fail = _run(built, target, name, CASES[name][3])
-    if r.verdict == "UNKNOWN" and (name, target) in BUDGET_LIMITED and "work budget" in r.reason:
-        pytest.xfail(f"known: the solver's work budget runs out on {name} for {target} (precision, not soundness)")
     assert r.verdict in OK, (r.verdict, r.reason)
     assert not fuzz_fail, fuzz_fail
 
