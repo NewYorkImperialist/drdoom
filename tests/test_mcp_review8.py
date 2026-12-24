@@ -179,8 +179,10 @@ def test_gaps_list_only_unlisted_code_on_the_first_page(x86, tmp_path):
         assert "gaps" not in r.structured_content and "padding_gaps" not in r.structured_content
     assert mcp_server.MAX_PAGE <= 200
     rows = first.structured_content["functions"]
-    assert rows and all(v is not None for row in rows for v in row.values())
-    assert "label" not in rows[0] and "name" not in rows[0]
+    keys = {"entry", "ghidra_name", "size", "status", "verdict_text", "label", "bound", "attempts", "name",
+            "prototype", "restored"}
+    assert rows and all(set(r) == keys for r in rows)            # one JSON shape: null fields are kept
+    assert rows[0]["name"] is None and rows[0]["label"] is None
 
 
 # -- MCP 1: a callee missing from <callees> stops the retries -------------------------------------------
@@ -818,3 +820,17 @@ def test_precheck_flags_only_used_externs_the_c_does_not_define(src, missing):
                         callees_used=[], notes="", entry=0x1000, model="t")
     got = [p.split("`")[1] for p in mcp_server.precheck(cand, [])]
     assert got == missing
+
+
+
+def test_md_escapes_a_backslash_first():
+    # Each backslash doubled before [ ] | are escaped, so `\[` can't turn back into a link or `\|` into a column.
+    assert mcp_server._md(r"\[a\](u) x\|y") == r"\\\[a\\\](u) x\\\|y"
+
+
+def test_recovered_callee_text_does_not_claim_a_proof():
+    from drdoom import scribe
+    req = scribe.ScribeRequest(arch="x86_64", entry=0x1000, decompiled="", disassembly="", callees=[
+        scribe.Callee(0x2000, "g", "int g(int x)", recovered=True)])
+    t = scribe.render_request(req)
+    assert "proven C" not in t and "recovered with" in t

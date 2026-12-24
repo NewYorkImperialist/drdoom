@@ -230,8 +230,8 @@ def render_request(req: ScribeRequest, nonce: str | None = None) -> str:
     if split:
         lines.append("<callees> lists the functions this function calls, in two groups. Declare each one you call "
                      "as extern with exactly the name given there. For a recovered callee, use exactly the "
-                     "prototype given too: it is what its proven C defines. For one not recovered yet, the "
-                     "prototype is only Ghidra's guess: take the number and types of its arguments and its return "
+                     "prototype given too: it is the one the function was recovered with. For one not recovered "
+                     "yet, the prototype is only Ghidra's guess: take the number and types of its arguments and its return "
                      "type from the disassembly (the registers set before the call and used after it).\n")
     elif req.callees:
         lines.append("<callees> lists the functions this function calls: declare each one you call as extern "

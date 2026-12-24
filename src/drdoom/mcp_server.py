@@ -1232,7 +1232,9 @@ def _md(text: str) -> str:
     """`text` for a SUMMARY.md table cell: one line, no column break, no link, image or HTML."""
     out = build._printable(text).replace("\n", " ")[:300]
     # An escaped [ ] makes no link or image (`![alt](url)`), &lt; no HTML tag or <autolink>.
-    for ch, esc in (("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"), ("|", "\\|"), ("[", "\\["), ("]", "\\]")):
+    # The backslash first, so an escape the text already holds can't be undone (`\[` -> `\\\[`).
+    for ch, esc in (("\\", "\\\\"), ("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"), ("|", "\\|"), ("[", "\\["),
+                    ("]", "\\]")):
         out = out.replace(ch, esc)
     return out
 
@@ -1265,9 +1267,7 @@ class Page:
 
     def fields(self, s: Session) -> dict[str, Any]:
         return {"offset": self.offset, "limit": self.limit, "total": self.total, "next_offset": self.next_offset,
-                # Fields with no value are left out, so a todo row is short.
-                "functions": [{k: v for k, v in s.function_row(e).items() if v is not None}
-                              for e in s.order[self.offset:self.stop]]}
+                "functions": [s.function_row(e) for e in s.order[self.offset:self.stop]]}
 
     def note(self, tool: str) -> str:
         """"" when the whole list fits, else which rows are shown and how to get the next ones."""
