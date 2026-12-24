@@ -724,10 +724,15 @@ paste into a terminal.
 git clone https://github.com/NewYorkImperialist/drdoom.git
 cd drdoom
 uv sync --extra ghidra         # keep --extra ghidra: a plain uv sync removes pyghidra
-uv run drdoom setup            # checks Python, clang, Ghidra + JDK 21, the compiler sandbox and z3,
+uv run drdoom setup            # checks Python, clang, Ghidra + JDK 21, the compiler sandbox, z3,
+                               # free disk space and that the MCP server's packages import,
                                # prints the command that fixes each missing one, then
                                # offers to download Ghidra if it's missing
 ```
+
+On an Apple Silicon Mac, uv can pick an x86_64 Python that runs under Rosetta; some packages then fail
+to load and the server can't start. `drdoom setup` says so and prints the command that rebuilds the
+environment with an arm64 Python, `uv sync --python cpython-3.12-macos-aarch64 --extra ghidra`.
 
 Then add the server to your client with the `claude mcp add` or `codex mcp add` line above.
 
