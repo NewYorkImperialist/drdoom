@@ -1350,6 +1350,7 @@ class Executor:
         """Whether this jump through a register is a tail call through a function pointer rather than a switch
         or a computed goto. All of these must hold; otherwise the targets are enumerated:
           * the stack is as at entry, and so is every callee-saved register and the link register;
+          * no vector argument register was set on this path;
           * the target is a value moved unchanged from memory, an input or a callee's result
             (_is_plain_pointer): no arithmetic (relative jump tables), no constant (a label's address), no
             indexed or read-only table;
@@ -1361,6 +1362,15 @@ class Executor:
             entry = self.inputs.named.get(name)
             if entry is not None and not simplify(self.reg(st, name)).eq(entry):
                 return False
+        # The prover compares no vector registers. A float or vector argument set up for this jump would go
+        # unseen, so then it is left to the enumeration, which refuses it as before.
+        for name in self.arch.vector_caller_saved[:8]:          # the vector argument registers
+            vn = self.regs[name]
+            if not any(o in st.regs for o in range(vn.offset, vn.offset + vn.size)):
+                continue
+            v = simplify(self.read(st, vn))
+            if not (z3.is_const(v) and v.decl().name().startswith(f"{self.tag}_clobber")):
+                return False                                    # not just what an earlier call left
         if not self._is_plain_pointer(target):
             return False
         if self._all_direct is None:

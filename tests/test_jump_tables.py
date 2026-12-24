@@ -237,6 +237,19 @@ def test_pointer_tail_call_is_proven(target):
     assert r.verdict == COUNTEREXAMPLE, (r.verdict, r.reason)
 
 
+@targets
+def test_pointer_tail_call_with_a_float_argument_is_not_proven(target):
+    """The prover compares no vector registers, so a jump that sets one up is not taken as a tail call."""
+    t = "struct S { void (*a)(double); };\n"
+    a = t + "void f(struct S *s) { s->a(1.5); }\n"
+    orig = original(a, target)
+    b = t.replace("void (*a)(double)", "void (*a)(void)") + (
+        "#include <stddef.h>\n_Static_assert(offsetof(struct S, a) == 0, \"a\");\n"
+        "void f(struct S *s) { s->a(); }\n")
+    r = prove(orig, "f", b, S(0, [8]))
+    assert r.verdict != PROVEN, (r.verdict, r.reason)
+
+
 def run_original(src, target):
     orig = original(src, target)
     addr, code = orig.function_bytes("f")

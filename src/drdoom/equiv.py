@@ -72,7 +72,8 @@ Assumptions (part of the trusted base, recorded in every certificate):
       argument it passes, right above the stack pointer). A run longer than 128 slots is refused.
   A12. A code address a function takes from memory, a register or a callee and calls or tail-jumps to is not
       inside that function's own body, its entry aside (C has no such function pointer). A jump through a
-      register is taken to be such a tail call only when the stack and saved registers are as at entry, the
+      register is taken to be such a tail call only when the stack and saved registers are as at entry, no
+      vector argument register was set, the
       target was moved there unchanged, it was not read from an indexed or read-only table, and no
       code is left that only an indirect jump could reach (symex._is_pointer_tail_call); every other one has
       its targets enumerated.
