@@ -139,7 +139,8 @@ def float_layout(facts, arch: Arch, pinned: dict[str, int], reasons=()) -> repla
         csig = abi_facts.signature(c, arch, facts.abi)[0]
         if not c.indirect and c.callee in pinned:
             sites.setdefault(pinned[c.callee], []).append(csig)
-        who = "a call through a function pointer" if c.indirect else f"the call to {c.callee}"
+        who = ("a call through a function pointer" if c.indirect
+               else f"the call to {abi_facts.shown_callee(c.callee, pinned.get(c.callee))}")
         stack = [p for a in c.args for p in a.parts if p.stack_offset is not None and not p.is_float]
         # Stack arguments the replay reads only as a Signature's 8-byte slots after the registers (replay.execute):
         # through a function pointer there is none, and a layout abi_facts.signature leaves out isn't read.
@@ -155,7 +156,8 @@ def float_layout(facts, arch: Arch, pinned: dict[str, int], reasons=()) -> repla
         parts = [p for a in c.args for p in a.parts if p.is_float]
         if not parts:
             continue
-        who = "a call through a function pointer" if c.indirect else f"the call to {c.callee}"
+        who = ("a call through a function pointer" if c.indirect
+               else f"the call to {abi_facts.shown_callee(c.callee, pinned.get(c.callee))}")
         if c.indirect or c.callee not in pinned:
             blind.append(f"{who} passes floating-point arguments, which are not compared")
             continue

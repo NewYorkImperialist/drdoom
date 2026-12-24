@@ -207,8 +207,10 @@ verdict is at best BOUNDED unless the recursion always ends within the bound.
 Neither way says anything about stack depth: a proven version may use more stack
 per call than the original and overflow earlier. As with loops, BOUNDED says
 nothing about inputs past the bound, including inputs on which one version never
-finishes. Random testing of a recursive function gives each run few steps, and a
-recursive version that uses them up counts as saying nothing.
+finishes. Random testing of a recursive function gives each run few steps. A run in
+which neither version returns and a recursive one uses them up counts as saying
+nothing; if the other version returned, the recursive one gets a larger budget and is
+reported as a difference if it still doesn't return.
 
 ## Supported targets
 
