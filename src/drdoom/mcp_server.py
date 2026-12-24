@@ -402,8 +402,9 @@ class Session:
             while not stop.wait(HEARTBEAT_S):
                 progress(f"{PHASE_TEXT.get(now['phase'], now['phase'])}: {cand.name} for {self.shown(e)} @ {e:#x} "
                          f"(attempt {rnd + 1}), {time.monotonic() - now['since']:.0f} s so far")
+        beat = threading.Thread(target=heartbeat, name="drdoom-heartbeat", daemon=True)
         if progress is not None:
-            threading.Thread(target=heartbeat, name="drdoom-heartbeat", daemon=True).start()
+            beat.start()
         try:
             check = (pipeline._reject(rep, rnd, early) if (early := precheck(cand, callees)) else
                      pipeline.check_candidate(ctx, rep, rnd, request, cand, code, callee_sigs,
@@ -420,6 +421,8 @@ class Session:
             check = pipeline.Check(False, "internal error", f"drdoom internal error: {type(err).__name__}: {err}")
         finally:
             stop.set()
+            if beat.is_alive():
+                beat.join()                  # no progress after the result
         problem = build_setup_problem(check, cand.c_source, self.probe_build)
         if problem:
             raise SetupProblem(problem)      # nothing is recorded: the attempt doesn't count against the C
@@ -1148,13 +1151,14 @@ def progress_reporter(ctx: Context | None) -> ProgressFn | None:
 
     def report(message: str) -> None:
         nonlocal count
+        # Numbered and sent under one lock: a heartbeat thread and the tool's thread both report, and MCP
+        # requires progress values to increase.
         with lock:
             count += 1
-            n = count
-        try:
-            anyio.from_thread.run(ctx.report_progress, n, None, message, token=token)
-        except Exception:  # noqa: BLE001 - no event loop to send on, client gone, ...
-            log.debug("progress notification not sent: %s", message, exc_info=True)
+            try:
+                anyio.from_thread.run(ctx.report_progress, count, None, message, token=token)
+            except Exception:  # noqa: BLE001 - no event loop to send on, client gone, ...
+                log.debug("progress notification not sent: %s", message, exc_info=True)
     return report
 
 

@@ -756,3 +756,38 @@ def test_a_shown_fun_name_finds_the_function(x86, tmp_path, form):
         return await c.call_tool("drdoom_function", {"binary": str(x86.path), "function": form.format(clamp)})
     r = call_lenient(mcp_server.create_server(store(x86, tmp_path, hostile_analyze(x86, {"clamp": HOSTILE}))), steps)
     assert not r.is_error and text(r).startswith(f"function {clamp:#x} FUN_{clamp:x}")
+
+
+def test_heartbeats_arrive_in_order_and_stop_with_the_result(x86, tmp_path, monkeypatch):
+    from drdoom import pipeline
+    import random
+    import time
+    monkeypatch.setattr(mcp_server, "HEARTBEAT_S", 0.002)
+
+    def busy(ctx, rep, rnd, request, cand, *a, phase=lambda p: None, **k):
+        for _ in range(60):
+            phase("prove")
+            time.sleep(0.003)
+        rep.verdict, rep.detail, rep.certificate = "PROVEN", "d", "; c\n"
+        rep.rounds.append(pipeline.Round(rnd, "prove", "PROVEN"))
+        return pipeline.Check(True)
+    monkeypatch.setattr(pipeline, "check_candidate", busy)
+    sent: list[int] = []
+    real_run = mcp_server.anyio.from_thread.run
+
+    def slow_send(fn, *args, token=None):
+        if getattr(fn, "__name__", "") != "report_progress":
+            return real_run(fn, *args, token=token)
+        time.sleep(random.uniform(0, 0.004))           # a send can take a while, as with a real client
+        sent.append(args[0])
+    monkeypatch.setattr(mcp_server.anyio.from_thread, "run", slow_send)
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        sent.clear()                                     # drdoom_open's own progress
+        return await c.call_tool("drdoom_prove", clamp_args(x86, 1), progress_callback=lambda *a: None)
+    call(mcp_server.create_server(store(x86, tmp_path)), steps)
+    at_result = len(sent)
+    time.sleep(0.05)
+    assert len(sent) == at_result > 40                   # nothing is sent after the result
+    assert sent == sorted(sent) and len(set(sent)) == len(sent)
