@@ -140,7 +140,7 @@ class FunctionReport:
 
 
 CERT_SUFFIXES = (".smt2", ".original.smt2", ".lemmas.smt2", ".pairs.smt2", ".link.smt2", ".assumptions.smt2",
-                 ".feasible.smt2")
+                 ".feasible.smt2", ".recursion.smt2")
 
 
 def certificate_extra(res: equiv.Result, header: list[str] = ()) -> dict[str, str]:
