@@ -774,6 +774,21 @@ def _fenv_name(name: str | None) -> str | None:
 _GHIDRA_ARRAY = re.compile(r"^\s*(?:undefined|byte|uchar|char)(\d*)\s*\[(\d+)\]\s*$")
 
 
+_GHIDRA_FLOATS = "Ghidra's analysis of the original machine code"
+
+
+def _ghidra_int_ret(prototype: str) -> int:
+    """The bytes of the integer result register Ghidra's prototype of the original names (at most 8), or 0: a
+    float or wider result, or none."""
+    try:
+        if cproto.parse_prototype(cproto.ghidra_to_c(prototype)).float_ret:
+            return 0
+    except cproto.PrototypeError:
+        return 0
+    n = _ghidra_ret_bytes(prototype)
+    return n if 0 < n <= 8 else 0
+
+
 def _ghidra_ret_bytes(prototype: str) -> int:
     """The return width of Ghidra's prototype of the original: its own `undefined1 [16]` form for a value
     in two registers, else cproto's width (__int128, undefined16: 16). 0 when it can't be read."""
@@ -823,7 +838,7 @@ def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[st
             if (g.has_float or own.has_float) and (
                     float_refused(g) or set(g.float_args) != set(own.float_args)
                     or set(g.float_ret) != set(own.float_ret)):
-                reasons.append("Ghidra's analysis of the original machine code gives this function different "
+                reasons.append(_GHIDRA_FLOATS + " gives this function different "
                                "floating-point values than the C does (or ones the prover does not model)")
         except cproto.PrototypeError:
             pass
@@ -1300,6 +1315,11 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
         res = equiv.Result(equiv.UNSUPPORTED, unsupported or "; ".join(plan.reasons))
         proof = Proof(res, verify.Pair(ctx.image, rep.entry, code, rec, plan.sig, callee_sigs, result.name,
                                        verify.float_layout(facts, ctx.image.arch, pinned, plan.reasons)))
+        if any(r.startswith(_GHIDRA_FLOATS) for r in plan.reasons):
+            # The C has floats where Ghidra's view of the original has an integer result (source-holes review
+            # S2): random testing compares the C's float registers, which neither version may touch, so it
+            # watches the integer result register Ghidra names too.
+            proof.pair.watch_ret = _ghidra_int_ret(original_prototype)
     else:
         proof = prove_u3(ctx, rep, code, rec, plan, result.name)
         refuted = _refuted_return_label(ctx, rep.entry, plan, proof)

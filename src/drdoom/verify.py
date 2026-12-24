@@ -602,6 +602,24 @@ class Pair:
         why = replay.inconclusive_reason(ra, rb) or replay.refused_reason(ra, rb, diffs)
         return ReplayReport(diffs, why is None, "" if why is None else why[1])
 
+    # Bytes of the integer result register (Arch.ret_reg) to watch though the Signature doesn't compare them: set
+    # by the caller (pipeline.check_candidate) when Ghidra's prototype of the original has an integer result
+    # where the C's is a float (source-holes review S2). Two runs that leave different values there agree on
+    # nothing the original's callers read: no TESTED (fuzz).
+    watch_ret: int = 0
+
+    def watched_ret(self, ra: replay.Run, rb: replay.Run) -> str:
+        """Why the watched integer result (watch_ret) rules out TESTED for these two runs, or ""."""
+        n = self.watch_ret
+        if not n or (self.sig.ret_bytes >= n and not self.sig.has_float and not self.sig.sret):
+            return ""
+        r = self.arch.ret_reg
+        m = (1 << (8 * n)) - 1
+        if (ra.regs.get(r, 0) & m) == (rb.regs.get(r, 0) & m):
+            return ""
+        return (f"Ghidra's prototype of the original returns an integer in {r}, where the C returns a "
+                f"floating-point value, and the two versions leave different values there")
+
     def system_instruction(self) -> str:
         """The first system instruction in the original's code (its main part, then its cold parts), decoded
         from each start, and why ("" when none): random testing can't test one even when no run reaches it, and
@@ -665,6 +683,8 @@ class Pair:
                     relaxed |= used
                     if self.float_aware and not rep.float_blind:
                         rep.float_blind = replay.uncompared_vectors(self.arch, ra, rb)
+                    if not rep.float_blind:
+                        rep.float_blind = self.watched_ret(ra, rb)
                     skipped |= replay.skips_that_mattered(self.arch, self.sig, ra, rb, self.floats)
             else:
                 rep.inconclusive[why[0]] = rep.inconclusive.get(why[0], 0) + 1

@@ -246,3 +246,22 @@ def test_f5_random_testing_takes_the_jump_for_a_jump(target):
     assert pair.target_refusal(tgt, True) and pair.target_refusal(tgt, False) is None
     rep = pair.fuzz(60)
     assert rep.refused == 60 and not rep.enough and "reached" in rep.refused_detail, rep.to_dict()
+
+
+# S2 (spike/patches/burn/source-holes-review.md): C with a float signature for an integer function. Ghidra's
+# prototype and the C disagree about floats, so the prover is skipped (pipeline.make_plan), and random testing
+# compared only xmm0 / d0, which neither version touches: TESTED, 500 of 500, for C that reads its argument
+# from the wrong register and leaves the result register as it was. Now random testing also watches the integer
+# result register Ghidra's prototype names (verify.Pair.watch_ret): different values there rule out TESTED.
+@pytest.mark.slow
+@pytest.mark.parametrize("target", ["x86_64-elf", "aarch64-elf"])
+def test_s2_a_float_signature_for_an_integer_function_is_not_tested(tmp_path, target):
+    img = original("long f(long x) { return x * 3; }\n", target)
+    out = tmp_path / "out"
+    con = Console(record=True, width=200, color_system=None)
+    scribe = FakeScribe({"f": [answer("f", "double f(double x) { return x; }\n")]})
+    pipeline.run(img.path, out, scribe, Output("quiet", console=con, err_console=con),
+                 analyze=fake_analyze(img, ["f"], calls={}, data={}), options=OPTIONS)
+    (f,) = [fn for fn in json.loads((out / "report.json").read_text())["functions"] if fn["orig_name"] == "f"]
+    assert f["verdict"] != pipeline.TESTED, (f["verdict"], f["detail"])
+    assert "returns an integer in" in f["fuzz"]["float_blind"], f["fuzz"]
