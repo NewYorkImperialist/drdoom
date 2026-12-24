@@ -335,7 +335,7 @@ def test_pipeline_proves_recursion_and_keeps_the_side_conditions(target):
     c = pipeline.check_candidate(ctx, rep, 0, request, result, code, {emit: S(0, [4])})
     assert c.done and rep.verdict in (pipeline.PROVEN, pipeline.PROVEN_ASSUMING), (rep.verdict, rep.detail)
     side = rep.certificate_extra[".recursion.smt2"]
-    assert side.count("(check-sat-assuming") >= 1
+    assert side.count("\n; side condition ") >= 1 and "check-sat-assuming" not in side
     z3_binary = Path(sys.executable).parent / "z3"
     if z3_binary.exists():
         script = Path(tempfile.mkdtemp(prefix="drdoom-rec-")) / "side.smt2"
