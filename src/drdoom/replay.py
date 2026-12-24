@@ -921,6 +921,11 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
 
     def on_callee(mu_, address, size, user):
         fetch_failed[0] = None
+        if signed and any(v == address and not stripped for _, v, _, stripped in signed):
+            # Control went to a return address that was signed and never checked (on_pac): on hardware with the
+            # keys on that address is another number, and the return faults.
+            stop_machine(mu_, f"a return to {address:#x} with the return address still signed: {PAC_RETURN}")
+            return
         if address == ret_target:               # returned (emu_start stops here too)
             mu_.emu_stop()
             return
@@ -1077,11 +1082,39 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     def on_machine(mu_, address, size, user):
         stop_machine(mu_, machine_at[address])
 
+    def on_pac(mu_, address, size, user):
+        """Return-address signing (arm64 pac-ret) as hardware with the keys on runs it, before it runs: a sign
+        notes [key, x30, modifier, stripped], a check (aut*, retaa / retab) needs one with its key and modifier
+        for x30 and uses it up, and a strip (xpaclri) marks those of x30 stripped. A failed check stops the run
+        (LIMIT_MACHINE), and so does a return to an address signed and not stripped (on_callee): the emulator runs
+        all of them as no-ops (red team merge-4 F4). The emulator's x30 is the same number signed or not, so a
+        value stands for every copy of it: a strip keeps the signature, for a signed copy saved before it (clang's
+        `str x30; xpaclri; ...; ldr x30; autiasp`), and the check after it passes. That leaves some unpaired code
+        running (the prover refuses it, pipeline.machine_refusal); paired code never stops."""
+        m = pac_at[address]
+        what, key, by_sp = _PAC_RET[m]
+        x30 = mu_.reg_read(ids["x30"])
+        mod = mu_.reg_read(ids[arch.sp]) if by_sp else 0
+        if what == "sign":
+            signed.append([key, x30, mod, False])
+        elif what == "strip":
+            for s in signed:
+                s[3] = s[3] or s[1] == x30
+        else:
+            hit = next((s for s in signed if s[:3] == [key, x30, mod]), None)
+            if hit is None:
+                stop_machine(mu_, f"{m} at {address:#x}: {PAC_RETURN}")
+            else:
+                signed.remove(hit)
+
     # Decoded from each code range's start (_code_facts): the system instructions, where the run stops
-    # (LIMIT_MACHINE), and the calls, where it notes the target (`called`). Only the calls `called` can change
-    # the answer for are hooked: an indirect call, or a direct one to code `refused` answers differently for a
-    # call and a jump. Only those instructions run a hook, so a run costs no more per instruction.
+    # (LIMIT_MACHINE), return-address signing (on_pac), and the calls, where it notes the target (`called`).
+    # Only the calls `called` can change the answer for are hooked: an indirect call, or a direct one to code
+    # `refused` answers differently for a call and a jump. Only those instructions run a hook, so a run costs no
+    # more per instruction.
     machine_at: dict[int, str] = {}
+    pac_at: dict[int, str] = {}
+    signed: list[list] = []                     # [key, x30, modifier, stripped] of each signature not checked yet
     for lo, hi in code:
         try:
             body = bytes(mu.mem_read(lo, hi - lo))
@@ -1091,6 +1124,9 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         for a, why in facts.machine:
             machine_at[a] = why
             mu.hook_add(uc.UC_HOOK_CODE, on_machine, begin=a, end=a)
+        for a, m in facts.pac:
+            pac_at[a] = m
+            mu.hook_add(uc.UC_HOOK_CODE, on_pac, begin=a, end=a)
         if refused is None:
             continue
         for a, t in facts.calls:
@@ -1168,6 +1204,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             mu.emu_start(start, ret_target, count=max_insns if steps_left[0] is None else max(steps_left[0], 1))
             if exception[0] is not None:        # stopped by on_intr: the exception, as with no hook
                 raise uc.UcError(uc.UC_ERR_EXCEPTION)
+            if signed and mu.reg_read(pc_id) == ret_target:
+                on_callee(mu, ret_target, 0, None)  # emu_start stopped before the hook: a signed return?
             e = None
             break
         except uc.UcError as err:
@@ -1624,6 +1662,30 @@ _X86_MACHINE = {
 # An operand naming a segment, control or debug register (mov to or from one, push / pop of one). A segment
 # override in a memory operand (`FS:[0x28]`, the stack protector) is not one.
 _X86_SYSTEM_OPERAND = re.compile(r"(CS|DS|ES|SS|FS|GS|CR\d+|DR\d+)")
+# Instructions that machines run differently, the emulator being one of them (red team merge-4 F4): the prover
+# refuses them all (sleigh_fixes._machine_refusal, symex._PAC_NO), and testing on one machine says nothing about
+# the others. x86: the reserved NOPs with a register operand (0f 18-1f, mod = 3), which Ghidra disassembles as
+# `NOP EAX` and compilers never pad with: newer cores give them meanings (rdsspd). arm64: memory tagging, and
+# pointer authentication of other pointers than the return address (as sleigh_fixes' _A64_MTE and _A64_PAC).
+RESERVED_NOP = ("a reserved NOP with a register operand: the emulator runs it as a NOP, a core with CET shadow "
+                "stacks on as rdsspd (it reads the shadow-stack pointer)")
+MTE = "memory tagging (MTE): the emulator keeps no tags; with MTE on, the tags are stored and checked"
+PAC = ("pointer authentication: the emulator runs it with the keys off, as no-ops; with the keys on (Linux on a "
+       "PAuth core, Apple arm64e) a signed pointer is another value and a failed check traps")
+PAC_RETURN = ("return-address signing that does not pair up: the emulator runs it with the keys off, as no-ops; "
+              "with the keys on (Linux on a PAuth core, Apple arm64e) the check traps or the return goes to a "
+              "signed address and faults")
+ONE_MACHINE = frozenset({RESERVED_NOP, MTE, PAC, PAC_RETURN})
+_X86_REGISTER = re.compile(r"[A-Z][A-Z0-9]*")
+_A64_MTE = frozenset({"irg", "gmi", "addg", "subg", "subp", "subps", "stg", "stzg", "st2g", "stz2g", "stgp", "ldg",
+                      "ldgm", "stgm", "stzgm"})
+_A64_PAC = re.compile(r"(pac|aut)(i|d)(a|b|za|zb)|pac(i|d)?(a|b)1716|aut(i|d)?(a|b)1716|pacga|xpac(i|d)|"
+                      r"ldra(a|b)|bl?ra(a|b)z?|eret(aa|ab)")
+# Return-address signing (pac-ret), which the prover models when it pairs up (symex._PAC_SIGN) and execute checks
+# as it runs: mnemonic -> (what it does, key, whether the modifier is sp (else 0)).
+_PAC_RET = {**{m: ("sign", m[4], m.endswith("sp")) for m in ("paciasp", "pacibsp", "paciaz", "pacibz")},
+            **{m: ("check", m[4], m.endswith("sp")) for m in ("autiasp", "autibsp", "autiaz", "autibz")},
+            "retaa": ("check", "a", True), "retab": ("check", "b", True), "xpaclri": ("strip", "", False)}
 _A64_MACHINE = {"svc": _SYSCALL, "hvc": _PRIVILEGED, "smc": _PRIVILEGED, "eret": _PRIVILEGED,
                 "tlbi": _PRIVILEGED, "tlbip": _PRIVILEGED, "at": _PRIVILEGED, "sys": _PRIVILEGED,
                 "sysl": _PRIVILEGED, "sysp": _PRIVILEGED}
@@ -1644,9 +1706,11 @@ def machine_reason(arch_name: str, mnem: str, body: str) -> str | None:
         why = _X86_MACHINE.get(mnem.upper())
         if why is None and any(_X86_SYSTEM_OPERAND.fullmatch(o.upper()) for o in ops):
             why = _PRIVILEGED
+        if why is None and mnem.upper() == "NOP" and len(ops) == 1 and _X86_REGISTER.fullmatch(ops[0].upper()):
+            why = RESERVED_NOP
         return why
     m = mnem.lower()
-    why = _A64_MACHINE.get(m)
+    why = _A64_MACHINE.get(m) or (MTE if m in _A64_MTE else PAC if _A64_PAC.fullmatch(m) else None)
     if why is None and m == "mrs" and len(ops) == 2 and ops[1].lower() not in _A64_USER_READS:
         r = ops[1].lower()
         why = _MACHINE_VALUE if r.endswith("_el0") or r.startswith(("sreg(", "id_", "midr", "mpidr", "revidr")) \
@@ -1663,22 +1727,24 @@ class _CodeFacts:
     """What execute hooks in a range of code, decoded from its start (_code_facts)."""
     machine: tuple[tuple[int, str], ...]        # (address, "<instruction> at <address>: <why>"), machine_reason
     calls: tuple[tuple[int, int | None], ...]   # (address, target of a direct call or None) of each call
+    pac: tuple[tuple[int, str], ...] = ()       # (address, mnemonic) of each return-address signing (_PAC_RET)
 
 
 _CODE_FACTS: dict[tuple[str, int, bytes, bool], _CodeFacts] = {}
 
 
 def _code_facts(arch_name: str, sleigh: str, addr: int, code: bytes, resync: bool) -> _CodeFacts:
-    """The system instructions (machine_reason) and calls (x86 CALL, arm64 bl / blr) in `code` at `addr`,
-    decoded one instruction after another from its start (cached by the bytes). At a byte that doesn't decode,
-    resync goes on at the next byte (arm64: word), else the rest is left out."""
+    """The system instructions (machine_reason), calls (x86 CALL, arm64 bl / blr) and return-address signing
+    (arm64 _PAC_RET) in `code` at `addr`, decoded one instruction after another from its start (cached by the
+    bytes). At a byte that doesn't decode, resync goes on at the next byte (arm64: word), else the rest is left
+    out."""
     key = (sleigh, addr, code, resync)
     hit = _CODE_FACTS.get(key)
     if hit is not None:
         return hit
     ctx = _pcode_context(sleigh)
     step = 1 if arch_name == "x86_64" else 4
-    machine, calls, off = [], [], 0
+    machine, calls, pac, off = [], [], [], 0
     while off < len(code):
         try:
             (ins,) = ctx.disassemble(code, addr + off, offset=off, max_instructions=1).instructions
@@ -1697,8 +1763,10 @@ def _code_facts(arch_name: str, sleigh: str, addr: int, code: bytes, resync: boo
         m = ins.mnem.lower()
         if m == "call" if arch_name == "x86_64" else m in ("bl", "blr"):
             calls.append((a, _direct_target(arch_name, code[off:off + n], a + n)))
+        if arch_name == "aarch64" and m in _PAC_RET:
+            pac.append((a, m))
         off += n
-    hit = _CODE_FACTS[key] = _CodeFacts(tuple(machine), tuple(calls))
+    hit = _CODE_FACTS[key] = _CodeFacts(tuple(machine), tuple(calls), tuple(pac))
     if len(_CODE_FACTS) > 1 << 12:
         _CODE_FACTS.clear()
     return hit

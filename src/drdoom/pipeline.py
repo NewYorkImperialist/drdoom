@@ -42,7 +42,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
-from drdoom import abi_facts, binfmt, build, contract, cproto, equiv, noreturn, outdir, replay, retuse, verify
+from drdoom import abi_facts, binfmt, build, contract, cproto, equiv, noreturn, outdir, replay, retuse, symex, verify
 from drdoom import decompile as _decompile
 from drdoom import scribe as _scribe
 from drdoom.decompile import DecompiledFunction
@@ -1417,14 +1417,24 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
     labels = f"; assumes {'; '.join(fz.assumes)}" if fz.assumes else ""
     # Machine state (red team merge-3 F1): the emulator runs the code as the kernel, with no system calls and
     # its own CPU's ids, so random testing can't stand in for the proof the prover refused for it.
-    refused_state = machine_refusal(ctx.image.arch, res)
+    refused_state, one_machine = _machine_refusal(ctx.image.arch, res)
     system = refused_state or pair.system_instruction()
     if system:
         rep.fuzz["system"] = system
-        what = ("that is machine state, which" if refused_state else
-                f"the code runs a system instruction ({system}), which")
-        rep.verdict, rep.detail = UNKNOWN, (f"{why}; {agree}, but {what} random testing can't test: the emulator "
-                                            f"runs code as the kernel, with its own CPU's values{labels}")
+        if not refused_state:       # "<side>: <instruction> at <address>: <why>" (replay.machine_instruction)
+            one_machine = next((w for w in replay.ONE_MACHINE if system.endswith(w)), "")
+            if one_machine:
+                system = system[:-len(one_machine) - 2]
+        if one_machine:
+            # Red team merge-4 F4: the emulator is one of the machines that disagree on the instruction.
+            what = "that differs between machines" if refused_state else \
+                f"the code runs an instruction that differs between machines ({system})"
+            tail = f"{what}, which random testing can't test: the emulator is one of them ({one_machine})"
+        else:
+            what = ("that is machine state, which" if refused_state else
+                    f"the code runs a system instruction ({system}), which")
+            tail = f"{what} random testing can't test: the emulator runs code as the kernel, with its own CPU's values"
+        rep.verdict, rep.detail = UNKNOWN, f"{why}; {agree}, but {tail}{labels}"
     elif fz.machine:
         rep.verdict, rep.detail = UNKNOWN, (f"{why}; {agree}, but in {fz.machine} of {fz.runs} runs random testing "
                                             f"reached a system instruction, which it can't test "
@@ -1446,28 +1456,39 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
     return Check(True)
 
 
-# The prover's refusals of machine state: a system register read or written (symex), and the CALLOTHER of an
+# The prover's refusals of machine state: a system register read or written (symex), the CALLOTHER of an
 # instruction it does not model, with the instruction's disassembly last (symex: "CALLOTHER <op> at <address>
-# (<instruction>)"; sleigh_fixes' "drdoom_refused: <why>" is one).
+# (<instruction>)"; sleigh_fixes' "drdoom_refused: <why>" is one), and return-address signing that does not pair
+# up (symex._PAC_NO, in each of its refusals).
 _SYSTEM_REGISTER = "a system register"
 _CALLOTHER_AT = re.compile(r"CALLOTHER .* at 0x[0-9a-f]+ \(([^()]*(?:\([^()]*\))?[^()]*)\)$")
 
 
 def machine_refusal(arch, res: equiv.Result) -> str:
     """The prover's reason when it refused machine state, else "": a system register (a counter, an id, a
-    status or control register), or an instruction that is a system call, a privileged instruction or a read
-    of machine state (replay.machine_reason). Random testing can't stand in for such a proof: it runs the code
-    in an emulator that runs it as the kernel (red team merge-3 F1)."""
+    status or control register), an instruction that is a system call, a privileged instruction or a read
+    of machine state, or one that machines run differently (replay.machine_reason), or return-address signing
+    that does not pair up. Random testing can't stand in for such a proof: it runs the code in an emulator that
+    runs it as the kernel (red team merge-3 F1), on a machine that is one of those that disagree (merge-4 F4)."""
+    return _machine_refusal(arch, res)[0]
+
+
+def _machine_refusal(arch, res: equiv.Result) -> tuple[str, str]:
+    """(machine_refusal, why the emulator is one of the machines that disagree on it (replay.ONE_MACHINE), or
+    "" when it is machine state the emulator runs as the kernel)."""
     if res.verdict != equiv.UNSUPPORTED or not res.reason:
-        return ""
+        return "", ""
+    if symex._PAC_NO in res.reason:
+        return res.reason, replay.PAC_RETURN
     if _SYSTEM_REGISTER in res.reason:
-        return res.reason
+        return res.reason, ""
     m = _CALLOTHER_AT.search(res.reason)
     if m:
         mnem, _, body = m.group(1).strip().partition(" ")
-        if replay.machine_reason(arch.name, mnem, body.strip()):
-            return res.reason
-    return ""
+        why = replay.machine_reason(arch.name, mnem, body.strip())
+        if why:
+            return res.reason, why if why in replay.ONE_MACHINE else ""
+    return "", ""
 
 
 def inconclusive_text(inconclusive: dict[str, int]) -> str:
