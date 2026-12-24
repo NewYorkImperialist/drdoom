@@ -186,7 +186,7 @@ def agent_rules() -> str:
 class FunctionState:
     rep: FunctionReport | None = None      # the current result (best final verdict, else the last attempt)
     status: str = "todo"                   # todo | proven | proven_assuming | bounded | ... | counterexample | build_error
-    attempts: int = 0                      #   | rejected | prover_bug
+    attempts: int = 0                      #   | rejected | blocked | prover_bug
     feedback: str = ""                     # the last attempt's repair feedback ("" if it passed)
     stem: str | None = None                # file stem of <stem>.c / <stem>.smt2 in out_dir
     restored: bool = False                 # rep came from report.json, not checked in this session
@@ -259,9 +259,11 @@ class Session:
         return f"{self.shown(e)} @ {e:#x}" + (f" (recovered as {rec[0]})" if rec and rec[0] != self.shown(e) else "")
 
     def given_up(self, e: int) -> bool:
-        """Left as it is: a drdoom problem (prover_bug, failed), or MAX_ATTEMPTS tries without a result."""
+        """Left as it is: a drdoom problem (prover_bug, failed), a call no C can make yet (blocked), or
+        MAX_ATTEMPTS tries without a result."""
         st = self.states[e]
-        return st.status not in DONE and (st.status in ("prover_bug", "failed") or st.attempts >= MAX_ATTEMPTS)
+        return st.status not in DONE and (st.status in ("prover_bug", "failed", "blocked")
+                                          or st.attempts >= MAX_ATTEMPTS)
 
     def next_todo(self, after: int | None = None) -> int | None:
         """The first function in call-graph order that isn't done or given up on (after `after`, wrapping
@@ -282,7 +284,8 @@ class Session:
         if not left:
             return "Every function is done; call drdoom_status for the report."
         return (f"No functions left to try: {len(self.order) - len(left)} are done, {len(left)} were left after "
-                f"{MAX_ATTEMPTS} attempts or a drdoom error. Call drdoom_status for the report.")
+                f"{MAX_ATTEMPTS} attempts, a drdoom error or a callee missing from the list. Call drdoom_status for "
+                "the report.")
 
     def function_row(self, e: int) -> dict[str, Any]:
         f, st = self.funcs[e], self.states[e]
@@ -392,6 +395,7 @@ class Session:
             st.rep, st.restored = rep, False
             st.accepted_round = rnd if check.done and rep.verdict in pipeline.ACCEPTED else None
             st.status = (rep.verdict.lower() if check.done
+                         else "blocked" if missing_callee_only(check)
                          else _STATUS_OF_KIND.get(check.kind, "failed"))
             self._save(e, rep, cand)
         self.write_report()
@@ -570,6 +574,19 @@ class Session:
         return n
 
 
+_MISSING_CALLEE = " is not one of the given callees"
+BLOCKED_STEP = ("Every problem is a call to a function that is not listed under <callees>, so no C can pass yet: "
+                "don't retry this function. Leave it as blocked and tell the user which call is missing (the "
+                "disassembly's target address).")
+
+
+def missing_callee_only(check: pipeline.Check) -> bool:
+    """The C was rejected only for calling names that are not in the callee list: a call the binary makes
+    to something drdoom did not list, so no C can pass (agent_rules: a callee missing from the list)."""
+    return (not check.done and check.kind == "lint" and bool(check.lint)
+            and all(p.endswith(_MISSING_CALLEE) for p in check.lint))
+
+
 def _tree_size(root: Path) -> int:
     """Bytes in the files under `root` (symlinks not followed)."""
     total = 0
@@ -596,7 +613,7 @@ def scratch_cap_bytes() -> int:
 
 _NAME_OK = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 _STEM_OK = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,100}")
-_NONFINAL_STATUS = {"counterexample", "build_error", "rejected", "failed", "prover_bug"}
+_NONFINAL_STATUS = {"counterexample", "build_error", "rejected", "blocked", "failed", "prover_bug"}
 _NONE = type(None)
 # Every FunctionReport field but `entry`, with the JSON types report.json may hold for it.
 _REPORT_FIELDS: dict[str, Any] = {
@@ -952,7 +969,8 @@ def _with_notes(text: str, data: dict[str, Any], message: str | None,
 
 
 _STATUS_TEXT = {"todo": "todo", "counterexample": "COUNTEREXAMPLE", "build_error": "BUILD ERROR",
-                "rejected": "REJECTED", "failed": "FAILED", "prover_bug": "PROVER_BUG"}
+                "rejected": "REJECTED", "blocked": "BLOCKED (a callee is not listed)", "failed": "FAILED",
+                "prover_bug": "PROVER_BUG"}
 
 
 def status_text(st: FunctionState) -> str:
@@ -1108,7 +1126,8 @@ def create_server(store: Store | None = None) -> MCPServer:
         their callers): recover them in this order so each caller sees its callees' recovered names and
         prototypes. `next` is the function to do next. Status per function: todo; done: proven,
         proven_assuming, bounded, bounded_assuming, tested, unknown; not done: counterexample, build_error,
-        rejected (another attempt, at most 4 in all), failed and prover_bug (drdoom problems: move on).
+        rejected (another attempt, at most 4 in all), blocked (calls a function missing from <callees>: no C
+        can pass yet, move on), failed and prover_bug (drdoom problems: move on).
         `verdict_text` is the status as it must be shown, with the loop bound K or the assumption: the
         _assuming ones are proven only if callers and callees use values as the declared types say. A
         SETUP ERROR (Ghidra, Java) is not a problem with the binary: show the user the command it names.
@@ -1404,6 +1423,8 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
                 counterexample=rep.counterexample)
     if check.kind == "internal error":
         step = f"This is a drdoom internal error, not a problem with your C. Tell the user and move on. {nxt_text}"
+    elif st.status == "blocked":
+        step = f"{BLOCKED_STEP} {nxt_text}"
     elif st.attempts >= MAX_ATTEMPTS:
         step = (f"That was attempt {st.attempts}. Unless you can see the fix, leave this function as "
                 f"{st.status} and move on. {nxt_text}")

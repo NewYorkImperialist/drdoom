@@ -181,3 +181,44 @@ def test_gaps_list_only_unlisted_code_on_the_first_page(x86, tmp_path):
     rows = first.structured_content["functions"]
     assert rows and all(v is not None for row in rows for v in row.values())
     assert "label" not in rows[0] and "name" not in rows[0]
+
+
+# -- MCP 1: a callee missing from <callees> stops the retries -------------------------------------------
+
+
+def missing_callee_args(x86, fn="clamp"):
+    return {"binary": str(x86.path), "function": fn, "name": fn, "prototype": prototype(fn),
+            "c_source": c_of(fn, 1), "callees_used": ["helper_not_listed"]}
+
+
+def test_a_callee_missing_from_the_list_blocks_the_function(x86, tmp_path):
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        r = await c.call_tool("drdoom_prove", missing_callee_args(x86))
+        return r, await c.call_tool("drdoom_open", {"binary": str(x86.path)})
+    r, opened = call(mcp_server.create_server(store(x86, tmp_path)), steps)
+    d = r.structured_content
+    assert d["verdict"] == "REJECTED" and d["status"] == "blocked"
+    assert "no C can pass yet" in d["next_step"] and "don't retry" in d["next_step"]
+    assert "tell the user" in d["next_step"]
+    clamp = f"{x86.functions['clamp'].addr:#x}"
+    assert d.get("next") != clamp and opened.structured_content["next"] != clamp
+    row = next(f for f in opened.structured_content["functions"] if f["entry"] == clamp)
+    assert row["status"] == "blocked"
+
+
+def test_a_misspelled_callee_among_other_problems_is_not_blocked(x86, tmp_path):
+    args = {**missing_callee_args(x86), "globals": [{"name": "g", "address": "0x1"}]}
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        return await c.call_tool("drdoom_prove", args)
+    d = call(mcp_server.create_server(store(x86, tmp_path)), steps).structured_content
+    assert d["status"] == "rejected" and "no C can pass yet" not in d["next_step"]
+
+
+def test_skill_says_what_to_do_about_a_missing_callee():
+    from pathlib import Path
+    skill = (Path(__file__).parent.parent / "skills" / "prove" / "SKILL.md").read_text()
+    step = skill.split("   4. ", 1)[1].split("   5. ", 1)[0]
+    assert "not one of the given callees" in step and "blocked" in step
