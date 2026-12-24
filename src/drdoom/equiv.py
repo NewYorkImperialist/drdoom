@@ -167,14 +167,19 @@ Assumptions (part of the trusted base, recorded in every certificate):
       per output section of its link) may be anywhere a linker can put them, and the claim holds for every such
       placement (drdoom/placement.py; variables own<k>_<section>_shift, the distance from drdoom's address for
       the section, named assume_A16_* in certificates). As a linker places them, each section starts at a
-      multiple of its alignment, lies in user address space (from 0x1000 and below 2**47 on x86-64; from 0x1000
+      multiple of the smallest alignment of the C's input sections of its kind (a page at most: a linker
+      aligns each input section by itself), lies in user address space (from 0x1000 and below 2**47 on x86-64; from 0x1000
       and below 2**48 on arm64), lies where every field of the relocations lld applied to the C's object still
       holds its value (assume_A16_fit_*; on x86-64 an R_X86_64_32 field below 4 GiB, an R_X86_64_32S field
       below 2 GiB, a PC32 or PLT32 field within 2 GiB of itself; on arm64 an adrp within 4 GiB of its
-      instruction's page, a b or bl within 128 MiB, an adr, literal load or conditional branch within 1 MiB, an
-      ABS32 or PREL32 field in 32 bits; other relocations constrain nothing), and overlaps no other, no segment
-      of the original, and neither the stack window nor the bytes above it (A2). The certificate header lists
-      the sections, the relocations' fits, the segments and the stack window these are built from. The
+      instruction's page, an adr, literal load or conditional branch within 1 MiB, an ABS32 or PREL32 field in
+      32 bits; other relocations constrain nothing, b and bl included, which a linker gives a thunk when they
+      don't reach), and overlaps no other, no segment of the original, and neither the stack window nor the
+      bytes above it (A2). That holds for drdoom's build of the C: it keeps every object whose address the code
+      can observe out of mergeable sections, so no linker merges it with equal bytes elsewhere (equal string
+      literals of the C and the original stay apart, which C leaves unspecified). The certificate header lists
+      the sections, the relocations' fits, the segments and the stack window these are built from, and the
+      sha256 of the build files (the C's object, its placement link) they come from. The
       original's symbols the C names stay where the original has them. The C's own read-only data is read as placed when the address is computed from
       one of its own addresses; other addresses that happen to land on it read unknown bytes, in both
       versions alike. drdoom's own layout satisfies all this (checked before each proof).
@@ -2234,8 +2239,9 @@ _ARM64_ONLY_CLAUSES = (" (and arm64's saturation flag QC, which saturating NEON 
                        "then the first quiet NaN on arm64", "on an Apple M1 (arm64) and ", " / v0-v7", " / v0-v3",
                        ", v0-v3", "; arm64 callees preserve d8-d15 (the low 8 bytes of v8-v15), and so must this "
                        "function (compared at exit)", "; from 0x1000 and below 2**48 on arm64", "; on arm64 an adrp "
-                       "within 4 GiB of its instruction's page, a b or bl within 128 MiB, an adr, literal load or "
-                       "conditional branch within 1 MiB, an ABS32 or PREL32 field in 32 bits",
+                       "within 4 GiB of its instruction's page, an adr, literal load or conditional branch within 1 "
+                       "MiB, an ABS32 or PREL32 field in 32 bits", ", b and bl included, which a linker gives a thunk "
+                       "when they don't reach",
                        ": a matched arm64 retaa/retab (an undefined instruction on a core without pointer "
                        "authentication) is taken for the return it is on a core with it, the core the original was "
                        "built for", "On arm64, x18 is caller-saved too: a temporary any callee may change on Linux, "
