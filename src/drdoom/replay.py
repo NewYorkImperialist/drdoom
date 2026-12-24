@@ -302,26 +302,60 @@ _A64_FLAGS = {"NG": 31, "ZR": 30, "CY": 29, "OV": 28}
 _X86_FLAGS = {"CF": 0, "PF": 2, "AF": 4, "ZF": 6, "SF": 7, "DF": 10, "OF": 11}
 
 
-def _x86_call_ends(before: bytes, back: int, target: int) -> bool:
-    """Whether the 15 bytes `before` the address `back` end with an x86 call that can go to `target`: a direct
-    `call rel32` to it, or an indirect `call r/m64` (FF /2) of exactly the length that ends there."""
+# x86 register numbers as ModRM and SIB encode them (REX.B / REX.X give the high bit).
+_X86_GPRS = ("RAX", "RCX", "RDX", "RBX", "RSP", "RBP", "RSI", "RDI",
+             "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15")
+
+
+def _x86_call_ends(before: bytes, back: int, target: int, reg: Callable[[int], int],
+                   load: Callable[[int], int | None]) -> bool:
+    """Whether the 15 bytes `before` the address `back` end with an x86 call that went to `target`: a direct
+    `call rel32` to it, or an indirect `call r/m64` (FF /2) of exactly the length that ends there whose operand
+    holds `target`. reg(n): register n (ModRM numbering) as it was at the call; load(address): the 8 bytes
+    there, or None. An operand that can't be worked out (a segment or address-size prefix, memory that can't be
+    read) is no call: then it is taken for a jump, which only adds refusals (review R3)."""
     if before[-5] == 0xE8 and (back + int.from_bytes(before[-4:], "little", signed=True)) & MASK64 == target:
         return True
+    end = len(before)
     for n in range(2, 8):                       # FF, ModRM, then SIB and displacement: 2 to 7 bytes
-        op, modrm = before[-n], before[-n + 1]
+        i = end - n
+        op, modrm = before[i], before[i + 1]
         if op != 0xFF or (modrm >> 3) & 7 != 2:
             continue
         mod, rm = modrm >> 6, modrm & 7
+        sib = before[i + 2] if mod != 3 and rm == 4 and n > 2 else None
         size = 2
         if mod != 3:
             if rm == 4:
                 size += 1
-                if mod == 0 and n > 2 and before[-n + 2] & 7 == 5:
+                if mod == 0 and sib is not None and sib & 7 == 5:
                     size += 4
             elif mod == 0 and rm == 5:
                 size += 4
             size += 1 if mod == 1 else 4 if mod == 2 else 0
-        if size == n:
+        if size != n:
+            continue
+        rex = before[i - 1] if 0x40 <= before[i - 1] <= 0x4F else 0
+        prefix = before[i - 2] if rex else before[i - 1]
+        if prefix in (0x64, 0x65, 0x67):        # fs: / gs: / 32-bit addressing: not worked out here
+            continue
+        b, x = (rex & 1) << 3, (rex & 2) << 2
+        if mod == 3:
+            if reg(rm | b) == target:
+                return True
+            continue
+        start = i + 2 + (sib is not None)
+        disp = int.from_bytes(before[start:end], "little", signed=True) if start < end else 0
+        if mod == 0 and rm == 5:
+            addr = back + disp                  # RIP-relative: from the next instruction
+        elif sib is not None:
+            scale, index = sib >> 6, ((sib >> 3) & 7) | x
+            addr = (0 if mod == 0 and sib & 7 == 5 else reg((sib & 7) | b)) + disp
+            if index != 4:
+                addr += reg(index) << scale
+        else:
+            addr = reg(rm | b) + disp
+        if load(addr & MASK64) == target:
             return True
     return False
 
@@ -797,12 +831,25 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
 
     def called(mu_, address: int) -> bool:
         """Whether control reached `address` by a call from the code: the return address the call left (x86: at
-        the stack pointer; arm64: in x30) is in the code, right after a call that can go there. Anything else
+        the stack pointer; arm64: in x30) is in the code, right after a call that went there. Anything else
         is a jump (as the prover takes it), which `refused` is asked about as one."""
         try:
             if x86:
-                back = int.from_bytes(mu_.mem_read(mu_.reg_read(ids["RSP"]), 8), "little")
-                return in_code(back) and _x86_call_ends(bytes(mu_.mem_read(back - 15, 15)), back, address)
+                sp = mu_.reg_read(ids["RSP"])
+                back = int.from_bytes(mu_.mem_read(sp, 8), "little")
+                if not in_code(back):
+                    return False
+
+                def reg(n: int) -> int:         # as at the call, which pushed the return address since
+                    return sp + 8 if n == 4 else mu_.reg_read(ids[_X86_GPRS[n]])
+
+                def load(a: int) -> int | None:
+                    try:
+                        return int.from_bytes(mu_.mem_read(a, 8), "little")
+                    except uc.UcError:
+                        return None
+
+                return _x86_call_ends(bytes(mu_.mem_read(back - 15, 15)), back, address, reg, load)
             back = mu_.reg_read(ids["x30"])
             if not in_code(back):
                 return False
@@ -812,9 +859,9 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         if w & 0xFC000000 == 0x94000000:        # bl: the target is in the instruction
             off = (w & 0x3FFFFFF) - ((w & 0x2000000) << 1)
             return (back - 4 + 4 * off) & MASK64 == address
-        if w & 0xFFFFFC1F == 0xD63F0000:        # blr Xn: Xn still holds the target
+        if w & 0xFFFFFC1F == 0xD63F0000:        # blr Xn: Xn still holds the target (not x30, which it set)
             n = (w >> 5) & 31
-            return n != 31 and mu_.reg_read(ids[f"x{n}"]) == address
+            return n < 30 and mu_.reg_read(ids[f"x{n}"]) == address
         return False
 
     def on_callee(mu_, address, size, user):

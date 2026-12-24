@@ -129,6 +129,33 @@ def test_f3_a_difference_before_the_refused_target_still_counts(tmp_path):
     assert not rep.ok
 
 
+def test_x86_call_decoding_checks_the_target():
+    """replay._x86_call_ends (review R3): a return address counts as a call's only when the call before it went
+    to the target, for indirect calls too; what can't be worked out is a jump (safe: it only adds refusals)."""
+    from drdoom.replay import _x86_call_ends
+    back, target = 0x401000, 0x402000
+    regs = {0: target, 3: 0x500000, 4: 0x7FF0, 11: target}       # rax, rbx, rsp (as at the call), r11
+    mem = {back + 0x10: target, 0x500008: target, 0x7FF0: target, 0x1000: target, 0x500000 + 2 * 2 + 8: target}
+
+    def ends(code: bytes, tgt: int = target, over: dict | None = None) -> bool:
+        r = {**regs, **(over or {})}
+        return _x86_call_ends((bytes(15) + code)[-15:], back, tgt, lambda n: r.get(n, 0), mem.get)
+
+    rel = (target - back).to_bytes(4, "little", signed=True)
+    assert ends(b"\xe8" + rel) and not ends(b"\xe8" + rel, target + 1)
+    assert ends(b"\xff\xd0") and not ends(b"\xff\xd0", target + 4)   # call *%rax: rax holds the target or not
+    assert ends(b"\x41\xff\xd3") and not ends(b"\xff\xd3")          # call *%r11 / call *%rbx
+    assert ends(b"\xff\x15\x10\x00\x00\x00")                     # call *0x10(%rip)
+    assert not ends(b"\xff\x15\x18\x00\x00\x00")                 # a slot holding something else
+    assert ends(b"\xff\x53\x08")                                  # call *8(%rbx)
+    assert ends(b"\xff\x14\x24")                                  # call *(%rsp)
+    assert ends(b"\xff\x14\x25\x00\x10\x00\x00")                 # call *0x1000 (no base, no index)
+    assert ends(b"\xff\x54\x43\x08", over={0: 2})                # call *8(%rbx,%rax,2), rax = 2
+    assert not ends(b"\xff\x54\x43\x08", over={0: 3})
+    assert not ends(b"\x64\xff\x14\x25\x00\x10\x00\x00")         # fs: is not worked out: a jump
+    assert not ends(b"\xff\xe0") and not ends(b"\xff\x25\x10\x00\x00\x00")   # jmp *%rax, jmp *0x10(%rip)
+
+
 # Red team of the attribute checks (spike/patches/burn/attr-redteam.md, finding 1): a Unicode space before `#`
 # made a directive that every text check (and clang -E) read as text but the compile ran.
 NBSP_INCLUDE = "\u00a0#include <arm_acle.h>\nlong f(long x) { return x + 1; }\n"
