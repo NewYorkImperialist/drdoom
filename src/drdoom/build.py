@@ -847,8 +847,9 @@ def emit_ir(c_source: str, arch: Arch, abi: str = "", workdir: Path | None = Non
 APPLE_ARM64_TARGET = "arm64-apple-macos13"
 RETARGET_TRIPLE = "aarch64-unknown-linux-gnu"
 # No config file (Homebrew's adds -isysroot to the macOS SDK) and no system headers: like the ELF build,
-# only clang's own freestanding headers (stdint.h, stddef.h, stdbool.h, stdarg.h) are found.
-_APPLE_DRIVER = ["--no-default-config", "-nostdlibinc", "-target", APPLE_ARM64_TARGET]
+# only clang's own freestanding headers (stdint.h, stddef.h, stdbool.h, stdarg.h) are found. No blocks:
+# clang turns them on for Darwin targets (`^(int x) { ... }` compiled), and plain C has none (off on ELF).
+_APPLE_DRIVER = ["--no-default-config", "-nostdlibinc", "-target", APPLE_ARM64_TARGET, "-fno-blocks"]
 _IR_ASM = re.compile(r'^module asm\b|\basm\s+(?:sideeffect\s+|alignstack\s+|inteldialect\s+|unwind\s+)*"',
                      re.M)
 

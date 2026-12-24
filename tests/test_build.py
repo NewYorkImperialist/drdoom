@@ -132,6 +132,22 @@ def test_elf_route_checks_the_frontend_ir(name, arch_name, monkeypatch):
         build.recompile(PAST_THE_TEXT_CHECKS[name], "f", ARCHES[arch_name], {})
 
 
+# -- no blocks on the Apple route: clang turns them on for Darwin targets -----------------------------------
+
+BLOCKS = {
+    "literal": "int f(int a) { int (^b)(int) = ^(int x) { return x + 1; }; return b(a); }\n",
+    "type": "typedef int (^blk)(int);\nint f(int a) { blk b = 0; return a + (b == 0); }\n",
+}
+
+
+@pytest.mark.parametrize("abi", ["", "apple-arm64"])
+@pytest.mark.parametrize("name", BLOCKS)
+def test_blocks_do_not_compile(name, abi):
+    with pytest.raises(build.BuildError, match="compile recovered C failed"):
+        build.recompile(BLOCKS[name], "f", AARCH64, {}, abi=abi)
+    assert "-fno-blocks" in build.frontend_flags(AARCH64, "apple-arm64")
+
+
 def test_lone_carriage_return_is_refused(outside, tmp_path):
     # A lone \r ends a line for clang but not for a line-based text check: it hid an #include.
     src = f'int g(void) {{ return 1; }}\r#include "{outside}"\r' + OK
