@@ -42,7 +42,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
-from drdoom import abi_facts, binfmt, build, contract, cproto, equiv, noreturn, outdir, replay, retuse, verify
+from drdoom import abi_facts, binfmt, build, contract, cproto, equiv, noreturn, outdir, placement, replay, retuse, verify
 from drdoom import decompile as _decompile
 from drdoom import scribe as _scribe
 from drdoom.decompile import DecompiledFunction
@@ -1151,7 +1151,7 @@ def address_literal_problems(image: binfmt.Image, entry: int, code: bytes, c_sou
     # constants are numbers (not so its own objects' addresses); on x86-64 only the C's literals count.
     moved = getattr(rec, "moved", None)
     pic = arch.name == "aarch64" or moved is not None
-    if not hits and not pic:
+    if not hits and not pic and getattr(rec, "own", None) is None:
         return []
     in_image = [(lo, hi) for lo, hi in image.ranges()]
     if moved is not None:
@@ -1217,6 +1217,8 @@ def address_literal_problems(image: binfmt.Image, entry: int, code: bytes, c_sou
             f"original's reference moves and the number does not. Use the symbol or global instead: declare the "
             f"object it points into as an extern (report it in `globals` with its address from <data_refs> or "
             f"<strings>, or call the function by its listed callee name) and index or offset from it.")
+    # The same for the words of the C's own read-only data, where the image can move (placement.py).
+    problems += placement.own_rodata_problems(image, rec, orig_abs, orig_rel, orig_split, names, starts, seen)
     return problems
 
 
@@ -1322,6 +1324,8 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
             proof.pair.watch_ret = _ghidra_int_ret(original_prototype)
     else:
         proof = prove_u3(ctx, rep, code, rec, plan, result.name)
+        if proof.res.placed:            # right only where drdoom links the C's own objects (A16): a mistake
+            return _reject(rep, rnd, [proof.res.placed], "accepting the proof")
         refuted = _refuted_return_label(ctx, rep.entry, plan, proof)
         if refuted:
             return _reject(rep, rnd, [refuted], "accepting the proof")

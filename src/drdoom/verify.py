@@ -21,7 +21,7 @@ import functools
 import random
 from dataclasses import dataclass, field
 
-from drdoom import abi_facts, binfmt, build, contract, equiv, noreturn, replay
+from drdoom import abi_facts, binfmt, build, contract, equiv, noreturn, placement, replay
 from drdoom.arch import Arch
 from drdoom.scribe import shown_name
 from drdoom.symex import Signature
@@ -387,18 +387,26 @@ class Pair:
 
     def prove(self, timeout_ms: int | None = None, loop_bound: int = equiv.DEFAULT_LOOP_BOUND,
               rlimit: int = equiv.MAIN_RLIMIT) -> equiv.Result:
-        """timeout_ms: wall-clock backstop only; rlimit: the final query's work budget (equiv.check)."""
+        """timeout_ms: wall-clock backstop only; rlimit: the final query's work budget (equiv.check).
+
+        The recompiled code's own sections are placed symbolically (placement.py, assumption A16): only the
+        original's read-only data, read-only ranges and segments are concrete. Without them (no third link)
+        there is no proof (UNSUPPORTED)."""
+        placed = placement.for_pair(self)
+        if isinstance(placed, equiv.Result):
+            return placed
         return equiv.check(
             self.arch,
             equiv.Version(self.code, self.entry, f"original {self.name}", self.parts),
             equiv.Version(self.rec.code, self.rec.base, f"recovered {self.name}"),
             self.sig, self.callee_sigs,
-            rodata=binfmt.merged_rodata(self.original, self.rec.image),
-            timeout_ms=timeout_ms, loop_bound=loop_bound, readonly=self.readonly, rlimit=rlimit,
+            rodata=placed.rodata,
+            timeout_ms=timeout_ms, loop_bound=loop_bound, readonly=placed.readonly, rlimit=rlimit,
             call_refusal=self.call_refusal,
-            images=[(s.addr, s.addr + len(s.data)) for im in (self.original, self.rec.image) for s in im.segments],
+            images=placed.images,
             ends=self.ends,
             self_sig=self.self_sig,
+            placement=placed.placement,
         )
 
     # Set by the caller when known (pipeline.check_candidate): the declared return type as C text and the
