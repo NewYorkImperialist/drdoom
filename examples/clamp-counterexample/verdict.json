@@ -23,7 +23,13 @@
     1,
     1
   ],
+  "abi": "sysv",
+  "compiler": "Homebrew clang version 23.1.1",
   "recompile_flags": [
+    "--target=x86_64-linux-gnu",
+    "-nostdinc",
+    "-isystem",
+    "<clang resource dir>/include",
     "-O2",
     "-ffreestanding",
     "-fno-stack-protector",
@@ -35,17 +41,20 @@
     "-fno-inline-functions",
     "-fno-vectorize",
     "-fno-slp-vectorize",
-    "--target=x86_64-linux-gnu"
+    "-ferror-limit=20",
+    "-fno-color-diagnostics"
   ],
+  "drdoom_version": "0.0.1",
+  "compiler_sandbox": "sandbox-exec",
   "files": {
     "clamp.c": "the recovered C",
     "clamp.query.smt2": "sat: an input where the versions differ exists"
   },
   "counterexample": {
     "arguments": [
-      "RDI = 3 (0x3)",
-      "RSI = 3 (0x3)",
-      "RDX = -2147483648 (0x80000000)"
+      "RDI = 1216383106 (0x48808882)",
+      "RSI = 1216383106 (0x48808882)",
+      "RDX = -1073741825 (0xbfffffff)"
     ],
     "registers": {
       "AF": "0x0",
@@ -65,10 +74,10 @@
       "RBP": "0x0",
       "RBX": "0x0",
       "RCX": "0x0",
-      "RDI": "0x3",
-      "RDX": "0x80000000",
-      "RSI": "0x3",
-      "RSP": "0x7ffffffeffe8",
+      "RDI": "0x48808882",
+      "RDX": "0xbfffffff",
+      "RSI": "0x48808882",
+      "RSP": "0x7be07affffe8",
       "SF": "0x0",
       "ZF": "0x0"
     },
@@ -131,14 +140,14 @@
       "0x20018d": "0x0",
       "0x20018e": "0x0",
       "0x20018f": "0x0",
-      "0x7ffffffeffe8": "0x0",
-      "0x7ffffffeffe9": "0x0",
-      "0x7ffffffeffea": "0x0",
-      "0x7ffffffeffeb": "0x0",
-      "0x7ffffffeffec": "0x0",
-      "0x7ffffffeffed": "0x0",
-      "0x7ffffffeffee": "0x0",
-      "0x7ffffffeffef": "0x0"
+      "0x7be07affffe8": "0x0",
+      "0x7be07affffe9": "0x0",
+      "0x7be07affffea": "0x0",
+      "0x7be07affffeb": "0x0",
+      "0x7be07affffec": "0x0",
+      "0x7be07affffed": "0x0",
+      "0x7be07affffee": "0x0",
+      "0x7be07affffef": "0x0"
     },
     "call_results": {},
     "differs": [
@@ -146,6 +155,6 @@
     ]
   },
   "replay": [
-    "return value: original 0x80000000, recovered 0x3"
+    "return value: original 0xbfffffff, recovered 0x48808882"
   ]
 }

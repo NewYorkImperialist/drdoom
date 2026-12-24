@@ -5,8 +5,11 @@
 Needs clang and ld.lld (and, for the arm64 Mach-O example, macOS with Xcode's SDK), but no Ghidra,
 no Java and no model: the "recovered" C below is written by hand, standing in for what the model
 would write. Everything else is DrDoom's own code path: build the original, recompile the recovered C
-pinned to the original's addresses, run the equivalence check (verify.Pair.prove), replay a
-counterexample, and fuzz a proof. You only need this script to rebuild the examples; checking them
+pinned to the original's addresses and for the original's calling convention (contract.abi_of), run
+the equivalence check (verify.Pair.prove), replay a counterexample, and fuzz a proof. Each certificate
+gets the `; recompiled with: ...` and `; drdoom ...` header lines the pipeline writes
+(pipeline.build_record), with clang's resource folder replaced by "<clang resource dir>/include" so that
+no local path is checked in. You only need this script to rebuild the examples; checking them
 needs nothing but z3 (see examples/README.md).
 """
 
@@ -19,7 +22,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from drdoom import binfmt, build, cproto, equiv, verify
+from drdoom import binfmt, build, contract, cproto, equiv, pipeline, verify
 from drdoom.arch import AARCH64, X86_64
 
 HERE = Path(__file__).resolve().parent
@@ -105,14 +108,31 @@ def _counterexample(cx: equiv.Counterexample, arch, sig) -> dict:
             "call_results": _hexify(cx.call_results), "differs": cx.differs}
 
 
+def _local_path(arg: str) -> str:
+    """A flag that names a folder on this machine, as a placeholder (the examples are checked in)."""
+    if arg.startswith("/") or arg.startswith("~"):
+        return "<clang resource dir>/include" if arg.rstrip("/").endswith("/include") else "<local path>"
+    return arg
+
+
+def _build_record(arch, abi: str) -> dict:
+    """pipeline.build_record (what the certificate headers and report.json record), without this machine's
+    paths: clang's resource folder in the flags becomes "<clang resource dir>/include"."""
+    rec = pipeline.build_record(arch, abi)
+    rec["cflags"] = [_local_path(a) for a in rec.get("cflags", [])]
+    return rec
+
+
 def generate(ex: Example, images: dict[str, binfmt.Image], out_root: Path) -> equiv.Result:
     orig = images[ex.target]
     arch = orig.arch
+    abi = contract.abi_of(orig)
+    record = _build_record(arch, abi)
     entry, code = orig.function_bytes(ex.function)
     sig = cproto.parse_prototype(ex.prototype)
     with tempfile.TemporaryDirectory(prefix="drdoom-example-") as work:
         rec = build.recompile(ex.recovered_c, ex.function, arch, {}, workdir=Path(work),
-                              base=build.recompile_base(orig))
+                              base=build.recompile_base(orig), abi=abi)
         pair = verify.Pair(orig, entry, code, rec, sig, {}, ex.function)
         res = pair.prove(60000)
         if res.verdict != ex.expect:
@@ -132,18 +152,19 @@ def generate(ex: Example, images: dict[str, binfmt.Image], out_root: Path) -> eq
         f"/* drdoom: {res.verdict}. Recovered C for {ex.function} in spike/target.c, "
         f"{ex.target} build. */\n" + ex.recovered_c)
     files: dict[str, str] = {f"{stem}.c": "the recovered C"}
+
+    def write(name: str, smt2: str, what: str) -> None:
+        # the `; recompiled with: ...` and `; drdoom ...` lines drdoom's own certificates carry
+        (d / name).write_text(pipeline._with_build_lines(smt2, record))
+        files[name] = what
     if res.verdict == equiv.COUNTEREXAMPLE:
-        (d / f"{stem}.query.smt2").write_text(res.smt2)
-        files[f"{stem}.query.smt2"] = "sat: an input where the versions differ exists"
+        write(f"{stem}.query.smt2", res.smt2, "sat: an input where the versions differ exists")
     else:
-        (d / f"{stem}.smt2").write_text(res.smt2)
-        files[f"{stem}.smt2"] = "unsat"
+        write(f"{stem}.smt2", res.smt2, "unsat")
         if res.original_smt2:
-            (d / f"{stem}.original.smt2").write_text(res.original_smt2)
-            files[f"{stem}.original.smt2"] = "unsat"
+            write(f"{stem}.original.smt2", res.original_smt2, "unsat")
         if res.lemmas_smt2:
-            (d / f"{stem}.lemmas.smt2").write_text(res.lemmas_smt2)
-            files[f"{stem}.lemmas.smt2"] = "unsat for every block"
+            write(f"{stem}.lemmas.smt2", res.lemmas_smt2, "unsat for every block")
     doc = {
         "example": ex.directory, "about": ex.about,
         "function": ex.function, "source": "spike/target.c", "target": ex.target, "arch": arch.name,
@@ -152,8 +173,8 @@ def generate(ex: Example, images: dict[str, binfmt.Image], out_root: Path) -> eq
         "signature": {"ret_bytes": sig.ret_bytes, "arg_bytes": list(sig.arg_bytes)},
         "verdict": res.verdict, "reason": res.reason, "bound": res.bound,
         "paths": list(res.paths),
-        "recompile_flags": [*build.COMMON_CFLAGS, *build.RECOMPILE_CFLAGS, *arch.extra_cflags,
-                            f"--target={arch.clang_target_elf}"],
+        "abi": abi, "compiler": record["clang"], "recompile_flags": record["cflags"],
+        "drdoom_version": record["drdoom_version"], "compiler_sandbox": record["sandbox"],
         "files": files,
     }
     if res.assumptions:

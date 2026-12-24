@@ -2,8 +2,11 @@
 ; A = original clamp @ 0x201190 (13 bytes), B = recovered clamp @ 0x310000 (13 bytes)
 ; The query asks for an entry state where A and B behave differently.
 ; unsat = no such state exists = equivalent (under the assumptions in drdoom/equiv.py).
+; Asked of z3 5.5.0 with a work budget of 1,000,000,000 rlimit units (counts differ between z3 versions).
 ; Bit-vector arithmetic is in drdoom's linear normal form (equiv._Normaliser: identities only).
 ; <name>.lemmas.smt2 proves each rewrite; <name>.original.smt2 is the query before them.
+; recompiled with: Homebrew clang version 23.1.1, flags: --target=x86_64-linux-gnu -nostdinc -isystem <clang resource dir>/include -O2 -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -fno-pic -fno-builtin -fno-inline-functions -fno-vectorize -fno-slp-vectorize -ferror-limit=20 -fno-color-diagnostics
+; drdoom 0.0.1, compiler sandbox: sandbox-exec
 (set-logic QF_ABV)
 ; benchmark generated from python API
 (set-info :status unknown)
@@ -26,10 +29,10 @@
  (bvult in_RSP (_ bv140737488289792 64)))
 (assert
  (let (($x218 (bvult in_RDI in_RSP)))
- (let ((?x423 (bvadd in_RSP (_ bv18446744073709486080 64))))
- (let (($x425 (bvule ?x423 in_RDI)))
- (let (($x462 (and $x425 $x218)))
- (not $x462))))))
+ (let ((?x832 (bvadd in_RSP (_ bv18446744073709486080 64))))
+ (let (($x833 (bvule ?x832 in_RDI)))
+ (let (($x834 (and $x833 $x218)))
+ (not $x834))))))
 (assert
  (let ((?x222 (bvadd in_RSP (_ bv8 64))))
  (let (($x223 (bvult in_RDI ?x222)))
@@ -38,10 +41,10 @@
  (not $x224))))))
 (assert
  (let (($x227 (bvult in_RSI in_RSP)))
- (let ((?x423 (bvadd in_RSP (_ bv18446744073709486080 64))))
- (let (($x469 (bvule ?x423 in_RSI)))
- (let (($x471 (and $x469 $x227)))
- (not $x471))))))
+ (let ((?x832 (bvadd in_RSP (_ bv18446744073709486080 64))))
+ (let (($x836 (bvule ?x832 in_RSI)))
+ (let (($x837 (and $x836 $x227)))
+ (not $x837))))))
 (assert
  (let ((?x222 (bvadd in_RSP (_ bv8 64))))
  (let (($x231 (bvult in_RSI ?x222)))
@@ -50,10 +53,10 @@
  (not $x232))))))
 (assert
  (let (($x235 (bvult in_RDX in_RSP)))
- (let ((?x423 (bvadd in_RSP (_ bv18446744073709486080 64))))
- (let (($x510 (bvule ?x423 in_RDX)))
- (let (($x484 (and $x510 $x235)))
- (not $x484))))))
+ (let ((?x832 (bvadd in_RSP (_ bv18446744073709486080 64))))
+ (let (($x839 (bvule ?x832 in_RDX)))
+ (let (($x840 (and $x839 $x235)))
+ (not $x840))))))
 (assert
  (let ((?x222 (bvadd in_RSP (_ bv8 64))))
  (let (($x239 (bvult in_RDX ?x222)))
@@ -62,10 +65,10 @@
  (not $x240))))))
 (assert
  (let (($x243 (bvult in_RCX in_RSP)))
- (let ((?x423 (bvadd in_RSP (_ bv18446744073709486080 64))))
- (let (($x324 (bvule ?x423 in_RCX)))
- (let (($x323 (and $x324 $x243)))
- (not $x323))))))
+ (let ((?x832 (bvadd in_RSP (_ bv18446744073709486080 64))))
+ (let (($x842 (bvule ?x832 in_RCX)))
+ (let (($x843 (and $x842 $x243)))
+ (not $x843))))))
 (assert
  (let ((?x222 (bvadd in_RSP (_ bv8 64))))
  (let (($x247 (bvult in_RCX ?x222)))
@@ -74,10 +77,10 @@
  (not $x248))))))
 (assert
  (let (($x251 (bvult in_R8 in_RSP)))
- (let ((?x423 (bvadd in_RSP (_ bv18446744073709486080 64))))
- (let (($x511 (bvule ?x423 in_R8)))
- (let (($x340 (and $x511 $x251)))
- (not $x340))))))
+ (let ((?x832 (bvadd in_RSP (_ bv18446744073709486080 64))))
+ (let (($x845 (bvule ?x832 in_R8)))
+ (let (($x846 (and $x845 $x251)))
+ (not $x846))))))
 (assert
  (let ((?x222 (bvadd in_RSP (_ bv8 64))))
  (let (($x255 (bvult in_R8 ?x222)))
@@ -86,10 +89,10 @@
  (not $x256))))))
 (assert
  (let (($x259 (bvult in_R9 in_RSP)))
- (let ((?x423 (bvadd in_RSP (_ bv18446744073709486080 64))))
- (let (($x491 (bvule ?x423 in_R9)))
- (let (($x476 (and $x491 $x259)))
- (not $x476))))))
+ (let ((?x832 (bvadd in_RSP (_ bv18446744073709486080 64))))
+ (let (($x848 (bvule ?x832 in_R9)))
+ (let (($x849 (and $x848 $x259)))
+ (not $x849))))))
 (assert
  (let ((?x222 (bvadd in_RSP (_ bv8 64))))
  (let (($x263 (bvult in_R9 ?x222)))
@@ -267,12 +270,12 @@
  (let ((?x205 (select mem0 (_ bv2097551 64))))
  (= (_ bv0 8) ?x205)))
 (assert
- (let (($x490 (bvult probe_mem in_RSP)))
-(let ((?x423 (bvadd in_RSP (_ bv18446744073709486080 64))))
-(let (($x470 (bvule ?x423 probe_mem)))
-(let (($x417 (and $x470 $x490)))
-(let (($x347 (not $x417)))
-(let (($x426 (and $x347 false)))
-(let (($x293 (or false false false false false false false false false $x426)))
-(and $x293)))))))))
+ (let (($x823 (bvult probe_mem in_RSP)))
+(let ((?x832 (bvadd in_RSP (_ bv18446744073709486080 64))))
+(let (($x884 (bvule ?x832 probe_mem)))
+(let (($x885 (and $x884 $x823)))
+(let (($x886 (not $x885)))
+(let (($x887 (and $x886 false)))
+(let (($x888 (or false false false false false false false false false $x887)))
+(and $x888)))))))))
 (check-sat)
