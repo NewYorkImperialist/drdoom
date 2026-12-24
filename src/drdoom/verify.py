@@ -374,7 +374,11 @@ class Pair:
             return (f"the jump to {addr:#x} is taken for a tail call, but the code there is not a C function of "
                     f"what a call passes (a part of a function split by the compiler, say): it {uses[0]}; the "
                     "prover does not compare that")
-        if unfollowed and not self._names.get(addr):
+        # Code outside the original's executable segments is no part of one of its functions: an external
+        # callee (a function pointer the caller passed, say), which the prover takes for an ordinary C callee
+        # (it asks this only of a constant target, never of a pointer it was given).
+        if unfollowed and not self._names.get(addr) and any(p.base <= addr < p.base + len(p.code)
+                                                             for p in self._programs):
             return (f"the jump to {addr:#x} is taken for a tail call to code with no symbol, which may be a part "
                     "of a function split by the compiler (GCC's cold parts in a stripped binary) that uses values "
                     "its jumper left in registers, flags or stack no call passes; the check for that could not "
