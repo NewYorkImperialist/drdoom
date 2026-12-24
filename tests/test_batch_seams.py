@@ -83,3 +83,30 @@ def test_f2_jump_target_storing_a_leftover_to_a_global_is_refused(tmp_path):
                           base=build.recompile_base(img), abi=contract.abi_of(img), workdir=tmp_path / "rec")
     res = verify.Pair(img, entry, code, rec, Signature(4, [4]), {}, "f").prove()
     assert res.verdict != "PROVEN", res.reason
+
+
+# Red team of the attribute checks (spike/patches/burn/attr-redteam.md, finding 1): a Unicode space before `#`
+# made a directive that every text check (and clang -E) read as text but the compile ran.
+NBSP_INCLUDE = "\u00a0#include <arm_acle.h>\nlong f(long x) { return x + 1; }\n"
+
+
+def test_unicode_space_before_directive_is_refused_by_scribe_and_build(tmp_path):
+    import pytest
+    from drdoom import scribe
+    from drdoom.arch import AARCH64
+    assert scribe.non_ascii_problem(NBSP_INCLUDE)
+    assert scribe._literal_problems(NBSP_INCLUDE)
+    with pytest.raises(build.BuildError, match="Unicode space"):
+        build.recompile(NBSP_INCLUDE, "f", AARCH64, {}, workdir=tmp_path / "rec")
+
+
+def test_non_ascii_only_in_comments_and_strings_is_allowed():
+    from drdoom import scribe
+    assert scribe.non_ascii_problem('/* caf\u00e9 */\nconst char *s = "\u00b0C";\n') is None
+    assert scribe.non_ascii_problem("int caf\u00e9 = 1;\n")
+
+
+def test_keyword_attributes_are_refused():
+    from drdoom import scribe
+    for w in ("__regcall", "__vectorcall", "__stdcall", "__private_extern__", "__arm_streaming_compatible"):
+        assert scribe._ATTRIBUTE_WORD.search(scribe._code_text(f"int {w} f(int x);\n")), w

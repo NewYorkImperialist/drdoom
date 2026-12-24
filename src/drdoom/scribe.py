@@ -680,9 +680,29 @@ def _directive_text(c_source: str) -> str:
     return _LEXEME.sub(sub, _spliced(c_source)).replace("%:", "#")
 
 
+def non_ascii_problem(c_source: str) -> str | None:
+    """A non-ASCII space anywhere, or any non-ASCII character outside comments and literals. clang takes
+    Unicode spaces (U+00A0 and others) as white space, so one before `#` makes a directive that these checks,
+    and clang's own -E output, read as text, while the compile runs it (red team: an #include of any header in
+    clang's folder got past every check). Recovered C needs neither."""
+    for ch in c_source:
+        if ord(ch) > 127 and ch.isspace():
+            return (f"c_source has a Unicode space character (U+{ord(ch):04X}), which is not allowed; use a plain "
+                    "space")
+    for ch in _code_text(c_source):
+        if ord(ch) > 127:
+            return (f"c_source has a non-ASCII character (U+{ord(ch):04X}) outside comments and string literals, "
+                    "which is not allowed; use ASCII names")
+    return None
+
+
 def _literal_problems(c_source: str) -> list[str]:
     """A string or character literal with no closing quote on its line: clang warns and reads on, and a check
-    that guessed differently where it ends would search the wrong text. Also `ambiguous_raw_prefix`."""
+    that guessed differently where it ends would search the wrong text. Also `ambiguous_raw_prefix` and
+    `non_ascii_problem`."""
+    bad = non_ascii_problem(c_source)
+    if bad:
+        return [bad]
     if ambiguous_raw_prefix(c_source):
         return ["c_source has a raw string prefix (R\") right after a $ or a non-ASCII character, which is not "
                 "allowed; put a space before it, or remove the character"]
@@ -712,7 +732,9 @@ def ambiguous_raw_prefix(c_source: str) -> bool:
 # an expansion that puts two `[` side by side (an empty macro between them, or a macro argument that starts
 # with `[`); that needs the preprocessor, which this check doesn't run (build._check_attributes does).
 # `__seg_gs` and `__seg_fs`: clang predefines them on x86 as __attribute__((address_space(256 and 257))).
-_ATTRIBUTE_WORD = re.compile(r"\b(?:__attribute__|__attribute|__declspec|__seg_gs|__seg_fs)\b")
+# Keyword attributes (calling conventions, visibility, SME modes) that need no __attribute__ spelling.
+_ATTRIBUTE_WORD = re.compile(r"\b(?:__attribute__|__attribute|__declspec|__seg_gs|__seg_fs|__regcall|__vectorcall"
+                             r"|__stdcall|__fastcall|__cdecl|__thiscall|__pascal|__private_extern__|__arm_\w+)\b")
 _DOUBLE_BRACKET = re.compile(r"\[\s*\[")
 # Rule 8: no vector types. Attributes that make one (refused above too, named here for a clearer message),
 # and the vector type names clang knows without a header (aarch64 __Int32x4_t, SVE __SVInt32_t) or that the

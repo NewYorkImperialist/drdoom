@@ -571,6 +571,9 @@ def _clean_source(c_source: str) -> str:
                      ("\f", "a form feed")):
         if ch in c_source:
             raise BuildError(f"the C contains {name}, which is not allowed", "")
+    bad = scribe.non_ascii_problem(c_source)
+    if bad:
+        raise BuildError(bad.replace("c_source has", "the C has", 1), "")
     # clang splices a line at a backslash followed by spaces or tabs and then a newline (with a warning); the
     # checks here and in scribe join only a backslash right before the newline.
     if SPLICE_WITH_SPACE.search(c_source):
