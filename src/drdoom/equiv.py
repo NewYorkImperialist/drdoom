@@ -1394,8 +1394,22 @@ def smt_logic(floats: bool) -> str:
     return "QF_ABVFP" if floats else "QF_ABV"
 
 
+# A FloatingPoint sort, operation, conversion or rounding mode in SMT-LIB text (z3's spellings and the
+# standard's). A false match only widens the logic.
+_FP_TERM = re.compile(r"\(_ FloatingPoint\b|\bRoundingMode\b|\(fp[ .]|\(_ (?:to_fp|fp\.)|\bFloat(?:16|32|64|128)\b|"
+                      r"\b(?:RNE|RNA|RTP|RTN|RTZ|roundNearestTies\w+|roundToward\w+)\b")
+
+
+def uses_fp(smt2: str) -> bool:
+    """Whether SMT-LIB text has floating-point terms: its logic must then include FP, or a solver may reject it
+    (a query can have them without a float op in the code: a float argument or result compared, say)."""
+    return _FP_TERM.search(smt2) is not None
+
+
 def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: bool,
                  bound: int | None = None, rlimit: int = MAIN_RLIMIT, floats: bool = False) -> str:
+    body = s.to_smt2()
+    floats = floats or uses_fp(body)
     header = [
         f"; drdoom equivalence certificate ({arch.name})",
         f"; A = {a.label} @ {a.base:#x} ({len(a.code)} bytes), B = {b.label} @ {b.base:#x} ({len(b.code)} bytes)",
@@ -1417,7 +1431,7 @@ def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: b
     header += [
         f"(set-logic {smt_logic(floats)})",
     ]
-    return "\n".join(header) + "\n" + s.to_smt2()
+    return "\n".join(header) + "\n" + body
 
 
 def _decode_array(expr) -> tuple[int, dict[int, int]]:

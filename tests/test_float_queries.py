@@ -13,6 +13,7 @@ import pytest
 import z3
 
 from drdoom import equiv, floatsem
+from drdoom.arch import X86_64
 from drdoom.equiv import PROVEN
 from drdoom.symex import Signature
 from tests.helpers import original, prove
@@ -185,6 +186,44 @@ def test_float_certificate_reparses_and_rechecks(mul2_proof):
     if r.pairs_smt2:
         n, bad = equiv.check_pairs(r.pairs_smt2)
         assert n and not bad
+
+
+def _z3_cli() -> str | None:
+    """The z3 command-line solver: the one z3-solver installs next to this Python, else one on PATH."""
+    import os
+    import shutil
+    import sys
+    here = os.path.join(os.path.dirname(sys.executable), "z3")
+    return here if os.access(here, os.X_OK) else shutil.which("z3")
+
+
+def test_float_certificate_rechecks_with_the_z3_command_line(mul2_proof, tmp_path):
+    """The certificate as a file, given to z3's own command line (not the Python API that wrote it): the
+    declared logic includes FP, so the solver takes the FloatingPoint terms, and the answer is unsat."""
+    import subprocess
+    z3_cli = _z3_cli()
+    if z3_cli is None:
+        pytest.skip("no z3 command-line solver")
+    r = mul2_proof
+    assert r.verdict == PROVEN, (r.verdict, r.reason)
+    f = tmp_path / "f.smt2"
+    f.write_text(r.smt2)
+    out = subprocess.run([z3_cli, "-T:300", str(f)], capture_output=True, text=True, timeout=330)
+    assert out.stdout.split() == ["unsat"], (out.stdout[-2000:], out.stderr[-2000:])
+
+
+def test_certificate_logic_has_fp_whenever_the_query_does():
+    """The logic comes from the query itself, not only from whether the code ran a float op: a query with
+    a FloatingPoint term declares QF_ABVFP (QF_ABV would make a strict solver reject it)."""
+    x = z3.FP("x", z3.Float64())
+    s = z3.Solver()
+    s.add(z3.fpIsNaN(x), z3.Not(z3.fpIsNaN(x)))
+    v = equiv.Version(b"\xc3", 0x1000, "A")
+    text = equiv._certificate(s, X86_64, v, v, False, floats=False)
+    assert "(set-logic QF_ABVFP)" in text, text[:600]
+    s2 = z3.Solver()
+    s2.add(z3.BitVec("y", 64) == 1)
+    assert "(set-logic QF_ABV)" in equiv._certificate(s2, X86_64, v, v, False, floats=False)
 
 
 def test_fp_tactic_decides_float_queries(monkeypatch):
