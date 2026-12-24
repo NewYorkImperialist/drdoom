@@ -257,6 +257,7 @@ class FunctionState:
     # COUNTEREXAMPLE results for this function, in this session and the restored history: never reset (not by
     # reset_attempts either), and shown with a later TESTED, which many wrong attempts make weaker evidence.
     counterexamples: int = 0
+    c_sha256: str | None = None            # sha256 of <stem>.c as written (report.json's rows carry it, signed)
 
 
 @dataclass
@@ -678,6 +679,7 @@ class Session:
         accepted = rep.verdict in pipeline.ACCEPTED
         text = pipeline.c_header(rep.verdict, cand.name, self.shown(e), e, rep, stem) + cand.c_source.rstrip() + "\n"
         rep.c_file = str(self.out.write_text(f"{stem}.c", text, sub=None if accepted else pipeline.ATTEMPTS))
+        st.c_sha256 = hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
         self.out.unlink(f"{stem}.c", sub=pipeline.ATTEMPTS if accepted else None)
         if rep.certificate:
             cert = pipeline.write_certificate(rep, self.out, stem, self.build(), cand.c_source)
@@ -718,6 +720,8 @@ class Session:
         for fd in d["functions"]:
             for k in ("model", "cost_usd", "tokens"):
                 fd.pop(k, None)
+            # The saved .c's sha256, under the report's HMAC: restore checks the file against it.
+            fd["c_sha256"] = self.states[int(fd["entry"], 16)].c_sha256
         d.update(source="drdoom mcp", sha256=self.sha256,
                  status={f"{e:#x}": self.states[e].status for e in self.order},
                  callee_contracts={f"{e:#x}": {f"{a:#x}": list(np) for a, np in self.states[e].contract.items()}
@@ -782,6 +786,7 @@ class Session:
         n = 0
         dropped: list[str] = []
         for d in functions:
+            want = d.pop("c_sha256", None) if isinstance(d, dict) else None
             rep = _restored_report(d)
             if rep is None or rep.entry not in self.states:
                 continue
@@ -816,7 +821,7 @@ class Session:
                                          if k in pipeline.CERT_SUFFIXES[1:]}
             else:
                 rep.certificate, rep.certificate_extra = None, {}
-            problem = self.files_problem(e, rep)
+            problem = self.files_problem(e, rep, want if isinstance(want, str) else None)
             if problem:
                 # Not this function's files (another session or function wrote over them), or gone: the
                 # record says nothing that can be shown, and the stem is not claimed.
@@ -843,16 +848,22 @@ class Session:
             log.warning("restore: %s", self.restore_note)
         return n
 
-    def files_problem(self, e: int, rep: FunctionReport) -> str:
-        """Why a restored record's files don't back it ("" if they do): its .c must exist with the header drdoom
-        wrote for this function, and each certificate file must exist and carry the sha256 of that C."""
+    def files_problem(self, e: int, rep: FunctionReport, c_sha256: str | None) -> str:
+        """Why a restored record's files don't back it ("" if they do): its .c must exist and be the file the
+        signed record names by sha256 (`c_sha256`, every verdict), with the header drdoom wrote for this
+        function, and each certificate file must exist and carry the sha256 of that C."""
         st = self.states[e]
         if not st.stem or not rep.c_file:
             return "no file name"
+        if not c_sha256:
+            return "written by an older drdoom: report.json has no sha256 of the C"
         sub = None if rep.verdict in pipeline.ACCEPTED else pipeline.ATTEMPTS
         text = self.out.read_text(f"{st.stem}.c", sub=sub)
         if text is None:
             return f"{st.stem}.c is missing"
+        if hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest() != c_sha256:
+            return f"{st.stem}.c is not the C the record was made for"
+        st.c_sha256 = c_sha256
         head, _, body = text.partition("\n")
         if not (head.startswith("/* drdoom: ") and head.endswith(f" @ {e:#x}. */")):
             return f"{st.stem}.c is not this function's"

@@ -14,7 +14,7 @@ import pytest
 from drdoom import mcp_server, pipeline
 from tests.helpers import original
 from tests.test_mcp import c_of, call, prototype, store_for, text
-from tests.test_prover import TARGET
+from tests.test_prover import CASES, TARGET
 
 
 @pytest.fixture(scope="module")
@@ -569,3 +569,65 @@ def test_a_labelled_result_at_other_widths_does_not_replace_one_with_the_same_la
     assert wide["verdict"] == "PROVEN_ASSUMING" and narrow["verdict"] == "PROVEN_ASSUMING"
     assert "result stands" in narrow["next_step"]
     assert "typedef int T;" in (tmp_path / "o" / "f.c").read_text()
+
+
+# -- review F3: restore checks each .c against the sha256 in its signed row ------------------------------
+
+
+def _reopen_row(x86, tmp_path, fn="clamp"):
+    async def reopen(c):
+        return await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+    r = call(mcp_server.create_server(store_for(x86, root=tmp_path)), reopen).structured_content
+    return next(f for f in r["functions"] if f["ghidra_name"] == fn), r["notes"]
+
+
+def test_a_rewritten_c_with_a_matching_certificate_is_not_restored(x86, tmp_path):
+    from drdoom import equiv
+    b = str(x86.path)
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+        return await prove(c, b, "abs_diff", c_of("abs_diff", 1), prototype("abs_diff"))
+    assert call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps).structured_content["verdict"] == "PROVEN"
+    o = tmp_path / "o"
+    head, _, body = (o / "abs_diff.c").read_text().partition("\n")
+    wrong = "#include <stdint.h>\n" + CASES["abs_diff"][2] + "\n"
+    (o / "abs_diff.c").write_text(head + "\n" + wrong)
+    for cert in o.glob("abs_diff*.smt2"):        # and every certificate made to name the new C
+        cert.write_text(cert.read_text().replace(equiv.source_sha256_line(body), equiv.source_sha256_line(wrong)))
+    row, notes = _reopen_row(x86, tmp_path, "abs_diff")
+    assert (row["status"], row["restored"]) == ("todo", False)
+    assert any("abs_diff.c is not the C the record was made for" in n for n in notes)
+
+
+def test_a_tested_c_is_checked_too(x86, tmp_path, monkeypatch):
+    _stubbed_results(monkeypatch, [("TESTED", [], {"runs": 500, "conclusive": 500}, None)])
+    b = str(x86.path)
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+        return await prove(c, b, "clamp", c_of("clamp", 1), prototype("clamp"))
+    assert call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps).structured_content["verdict"] == "TESTED"
+    row, _ = _reopen_row(x86, tmp_path)
+    assert row["status"] == "tested"
+    c = tmp_path / "o" / "clamp.c"
+    c.write_text(c.read_text().replace("return", "return 1 +", 1))
+    row, notes = _reopen_row(x86, tmp_path)
+    assert row["status"] == "todo"
+
+
+def test_a_row_without_the_c_sha256_is_not_restored_and_the_note_says_why(x86, tmp_path):
+    b = str(x86.path)
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": b, "out_dir": "o"})
+        return await prove(c, b, "clamp", c_of("clamp", 1), prototype("clamp"))
+    call(mcp_server.create_server(store_for(x86, root=tmp_path)), steps)
+    path = tmp_path / "o" / "report.json"
+    doc = json.loads(path.read_text())
+    for fd in doc["functions"]:
+        fd.pop("c_sha256")
+    path.write_text(json.dumps(mcp_server.sign_report(doc)))
+    row, notes = _reopen_row(x86, tmp_path)
+    assert row["status"] == "todo"
+    assert any("written by an older drdoom" in n for n in notes)
