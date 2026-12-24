@@ -387,3 +387,40 @@ def test_token_pasting_is_refused_however_spelled(define, outside, tmp_path, tex
             build.recompile(src, "f", AARCH64, {}, workdir=tmp_path / f"w{i}")
         errors.append(str(e.value))
     assert errors[0] == errors[1]
+
+
+# -- attributes: a macro can put the two `[` of a C23 [[...]] attribute side by side, which the candidate
+# check (raw text) can't see, and they reached the IR as a section, a constructor or llvm.used (red team). --
+
+ATTRIBUTE_BYPASS = [
+    '#define E\nint g [E[gnu::section(".evil")]] = 1;\nint f(void) { return g; }\n',
+    '#define L [\nint g L L gnu::section(".evil") ] ] = 1;\nint f(void) { return g; }\n',
+    "#define E\n[E[gnu::constructor]] int f(void) { return 0; }\n",
+    "#define E\n[E[gnu::used, gnu::retain]] static int q = 3;\nint f(void) { return 0; }\n",
+    "#define E\n#define LB <:\nint g LB E<:gnu::section(\".evil\"):>:> = 1;\nint f(void) { return g; }\n",
+    '#define A __attribute__\nA((constructor)) int f(void) { return 0; }\n',
+    '__attribute((section(".evil"))) int g = 1;\nint f(void) { return g; }\n',
+]
+
+
+@pytest.mark.parametrize("src", ATTRIBUTE_BYPASS, ids=["empty-macro", "bracket-macro", "constructor", "used",
+                                                       "digraphs", "attribute-macro", "short-spelling"])
+@pytest.mark.parametrize("step", ["recompile", "emit_ir"])
+def test_attributes_are_refused_after_preprocessing(src, step):
+    with pytest.raises(build.BuildError, match="attribute"):
+        if step == "recompile":
+            build.recompile(src, "f", AARCH64, {})
+        else:
+            build.emit_ir(src, AARCH64)
+
+
+@pytest.mark.parametrize("src", [
+    "int f(int *a, int *b, int i) { return a[b[i]] + a[ b [ i ] ]; }\n",
+    "#define AT(p, i) (p)[i]\nint f(int *a, int *b, int i) { return AT(a, AT(b, i)); }\n",
+    "#define IX [\nint f(int *a, int *b, int i) { return a IX b IX i ] ]; }\n",
+    'int f(int i) { const char *s = "[[x]] __attribute__ __declspec"; return s[i] + "[" [0] + \'[\'; }\n',
+    "int f(int *a, int i) { return a<:a<:i:>:>; }\n",
+    "#include <stddef.h>\nint f(int i) { return (int)sizeof(max_align_t) + i; }\n",   # its header has one
+])
+def test_no_false_attribute_alarm_after_preprocessing(src):
+    assert build.recompile(src, "f", AARCH64, {}).code

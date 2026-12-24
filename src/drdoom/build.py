@@ -19,7 +19,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-from drdoom import binfmt, sandbox
+from drdoom import binfmt, sandbox, scribe
 from drdoom.contract import APPLE_ARM64
 from drdoom.arch import Arch
 from drdoom.equiv import RECOMPILED_BASE
@@ -661,6 +661,28 @@ def _check_preprocessed(cflags: list[str], src: Path, c_source: str) -> None:
     if m:
         raise BuildError(f"after preprocessing, the C uses {m.group(0)!r}, which is not allowed "
                          "(no inline assembly, include probes or pragmas)", "")
+    _check_attributes(pre, c_source)
+
+
+def _check_attributes(pre: str, c_source: str) -> None:
+    """No attributes (they reach the object as sections, constructors, llvm.used, aliases, ...).
+
+    `[[`: searched in the preprocessed text, because a macro can put the two `[` side by side (`#define E`,
+    then `[E[gnu::section(".x")]]`) where the raw text has none. Two `[` tokens in a row only ever begin an
+    attribute in C (C23 6.7.13.1), so this is sound and never fires on indexing: `a[b[i]]` has a token between
+    them. Literals are emptied first (scribe's lexer) and `<:` is the digraph for `[` (kept as spelled in
+    clang's -E output). The allowed headers have no `[[`.
+
+    `__attribute__`, `__attribute`, `__declspec`: searched as words in the raw text, also lexed. With `##`
+    refused (`_clean_source`) no macro can build the word, so every use is spelled out there. Not in the
+    preprocessed text: clang's stddef.h declares max_align_t with one."""
+    if scribe._DOUBLE_BRACKET.search(scribe._code_text(pre).replace("<:", "[")):
+        raise BuildError("after preprocessing, the C uses a [[...]] attribute, which is not allowed "
+                         "(recovered C needs no attributes)", "")
+    m = scribe._ATTRIBUTE_WORD.search(scribe._code_text(c_source))
+    if m:
+        raise BuildError(f"the C uses {m.group(0)!r} (an attribute), which is not allowed "
+                         "(recovered C needs no attributes)", "")
 
 
 def frontend_flags(arch: Arch, abi: str = "") -> list[str]:

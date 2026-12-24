@@ -657,7 +657,7 @@ def _literal_problems(c_source: str) -> list[str]:
 # that holds one is caught where it is defined (build refuses `##`, so no macro can paste a name together).
 # `[[` (two `[` tokens in a row, `<:` is a digraph for `[`) only ever starts a C23 attribute. Not seen here:
 # an expansion that puts two `[` side by side (an empty macro between them, or a macro argument that starts
-# with `[`); that needs the preprocessor, which this check doesn't run.
+# with `[`); that needs the preprocessor, which this check doesn't run (build._check_attributes does).
 _ATTRIBUTE_WORD = re.compile(r"\b(?:__attribute__|__attribute|__declspec)\b")
 _DOUBLE_BRACKET = re.compile(r"\[\s*\[")
 # Rule 8: no vector types. Attributes that make one (refused above too, named here for a clearer message),
