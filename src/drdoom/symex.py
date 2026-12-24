@@ -1784,9 +1784,12 @@ class Executor:
             return
         if n > 1:
             # No byte of the access, not just its first: one starting just below the window would otherwise read
-            # bytes a callee's frame overwrote (fresh in each version).
+            # bytes a callee's frame overwrote (fresh in each version). Byte addr+i (mod 2**64, i < n) is in
+            # [sp0 - stack_max, sp0) exactly when addr - (sp0 - stack_max - n + 1) < stack_max + n - 1 modulo
+            # 2**64 (as _readonly_store): this also catches an access that wraps past the top of memory onto a
+            # window that starts at address 0 (A2 allows sp0 == stack_max; arm64's 16-aligned sp0 can be it).
             inp = self.inputs
-            c = z3.Not(z3.And(z3.ULE(inp.sp0 - (inp.stack_max + n - 1), addr), z3.ULT(addr, inp.sp0)))
+            c = z3.Not(z3.ULT(addr - (inp.sp0 - (inp.stack_max + n - 1)), inp.stack_max + n - 1))
         else:
             c = z3.Not(self.inputs.in_stack_window(addr))
         if self.arch.call_pushes_return:
