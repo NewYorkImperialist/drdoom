@@ -374,6 +374,8 @@ match:
   be zero, as the prototype says, it is labelled, e.g. PROVEN (assumes result types
   of g);
 - callee-saved registers and the stack pointer on return;
+- on x86-64, the direction flag at a return or tail call (the ABI requires it clear there, so
+  a version that leaves it set differs);
 - the return target;
 - all memory outside the function's own stack frame.
 
@@ -416,7 +418,15 @@ A proof is only as good as what it rests on. DrDoom assumes:
   function did not compute from its own stack pointer: pointers loaded from memory
   or returned by callees, plus any offset from them. No byte of the original's
   accesses through such an address lands there. (No real caller can hand a
-  function a pointer into a stack frame that does not exist yet.) Only the
+  function a pointer into a stack frame that does not exist yet.) An argument
+  register counts as a pointer argument here only if the original reads it: tests
+  it, computes with it, stores it, accesses memory through it, returns it, or passes
+  it on to a callee whose prototype declares that argument. The other argument
+  registers hold the caller's junk, often a pointer into a dead callee's frame just
+  below the stack pointer, so nothing is assumed about them: a recovered C that
+  declares a parameter the original doesn't have, and checks where it points, gets
+  a counterexample. Which registers the original reads is worked out from the
+  original alone, before the recovered C is looked at. Only the
   original's accesses count: the recovered C's accesses add no assumption, so it
   can't rule out the inputs where it misbehaves. The one exception is below.
 - Callees are unknown functions of what they can observe: their results depend only
