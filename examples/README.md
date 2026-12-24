@@ -4,9 +4,10 @@ Four real results from DrDoom's prover, small enough to read. You can check them
 but z3: no Ghidra, no Java, no model, no DrDoom.
 
 Each folder holds the recovered C, the certificate files, and `verdict.json` (the verdict, the
-original function's bytes, the prototype the proof is about, the compiler flags, the
-assumptions, and for the counterexample the input and its replay). The originals are functions
-from [`spike/target.c`](../spike/target.c), compiled with clang `-O2`. The recovered C was written
+original function's bytes, the prototype the proof is about, the calling convention, the clang
+version and flags the C was recompiled with, for the proofs the assumptions, and for the
+counterexample the input and its replay). The originals are functions from
+[`spike/target.c`](../spike/target.c), compiled with clang `-O2`. The recovered C was written
 by hand, standing in for what the model would write, so that anyone can rebuild these examples
 without an API key.
 
@@ -30,27 +31,38 @@ different calls, different memory outside the function's own stack frame, or dif
 callee-saved registers (see [What "equivalent" means](../README.md#what-equivalent-means)).
 
 `unsat` means no such state exists, so the two versions are equivalent under the assumptions
-listed in the file header and in `verdict.json`. `sat` means one does exist. The solver can
+listed in `verdict.json` (A1-A11, without A5 on arm64, which is about the x86-64 direction flag;
+the file header points to `drdoom/equiv.py`, where they are defined). `sat` means one does exist. The solver can
 print it with `(get-model)`, and `verdict.json` records it with the emulator replay that
 confirmed it.
+
+The comment lines at the top of each file also record what the answer was obtained with: the z3
+version and work budget (`; Asked of z3 ...`), the clang that recompiled the C and its flags
+(`; recompiled with: ...`), and the drdoom version and compiler sandbox (`; drdoom ...,
+compiler sandbox: ...`). In the flags, `<clang resource dir>/include` stands for the folder of
+clang's own headers on the machine that built the examples.
 
 ## The four examples
 
 - **clamp.** A loop-free function. The recovered C uses `if` statements where the original
   compiled to conditional moves. `unsat`: equal for every input.
 - **header_sum.** Eight byte loads and a weighted sum, added in a different order than the
-  original, on arm64. DrDoom rewrote the sums into a canonical form before asking the solver,
+  original, on arm64 (a Mach-O original, so the C is compiled for Apple's arm64 convention,
+  `"abi": "apple-arm64"`). DrDoom rewrote the sums into a canonical form before asking the solver,
   so two more files sit next to the certificate:
-  - `z3 examples/header_sum/header_sum.lemmas.smt2 | sort | uniq -c` prints `156 unsat` and
+  - `z3 examples/header_sum/header_sum.lemmas.smt2 | sort | uniq -c` prints `157 unsat` and
     nothing else. Each block proves one rewrite step, so you don't have to trust the rewriting.
-  - `header_sum.original.smt2` is the same question before the rewrite. It is also `unsat`, but
-    z3 can take many minutes on it: this is why the rewriting exists.
-- **str_len.** A strlen-like loop. BOUNDED with K = 8 means: equal on every input where the
-  loops run at most 8 times, here every string of up to 8 characters. Paths that go past the
+  - `header_sum.original.smt2` is the same question before the rewrite. The lemmas make it
+    `unsat` too, but z3 struggles with it directly: when these files were made, `z3 -T:3000` gave
+    up with `timeout` after 50 minutes. This is why the rewriting exists.
+- **str_len.** A strlen-like loop. BOUNDED with K = 8 means: equal on every input on which each
+  loop runs at most 8 iterations (no instruction runs more than 9 times), here every string of up
+  to 8 characters. Paths that go past the
   bound are left out of the query, and the file header says so.
 - **clamp-counterexample.** The same `clamp` with a planted off-by-one (`<=` where the original
-  has `<`). z3 says `sat`. The input in `verdict.json` is `value = 3, low = 3, high = INT_MIN`:
-  the original returns `high` (`0x80000000`), the recovered C returns `low` (`3`). DrDoom
+  has `<`). z3 says `sat`. The input in `verdict.json` is `value = low = 1216383106` (`0x48808882`),
+  `high = -1073741825` (`0xbfffffff`): the original returns `high` (`0xbfffffff`), the recovered
+  C returns `low` (`0x48808882`). DrDoom
   replayed that input on both versions in the Unicorn emulator and saw the same difference.
   In a real run this input goes back to the model for repair.
 

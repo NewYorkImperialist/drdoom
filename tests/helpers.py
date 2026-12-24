@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -14,6 +15,15 @@ from drdoom.symex import Signature
 
 TARGETS = {"aarch64-macho": (AARCH64, "macho"), "x86_64-elf": (X86_64, "elf"),
            "aarch64-elf": (AARCH64, "elf")}
+
+
+def clang_major() -> int:
+    """For tests whose premise is what a newer compiler emits (Ubuntu 24.04's default clang is 18)."""
+    out = subprocess.run([build.clang(), "-dM", "-E", "-x", "c", "/dev/null"], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        if line.startswith("#define __clang_major__"):
+            return int(line.split()[2])
+    return 0
 
 
 def original(c_source: str, target: str) -> binfmt.Image:

@@ -43,7 +43,7 @@ def no_network(monkeypatch):
 def fast_checks(monkeypatch):
     """Replace the slow/host-dependent checks; Ghidra detection stays real."""
     ok = lambda name: (lambda *a, **k: dsetup.Check(name, True, "stub"))  # noqa: E731
-    monkeypatch.setattr(dsetup, "check_python", ok("Python >= 3.12"))
+    monkeypatch.setattr(dsetup, "check_python", ok("Python 3.12"))
     monkeypatch.setattr(dsetup, "check_clang", ok("clang"))
     monkeypatch.setattr(dsetup, "check_lld", ok("ld.lld"))
     monkeypatch.setattr(dsetup, "check_macos_sdk", ok("macOS SDK"))
@@ -319,7 +319,7 @@ def test_setup_lists_what_is_missing_with_one_fix_each(tmp_path, monkeypatch, fa
     monkeypatch.setattr(dsetup, "check_clang",
                         lambda: dsetup.Check("clang", False, "not found", "brew install llvm"))
     monkeypatch.setattr(dsetup, "check_java",
-                        lambda: dsetup.Check("JDK 21+", False, "no java found",
+                        lambda *a: dsetup.Check("JDK 21+", False, "no java found",
                                              "brew install --cask temurin@21", note="Ghidra needs it"))
     monkeypatch.setattr(dsetup, "check_z3_cli",
                         lambda: dsetup.Check("z3 command", False, "not on PATH", "brew install z3",
@@ -498,7 +498,7 @@ def test_ghidra_project_root_has_no_dot_elements(tmp_path, monkeypatch):
 
 
 def test_setup_without_ghidra_or_java_prints_no_persona_lines(tmp_path, monkeypatch, fast_checks):
-    monkeypatch.setattr(dsetup, "check_java", lambda: dsetup.Check("JDK 21+", False, "no java found", "install"))
+    monkeypatch.setattr(dsetup, "check_java", lambda *a: dsetup.Check("JDK 21+", False, "no java found", "install"))
     monkeypatch.setattr(dsetup, "find_ghidra", lambda *a: dsetup.GhidraFind(None, None, "", []))
     r = run(["setup"], input="n\n")
     assert "[placeholder]" not in r.output and "JDK 21+" in r.output
@@ -514,6 +514,7 @@ def test_sandbox_check_names_bubblewrap(monkeypatch, platform_name, pm, hint):
     monkeypatch.setattr(dsetup, "package_manager", lambda: pm)
     monkeypatch.setattr(dsetup, "_bwrap_installed", lambda: False)
     monkeypatch.setattr(dsetup, "_sandbox_probe_tool", lambda: "/usr/bin/clang")
+    monkeypatch.setattr(dsetup.shutil, "which", lambda name: None)        # bubblewrap not installed
     c = dsetup.check_sandbox()
     assert not c.ok and not c.optional and c.hint == hint and "won't compile" in c.note
     monkeypatch.setattr(dsetup, "_bwrap_installed", lambda: True)
@@ -596,6 +597,16 @@ def test_uv_sync_hints_keep_the_ghidra_extra(monkeypatch):
     monkeypatch.undo()
     assert not py.ok and py.hint.endswith("--extra ghidra") and "uv python install 3.12" in py.hint
 
+    # pyproject.toml requires <3.13, so a newer Python fails the check too.
+    class NewPython(tuple):
+        major, minor, micro = 3, 13, 1
+    monkeypatch.setattr(dsetup.sys, "version_info", NewPython((3, 13, 1)))
+    py = dsetup.check_python()
+    monkeypatch.undo()
+    assert not py.ok and py.detail == "3.13.1" and "uv python install 3.12" in py.hint
+    assert dsetup.check_python().ok
+    assert 'requires-python = ">=3.12,<3.13"' in (CHECKOUT / "pyproject.toml").read_text()
+
 
 @pytest.mark.parametrize("doc", ["README.md", "examples/README.md"])
 def test_docs_never_say_plain_uv_sync(doc):
@@ -613,7 +624,7 @@ def test_setup_shows_the_checks_before_offering_the_download(tmp_path, monkeypat
     assert r.exit_code == 1 and calls == []
     prompt = r.output.index("Download ghidra_12.9_PUBLIC_20261201.zip")
     # Every check is listed before the question, the Ghidra row and the last row included.
-    for row in ("Python >= 3.12", "JDK 21+", "✗ Ghidra", "Compiler sandbox", "z3 command"):
+    for row in ("Python 3.12", "JDK 21+", "✗ Ghidra", "Compiler sandbox", "z3 command"):
         assert r.output.index(row) < prompt, row
     assert r.output.index("Download ghidra_") < r.output.index("Missing 1 thing")
     # After a download, the Ghidra line is shown again with the result.
@@ -682,6 +693,8 @@ def test_jdk_check_names_apples_java_stub(monkeypatch):
     monkeypatch.setattr(dsetup.sys, "platform", "darwin")
     monkeypatch.setattr(dsetup.os, "access", lambda p, mode: p == "/usr/libexec/java_home")
     monkeypatch.setattr(dsetup.shutil, "which", lambda name: "/usr/bin/java" if name == "java" else None)
+    # Apple's stub is a plain file; a Linux /usr/bin/java is a symlink into its JDK.
+    monkeypatch.setattr(dsetup.os.path, "realpath", lambda p, **kw: str(p))
     fail = subprocess.CompletedProcess([], 1, "", "Unable to locate a Java Runtime.")
     monkeypatch.setattr(dsetup, "_run", lambda cmd, timeout=15: fail)
     c = dsetup.check_java()

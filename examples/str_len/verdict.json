@@ -15,13 +15,19 @@
     ]
   },
   "verdict": "BOUNDED",
-  "reason": "loops unrolled 8 times: equal on every input where neither version runs any instruction more than 9 times",
+  "reason": "proven for every input on which each loop runs at most 8 iterations (no instruction runs more than 9 times); inputs that loop longer are not covered by the proof",
   "bound": 8,
   "paths": [
     9,
     9
   ],
+  "abi": "sysv",
+  "compiler": "Homebrew clang version 23.1.1",
   "recompile_flags": [
+    "--target=x86_64-linux-gnu",
+    "-nostdinc",
+    "-isystem",
+    "<clang resource dir>/include",
     "-O2",
     "-ffreestanding",
     "-fno-stack-protector",
@@ -33,8 +39,11 @@
     "-fno-inline-functions",
     "-fno-vectorize",
     "-fno-slp-vectorize",
-    "--target=x86_64-linux-gnu"
+    "-ferror-limit=20",
+    "-fno-color-diagnostics"
   ],
+  "drdoom_version": "0.0.1",
+  "compiler_sandbox": "sandbox-exec",
   "files": {
     "str_len.c": "the recovered C",
     "str_len.smt2": "unsat",
@@ -43,16 +52,25 @@
   },
   "assumptions": [
     "A1. Ghidra's SLEIGH semantics for the instruction set are correct.",
-    "A2. The stack pointer at entry is ABI-aligned and lies in [STACK_LO, STACK_HI); the stack window",
-    "[sp - stack_max, sp) does not overlap either binary image.",
-    "A3. No integer argument register points into the stack window (callers don't pass pointers into a",
-    "callee's future frame), nor, on x86-64, at the return address the call pushed.",
-    "A4. Callees behave as functions of what they can observe (same inputs -> same results).",
-    "A5. (x86-64) The direction flag is clear at entry."
+    "A2. The stack pointer at entry is ABI-aligned and lies in [STACK_LO, STACK_HI); the stack window [sp - stack_max, sp) does not overlap either binary image.",
+    "A3. No integer argument register points into the stack window (callers don't pass pointers into a callee's future frame), nor, on x86-64, at the return address the call pushed.",
+    "A4. Callees behave as functions of what they can observe (same inputs -> same results). Of a callee's result register, only the bytes its Signature says the callee defines are such a function; the bits above are separate unknowns per version, unless the Signature trusts the declared type (a proof that needs that is labelled by the pipeline).",
+    "A5. (x86-64) The direction flag is clear at entry.",
+    "A6. The original's accesses through addresses not computed from the entry stack pointer (pointer arguments, pointers loaded from memory or returned by callees, plus offsets) touch no byte of the function's stack window, nor (x86-64) the return address its call pushed, unless a callee that may have reached the frame (A7) produced the address. The recovered C's accesses add no such assumption.",
+    "A7. A callee that may reach the caller's frame (a frame address is in an argument register, in the struct-return or static-chain register (x8, for every callee, whatever its signature or proof says; R10 or x18), in a declared stack argument, in an undeclared stack slot, or anywhere in the live frame, at this call or an earlier one) may read and write every byte of the live frame, from its stack pointer at the call up to the caller's entry stack pointer, saved-register slots included, and leaves the same bytes there in both versions. It reaches the frame no other way. It doesn't write the caller's return address or anything above the entry stack pointer. The address it returns (in its result registers) doesn't point below its stack pointer at the call (into its own frame), or at that return address (x86-64) or at a slot the caller saved a register in (one holding the register's entry value at the call, from which the register is restored at exit), past the first byte (which is the one-past-the-end pointer of the object below, allowed in C), unless it or an earlier callee was given that slot's address; nor does the object the original accesses at exactly that address overlap such a slot or that return address (the original doesn't overflow at exactly a returned pointer; the recovered C's accesses add nothing). Nothing is assumed about pointers it leaves in memory, nor about the caller's other accesses through what it returns (at an offset from it they may land anywhere, saved-register slots included).",
+    "A8. A callee may overwrite the stack-argument slots its signature declares (the ABI gives them to it); the caller doesn't read back undeclared outgoing stack-argument slots after a call (compiled code never reads its outgoing argument area back).",
+    "A9. Memory is total: no load or store faults, except a store into read-only data or code (symex.py).",
+    "A10. The original follows the C calling convention at its calls (results come back in the result registers only, not, as Swift or LLVM's fastcc may return them, in further argument registers), and when it passes a callee a caller-saved register that an earlier call left untouched, either the callee doesn't read it, or the calls since the register was last set are direct calls that left it unchanged, so it still holds its value from before them (compilers that allocate registers across functions, such as GCC's -fipa-ra, keep live values in caller-saved registers across direct calls they know don't touch them; no compiler does so across a call through a pointer). So at a call whose callee has no signature such a register is not compared (if its values from before those calls can differ between the versions, the proof is labelled \"clobber\"); the second result register likewise when both versions pass on what the same earlier call left there (if it is part of that call's result, the two are equal: that call's target and inputs are compared). On arm64 the same goes for x8 when it holds what an earlier call left there; and through a tail call. Likewise a direct callee's result register after the call holds its result (A4) or, if it returns nothing, possibly its value from before the call: labelled \"result\" when a pair of paths uses that result and the versions held different values there.",
+    "A11. At a call whose stack arguments no signature fully describes (no signature, a function-pointer type from the recovered C, a variadic callee's extra arguments, a signature its callee's own proof doesn't bound: Signature.trusted), the callee reads only stack-argument bytes the original stored at a constant offset from the stack pointer, in the run of 8-byte slots from the first undeclared one, below the entry stack pointer, with at most three empty slots in a row (alignment padding, up to a 32-byte alignment). Those bytes are compared (compiled code stores every stack argument it passes, right above the stack pointer). A run longer than 128 slots is refused."
   ],
   "fuzz": {
     "runs": 200,
-    "conclusive": 171,
-    "failure": null
+    "conclusive": 168,
+    "failure": null,
+    "inconclusive": {
+      "x86 top page the emulator can't serve": 32
+    },
+    "min_conclusive": 50,
+    "enough": true
   }
 }

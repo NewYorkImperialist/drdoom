@@ -34,7 +34,11 @@ LLD = next((p for p in (Path("/opt/homebrew/opt/lld/bin/ld.lld"), Path("/usr/loc
 COMMON_CFLAGS = ["-O2", "-ffreestanding", "-fno-stack-protector", "-fno-asynchronous-unwind-tables",
                  "-fno-unwind-tables", "-fno-exceptions"]
 # No auto-vectorization on our side: vector code is slow to prove and the recovered C never needs it.
-RECOMPILE_CFLAGS = ["-fno-pic", "-fno-builtin", "-fno-inline-functions", "-fno-vectorize", "-fno-slp-vectorize"]
+# The dialect is pinned, not left to clang's default: scribe's candidate check tokenizes the C as gnu17 does
+# (scribe.C_STD: no C23 digit separators, GNU raw strings, no trigraphs), and must agree with clang about
+# where every literal and comment ends.
+RECOMPILE_CFLAGS = ["-std=gnu17", "-fno-pic", "-fno-builtin", "-fno-inline-functions", "-fno-vectorize",
+                    "-fno-slp-vectorize"]
 
 
 class BuildError(Exception):
@@ -523,7 +527,9 @@ def recompile(c_source: str, func: str, arch: Arch, pinned: dict[str, int],
     return rec
 
 
-_PASTE_IN_DEFINE = re.compile(r"^[ \t]*#[ \t]*define\b[^\n]*##", re.M)
+SPLICE_WITH_SPACE = re.compile(r"\\[ \t\v\f]+(?:\r\n|\n|\r)")
+SPLICE_WITH_SPACE_MSG = ("the C has a backslash followed by spaces or tabs at the end of a line, which is not "
+                         "allowed; to continue a line, end it with the backslash, else remove the backslash")
 _PRAGMA = re.compile(r"\b(?:pragma|_Pragma|__pragma)\b")
 
 
@@ -535,11 +541,17 @@ def _clean_source(c_source: str) -> str:
                      ("\f", "a form feed")):
         if ch in c_source:
             raise BuildError(f"the C contains {name}, which is not allowed", "")
+    # clang splices a line at a backslash followed by spaces or tabs and then a newline (with a warning); the
+    # checks here and in scribe join only a backslash right before the newline.
+    if SPLICE_WITH_SPACE.search(c_source):
+        raise BuildError(SPLICE_WITH_SPACE_MSG, "")
     # Token pasting in a macro can build `__has_include` out of pieces, a file-existence probe that leaves no
-    # trace in the dependency list or the preprocessed text. Recovered C has no use for it.
+    # trace in the preprocessed text. Recovered C has no use for it. Refused anywhere, comments and strings
+    # included, like pragmas: a #define can be spelled `%:define`, `#/**/define`, ..., and `%:%:` is `##`.
     joined = c_source.replace("\\\n", "")
-    if _PASTE_IN_DEFINE.search(joined):
-        raise BuildError("the C uses ## (token pasting) in a #define, which is not allowed", "")
+    if "##" in joined or "%:%:" in joined:
+        raise BuildError("the C uses ## (token pasting), which is not allowed; recovered C needs no token "
+                         "pasting (remove ## from comments and strings too)", "")
     # Pragmas run inside clang, some while preprocessing (before the checks on the preprocessed text): the
     # `comment(lib, "<path>")` pragma makes lld open a file and quote it, `GCC dependency` probes whether a
     # file exists, `clang __debug` crashes or spins clang. Refused by name anywhere, comments included, so
@@ -602,19 +614,26 @@ def _dependencies(deps: str | Path) -> list[str]:
     return files
 
 
+# The headers a candidate may open, in clang's own header folder: the three it may include and the pieces
+# clang's stddef.h is split into (__stddef_size_t.h, ..., which of them depends on the __need_* macros).
+_OPENABLE_HEADER = re.compile(r"(?:stdint|stddef|stdbool|__stddef_\w+)\.h")
+
+
 def _check_opened_files(cc: str, src: Path, deps: str, cwd: Path) -> None:
     """Every file the preprocessor opened (#include, #embed, however spelled) must be the candidate itself
-    or one of clang's own headers. This asks clang what it read instead of guessing from the text.
-    `deps` is the dependency list's text; relative names in it are relative to `cwd`, the tool's folder."""
+    or clang's own <stdint.h>, <stddef.h> or <stdbool.h> (with the files those include). Not the rest of
+    clang's header folder: its intrinsics headers declare vector types and builtins the C may not use.
+    This asks clang what it read instead of guessing from the text. `deps` is the dependency list's text;
+    relative names in it are relative to `cwd`, the tool's folder."""
     allowed = _resource_include(cc)
     own = src.resolve()
     for f in _dependencies(deps):
         p = Path(f) if Path(f).is_absolute() else (cwd / f)
         p = p.resolve()
-        if p == own or p.is_relative_to(allowed):
+        if p == own or (p.parent == allowed and _OPENABLE_HEADER.fullmatch(p.name)):
             continue
-        raise BuildError("the C opened a file other than itself and the compiler's own headers, which is not "
-                         "allowed (only <stdint.h>, <stddef.h> and <stdbool.h> may be included)", "")
+        raise BuildError("the C opened a file other than itself and the compiler's own <stdint.h>, <stddef.h> "
+                         "and <stdbool.h>, which is not allowed (only those three headers may be included)", "")
 
 
 def _check_preprocessed(cflags: list[str], src: Path, c_source: str) -> None:

@@ -16,7 +16,7 @@ import pytest
 
 from drdoom import equiv, mcp_server, pipeline, replay, verify
 from drdoom.symex import Signature as S
-from tests.helpers import _pair, original
+from tests.helpers import _pair, clang_major, original
 
 TARGETS = ["x86_64-elf", "aarch64-elf"]
 targets = pytest.mark.parametrize("target", TARGETS)
@@ -110,13 +110,18 @@ def test_nan_results_with_different_bits_are_labelled(target):
 
 # ------------------------------------------------------------------------ nothing left out that differed
 
+# clang < 20 zero-fills the missing argument when a known function is called through a cast, in UNSET_SAME but not
+# in UNSET_ORIG (where h is defined in the file): the two builds then differ there and the "unset" label is right.
+UNSET_CASE = (UNSET_ORIG, UNSET_SAME, S(4, [], has_float=True), {"h": S(0, [], has_float=True)}, _h2_floats)
+
+
 @targets
 def test_pairs_whose_left_out_values_agree_get_no_label(target):
     """The same C on both sides: every left-out register, unset float argument and NaN is the same in both
     versions, so nothing is labelled."""
     cases = [(CB + H_DEF + AFTER_1, CB + H_DECL + AFTER_1, S(8, [8, 8]), {"h": S(8, [8])}, None),
              (CB + ENTRY_1, CB + ENTRY_1, S(8, [8]), None, None),
-             (UNSET_ORIG, UNSET_SAME, S(4, [], has_float=True), {"h": S(0, [], has_float=True)}, _h2_floats),
+             *([UNSET_CASE] if clang_major() >= 20 else []),
              (NAN_ORIG, NAN_ORIG, S(0, [], has_float=True), None, lambda o: replay.FloatLayout(ret=((0, 8),)))]
     for orig_c, rec_c, sig, callees, floats in cases:
         _, fz = fuzz_of(target, orig_c, rec_c, sig, callees, floats)

@@ -144,8 +144,13 @@ INSTALL = {
 }
 
 
-def install_hint(tool: str) -> str:
-    return INSTALL[tool][package_manager()]
+JAVA_MIN = 21                 # drdoom's own floor; a newer Ghidra can ask for more (`ghidra_java_min`)
+LINUX_JVM_ROOT = Path("/usr/lib/jvm")
+
+
+def install_hint(tool: str, jdk: int = JAVA_MIN) -> str:
+    hint = INSTALL[tool][package_manager()]
+    return hint.replace("21", str(jdk)) if tool == "java" else hint
 
 
 class SetupError(Exception):
@@ -180,9 +185,10 @@ def _first_line(text: str) -> str:
 
 
 def check_python() -> Check:
+    # pyproject.toml's requires-python is ">=3.12,<3.13": a 3.13 interpreter can't install drdoom either.
     v = sys.version_info
-    ok = v >= (3, 12)
-    return Check("Python >= 3.12", ok, f"{v.major}.{v.minor}.{v.micro}",
+    ok = (v.major, v.minor) == (3, 12)
+    return Check("Python 3.12", ok, f"{v.major}.{v.minor}.{v.micro}",
                  "" if ok else f"uv python install 3.12 && {sync_command()}")
 
 
@@ -268,23 +274,41 @@ def java_major(java: str) -> int | None:
     return major
 
 
-def check_java() -> Check:
-    hint = install_hint("java")
+def ghidra_java_min(install: Path | None) -> int:
+    """The oldest JDK the Ghidra at `install` starts with (``application.java.min``), at least JAVA_MIN."""
+    if install is not None:
+        try:
+            text = (install / "Ghidra" / "application.properties").read_text(errors="replace")
+        except OSError:
+            text = ""
+        m = re.search(r"^application\.java\.min=(\d+)\s*$", text, re.M)
+        if m:
+            return max(JAVA_MIN, int(m.group(1)))
+    return JAVA_MIN
+
+
+def check_java(minimum: int = JAVA_MIN) -> Check:
+    name = f"JDK {minimum}+"
+    hint = install_hint("java", minimum)
     candidates: list[tuple[str, str]] = []
     if os.environ.get("JAVA_HOME"):
         candidates.append(("JAVA_HOME", str(Path(os.environ["JAVA_HOME"]) / "bin" / "java")))
     if sys.platform == "darwin" and os.access("/usr/libexec/java_home", os.X_OK):
-        r = _run(["/usr/libexec/java_home", "-v", "21+"])
+        r = _run(["/usr/libexec/java_home", "-v", f"{minimum}+"])
         if r and r.returncode == 0 and r.stdout.strip():
             candidates.append(("java_home", str(Path(r.stdout.strip()) / "bin" / "java")))
     which = shutil.which("java")
     if which:
         candidates.append(("PATH", which))
+    if sys.platform.startswith("linux"):
+        # Ghidra's launcher also searches the system's JVM folder when JAVA_HOME and PATH are too old.
+        jvms = {os.path.realpath(p): str(p) for p in sorted(LINUX_JVM_ROOT.glob("*/bin/java"))}   # aliases once
+        candidates += [(str(LINUX_JVM_ROOT), p) for p in jvms.values()]
     seen = []
     for source, java in candidates:
         major = java_major(java)
-        if major is not None and major >= 21:
-            return Check("JDK 21+", True, f"Java {major} ({java}, via {source})")
+        if major is not None and major >= minimum:
+            return Check(name, True, f"Java {major} ({java}, via {source})")
         if major is not None:
             seen.append(f"{source}: Java {major}")
         elif source == "PATH" and sys.platform == "darwin" and os.path.realpath(java) == "/usr/bin/java":
@@ -293,7 +317,7 @@ def check_java() -> Check:
         else:
             seen.append(f"{source}: {java} did not run")
     detail = "; ".join(seen) if seen else "no java found"
-    return Check("JDK 21+", False, detail, hint, note="Ghidra needs it")
+    return Check(name, False, detail, hint, note="Ghidra needs it")
 
 
 # -- Ghidra ------------------------------------------------------------------------
@@ -562,10 +586,8 @@ def _sandbox_exec_present() -> bool:
 
 def _userns_blocked_by_apparmor() -> bool:
     """Ubuntu 23.10+ blocks the unprivileged user namespaces bubblewrap needs through AppArmor."""
-    try:
-        return Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").read_text().strip() == "1"
-    except OSError:
-        return False
+    from drdoom import sandbox
+    return sandbox._sysctl("kernel/apparmor_restrict_unprivileged_userns") == "1"
 
 
 def check_sandbox() -> Check:
@@ -576,8 +598,12 @@ def check_sandbox() -> Check:
         return Check(name, True, f"off ({sandbox.OPT_OUT_ENV} or --no-sandbox): compiling without a sandbox")
     kind = sandbox.pick()
     if kind != sandbox.NONE:
-        return Check(name, True, f"{kind}: clang and lld run inside it, so C written for a hostile binary "
-                                 "can't read or change your files (README: Sandbox)")
+        detail = (f"{kind}: clang and lld run inside it, so C written for a hostile binary can't read or change "
+                  "your files (README: Sandbox)")
+        if kind == sandbox.LANDLOCK and shutil.which("bwrap") and not os.environ.get(sandbox.FORCE_ENV):
+            detail += (". bubblewrap is installed but does not work here, so this is the Landlock fallback, "
+                       "which does not hide whether a file exists")
+        return Check(name, True, detail)
     tried = ", ".join(sandbox.candidates()) or "none for this OS"
     if not _sandbox_probe_tool():
         return Check(name, False, f"not tested: the test compiles with clang, which was not found (tried: {tried})",
@@ -597,7 +623,9 @@ def check_sandbox() -> Check:
                      "# give /usr/bin/bwrap an AppArmor profile that allows userns (README, Sandbox)\n"
                      f"# or, system-wide (turns this Ubuntu protection off for every program): {APPARMOR_FIX}",
                      note=NO_SANDBOX_EFFECT)
-    return Check(name, False, f"none works here: bubblewrap is installed but failed (tried: {tried})", "",
+    return Check(name, False, f"none works here: bubblewrap is installed but failed (tried: {tried})",
+                 "# bubblewrap is installed but does not work here; this shows why:\n"
+                 "bwrap --unshare-all --ro-bind / / true",
                  note="unprivileged user namespaces are probably disabled (README, Sandbox); " + NO_SANDBOX_EFFECT)
 
 
@@ -627,6 +655,13 @@ def sandbox_hint() -> str:
         return f"{SANDBOX_EXEC_PATH} is there but failed: {sandbox_exec_failure()}"
     if sys.platform == "darwin":
         return f"{SANDBOX_EXEC_PATH} is missing: it ships with macOS"
+    if sys.platform.startswith("linux") and shutil.which("bwrap"):
+        from drdoom import sandbox
+        if sandbox._sysctl("kernel/apparmor_restrict_unprivileged_userns") == "1":
+            return ("# bubblewrap is installed, but AppArmor blocks the user namespaces it needs (Ubuntu 23.10+)\n"
+                    "# give /usr/bin/bwrap an AppArmor profile with `userns,` (README: Sandbox)")
+        return ("# bubblewrap is installed but does not work here; this shows why:\n"
+                "bwrap --unshare-all --ro-bind / / true")
     return install_hint("bubblewrap")
 
 
@@ -794,8 +829,8 @@ def run_checks(ghidra_arg: str | None, cfg: _config.Config) -> tuple[list[Check]
     if sdk:
         checks.append(sdk)
     checks += check_modules()
-    checks.append(check_java())
     found = find_ghidra(ghidra_arg, cfg)
+    checks.append(check_java(ghidra_java_min(found.path)))
     checks.append(check_ghidra(found))
     checks += sandbox_checks()
     checks.append(check_credentials())
