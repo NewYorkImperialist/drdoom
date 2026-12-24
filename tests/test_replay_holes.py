@@ -212,3 +212,37 @@ def test_f1_the_hooks_stop_a_run_and_leave_faults_as_they_were(monkeypatch):
     run = _execute(AARCH64, a64("d4000001") + a64("d65f03c0"))          # svc #0
     assert run.machine and "software interrupt (0x2)" in run.machine, run.machine
 
+
+# F5: replay decided call or jump from the return address on the stack (x86) or in x30 (arm64) and the call
+# instruction before it, without checking that the call ran. An original that pushes a return point and jumps,
+# with a dead `call tgt` just before the return point, was a jump to the prover (refused: tgt reads a register
+# its jumper left) and a call to random testing, which then never asked the jump question: TESTED for C that
+# calls tgt with that register holding whatever its own caller left. Now a transfer is a call only when the last
+# block the code ran ended with that call instruction (replay.execute's called()).
+F5_CASES = {
+    "x86_64-elf": (asm_fn("tgt", X + "lea rax, [r11 + 1]\\nret\\n")
+                   + asm_fn("f", X + "mov r11, rdi\\nlea rax, [rip + 1f]\\npush rax\\njmp tgt\\ncall tgt\\n1:\\n"
+                                 "add rax, 1\\nret\\n")),
+    "aarch64-elf": (asm_fn("tgt", "add x0, x9, #1\\nret\\n")
+                    + asm_fn("f", "str x30, [sp, #-16]!\\nmov x9, x0\\nadr x30, 1f\\nb tgt\\nbl tgt\\n1:\\n"
+                                  "add x0, x0, #1\\nldr x30, [sp], #16\\nret\\n")),
+}
+F5_C = "long tgt(long a);\nlong f(long x) { return tgt(x) + 1; }\n"
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("target", sorted(F5_CASES))
+def test_f5_a_jump_dressed_as_a_call_is_not_tested(tmp_path, target):
+    f = verdict(target, F5_CASES[target], F5_C, tmp_path, calls={"f": ["tgt"]})
+    assert f["verdict"] != pipeline.TESTED, (f["verdict"], f["detail"])
+    assert f["fuzz"]["refused"] == f["fuzz"]["runs"], f["fuzz"]
+
+
+@pytest.mark.parametrize("target", sorted(F5_CASES))
+def test_f5_random_testing_takes_the_jump_for_a_jump(target):
+    img = original(F5_CASES[target], target)
+    pair = _pair(img, "f", F5_C, Signature(8, [8]), {}, ["tgt"])
+    tgt = img.symbols["tgt"]
+    assert pair.target_refusal(tgt, True) and pair.target_refusal(tgt, False) is None
+    rep = pair.fuzz(60)
+    assert rep.refused == 60 and not rep.enough and "reached" in rep.refused_detail, rep.to_dict()

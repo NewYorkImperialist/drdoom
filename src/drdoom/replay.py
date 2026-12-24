@@ -315,6 +315,45 @@ _X86_GPRS = ("RAX", "RCX", "RDX", "RBX", "RSP", "RBP", "RSI", "RDI",
              "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15")
 
 
+def _x86_ff2_target(insn: bytes, rex: int, end: int, reg: Callable[[int], int],
+                    load: Callable[[int], int | None]) -> int | None:
+    """Where `call r/m64` (FF /2) goes, `insn` its bytes from the FF on (exactly: None for bytes of another
+    length) and `end` the address after it; None when its operand can't be read. reg(n): register n (ModRM
+    numbering) as at the call; load(address): the 8 bytes there, or None."""
+    n = len(insn)
+    if n < 2 or insn[0] != 0xFF or (insn[1] >> 3) & 7 != 2:
+        return None
+    modrm = insn[1]
+    mod, rm = modrm >> 6, modrm & 7
+    sib = insn[2] if mod != 3 and rm == 4 and n > 2 else None
+    size = 2
+    if mod != 3:
+        if rm == 4:
+            size += 1
+            if mod == 0 and sib is not None and sib & 7 == 5:
+                size += 4
+        elif mod == 0 and rm == 5:
+            size += 4
+        size += 1 if mod == 1 else 4 if mod == 2 else 0
+    if size != n:
+        return None
+    b, x = (rex & 1) << 3, (rex & 2) << 2
+    if mod == 3:
+        return reg(rm | b)
+    start = 2 + (sib is not None)
+    disp = int.from_bytes(insn[start:], "little", signed=True) if start < n else 0
+    if mod == 0 and rm == 5:
+        addr = end + disp                       # RIP-relative: from the next instruction
+    elif sib is not None:
+        scale, index = sib >> 6, ((sib >> 3) & 7) | x
+        addr = (0 if mod == 0 and sib & 7 == 5 else reg((sib & 7) | b)) + disp
+        if index != 4:
+            addr += reg(index) << scale
+    else:
+        addr = reg(rm | b) + disp
+    return load(addr & MASK64)
+
+
 def _x86_call_ends(before: bytes, back: int, target: int, reg: Callable[[int], int],
                    load: Callable[[int], int | None]) -> bool:
     """Whether the 15 bytes `before` the address `back` end with an x86 call that went to `target`: a direct
@@ -327,45 +366,34 @@ def _x86_call_ends(before: bytes, back: int, target: int, reg: Callable[[int], i
     end = len(before)
     for n in range(2, 8):                       # FF, ModRM, then SIB and displacement: 2 to 7 bytes
         i = end - n
-        op, modrm = before[i], before[i + 1]
-        if op != 0xFF or (modrm >> 3) & 7 != 2:
-            continue
-        mod, rm = modrm >> 6, modrm & 7
-        sib = before[i + 2] if mod != 3 and rm == 4 and n > 2 else None
-        size = 2
-        if mod != 3:
-            if rm == 4:
-                size += 1
-                if mod == 0 and sib is not None and sib & 7 == 5:
-                    size += 4
-            elif mod == 0 and rm == 5:
-                size += 4
-            size += 1 if mod == 1 else 4 if mod == 2 else 0
-        if size != n:
+        if before[i] != 0xFF:
             continue
         rex = before[i - 1] if 0x40 <= before[i - 1] <= 0x4F else 0
         prefix = before[i - 2] if rex else before[i - 1]
         if prefix in (0x64, 0x65, 0x67):        # fs: / gs: / 32-bit addressing: not worked out here
             continue
-        b, x = (rex & 1) << 3, (rex & 2) << 2
-        if mod == 3:
-            if reg(rm | b) == target:
-                return True
-            continue
-        start = i + 2 + (sib is not None)
-        disp = int.from_bytes(before[start:end], "little", signed=True) if start < end else 0
-        if mod == 0 and rm == 5:
-            addr = back + disp                  # RIP-relative: from the next instruction
-        elif sib is not None:
-            scale, index = sib >> 6, ((sib >> 3) & 7) | x
-            addr = (0 if mod == 0 and sib & 7 == 5 else reg((sib & 7) | b)) + disp
-            if index != 4:
-                addr += reg(index) << scale
-        else:
-            addr = reg(rm | b) + disp
-        if load(addr & MASK64) == target:
+        if _x86_ff2_target(before[i:], rex, back, reg, load) == target:
             return True
     return False
+
+
+def _x86_call_target(insn: bytes, end: int, reg: Callable[[int], int] | None,
+                     load: Callable[[int], int | None] | None) -> int | None:
+    """Where the x86 call `insn` (exactly one instruction's bytes, ending at `end`) goes, worked out before it
+    runs: a direct `call rel32`, or with reg and load (as _x86_ff2_target) an indirect `call r/m64`. None for
+    anything else, a prefix not worked out here (a segment, operand or address size) included."""
+    i = 0
+    while i < len(insn) and insn[i] in (0x2E, 0x3E, 0xF2):     # branch hints, notrack, bnd: no effect here
+        i += 1
+    rex = 0
+    if i < len(insn) and 0x40 <= insn[i] <= 0x4F:
+        rex, i = insn[i], i + 1
+    rest = insn[i:]
+    if len(rest) == 5 and rest[0] == 0xE8:
+        return (end + int.from_bytes(rest[1:], "little", signed=True)) & MASK64
+    if reg is None or load is None:
+        return None
+    return _x86_ff2_target(rest, rex, end, reg, load)
 
 
 def _merge(ranges) -> list[tuple[int, int]]:
@@ -517,6 +545,9 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     # unmapped-memory error, the emulator could not serve that fetch (see the restarts).
     fetch_failed: list[int | None] = [None]
     new_page = [False]                          # on_unmapped mapped a page for a load or store since a restart
+    # The last call instruction of the code that ran (on_call), (the address after it, where it went), or None
+    # once a call is handled: what `called` checks a transfer out of the code against.
+    last_call: list[tuple[int, int] | None] = [None]
     # arm64: the load on_unmapped just mapped a page for, (address, size). Unicorn 2.1 then calls the read hook
     # with address 0xFFFF_FFFF_FFFF_FFFF instead of the real one when the load is in the last KiB of the
     # address space (2^64 - 1024 and up: where small negative pointers land); on_read takes it from here.
@@ -838,9 +869,21 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         return any(lo <= a < hi for lo, hi in code)
 
     def called(mu_, address: int) -> bool:
-        """Whether control reached `address` by a call from the code: the return address the call left (x86: at
-        the stack pointer; arm64: in x30) is in the code, right after a call that went there. Anything else
-        is a jump (as the prover takes it), which `refused` is asked about as one."""
+        """Whether control reached `address` by a call from the code: a call instruction of the code ran and
+        went to `address` (on_call, which works out its target before it runs), and the return address it left
+        (x86: at the stack pointer; arm64: in x30) is right after it. Anything else is a jump (as the prover
+        takes it), which `refused` is asked about as one: a pushed return address after a call instruction
+        that never ran is no call (red team merge-3 F5)."""
+        lc = last_call[0]
+        if lc is None or lc[1] != address:
+            return False
+        try:
+            back = mu_.reg_read(ids["x30"]) if not x86 else \
+                int.from_bytes(mu_.mem_read(mu_.reg_read(ids["RSP"]), 8), "little")
+        except uc.UcError:
+            return False
+        if back != lc[0]:
+            return False
         try:
             if x86:
                 sp = mu_.reg_read(ids["RSP"])
@@ -857,7 +900,11 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                     except uc.UcError:
                         return None
 
-                return _x86_call_ends(bytes(mu_.mem_read(back - 15, 15)), back, address, reg, load)
+                # The 15 bytes before the return address, as far back as the code's page is mapped: a call in the
+                # first bytes of a segment has no mapped page before it.
+                near = min(15, back - (back & ~(PAGE - 1))) if ((back - 15) & ~(PAGE - 1)) not in mapped else 15
+                before = bytes(15 - near) + bytes(mu_.mem_read(back - near, near))
+                return _x86_call_ends(before, back, address, reg, load)
             back = mu_.reg_read(ids["x30"])
             if not in_code(back):
                 return False
@@ -886,6 +933,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             why = refused(address, not called(mu_, address))
             if why:
                 run.refused = f"the {side} version reached {address:#x}: {why}"
+        last_call[0] = None                     # handled: a later transfer here needs a call of its own
         sig = callee_sigs.get(address)
         sizes = sig.arg_bytes if sig else [8] * len(arch.arg_regs)
         if sig is not None and sig.variadic:            # as symex._call_args: all registers, and AL
@@ -1002,11 +1050,37 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 run.error = f"stopped at a system instruction ({why})"
         mu_.emu_stop()
 
+    def peek(a: int) -> int | None:
+        """The 8 bytes at `a` as a load there would read them now (seeded as on_read does), or None."""
+        if (a & ~(PAGE - 1)) not in mapped or ((a + 7) & ~(PAGE - 1)) not in mapped:
+            return None
+        try:
+            if effects:
+                on_read(mu, uc.UC_MEM_READ, a, 8, 0, None)
+            return int.from_bytes(mu.mem_read(a, 8), "little")
+        except uc.UcError:
+            return None
+
+    def on_call(mu_, address, size, user):
+        """A call instruction of the code, before it runs: where it goes (called)."""
+        insn = bytes(mu_.mem_read(address, size))
+        end = address + size
+        if x86:
+            t = _x86_call_target(insn, end, lambda n: mu_.reg_read(ids[_X86_GPRS[n]]), peek)
+        else:
+            w = int.from_bytes(insn[:4], "little") if size == 4 else 0
+            t = _direct_target(arch.name, insn, end) if w & 0xFC000000 == 0x94000000 else \
+                mu_.reg_read(ids[f"x{(w >> 5) & 31}"]) if w & 0xFFFFFC1F == 0xD63F0000 and (w >> 5) & 31 < 31 \
+                else None
+        last_call[0] = None if t is None else (end, t)
+
     def on_machine(mu_, address, size, user):
         stop_machine(mu_, machine_at[address])
 
     # Decoded from each code range's start (_code_facts): the system instructions, where the run stops
-    # (LIMIT_MACHINE). Only those instructions run a hook, so a run costs no more per instruction.
+    # (LIMIT_MACHINE), and the calls, where it notes the target (`called`). Only the calls `called` can change
+    # the answer for are hooked: an indirect call, or a direct one to code `refused` answers differently for a
+    # call and a jump. Only those instructions run a hook, so a run costs no more per instruction.
     machine_at: dict[int, str] = {}
     for lo, hi in code:
         try:
@@ -1017,6 +1091,11 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         for a, why in facts.machine:
             machine_at[a] = why
             mu.hook_add(uc.UC_HOOK_CODE, on_machine, begin=a, end=a)
+        if refused is None:
+            continue
+        for a, t in facts.calls:
+            if t is None or (refused(t, True) is None) != (refused(t, False) is None):
+                mu.hook_add(uc.UC_HOOK_CODE, on_call, begin=a, end=a)
 
     # Interrupts: a software interrupt (x86 `int n`, arm64 svc) is a system call (LIMIT_MACHINE); any other
     # exception (a divide trap, an invalid opcode...) ends the run as it did with no hook (UC_ERR_EXCEPTION,
@@ -1583,13 +1662,15 @@ def machine_reason(arch_name: str, mnem: str, body: str) -> str | None:
 class _CodeFacts:
     """What execute hooks in a range of code, decoded from its start (_code_facts)."""
     machine: tuple[tuple[int, str], ...]        # (address, "<instruction> at <address>: <why>"), machine_reason
+    calls: tuple[tuple[int, int | None], ...]   # (address, target of a direct call or None) of each call
 
 
 _CODE_FACTS: dict[tuple[str, int, bytes, bool], _CodeFacts] = {}
 
 
 def _code_facts(arch_name: str, sleigh: str, addr: int, code: bytes, resync: bool) -> _CodeFacts:
-    """The system instructions (machine_reason) in `code` at `addr`, decoded one instruction after another from its start (cached by the bytes). At a byte that doesn't decode,
+    """The system instructions (machine_reason) and calls (x86 CALL, arm64 bl / blr) in `code` at `addr`,
+    decoded one instruction after another from its start (cached by the bytes). At a byte that doesn't decode,
     resync goes on at the next byte (arm64: word), else the rest is left out."""
     key = (sleigh, addr, code, resync)
     hit = _CODE_FACTS.get(key)
@@ -1597,7 +1678,7 @@ def _code_facts(arch_name: str, sleigh: str, addr: int, code: bytes, resync: boo
         return hit
     ctx = _pcode_context(sleigh)
     step = 1 if arch_name == "x86_64" else 4
-    machine, off = [], 0
+    machine, calls, off = [], [], 0
     while off < len(code):
         try:
             (ins,) = ctx.disassemble(code, addr + off, offset=off, max_instructions=1).instructions
@@ -1613,11 +1694,24 @@ def _code_facts(arch_name: str, sleigh: str, addr: int, code: bytes, resync: boo
         why = machine_reason(arch_name, ins.mnem, ins.body)
         if why is not None:
             machine.append((a, f"{f'{ins.mnem} {ins.body}'.strip()} at {a:#x}: {why}"))
+        m = ins.mnem.lower()
+        if m == "call" if arch_name == "x86_64" else m in ("bl", "blr"):
+            calls.append((a, _direct_target(arch_name, code[off:off + n], a + n)))
         off += n
-    hit = _CODE_FACTS[key] = _CodeFacts(tuple(machine))
+    hit = _CODE_FACTS[key] = _CodeFacts(tuple(machine), tuple(calls))
     if len(_CODE_FACTS) > 1 << 12:
         _CODE_FACTS.clear()
     return hit
+
+
+def _direct_target(arch_name: str, insn: bytes, end: int) -> int | None:
+    """Where a direct call (x86 `call rel32`, arm64 bl) ending at `end` goes; None for an indirect one."""
+    if arch_name == "x86_64":
+        return _x86_call_target(insn, end, None, None)
+    w = int.from_bytes(insn[:4], "little")
+    if w & 0xFC000000 == 0x94000000:
+        return (end - 4 + 4 * ((w & 0x3FFFFFF) - ((w & 0x2000000) << 1))) & MASK64
+    return None
 
 
 def machine_instruction(arch: Arch, addr: int, code: bytes) -> str | None:
