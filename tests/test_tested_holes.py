@@ -248,3 +248,34 @@ def test_e6_every_field_set_in_another_layout_stays_tested(target, tmp_path):
               E6_DECL + "long f(long x) { struct S s[2]; s[1].a = x; s[1].b = 7; return g(&s[1]); }\n",
               ["g"], tmp_path)
     assert f.verdict == pipeline.TESTED and plain(f), (f.verdict, f.label, f.detail)
+
+
+# -- E7: a float result the C's return type doesn't cover ------------------------------------------------------
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_e7_void_for_a_double_result_is_not_tested(target, tmp_path):
+    f = check(target, "double f(double x) { return x * 2; }\n", "void f(double x) { }\n", [], tmp_path)
+    assert f.verdict == pipeline.UNKNOWN, (f.verdict, f.detail)
+    assert "that the C's return type doesn't cover" in f.detail, f.detail
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_e7_second_half_of_a_float_struct_result_is_not_tested(target, tmp_path):
+    f = check(target, "struct P { double x, y; };\nstruct P f(double a) { struct P r = { a, a * 2 }; return r; }\n",
+              "double f(double a) { return a; }\n", [], tmp_path)
+    assert f.verdict == pipeline.UNKNOWN, (f.verdict, f.detail)
+    assert "that the C's return type doesn't cover" in f.detail, f.detail
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_e7_double_result_stays_tested(target, tmp_path):
+    f = check(target, "double f(double x) { return x * 2; }\n", "double f(double x) { return x + x; }\n", [],
+              tmp_path)
+    assert f.verdict == pipeline.TESTED and plain(f), (f.verdict, f.label, f.detail)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_e7_float_struct_result_stays_tested(target, tmp_path):
+    src = "struct P { double x, y; };\nstruct P f(double a) { struct P r = { a, a * 2 }; return r; }\n"
+    f = check(target, src, src, [], tmp_path)
+    assert f.verdict == pipeline.TESTED and plain(f), (f.verdict, f.label, f.detail)

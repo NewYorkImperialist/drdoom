@@ -131,6 +131,9 @@ class Run:
     # arguments (FloatLayout.callee_args) don't cover, at VEC_SEEN bytes; set: the function put the value
     # there (or it is one of its own float arguments), not the emulator (uncompared_vectors).
     vec_args: dict[int, dict[int, tuple[int, bool]]] = field(default_factory=dict)
+    # The same at exit for the vector result registers (VEC_RESULTS) the C's return type doesn't cover
+    # (FloatLayout.ret), with a third flag: the function's own code wrote it (not only an entry value).
+    vec_exit: dict[int, tuple[int, bool, bool]] = field(default_factory=dict)
     # The last call was a tail call (made with the entry stack pointer and the function's own return address):
     # the callee returned straight to the caller, and the run's result is its result.
     tail: bool = False
@@ -227,6 +230,8 @@ UNSET = ("unset",)
 # all 16 on arm64 (a scalar write clears the rest).
 VEC_ARGS = 8
 VEC_SEEN = {"x86_64": 8, "aarch64": 16}
+# Vector registers a result may be returned in: xmm0-1 (SysV), v0-v3 (AAPCS64 homogeneous aggregates).
+VEC_RESULTS = {"x86_64": 2, "aarch64": 4}
 
 
 # x86 MXCSR at every run's start: all exceptions masked, round to nearest (the float plan's assumption A8;
@@ -708,9 +713,10 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         vec_seen = {}
         for r in range(VEC_ARGS):
             if r not in covered:
-                v = mu_.reg_read(_vector_id(arch, r)) & seen_mask
+                whole = mu_.reg_read(_vector_id(arch, r))
                 last, meaningful = vset.get(r, (None, True))
-                vec_seen[r] = (v, meaningful or last is None or v != last & seen_mask)
+                # Written: the whole register changed (a scalar write rarely leaves all 128 bits as they were).
+                vec_seen[r] = (whole & seen_mask, meaningful or last is None or whole != last)
         run.vec_args[k[0]] = vec_seen
         if floats is not None and address in floats.callee_args:
             for r, n in floats.callee_args[address]:
@@ -895,6 +901,14 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     if floats is not None:
         vnums |= {r for r, _ in floats.ret}
     run.vregs = {n: mu.reg_read(_vector_id(arch, n)) for n in sorted(vnums)}
+    seen_mask = (1 << (8 * VEC_SEEN[arch.name])) - 1
+    covered = {r for r, _ in floats.ret} if floats is not None else set()
+    for r in range(VEC_RESULTS[arch.name]):
+        if r not in covered:
+            whole = mu.reg_read(_vector_id(arch, r))
+            last, meaningful = vset.get(r, (None, True))
+            written = last is None or whole != last
+            run.vec_exit[r] = (whole & seen_mask, meaningful or written, written)
     run.ncalls = k[0]
     run.final = {b: own[b] if b in own else base_at(run.ncalls, b) for b in writes if not win_lo <= b < sp0}
     if count_visits:
@@ -930,10 +944,23 @@ def relax_args(arch: Arch, run: Run, strict: dict[int, Signature], declared: dic
 def uncompared_vectors(arch: Arch, a: Run, b: Run) -> str:
     """What compare() can't see in two runs that agree there: a vector argument register (Run.vec_args) the
     original set at a call, which the C's call passes no float in, holding another value in the rewrite (review
-    E3). A callee may read it (the C may have dropped a float argument), or not (a leftover): either way the
-    comparison says nothing about it, so the verdict can't be TESTED. "" when there is none. `a` is the
-    original."""
-    if not conclusive(a, b) or len(a.events) != len(b.events):
+    E3); a vector result register the C's return type doesn't cover (Run.vec_exit) that the original set,
+    holding another value in the rewrite at exit (E7). A callee or caller may read it (the C may have dropped a
+    float), or not (a leftover): either way the comparison says nothing about it, so the verdict can't be
+    TESTED. "" when there is none. `a` is the original."""
+    if not conclusive(a, b):
+        return ""
+    if a.error is None and b.error is None and not (a.tail and b.tail):
+        for r, (x, was_set, _) in sorted(a.vec_exit.items()):
+            # The first result register (xmm0 / v0, when the C returns no float), whenever the values differ; a
+            # later one (the rest of a float aggregate) only when the rewrite never wrote it: a correct rewrite
+            # of a double result often leaves other scratch in xmm1 than the original, which no caller of a
+            # function returning a double reads.
+            if was_set and r in b.vec_exit and b.vec_exit[r][0] != x and (r == 0 or not b.vec_exit[r][2]):
+                return (f"the original returns with a value in {_vector_name(arch, r)} that the C's return type "
+                        f"doesn't cover, and the rewrite's value there differs (a floating-point result is not "
+                        f"compared there)")
+    if len(a.events) != len(b.events):
         return ""
     for k, ((ta, _), (tb, _)) in enumerate(zip(a.events, b.events)):
         va, vb = a.vec_args.get(k, {}), b.vec_args.get(k, {})
