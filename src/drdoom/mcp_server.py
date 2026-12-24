@@ -21,6 +21,7 @@ thread), so `main()` runs the MCP event loop on a background thread and keeps th
 from __future__ import annotations
 
 import concurrent.futures
+import dataclasses
 import hashlib
 import hmac
 import json
@@ -345,8 +346,12 @@ class Session:
     # -- one function ----------------------------------------------------------------------
 
     def request(self, e: int):
+        """The function's request; each callee says whether it is recovered (a done function's name and
+        prototype) or not yet (Ghidra's guess)."""
         f = self.funcs[e]
-        callees = self.pipe._callees(f)
+        callees = [dataclasses.replace(c, recovered=c.address in self.pipe.recovered
+                                       and c.address in self.states and self.states[c.address].status in DONE)
+                   for c in self.pipe._callees(f)]
         return pipeline.build_request(self.image.arch.name, f, callees), callees
 
     def prove(self, e: int, cand: ScribeResult,
@@ -1166,7 +1171,8 @@ def create_server(store: Store | None = None) -> MCPServer:
     @server.tool(annotations=ro, structured_output=False)       # prose: JSON would only escape it
     def drdoom_function(binary: BinaryArg, function: FunctionArg, part: PartArg = 1) -> str:
         """Everything needed to write C for one function: target and calling convention, the callees with
-        the exact names and prototypes your C must declare and call, the global data and strings it
+        the exact names your C must declare and call (recovered ones with the exact prototype; ones not
+        recovered yet with Ghidra's guess, to check against the disassembly), the global data and strings it
         references (with the addresses to give in `globals`), Ghidra's decompilation and the disassembly.
         A very long function comes in parts: the first says how many, and `part` picks one; read them all.
         Write the C following drdoom_rules, then submit it with drdoom_prove."""

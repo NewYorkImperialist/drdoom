@@ -222,3 +222,51 @@ def test_skill_says_what_to_do_about_a_missing_callee():
     skill = (Path(__file__).parent.parent / "skills" / "prove" / "SKILL.md").read_text()
     step = skill.split("   4. ", 1)[1].split("   5. ", 1)[0]
     assert "not one of the given callees" in step and "blocked" in step
+
+
+# -- MCP 6: recovered callees and Ghidra's guesses are told apart -------------------------------------
+
+
+RECOVERED = "recovered (use exactly this prototype):"
+GUESSED = "not recovered yet (Ghidra's guess; take the arguments from the disassembly):"
+
+
+def callee_groups(t: str) -> tuple[str, str]:
+    block = t.split("<callees>", 1)[1].split("</callees>", 1)[0]
+    rec = block.split(RECOVERED, 1)[1].split(GUESSED, 1)[0] if RECOVERED in block else ""
+    guess = block.split(GUESSED, 1)[1] if GUESSED in block else ""
+    return rec, guess
+
+
+def test_callees_are_split_into_recovered_and_not_yet(x86, tmp_path):
+    binary = str(x86.path)
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": binary, "out_dir": "o"})
+        before = await c.call_tool("drdoom_function", {"binary": binary, "function": "scaled_clamp"})
+        await c.call_tool("drdoom_prove", {"binary": binary, "function": "clamp", "name": "clamp",
+                                           "prototype": prototype("clamp"), "c_source": c_of("clamp", 2)})
+        failed = await c.call_tool("drdoom_function", {"binary": binary, "function": "scaled_clamp"})
+        await c.call_tool("drdoom_prove", {"binary": binary, "function": "clamp", "name": "clamp",
+                                           "prototype": prototype("clamp"), "c_source": c_of("clamp", 1)})
+        after = await c.call_tool("drdoom_function", {"binary": binary, "function": "scaled_clamp"})
+        return before, failed, after
+    before, failed, after = call(mcp_server.create_server(store(x86, tmp_path)), steps)
+    for r in (before, failed):
+        rec, guess = callee_groups(text(r))
+        assert "clamp" in guess and "clamp" not in rec
+    rec, guess = callee_groups(text(after))
+    assert f"clamp: {prototype('clamp')};" in rec and "clamp" not in guess
+    assert "already recovered" not in text(after)
+
+
+def test_render_request_groups_callees_by_whether_they_are_recovered():
+    from drdoom import scribe
+    req = scribe.ScribeRequest(arch="x86_64", entry=0x1000, decompiled="", disassembly="", callees=[
+        scribe.Callee(0x2000, "parse_header", "int parse_header(const uint8_t *p)", recovered=True),
+        scribe.Callee(0x3000, "FUN_3000", "uint64_t FUN_3000(void)", recovered=False)])
+    t = scribe.render_request(req, nonce="0123456789ab")
+    rec, guess = callee_groups(t)
+    assert "parse_header" in rec and "FUN_3000" in guess
+    begin, end = t.index("BEGIN-BINARY-DATA-0123456789ab\n"), t.rindex("END-BINARY-DATA-0123456789ab")
+    assert begin < t.index(RECOVERED) < t.index(GUESSED) < end
