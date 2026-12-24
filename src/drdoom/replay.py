@@ -302,7 +302,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             protect: list[tuple[int, int]] = (), fixed: list[tuple[int, int]] | None = None,
             readonly: list[tuple[int, int]] = (), count_visits: bool = False,
             floats: FloatLayout | None = None, side: str = "original",
-            never_returns: Callable[[int], bool] | None = None) -> Run:
+            never_returns: Callable[[int], bool] | None = None, max_calls: int | None = None) -> Run:
     """Run one function on a scenario.
 
     never_returns(address): the callee at address never returns (the prover's answer, noreturn.PathEnds, from
@@ -743,8 +743,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         if address == ret_target:               # returned (emu_start stops here too)
             mu_.emu_stop()
             return
-        if k[0] >= MAX_CALLS:
-            run.error = f"more than {MAX_CALLS} calls (stopped at {address:#x})"
+        if k[0] >= (max_calls or MAX_CALLS):
+            run.error = f"more than {max_calls or MAX_CALLS} calls (stopped at {address:#x})"
             run.out_of_steps = True
             mu_.emu_stop()
             return

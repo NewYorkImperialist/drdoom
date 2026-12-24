@@ -134,6 +134,21 @@ Assumptions (part of the trusted base, recorded in every certificate):
       preserve d8-d15 (the low 8 bytes of v8-v15), and so must this function (compared at exit). A complex
       float or double is its two parts, as the calling convention passes them. Vector (SIMD) values, long
       double, half precision and binary128 are refused.
+  A15. Recursion. In a function that calls itself, no callee writes the function's own return address (as A7
+      says of callees that see the frame). When both versions call themselves directly, each such call is taken to be a call of the
+      original: the two must pass equal arguments there, and get one shared result (induction over the calls,
+      spike/recursion/REPORT.md). Checked for each proof: the original's observable behaviour depends on
+      nothing but its declared arguments and the memory outside its stack window (not on its stack address,
+      stale stack bytes or other registers); both versions return to their caller with the stack pointer and
+      callee-saved registers restored and store nothing through the stack pointer into the caller's frame; no
+      pointer into the frame is passed on. Assumed: the other assumptions also hold at every recursive call
+      (in particular, no pointer that wasn't computed from the stack pointer points into the frame of any
+      activation, and no argument's value lies in a recursive call's stack window); what the comparison takes
+      for granted without a label when both versions hold the same value (callees read no undeclared stack
+      argument or x8 where it wouldn't be compared, and leave their result in the result register) also holds
+      at depth, where the two values may differ; and neither version runs out of stack (the proof says nothing
+      about how deep the stack gets). A function that calls itself in one version only has those calls executed
+      instead, up to the loop bound.
 Relaxations (only with a label: Result.relaxed names them, the certificate header lists each place):
   "entry": at a call whose callee has no signature, an argument register the original never writes, past
       the function's own declared parameters, is the caller's junk and is not compared (trusts the declared
@@ -192,6 +207,7 @@ sret callee, arm64 compares x8, and x86-64 compares RDI as the first argument.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import re
 import sys
@@ -202,7 +218,7 @@ import z3
 
 from drdoom import contract, replayable
 from drdoom.arch import Arch
-from drdoom.symex import (BACKSTOP_MS, CLOBBER, CLOBBER2, ENTRY, FRESULT, RESULT2, SET, SRET_PTR, STACK_ABOVE,
+from drdoom.symex import (BACKSTOP_MS, CLOBBER, CLOBBER2, ENTRY, FRESULT, OP, RESULT2, SET, SRET_PTR, STACK_ABOVE,
                           STACK_FLOOR, STATIC_CHAIN, STATIC_CHAIN_REG, Executor, Inputs, LoopFound, PathResult,
                           Program, Signature, Unsupported, _merge_ranges, _work, args_by_signature, budget,
                           clear_caches, float_refused, hit_backstop, simplify, site_register_count)
@@ -302,6 +318,11 @@ class Result:
     relaxed_detail: list[str] = field(default_factory=list)
     # Why each callee a path ended at never returns (assumption A12; noreturn.Analysis.why).
     noreturn_facts: list[str] = field(default_factory=list)
+    # A proof that used the recursive-call rule (A15): the side queries it rests on, each (check-sat) unsat.
+    recursion_smt2: str | None = None
+    # UNSUPPORTED because the original's behaviour may depend on more than the self signature says (A15); a
+    # caller with narrower callee signatures may try again.
+    self_refused: bool = False
 
 
 def assumptions(arch: Arch, inputs: Inputs, images: list[tuple[int, int]] | None = None,
@@ -1178,13 +1199,226 @@ def _crash_calls(faults) -> z3.BitVecRef:
     return n
 
 
+# --------------------------------------------------------------------------- recursion (assumption A15)
+
+def _calls_itself(arch: Arch, v: Version) -> bool:
+    """Whether the code has a direct call to its own entry (a linear sweep). This only chooses how self-calls
+    are proven; every choice is sound whatever the answer (a self-call it missed in both versions is compared
+    by target, as before, and so differs)."""
+    program, addr = Program(arch, v.code, v.base), v.base
+    while program.contains(addr):
+        try:
+            insn = program.insn(addr)
+        except Unsupported:
+            addr += 4 if arch.name == "aarch64" else 1
+            continue
+        if any(op.opcode == OP.CALL and op.inputs[0].offset == v.base for op in insn.ops):
+            return True
+        addr += insn.length
+    return False
+
+
+# Inputs that two activations of the original with equal declared arguments have in common: the memory outside
+# their frames, and what their callees return and leave there (A4).
+_COMMON = re.compile(r"mem0|call\d+_(ret|ret_hi|mem|frame_out|stack_args_out)|probe_.*")
+
+
+def _leaves(terms) -> list[z3.ExprRef]:
+    seen, out, todo = set(), [], list(terms)
+    while todo:
+        e = todo.pop()
+        if e.get_id() in seen:
+            continue
+        seen.add(e.get_id())
+        if z3.is_const(e) and e.decl().kind() == z3.Z3_OP_UNINTERPRETED:
+            out.append(e)
+        else:
+            todo.extend(e.children())
+    return out
+
+
+def _without_stack_tests(inputs: Inputs, facts: list[z3.BoolRef], terms: list, rlimit: int,
+                         timeout_ms: int | None) -> list:
+    """`terms` with every if-then-else test on the stack pointer that `facts` rule out replaced by false: the
+    same values wherever `facts` hold. A load through a pointer is a chain of "is it this saved register's
+    slot?" tests, which A6 (in the path condition) answers; without them most of what the dependence query
+    compares doesn't mention the stack at all."""
+    sp = {inputs.sp0.get_id()}
+    seen: set[int] = set()
+    tests: dict[int, z3.BoolRef] = {}
+    todo = list(terms)
+    while todo:
+        e = todo.pop()
+        if e.get_id() in seen:
+            continue
+        seen.add(e.get_id())
+        if z3.is_app_of(e, z3.Z3_OP_ITE) and any(c.get_id() in sp for c in _leaves([e.arg(0)])):
+            tests[e.arg(0).get_id()] = e.arg(0)
+        todo.extend(e.children())
+    s = budget(z3.Solver(), rlimit, timeout_ms)
+    s.add(*facts)
+    no = z3.BoolVal(False)
+    false = []
+    for _, t in sorted(tests.items()):
+        s.push()
+        s.add(t)
+        if s.check() == z3.unsat:       # unknown: the test stays
+            false.append((t, no))
+        s.pop()
+    if not false:
+        return terms
+    return [z3.simplify(z3.substitute(t, *false)) for t in terms]
+
+
+def _dependence_query(arch: Arch, inputs: Inputs, assume: list[z3.BoolRef], paths: list[PathResult],
+                      cuts: list[list[z3.BoolRef]], sig: Signature, rlimit: int, timeout_ms: int | None
+                      ) -> tuple[list[z3.BoolRef], list[list[z3.BoolRef]]] | str:
+    """"Can the original behave differently in two activations that get the same declared arguments?", as
+    (shared facts, one query per way it could: all unsat means no), or why it can't be asked. One query per
+    path pair and byte of an observable, since the solver does those in seconds and their OR not at all.
+    The second activation is the first with every input renamed
+    except those in _COMMON and the declared bits of the arguments: another stack address (with a disjoint
+    window), other stale stack bytes and return address, other values in every other register, other junk
+    from callees. Anything new the executor makes up is renamed by default."""
+    sp0 = inputs.sp0
+    probe = z3.BitVec("probe_mem", 64)
+    event_probes = [z3.BitVec(f"probe_call{k}_mem", 64) for k in range(max([len(p.events) for p in paths] + [0]))]
+
+    def observed(p: PathResult) -> list:
+        """(what, term) in a fixed order for paths of the same shape."""
+        out = []
+        for k, ev in enumerate(p.events):
+            out.append((f"call {k} target", ev.target))
+            out.extend((f"call {k} argument {i}", x) for i, x in enumerate(ev.args))
+            if ev.sret_declared and ev.sret_ptr is not None:
+                out.append((f"call {k} struct-return pointer", ev.sret_ptr))
+            # Undeclared stack arguments, where the main comparison compares them outright (Differ._stack_parts).
+            if (ev.stack_full or ev.stack_last == SET
+                    or (ev.stack_last == ENTRY and (sig.variadic or len(sig.arg_bytes) >= len(arch.arg_regs)))):
+                out.extend((f"call {k} stack argument byte {d}", ev.mem.byte(ev.stack_at + d))
+                           for d in sorted(ev.stack_bytes or ()))
+            out.append((f"call {k} memory", ev.mem.byte(event_probes[k])))
+        if p.kind == "return" and sig.ret_bytes:
+            out.append(("return value", _width(p.regs[arch.ret_reg], sig.ret_bytes)))
+        out.append(("memory", p.mem.byte(probe)))
+        out.append(("read-only store", _any(p.ro_faults)))
+        return out
+
+    if any(ev.frame for p in paths for ev in p.events):
+        return "a callee can see this recursive function's stack frame"
+    obs = []
+    for p in paths:
+        named_terms = observed(p)
+        stripped = _without_stack_tests(inputs, [*assume, *p.cond], [t for _, t in named_terms],
+                                        LEMMA_RLIMIT, timeout_ms)
+        obs.append([(n, t) for (n, _), t in zip(named_terms, stripped)])
+    conds = [z3.And(*p.cond) for p in paths]
+    cut_conds = [z3.And(*c) for c in cuts]
+    declared = {inputs.named[r].decl().name(): n for r, n in zip(arch.arg_regs, sig.arg_bytes)}
+    rename = []
+    for c in _leaves([*assume, *conds, *cut_conds, *[t for o in obs for _, t in o]]):
+        name = c.decl().name()
+        if _COMMON.fullmatch(name):
+            continue
+        fresh = z3.Const(name + "__2", c.sort())
+        n = declared.get(name)
+        if n == 8:
+            continue
+        if n:
+            fresh = z3.Concat(z3.Extract(63, 8 * n, fresh), z3.Extract(8 * n - 1, 0, c))
+        rename.append((c, fresh))
+
+    def other(t):
+        return z3.substitute(t, *rename)
+
+    sp1 = other(sp0)
+    gap = z3.BitVecVal(2 * inputs.stack_max, 64)
+    apart = z3.Or(z3.ULE(sp1 + gap, sp0), z3.ULE(sp0 + gap, sp1))
+    # Memory is compared outside both windows, and both return-address slots (x86-64): each activation's own.
+    pushed = arch.pointer_bytes if arch.call_pushes_return else 0
+    outside = [z3.Not(z3.And(z3.ULE(s - inputs.stack_max, x), z3.ULT(x, s + pushed)))
+               for x in (probe, *event_probes) for s in (sp0, sp1)]
+    queries: dict[tuple, list[z3.BoolRef]] = {}
+
+    def ask(*fs):
+        queries.setdefault(tuple(f.get_id() for f in fs), list(fs))
+
+    def shape(p: PathResult, o: list) -> tuple:
+        return p.kind, [ev.tail for ev in p.events], [(n, x.sort()) for n, x in o]
+
+    for i, pa in enumerate(paths):
+        for j, pb in enumerate(paths):
+            first, second = conds[i], other(conds[j])
+            if shape(pa, obs[i]) != shape(pb, obs[j]):
+                ask(first, second)
+                continue
+            for (_, x), (_, y) in zip(obs[i], obs[j]):
+                y = other(y)
+                if x.eq(y):
+                    continue
+                if z3.is_bv(x) and x.size() > 8:
+                    for lo in range(0, x.size(), 8):
+                        hi = min(lo + 7, x.size() - 1)
+                        bx, by = z3.simplify(z3.Extract(hi, lo, x)), z3.simplify(z3.Extract(hi, lo, y))
+                        if not bx.eq(by):
+                            ask(first, second, bx != by)
+                else:
+                    ask(first, second, x != y)
+        # One activation passes the loop bound where the other finishes.
+        for cut in cut_conds:
+            ask(cut, other(conds[i]))
+    return [*assume, *[other(f) for f in assume], apart, *outside], list(queries.values())
+
+
+def _recursion_checks(arch: Arch, inputs: Inputs, assume: list[z3.BoolRef], ex_a: Executor, ex_b: Executor,
+                      paths_a: list[PathResult], sig: Signature, rlimit: int,
+                      timeout_ms: int | None) -> tuple[str, str, bool]:
+    """The side conditions of the recursive-call rule (A15): (why it doesn't apply, or "", the queries as
+    SMT-LIB, a check hit the wall-clock backstop). Only unsat lets the proof stand."""
+    if ex_a.writes_above or ex_b.writes_above:
+        return ("recursive function that stores through the stack pointer into its caller's frame", "", False)
+    groups: list[tuple[str, list[z3.BoolRef], list[list[z3.BoolRef]]]] = []
+    breaks = ex_a.abi_breaks + ex_b.abi_breaks
+    if breaks:
+        groups.append(("a recursive call may not return with the stack pointer, callee-saved registers and return "
+                       "address restored", assume, [[z3.Or(*[z3.And(*cond, bad) for cond, bad in breaks])]]))
+    dependence = _dependence_query(arch, inputs, assume, paths_a, ex_a.cuts, sig, rlimit, timeout_ms)
+    if isinstance(dependence, str):
+        return dependence, "", False
+    groups.append(("the original's behaviour in a recursive call may depend on more than its declared arguments "
+                   "(its stack address, stale stack bytes or other registers)", *dependence))
+    # One SMT-LIB script: every query's formulas behind a switch of its own, and a check per switch.
+    record, checks = z3.Solver(), []
+    left = rlimit                       # one budget for all the queries, spent in order
+    for why, facts, queries in groups:
+        for query in queries:
+            switch = z3.Bool(f"side{len(checks)}")
+            record.add(z3.Implies(switch, z3.And(*facts, *query)))
+            checks += [f"; unsat rules out: {why}", f"(check-sat-assuming ({switch}))"]
+            if left <= 0:
+                return f"{why} (the solver used up its work budget)", "", False
+            s = budget(z3.Solver(), left, timeout_ms)
+            s.add(*facts, *query)
+            w0, t0 = _work(s), time.monotonic()
+            r = s.check()
+            left -= max(_work(s) - w0, 1)
+            if r != z3.unsat:
+                backstop = r == z3.unknown and hit_backstop(s, time.monotonic() - t0, timeout_ms)
+                return why if r == z3.sat else f"{why} (the solver could not rule it out)", "", backstop
+    body = [ln for ln in record.to_smt2().splitlines() if ln != "(check-sat)" and not ln.startswith("(set-info")]
+    text = ["; drdoom recursion side conditions (assumption A15). Every (check-sat-assuming) must answer unsat.",
+            *body, *checks]
+    return "", "\n".join(text) + "\n", False
+
+
 def check(arch: Arch, a: Version, b: Version, sig: Signature,
           callee_sigs: dict[int, Signature] | None = None,
           rodata: list[tuple[int, bytes]] | None = None,
           timeout_ms: int | None = None, loop_bound: int = DEFAULT_LOOP_BOUND,
           readonly: list[tuple[int, int]] | None = None, rlimit: int = MAIN_RLIMIT,
           site_sigs: dict[int, Signature] | None = None, call_refusal=None,
-          images: list[tuple[int, int]] | None = None, ends=None) -> Result:
+          images: list[tuple[int, int]] | None = None, ends=None,
+          self_sig: Signature | None = None) -> Result:
     """PROVEN, BOUNDED (loops: proven for inputs within the loop bound), COUNTEREXAMPLE, UNKNOWN,
     UNSUPPORTED, or LOOP (only with loop_bound=0).
 
@@ -1198,6 +1432,8 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
 
     ends: noreturn.PathEnds of the original binary: paths end at calls that never return, and the original's
     split-off cold parts (Version.parts) are part of the function. None: every call returns.
+    self_sig: the signature of the function as its own callee (default: sig). Its widths are checked against
+    the original, not trusted (A15).
 
     readonly: [lo, hi) ranges where a store crashes (read-only data and code); default: the rodata ranges.
     rlimit: the final query's work budget in z3 resource units (UNKNOWN when used up). timeout_ms: the
@@ -1212,14 +1448,14 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     clear_caches()              # each proof builds its terms in the same order, whatever came before
     try:
         return _check(arch, a, b, sig, callee_sigs, rodata, timeout_ms, loop_bound, readonly, rlimit, site_sigs,
-                      call_refusal, images, ends)
+                      call_refusal, images, ends, self_sig)
     finally:
         clear_caches()
 
 
 def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, rodata, timeout_ms: int | None,
            loop_bound: int, readonly, rlimit: int, site_sigs=None, call_refusal=None, images=None,
-           ends=None) -> Result:
+           ends=None, self_sig=None) -> Result:
     t0 = time.monotonic()
     if float_refused(sig):
         return Result(UNSUPPORTED, "the prototype has floating-point or vector values the prover does not model "
@@ -1240,11 +1476,21 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     rungs = [loop_bound]
     while rungs[-1] > 1:
         rungs.append(rungs[-1] // 2)
+    # A15. The function as its own callee: the declared argument widths, and no more of the result than the
+    # claim covers, the rest each version's own.
+    me = self_sig or sig
+    me = dataclasses.replace(me, ret_bytes=min(me.ret_bytes, sig.ret_bytes), ret_abi=0, ret_ext="",
+                             ret_junk=True, trusted=True)
+    calls_a, calls_b = _calls_itself(arch, a), _calls_itself(arch, b)
+    self_mode = "inline" if calls_a != calls_b else "call"
+    if not (calls_a or calls_b):
+        me = None               # not recursive: nothing below changes how it is proven
     chosen, rung_backstop = None, False
     for k in reversed(rungs):
         two = sig.ret_bytes > 8 and not sig.sret
         ex_a = _Executor(Program(arch, a.code, a.base, a.parts), inputs, "A", callee_sigs, assume=base,
-                         loop_bound=k, ret_two_regs=two, call_refusal=call_refusal, ends=ends)
+                         loop_bound=k, ret_two_regs=two, call_refusal=call_refusal, ends=ends,
+                         self_sig=me, self_target=a.base, self_mode=self_mode)
         ex_b = None
         try:
             try:
@@ -1254,7 +1500,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                 assume = [f for _, f in named]
                 ex_b = _Executor(Program(arch, b.code, b.base, b.parts), inputs, "B", callee_sigs, assume=assume,
                                  loop_bound=k, ret_two_regs=two, site_sigs=site_sigs, call_refusal=call_refusal,
-                                 ends=ends)
+                                 ends=ends, self_sig=me, self_target=a.base, self_mode=self_mode)
                 paths_b = ex_b.run()
             finally:
                 rung_backstop = rung_backstop or ex_a.backstop or (ex_b is not None and ex_b.backstop)
@@ -1344,6 +1590,21 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         if not consistent:
             return Result(UNKNOWN, why, paths=paths, seconds=time.monotonic() - t0, smt2=smt2,
                           assumptions_smt2=assumptions_certificate(named, about), backstop=backstop)
+        if ex_a.self_calls or ex_b.self_calls:
+            why, side, side_backstop = _recursion_checks(arch, inputs, assume, ex_a, ex_b, paths_a, me, rlimit,
+                                                         timeout_ms)
+            backstop = backstop or side_backstop
+            if why:
+                return Result(UNSUPPORTED, f"recursive call: {why}", paths=paths, seconds=time.monotonic() - t0,
+                              backstop=backstop, self_refused=True)
+            smt2 = _note(smt2, "; Recursive calls: proven by induction (assumption A15 in drdoom/equiv.py); the "
+                         "side conditions are in <name>.recursion.smt2.")
+            if cuts:
+                smt2 = _note(smt2, "; The loop bound is counted in each recursive call on its own, and holds for "
+                             "every one of them.")
+            extra["recursion_smt2"] = side
+        elif self_mode == "inline":
+            smt2 = _note(smt2, "; The function calls itself in one version only: those calls are executed (unrolled).")
         verdict, reason, bound = PROVEN, "", None
         unreachable: list[z3.BoolRef] | None = None       # the cut paths, when no input reaches one
         if ex_b.cuts and not ex_a.cuts:
@@ -1795,6 +2056,12 @@ def _assumptions_hold(assume: list[z3.BoolRef], timeout_ms: int | None = None) -
 def _assumption_check(s: z3.Solver):
     """Whether the assumptions alone are satisfiable (a seam for tests)."""
     return s.check()
+
+
+def _note(smt2: str, line: str) -> str:
+    """A certificate with one more header comment."""
+    first, nl, rest = smt2.partition("\n")
+    return first + nl + line + "\n" + rest
 
 
 def _satisfies(m: z3.ModelRef, fs: list[z3.BoolRef]) -> bool:

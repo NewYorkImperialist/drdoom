@@ -174,6 +174,11 @@ def float_layout(facts, arch: Arch, pinned: dict[str, int], reasons=()) -> repla
                               {a: n for n, a in pinned.items() if a in sites})
 
 
+# A recursive version gets far fewer steps: random arguments recurse for as long as they are let, and each call
+# the emulator hooks costs more the deeper the stack. A run that uses them up says nothing.
+RECURSIVE_STEPS = 3_000
+RECURSIVE_CALLS = 64
+LIMIT_RECURSION = "recursion deeper than the emulator runs it"
 RETRY_STEPS = 64 * 200_000      # steps for the slower version when only one returned in the normal budget
 
 
@@ -194,6 +199,12 @@ class Pair:
         self.sig = sig
         self.callee_sigs = dict(callee_sigs)
         self.callees = set(self.callee_sigs)
+        # The function's own signature as its own callee (equiv.check self_sig; None: `sig`). Not one of
+        # `callees`: replay and fuzzing run the real recursion.
+        self.self_sig: Signature | None = None
+        # Which of the two versions call themselves (original, recompiled): see _execute.
+        self.recursive = tuple(equiv._calls_itself(self.arch, equiv.Version(c, at, ""))
+                               for c, at in ((code, entry), (rec.code, rec.base)))
         self.name = name or f"sub_{entry:x}"
         images = (original, rec.image)
         self.segments = [(s.addr, s.data) for im in images for s in im.segments if not s.writable]
@@ -324,6 +335,7 @@ class Pair:
             call_refusal=self.call_refusal,
             images=[(s.addr, s.addr + len(s.data)) for im in (self.original, self.rec.image) for s in im.segments],
             ends=self.ends,
+            self_sig=self.self_sig,
         )
 
     # Set by the caller when known (pipeline.check_candidate): the declared return type as C text and the
@@ -441,25 +453,37 @@ class Pair:
                         r.emulator_limit, r.limit_kind = why, replay.LIMIT_FRAME
         return ra, rb
 
+    def _too_deep(self, ra: replay.Run, rb: replay.Run) -> bool:
+        """A recursive version ran out of steps: that run says nothing (it need not diverge)."""
+        return any(r.out_of_steps and mine for r, mine in zip((ra, rb), self.recursive))
+
     def _execute(self, sc: replay.Scenario, count_visits: bool = False,
                  callees: dict[int, Signature] | None = None) -> tuple[replay.Run, replay.Run]:
         callees = self.declared_callees if callees is None else callees
         targets = self.callees | set(callees)
         kw = dict(protect=self.code_ranges, fixed=self.fixed, readonly=self.readonly, count_visits=count_visits,
                   floats=self.floats, never_returns=self.ends.stops_at if self.ends else None)
+        retry = RETRY_STEPS
+        if any(self.recursive):
+            kw.update(max_insns=RECURSIVE_STEPS, max_calls=RECURSIVE_CALLS)
+            retry = 64 * RECURSIVE_STEPS
         ra = replay.execute(self.arch, self.segments, self.entry, sc, callees, targets, **kw)
         rb = replay.execute(self.arch, self.segments, self.rec.base, sc, callees, targets, **kw,
                             side="recompiled")
         # One version returned and the other ran out of steps: often only a speed difference (a
         # vectorized original against a plain loop). Give the slow one far more steps before calling it a
         # difference; one that still doesn't return is reported (it may never terminate).
-        if ra.out_of_steps != rb.out_of_steps and (ra.error is None or rb.error is None):
-            budget = dict(kw, max_insns=RETRY_STEPS)
+        if ra.out_of_steps != rb.out_of_steps and (ra.error is None or rb.error is None) \
+                and not self._too_deep(ra, rb):
+            budget = dict(kw, max_insns=retry)
             if ra.out_of_steps:
                 ra = replay.execute(self.arch, self.segments, self.entry, sc, callees, targets, **budget)
             else:
                 rb = replay.execute(self.arch, self.segments, self.rec.base, sc, callees, targets, **budget,
                                     side="recompiled")
+        if self._too_deep(ra, rb):
+            for r in (ra, rb):
+                r.emulator_limit, r.limit_kind = LIMIT_RECURSION, LIMIT_RECURSION
         return ra, rb
 
     def _run_u3(self, sc: replay.Scenario, count_visits: bool = False

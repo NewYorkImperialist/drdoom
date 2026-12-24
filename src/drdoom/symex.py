@@ -371,7 +371,7 @@ class Memory:
 
     def __init__(self, inputs: Inputs, base: z3.ArrayRef | None = None,
                  prev: "Memory | None" = None, stores: tuple = (), below: tuple | None = None,
-                 frame: tuple | None = None, argout: tuple | None = None):
+                 frame: tuple | None = None, argout: tuple | None = None, kept: int = 0):
         self.inputs = inputs
         self.base = inputs.mem0 if base is None else base
         self.prev = prev                     # pre-call memory when base is a call's memory effect
@@ -379,6 +379,9 @@ class Memory:
         self.below = below                   # after a call: (stack pointer at the call, this version's fresh bytes)
         self.frame = frame                   # after a call that saw the frame: (frame_lo, outputs)
         self.argout = argout                 # after a call with stack arguments: (first slot, bytes, outputs)
+        # In a recursive function: bytes from the entry stack pointer up that the callee leaves alone (x86-64:
+        # this function's return address; A15).
+        self.kept = kept
         # byte() memo: simplified address id -> (address, value). Every field above is fixed when the Memory is
         # made (store and after_call build new ones), so byte(a) depends on a alone.
         self._bytes: dict[int, tuple] = {}
@@ -388,10 +391,10 @@ class Memory:
         for i in range(nbytes):
             a = simplify(addr + i)
             new.append((a, z3.Extract(8 * i + 7, 8 * i, value) if nbytes > 1 else value, _split(a)))
-        return Memory(self.inputs, self.base, self.prev, tuple(new), self.below, self.frame, self.argout)
+        return Memory(self.inputs, self.base, self.prev, tuple(new), self.below, self.frame, self.argout, self.kept)
 
     def after_call(self, k: int, sp_call: z3.BitVecRef, tag: str, frame_lo: int | None = None,
-                   args_at: z3.BitVecRef | None = None, args_bytes: int = 0) -> "Memory":
+                   args_at: z3.BitVecRef | None = None, args_bytes: int = 0, kept: int = 0) -> "Memory":
         """The memory after call k, made by version `tag` with the stack pointer sp_call at the call.
         frame_lo: the callee could see the live frame [frame_lo, 0) (offsets from the entry stack pointer).
         args_at, args_bytes: the callee's declared stack-argument slots (used when it could not see the frame)."""
@@ -401,7 +404,7 @@ class Memory:
         if frame is None and args_bytes > 0 and args_at is not None:
             at = simplify(args_at)
             argout = (at, sp_offset(at, self.inputs.sp0), args_bytes, self.inputs.args_out(k))
-        return Memory(self.inputs, self.inputs.call_mem(k), self, (), below, frame, argout)
+        return Memory(self.inputs, self.inputs.call_mem(k), self, (), below, frame, argout, kept)
 
     def byte(self, a: z3.BitVecRef) -> z3.BitVecRef:
         a = simplify(a)
@@ -442,6 +445,8 @@ class Memory:
         inp = self.inputs
         sp_call, fresh = self.below
         off, call_off = sp_offset(a, inp.sp0), sp_offset(sp_call, inp.sp0)
+        if off is not None and 0 <= off < self.kept:
+            return self.prev.byte(a)
         if off is not None and call_off is not None:
             # Both are the entry stack pointer plus a small constant: decided here (no wrap-around under A2).
             if not -inp.stack_max <= off < 0:
@@ -465,6 +470,8 @@ class Memory:
         if self.argout is not None:
             rel = simplify(a - self.argout[0])
             expr = z3.If(z3.ULT(rel, self.argout[2]), z3.Select(self.argout[3], rel), expr)
+        if self.kept:
+            expr = z3.If(z3.And(z3.UGE(a, inp.sp0), z3.ULT(a, inp.sp0 + self.kept)), self.prev.byte(a), expr)
         below = z3.And(z3.ULE(inp.sp0 - inp.stack_max, a), z3.ULT(a, sp_call))
         return z3.If(below, z3.Select(fresh, a), expr)
 
@@ -602,6 +609,7 @@ ENTRY, CLOBBER, CLOBBER2, RESULT2, SET = "entry", "clobber", "clobber2", "result
 # A vector register untouched since a call's floating-point result went into its low bytes (the rest is what
 # that call left: junk, as for CLOBBER).
 FRESULT = "fresult"
+INLINE_MARGIN = 0x1000              # stack left free below the deepest unrolled self-call's stack pointer
 MAX_STACK_RUN = 128                 # most undeclared stack-argument slots compared at one call (more: refused)
 STACK_RUN_GAP = 3                   # most empty slots in a row in that run (padding for a 32-byte alignment)
 SRET_PTR = -1                       # CallEvent.frame_ptrs key of x8 (the arm64 struct-return pointer)
@@ -696,6 +704,9 @@ class State:
     # segments, one per call (CallEvent.fops; equiv.Differ labels "fpflags" where the versions' differ).
     fops: frozenset = frozenset()
     fsegs: tuple = ()
+    # Self-calls being executed in place (Executor self_mode "inline"): where each open activation returns to,
+    # outermost first.
+    returns: tuple = ()
 
     def fork(self) -> "State":
         return State(dict(self.regs), dict(self.uniq), self.mem, self.addr, self.idx,
@@ -703,7 +714,7 @@ class State:
                      ro_faults=list(self.ro_faults), frame_visible=self.frame_visible, tainted=self.tainted,
                      entry_regs_at=self.entry_regs_at, exact_access=self.exact_access,
                      clobbers=dict(self.clobbers), accesses=list(self.accesses), fops=self.fops,
-                     fsegs=self.fsegs)
+                     fsegs=self.fsegs, returns=self.returns)
 
 
 @dataclass
@@ -944,8 +955,15 @@ class Executor:
                  max_paths: int = 256, max_steps: int = 20000,
                  assume: list[z3.BoolRef] | None = None, loop_bound: int = 0, ret_two_regs: bool = False,
                  site_sigs: dict[int, Signature] | None = None,
-                 call_refusal: "Callable[[int], str | None] | None" = None, ends=None):
-        """ends: noreturn.PathEnds for the original binary. With it, a path ends at a call that never returns
+                 call_refusal: "Callable[[int], str | None] | None" = None, ends=None,
+                 self_sig: Signature | None = None, self_target: int | None = None, self_mode: str = "call"):
+        """self_sig, self_target, self_mode: a call to this code's own entry (equiv.py, assumption A15).
+        "call": an ordinary call event, to self_target (the ORIGINAL's entry, in both versions) with signature
+        self_sig; what equiv must then check is recorded (self_calls, writes_above, abi_breaks). "inline": the
+        call is executed like a jump, and the matching return comes back here (bounded by loop_bound).
+        Without self_sig a self-call is a call like any other.
+
+        ends: noreturn.PathEnds for the original binary. With it, a path ends at a call that never returns
         (PathResult kind "noreturn"). Without it, every call returns.
 
         loop_bound K: each path may enter an instruction at most K+1 times. A path that would go past
@@ -974,6 +992,13 @@ class Executor:
         self.regs = inputs.regs
         self._entry_readable = readable_at_entry(self.arch, self.regs)
         self.callee_sigs = callee_sigs or {}
+        self.self_sig, self.self_mode = self_sig, self_mode
+        self.self_target = program.base if self_target is None else self_target
+        if self_sig is not None and self_mode == "call":
+            self.callee_sigs = {**self.callee_sigs, self.self_target: self_sig}
+        self.self_calls = 0             # self-calls modelled as call events
+        self.writes_above = False       # a store through the stack pointer at or above its entry value
+        self.abi_breaks: list[tuple[list, z3.BoolRef]] = []   # (path condition, "doesn't return as called")
         self.site_sigs = site_sigs or {}
         # A direct call target -> why the prover can't model a call to it (None: it can): a function that
         # returns twice (setjmp), a callee that breaks the calling convention (verify.Pair.call_refusal).
@@ -1151,6 +1176,7 @@ class Executor:
             st.accesses.append((addr, ins[2].size))
             self._assume_outside_frame(st, addr, ins[2].size)
             self._readonly_store(st, addr, ins[2].size)
+            self._note_store_above(st, addr, ins[2].size)
             st.mem = st.mem.store(addr, r(2), ins[2].size)
         elif o in _BINOPS:
             a, b = r(0), r(1)
@@ -1216,13 +1242,20 @@ class Executor:
         elif o == OP.BRANCHIND:
             return self._indirect(st, insn, r(0), tail=True)
         elif o == OP.RETURN:
+            if st.returns:
+                return self._return_inlined(st, self._addr64(r(0)))
             return ("exit", self._exit(st, "return", ret_target=r(0)))
         elif o == OP.CALL:
             if self._space(ins[0]) != "ram":
                 raise Unsupported("CALL to a non-ram target")
+            if self._inlines(z3.BitVecVal(ins[0].offset, 64)):
+                return self._enter(st, insn)
             return self._call(st, z3.BitVecVal(ins[0].offset, 64))
         elif o == OP.CALLIND:
-            return self._call(st, self._addr64(r(0)), self.site_sigs.get(insn.addr))
+            target = self._addr64(r(0))
+            if self._inlines(target):
+                return self._enter(st, insn)
+            return self._call(st, target, self.site_sigs.get(insn.addr))
         elif o == OP.CALLOTHER:
             name = ins[0].getUserDefinedOpName() if hasattr(ins[0], "getUserDefinedOpName") else "?"
             if name == sleigh_fixes.UNDEFINED and out is not None:
@@ -1584,6 +1617,9 @@ class Executor:
     def _leave(self, st: State, target: z3.BitVecRef) -> PathResult:
         """A jump out of the function: a tail call, or the end of the path at a callee that never returns."""
         t = simplify(target)
+        if st.returns:
+            # As _tailcall: the open activations' frames would still be live below this one.
+            raise Unsupported("a jump out of the function inside a recursive call that is being unrolled")
         if self._ends_here(t, jump=True):
             return self._call(st, t, noreturn_tail=True)[1]
         return self._tailcall(st, target)
@@ -1610,20 +1646,104 @@ class Executor:
                     fdecl=tuple(sig.float_args) if sig is not None else (), fsig=sig is not None,
                     fvariadic=sig is not None and sig.variadic and self.arch.name == "x86_64")
 
+    # ---- recursion (equiv.py assumption A15)
+
+    def _is_self(self, target: z3.BitVecRef) -> bool:
+        t = simplify(target)
+        return self.self_sig is not None and z3.is_bv_value(t) and t.as_long() == self.p.base
+
+    def _inlines(self, target: z3.BitVecRef) -> bool:
+        return self.self_mode == "inline" and self._is_self(target)
+
+    def _enter(self, st: State, insn: Insn):
+        """Execute a self-call: what the CPU does (the return address is already pushed, or in x30)."""
+        c = sp_offset(self.reg(st, self.arch.sp), self.inputs.sp0)
+        if c is None:
+            raise Unsupported("recursive call with a stack pointer that isn't a constant offset from its entry")
+        if c < -(self.inputs.stack_max - INLINE_MARGIN):
+            # Refused, not cut: BOUNDED's wording promises every input within the loop bound.
+            raise Unsupported("unrolled recursive calls would leave the stack window")
+        st.returns = st.returns + (insn.addr + insn.length,)
+        self._goto(st, self.p.base)
+        return ("goto", None)
+
+    def _return_inlined(self, st: State, target: z3.BitVecRef):
+        """The return of an inlined activation: it must go back to its caller."""
+        back = st.returns[-1]
+        if self._feasible(st, target != back):
+            raise Unsupported("an unrolled recursive call may not return to its caller (its return address may be "
+                              "overwritten, e.g. by a callee that can reach the frame)")
+        st.returns = st.returns[:-1]
+        self._goto(st, back)
+        return ("goto", None)
+
+    def _check_self_call(self, st: State, args: list[z3.BitVecRef]) -> None:
+        """What a self-call must satisfy to be an instance of the claim being proven."""
+        sig = self.self_sig
+        if sig.variadic or sig.sret or sig.ret_bytes > 8 or len(sig.arg_bytes) > len(self.arch.arg_regs):
+            raise Unsupported("recursive call of a function that is variadic, returns a struct or more than 8 "
+                              "bytes, or takes arguments on the stack")
+        if st.frame_visible:
+            raise Unsupported("recursive call after a callee that could reach this function's stack frame")
+        c = sp_offset(self.reg(st, self.arch.sp), self.inputs.sp0)
+        if c is None or c > 0 or c % self.arch.stack_align:
+            # The claim is for an ABI-aligned entry stack pointer (A2), so the callee's must be one too.
+            raise Unsupported("recursive call with a stack pointer that isn't an ABI-aligned constant offset "
+                              "from its entry")
+        for v in args:
+            if self._carries_sp(v) and (sp_offset(v, self.inputs.sp0) is not None
+                                        or self._may_point_into_frame(st, v)):
+                raise Unsupported("recursive call passed a pointer into this function's own stack frame")
+
+    def _note_store_above(self, st: State, addr: z3.BitVecRef, n: int) -> None:
+        """A store through the stack pointer at or above its entry value writes the caller's frame. After a
+        self-call the model keeps the caller's frame, so a function that does this can't use the rule."""
+        if self.self_sig is None or self.self_mode != "call" or self.writes_above or not self._carries_sp(addr):
+            return
+        c = sp_offset(addr, self.inputs.sp0)
+        if c is not None:
+            self.writes_above = c + n > 0
+        else:
+            self.writes_above = self._feasible(st, z3.Not(self.inputs.in_stack_window(addr + (n - 1))))
+
+    def _note_abi_break(self, st: State, kind: str, regs: dict, target) -> None:
+        """When this exit doesn't leave the callee-saved registers, the stack pointer and the return address as
+        it found them (equiv asks whether that can happen; the self-call model assumes it can't)."""
+        sp0, sp, named = self.inputs.sp0, self.arch.sp, self.inputs.named
+        bad = [regs[n] != named[n] for n in self.arch.callee_saved if n != sp]
+        pushed = self.arch.pointer_bytes if self.arch.call_pushes_return and kind == "return" else 0
+        bad.append(regs[sp] != sp0 + pushed)
+        if self.arch.link_reg:
+            link = self.arch.link_reg
+            bad.append((target if kind == "return" else self.reg(st, link)) != named[link])
+        elif kind == "return":
+            bad.append(target != Memory(self.inputs).load(sp0, self.arch.pointer_bytes))
+        cond = simplify(z3.Or(*bad))
+        if not z3.is_false(cond):
+            self.abi_breaks.append((list(st.cond), cond))
+
     def _call(self, st: State, target: z3.BitVecRef, site: Signature | None = None,
               noreturn_tail: bool = False) -> tuple | None:
         """A call event and what the callee does to this function's state. For a callee that never returns,
         only the event: -> ("exit", the path's result). noreturn_tail: a jump (not a call) to such a callee."""
         k = len(st.events)
         t = simplify(target)
+        myself = self._is_self(t)
+        if myself:
+            t = target = z3.BitVecVal(self.self_target, 64)     # both versions: "a call of the original"
         noreturn = noreturn_tail or self._ends_here(t, jump=False)
         csig = self._callee_sig(t)
         site = site if csig is None else None
         args = self._call_args(st, target, site)
         # A jump frees this function's frame, so it is checked as a tail call is.
         self._check_call(st, t, k, args, tail=noreturn_tail, site=site)
+        if myself:
+            self._check_self_call(st, args)
+            self.self_calls += 1
         origin, clobbered_by, var_origin = self._reg_origins(st, csig or site)
         x8, x8_declared, x8_origin, x8_by = self._sret_ptr(st, csig or site)
+        if myself:
+            x8, x8_origin, x8_by = None, "", None   # not an argument of this function (equiv checks that)
         sp_call = self.reg(st, self.arch.sp)
         at = sp_call + (self.arch.pointer_bytes if self.arch.call_pushes_return else 0)
         raw = tuple(self.reg(st, n) for n in self.arch.arg_regs)
@@ -1642,9 +1762,12 @@ class Executor:
             fixed = csig is not None and not csig.variadic
             stack_full = dsig is not None and (len(dsig.arg_bytes) > nregs if fixed else len(dsig.arg_bytes) >= nregs)
         vec = self._vector_args(st, csig or site)
-        ptrs = self._frame_pointers(st, k, args, x8)
+        # A self-call reads only its declared arguments (equiv checks that), so it can't reach this frame
+        # through another register or a frame slot; _check_self_call refused the arguments that could.
+        ptrs = {} if myself else self._frame_pointers(st, k, args, x8)
         frame = None
-        stored = not ptrs and not st.frame_visible and self._frame_address_stored(st, k, sp_call)
+        stored = (not myself and not ptrs and not st.frame_visible
+                  and self._frame_address_stored(st, k, sp_call))
         if ptrs or st.frame_visible or stored:
             frame = self._visible_frame(st, k, sp_call, ptrs)
             if not st.frame_visible:
@@ -1671,7 +1794,11 @@ class Executor:
             nregs = len(self.arch.arg_regs)
             dsig = csig or site
             nstack = max(0, len(dsig.arg_bytes) - nregs) if dsig is not None else 0
-            st.mem = st.mem.after_call(k, sp_call, self.tag, args_at=at, args_bytes=8 * nstack)
+            # In a recursive function, no callee writes the return address this function returns through
+            # (A15; x86-64). The calling-discipline check reads it back.
+            kept = (self.arch.pointer_bytes
+                    if self.self_sig is not None and self.self_mode == "call" and self.arch.call_pushes_return else 0)
+            st.mem = st.mem.after_call(k, sp_call, self.tag, args_at=at, args_bytes=8 * nstack, kept=kept)
         else:
             st.mem = st.mem.after_call(k, sp_call, self.tag, frame[0])
         if frame is not None:
@@ -1751,6 +1878,8 @@ class Executor:
                 self.set_reg(st, self.arch.ret_reg, self.inputs.call_result(k))
             return
         ret = self.inputs.call_result(k)
+        if myself and sig.ret_bytes == 0:       # a void self-call: whatever it leaves is this version's own
+            ret = z3.BitVec(f"{self.tag}_call{k}_ret_junk", 64)
         if sig is not None and 0 < sig.ret_bytes < 8:
             ret = callee_result(ret, sig.ret_bytes, sig, z3.BitVec(f"{self.tag}_call{k}_ret_junk", 64), sig.ret_abi)
         self.set_reg(st, self.arch.ret_reg, ret)
@@ -2049,6 +2178,8 @@ class Executor:
     def _exit(self, st: State, kind: str, ret_target: z3.BitVecRef | None) -> PathResult:
         regs = self._observed_regs(st)
         target = None if ret_target is None else simplify(self._addr64(ret_target))
+        if self.self_sig is not None and self.self_mode == "call" and kind != "fault":
+            self._note_abi_break(st, kind, regs, target)
         facts = self._handed_back_facts(st, kind, regs, target)
         vorigin = {}
         for name in self.arch.vector_ret_regs:
@@ -2115,6 +2246,8 @@ class Executor:
         return out
 
     def _tailcall(self, st: State, target: z3.BitVecRef) -> PathResult:
+        if st.returns:
+            raise Unsupported("a tail call inside a recursive call that is being unrolled")
         args = self._call_args(st, target)
         t = simplify(target)
         self._check_call(st, t, len(st.events), args, tail=True)

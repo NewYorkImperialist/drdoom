@@ -166,6 +166,32 @@ BOUNDED functions are also fuzzed. A difference on inputs past the bound is a
 real counterexample and goes back to Claude for repair. A difference on inputs
 that stayed within the bound contradicts the proof, so it is a PROVER_BUG.
 
+### Recursive functions
+
+A function that calls itself is proven in one of two ways.
+
+**Both versions call themselves.** Each recursive call is treated as a call of the
+original, the way a proof by induction assumes the claim for smaller cases: the
+two versions must pass the same arguments at that point, and then get the same
+result. This covers any recursion depth, so the verdict can be a full PROVEN. It
+is only valid if the original's behaviour depends on nothing but its declared
+arguments and ordinary memory, so DrDoom checks that for each proof (not on where
+its stack is, on leftover stack bytes or on other registers; callee-saved
+registers restored; nothing written into the caller's frame). If a check fails,
+or the function passes a pointer to one of its locals to itself, there is no
+proof and the function is tested instead. The checks are saved as
+`<name>.recursion.smt2`.
+
+**Only one version calls itself** (one turned tail recursion into a loop). The
+recursive calls are executed like any other code, up to the loop bound, so the
+verdict is at best BOUNDED unless the recursion always ends within the bound.
+
+Neither way says anything about stack depth: a proven version may use more stack
+per call than the original and overflow earlier. As with loops, BOUNDED says
+nothing about inputs past the bound, including inputs on which one version never
+finishes. Random testing of a recursive function gives each run few steps, and a
+recursive version that uses them up counts as saying nothing.
+
 ## Supported targets
 
 | Architecture | Binary format | Status |
@@ -299,6 +325,7 @@ files sit next to it, and nothing about the rewriting has to be taken on trust:
 | `<name>.smt2` | The normalised query: is there an input where the two versions differ? | `unsat` |
 | `<name>.original.smt2` | The same query before normalisation. | `unsat` (may be slow; this is why normalisation exists) |
 | `<name>.lemmas.smt2` | One small lemma per rewrite, each in its own `(push)`/`(pop)` block. | `unsat` for every block |
+| `<name>.recursion.smt2` | Only for a proof that treats recursive calls as calls of the original: the side conditions that makes necessary. | `unsat` for every `check-sat-assuming` |
 | `<name>.pairs.smt2` | Only when the whole query ran out of its work budget and was then proven one path pair at a time: the shared assumptions once, then one `(push)`/`(pop)` block per pair of paths (the parts of the query's final `or`, in order). | `unsat` for every block |
 
 ```bash
@@ -597,6 +624,17 @@ A proof is only as good as what it rests on. DrDoom assumes:
   callers read no floating-point value from this function's vector result registers); after a call, every caller-saved vector register holds
   junk except the callee's declared float result (with no known prototype, the low 8
   bytes of each vector result register), and on arm64 d8-d15 are preserved.
+- Recursion: in a function that calls itself, no callee overwrites the function's own
+  return address. Where both versions call themselves, the assumptions
+  above also hold at every recursive call, not only the first. In particular, no
+  pointer the function did not compute from its stack pointer points into the frame
+  of any of the nested calls, and no argument's value happens to lie in a nested
+  call's stack window. Where DrDoom ignores something without a label because both
+  versions hold the same value there (undeclared stack arguments or x8 that a callee
+  is taken not to read; a callee leaving its result in the result register), it also
+  assumes it inside recursive calls, where the two could differ. Neither version runs
+  out of stack. In mutual recursion (f calls g calls f), g is an ordinary callee:
+  its results are assumed, not checked, to depend only on what it can observe.
 - No other thread, signal handler or device changes memory while the function runs.
 
 Where DrDoom can see that code would break one of these assumptions, it doesn't try a proof: the
@@ -625,7 +663,7 @@ hidden pointer, a frame the two versions lay out differently), that covers:
   `sqdmlsl`, and `sqdmulh` and `sqrdmulh` by element).
 
 Certificates refer to "the assumptions in drdoom/equiv.py": that file's docstring lists
-them, numbered A1-A14, in the prover's own terms.
+them, numbered A1-A15, in the prover's own terms.
 
 The proof is about the recovered C **as compiled by clang with the recorded
 flags**. A different compiler, different flags, or undefined behavior that another
