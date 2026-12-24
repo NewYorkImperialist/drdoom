@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 
 from drdoom import abi_facts, binfmt, build, contract, equiv, replay
 from drdoom.arch import Arch
+from drdoom.scribe import shown_name
 from drdoom.symex import Signature
 
 
@@ -226,10 +227,11 @@ class Pair:
             inside = [f for f in getattr(self.original, "functions", {}).values()
                       if f.addr < addr < f.addr + f.size]
             if why is None and cold:
-                why = (f"{cold[0]} is the cold part of a function split by the compiler, not a function: it may "
+                # Names from the binary reach the agent in the prover's reason: plain names only.
+                why = (f"{shown_name(cold[0], addr)} is the cold part of a function split by the compiler, not a function: it may "
                        "read registers, flags and stack its parent left, which the prover does not compare")
             elif why is None and inside:
-                why = (f"the target is inside {inside[0].name} (past its entry at {inside[0].addr:#x}), not a "
+                why = (f"the target is inside {shown_name(inside[0].name, inside[0].addr)} (past its entry at {inside[0].addr:#x}), not a "
                        "function entry: that code may read registers, flags and stack the jump left, which the "
                        "prover does not compare")
             fn = self.original.function_at(addr) if hasattr(self.original, "function_at") else None
@@ -248,7 +250,7 @@ class Pair:
                 breaks = convention_breaks(self.arch, body, addr, stack_args=stack) if body else []
                 if breaks:
                     kind = " (a fragment LLVM's machine outliner made)" if "OUTLINED_FUNCTION" in fn.name else ""
-                    why = (f"the callee {fn.name}{kind} breaks the C calling convention the prover assumes of every "
+                    why = (f"the callee {shown_name(fn.name, addr)}{kind} breaks the C calling convention the prover assumes of every "
                            f"callee: it {breaks[0]}")
             self._refusals[addr] = why
         return self._refusals[addr]

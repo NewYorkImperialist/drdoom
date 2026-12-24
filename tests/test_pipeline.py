@@ -182,7 +182,7 @@ def test_build_that_never_works_is_failed(x86, tmp_path):
     broken = answer("clamp", "int clamp(int v, int a, int b) { return v + ; }")
     report, _, _ = run(x86, ["clamp"], {"clamp": [broken]}, tmp_path)
     (f,) = report.functions
-    assert f.verdict == "FAILED" and "build error after 3 repairs" in f.detail
+    assert f.verdict == "BUILD_ERROR" and "build error after 3 repairs" in f.detail
 
 
 def test_refusal_is_reported_and_the_run_continues(x86, tmp_path):

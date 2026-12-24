@@ -57,8 +57,10 @@ PROVEN, BOUNDED, TESTED, UNKNOWN, COUNTEREXAMPLE, FAILED, REFUSED, PROVER_BUG = 
 # Proven only at the declared width of the return value or of callee arguments (policy U3): the verdict
 # carries a label naming the type it relies on (FunctionReport.label, .assumes). Never plain PROVEN.
 PROVEN_ASSUMING, BOUNDED_ASSUMING = contract.PROVEN_ASSUMING, contract.BOUNDED_ASSUMING
+# An attempt drdoom's checks refused, or clang/lld refused (report.json, attempts/): not FAILED, which is drdoom's.
+REJECTED, BUILD_ERROR = "REJECTED", "BUILD_ERROR"
 VERDICTS = (PROVEN, PROVEN_ASSUMING, BOUNDED, BOUNDED_ASSUMING, TESTED, UNKNOWN, COUNTEREXAMPLE, FAILED,
-            REFUSED, PROVER_BUG)
+            REFUSED, PROVER_BUG, REJECTED, BUILD_ERROR)
 MAX_C_SOURCE = 256 << 10        # characters of C for one function's translation unit
 # <name>.c; anything else goes to attempts/. UNKNOWN (no proof, too few conclusive test runs) is not accepted: nothing about
 # it was checked, so it must not sit next to the proven files.
@@ -324,7 +326,7 @@ def function_code(image: binfmt.Image, f: DecompiledFunction) -> bytes:
     """The original function's bytes: from its entry to the end of its Ghidra body."""
     end = max((hi for lo, hi in f.body if hi > f.entry), default=f.entry)
     if end <= f.entry:
-        raise PipelineError(f"{f.name}: empty function body")
+        raise PipelineError(f"{_scribe.shown_name(f.name, f.entry)}: empty function body")
     return image.read(f.entry, end - f.entry)
 
 
@@ -343,7 +345,8 @@ def select(funcs: dict[int, DecompiledFunction], image: binfmt.Image,
             a = int(n, 16)
             hits = [a] if a in candidates else []
         if not hits:
-            some = ", ".join(sorted(f.name for f in candidates.values())[:12])
+            # Shown to the agent outside the binary-data markers: plain names only (scribe.shown_name).
+            some = ", ".join(sorted(_scribe.shown_name(f.name, e) for e, f in candidates.items())[:12])
             raise PipelineError(f"no function named {n!r} (functions include: {some})")
         out.extend(h for h in hits if h not in out)
     return out
@@ -359,7 +362,7 @@ def callee_info(addr: int, funcs: dict[int, DecompiledFunction],
     """A callee as the scribe sees it: its recovered name and prototype, else Ghidra's (as C)."""
     if addr in recovered:
         name, proto = recovered[addr]
-        return Callee(addr, name, proto)
+        return Callee(addr, name, proto, recovered=True)
     f = funcs.get(addr)
     name = _c_ident(f.thunk_target[1] if f is not None and f.is_external and f.thunk_target else
                     (f.name if f is not None else fallback_name))
@@ -368,7 +371,7 @@ def callee_info(addr: int, funcs: dict[int, DecompiledFunction],
         proto = cproto.rename(proto, name)
     except cproto.PrototypeError:
         proto = f"uint64_t {name}()"
-    return Callee(addr, name, proto)
+    return Callee(addr, name, proto, recovered=False)
 
 
 def build_request(arch: str, f: DecompiledFunction, callees: Sequence[Callee]) -> ScribeRequest:
@@ -387,6 +390,10 @@ def lint(request: ScribeRequest, result: ScribeResult) -> list[str]:
         return [f"c_source is {len(result.c_source):,} characters; the limit is {MAX_C_SOURCE:,} for one "
                 "function's translation unit. Send only the function, its types and extern declarations."]
     problems = list(_scribe.check(request, result))
+    try:
+        build._clean_source(result.c_source)       # text rules (pragma, ##, controls): drdoom's checks, not clang's
+    except build.BuildError as e:
+        problems.append(e.msg)
     try:
         if cproto.prototype_name(result.prototype) != result.name:
             problems.append(f"prototype {result.prototype!r} does not declare {result.name!r}")
@@ -619,8 +626,9 @@ def return_use_lookup(image: binfmt.Image, funcs: dict) -> Callable[[int], retus
             # isn't when a caller shifts the value down before returning it). Otherwise there is no label.
             if an.with_open({c: ~high & retuse.FULL for c in chain}).ret_demand(entry).known & high:
                 chain = []
-        named = sorted(((c, build._printable(getattr(funcs.get(c), "name", "") or f"{c:#x}")[:60])
-                        for c in chain), key=lambda t: (t[1], t[0]))
+        # These names go into labels (verdict_text) shown outside the binary-data markers: scribe.shown_name.
+        named = sorted(((c, _scribe.shown_name(getattr(funcs.get(c), "name", ""), c)) for c in chain),
+                       key=lambda t: (t[1], t[0]))
         wider = [(c, n, b) for c, n in named for b in [_declared_ret_bytes(funcs.get(c))] if b is None or b > width]
         labels[(entry, width)] = ReturnLabelCheck(width, seen, full, named, wider)
         return labels[(entry, width)]
@@ -837,7 +845,7 @@ def _assumptions(plan: Plan, relaxed: set[str], arch) -> tuple[list[str], list[s
     nregs = len(arch.arg_regs)
 
     def name(a: int) -> str:
-        return build._printable(plan.names.get(a, f"{a:#x}"))[:60]
+        return shown_callee(plan, a)
 
     if "ret" in relaxed:
         labels.append(f"return type {plan.ret_type}")
@@ -1005,6 +1013,22 @@ def _refuted_return_label(ctx: CheckContext, entry: int, plan: Plan, proof: Proo
     return ""
 
 
+def shown_symbol(image: binfmt.Image, name: str, addr: int) -> str:
+    """A symbol from the binary as text outside the binary-data markers may name it: scribe.shown_name, with
+    DAT_<addr> (Ghidra's style) for one that is not a function."""
+    shown = _scribe.shown_name(name, addr)
+    if shown == name or image.function_at(addr) is not None:
+        return shown
+    return f"DAT_{addr:x}"
+
+
+def shown_callee(plan: Any, addr: int) -> str:
+    """A callee in an assumption label (verdict_text, the certificate header): its name in the C when that is a
+    plain name, else FUN_<addr>; the address itself for one the C doesn't name."""
+    name = plan.names.get(addr)
+    return _scribe.shown_name(name, addr) if name else f"{addr:#x}"
+
+
 # AArch64 ELF marks code and data with `$x`, `$d` (and `$d.N`) symbols: not names the C could declare.
 _MAPPING_SYMBOL = re.compile(r"^\$[adtx](\.|$)")
 NEAR = 0x1000                   # a literal and the constant clang made of it (an address plus an offset it folded)
@@ -1038,7 +1062,7 @@ def address_literal_problems(image: binfmt.Image, entry: int, code: bytes, c_sou
     names = {}
     for n, a in sorted(image.symbols.items(), key=lambda t: t[1]):
         if not _MAPPING_SYMBOL.match(n):
-            names.setdefault(a, n)
+            names.setdefault(a, shown_symbol(image, n, a))   # lief's raw text: shown outside the markers
     starts = sorted(names)
     problems, seen = [], set()
     if pic:
@@ -1184,8 +1208,7 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
     if res.relaxed:                   # what equiv itself left out on a declaration's word: labelled like U3's
         # equiv names a callee by its address ("fargs"): the C's name for it reads better.
         def named(text: str) -> str:
-            return re.sub(r"0x[0-9a-f]+", lambda m: build._printable(plan.names.get(int(m.group(0), 16), m.group(0)))[:60],
-                          text)
+            return re.sub(r"0x[0-9a-f]+", lambda m: shown_callee(plan, int(m.group(0), 16)), text)
         relaxed = [named(a) for a in res.relaxed]
         proof.assumes = proof.assumes + [a for a in relaxed if a not in proof.assumes]
         proof.header = proof.header + [f"; ASSUMES (not checked): {named(ln)}" for ln in res.relaxed_detail]
@@ -1379,9 +1402,9 @@ class Pipeline:
 
     def _file_stem(self, name: str, entry: int) -> str:
         stem = outdir.file_stem(name)
-        if stem in self._files:
+        if stem.casefold() in self._files:      # Decode.c and decode.c are one file on a case-insensitive volume
             stem = f"{stem}_{entry:x}"
-        self._files.add(stem)
+        self._files.add(stem.casefold())
         return stem
 
     # -- one function ----------------------------------------------------------------------
@@ -1422,7 +1445,7 @@ class Pipeline:
                 rep.detail = (f"differs in {rep.counterexample.get('differs') or 'behaviour'}; "
                               f"gave up after {rep.repairs} repairs")
             else:
-                rep.verdict = FAILED
+                rep.verdict = {"lint": REJECTED, "build error": BUILD_ERROR}.get(last_kind, FAILED)
                 rep.detail = f"{last_kind} after {rep.repairs} repairs: {rep.rounds[-1].detail[:200]}"
         if result is not None:
             self._save(rep, f, result)
@@ -1434,7 +1457,7 @@ class Pipeline:
             c = callee_info(addr, self.funcs, self.recovered, gname)
             if c.name in names:                       # two callees recovered under one name
                 new = f"{c.name}_{addr:x}"
-                c = Callee(addr, new, cproto.rename(c.prototype, new))
+                c = dataclasses.replace(c, name=new, prototype=cproto.rename(c.prototype, new))
             names.add(c.name)
             out.append(c)
         return out
