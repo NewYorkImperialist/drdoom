@@ -252,7 +252,7 @@ def test_bounded_fuzz_difference_goes_back_for_repair(x86, tmp_path, monkeypatch
     report, scribe, _ = run(x86, ["rotl32"], {"rotl32": [bad("rotl32"), good("rotl32")]}, tmp_path)
     (f,) = report.functions
     assert (f.verdict, f.repairs) == ("BOUNDED", 1)
-    assert "each loop runs at most 8 iterations" in f.detail
+    assert "no instruction of the original runs more than 9 times" in f.detail
     assert "covers only inputs on which each loop runs at most 8 iterations" in scribe.feedback[0][1]
     cert = (tmp_path / "out" / "rotl32.smt2").read_text().splitlines()
     assert cert[-1] == "(fake)" and any(l.startswith("; recompiled with: ") for l in cert[:12])  # the build is recorded

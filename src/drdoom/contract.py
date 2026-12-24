@@ -66,5 +66,9 @@ def label(verdict: str, assumes: list[str]) -> str:
 
 def bounded_text(k: int) -> str:
     """The one wording of what BOUNDED (K=k) covers, used in every result, header and feedback."""
-    return (f"proven for every input on which each loop runs at most {k} iteration{'s' if k != 1 else ''} "
-            f"(no instruction runs more than {k + 1} times); inputs that loop longer are not covered by the proof")
+    # About the original's runs (equiv._original_bound), counted per instruction (symex.Executor._goto): nested
+    # loops multiply, so "each loop runs at most K" alone would overstate it (loops-redteam F2).
+    return (f"proven for every input on which no instruction of the original runs more than {k + 1} times (each "
+            f"loop at most {k} iteration{'s' if k != 1 else ''}, an inner loop's counted over all trips of the outer "
+            "one; where both versions call themselves, in each recursive call on its own); inputs that run longer "
+            "are not covered by the proof")

@@ -275,8 +275,8 @@ def test_bounded_keeps_k_in_rows_header_and_result(x86, tmp_path, monkeypatch):
     assert (row["verdict_text"], row["bound"], row["status"]) == ("BOUNDED (K=8)", 8, "bounded")
     assert "BOUNDED (K=8)" in text(status)
     header = (tmp_path / "o" / "clamp.c").read_text().splitlines()[0]
-    assert header.startswith("/* drdoom: BOUNDED (K=8): proven for every input on which each loop runs at most "
-                             "8 iterations") and "certificate clamp.smt2" in header
+    assert header.startswith("/* drdoom: BOUNDED (K=8): proven for every input on which no instruction of the "
+                             "original runs more than 9 times") and "certificate clamp.smt2" in header
     cert = (tmp_path / "o" / "clamp.smt2").read_text().splitlines()
     assert cert[0] == "; drdoom equivalence certificate (x)" and any(l.startswith("; recompiled with: ") for l in cert[1:12])
     summary = (tmp_path / "o" / "SUMMARY.md").read_text()
