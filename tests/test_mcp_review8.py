@@ -337,3 +337,51 @@ def test_macos_sandbox_setup_error_asks_for_the_setup_sandbox_line(monkeypatch):
     msg = mcp_server.compile_setup_problem()
     assert f"run `{mcp_server.setup_command()}` in a terminal and send its sandbox line" in msg
     assert "--no-sandbox" not in msg and "DRDOOM_NO_SANDBOX" not in msg
+
+
+# -- MCP 9: one name per outcome everywhere -------------------------------------------------------------
+
+
+def test_a_pragma_is_rejected_not_a_build_error(x86, tmp_path):
+    args = {**clamp_args(x86, 1), "c_source": c_of("clamp", 1) + "\n/* no pragma here */\n"}
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"})
+        return await c.call_tool("drdoom_prove", args)
+    d = call(mcp_server.create_server(store(x86, tmp_path)), steps).structured_content
+    assert (d["verdict"], d["status"]) == ("REJECTED", "rejected") and "pragma" in d["feedback"]
+
+
+def test_report_and_attempt_headers_name_rejected_and_build_error(x86, tmp_path):
+    binary = str(x86.path)
+    pragma = {**clamp_args(x86, 1), "c_source": c_of("clamp", 1) + "\n// pragma\n"}
+    broken = {"binary": binary, "function": "abs_diff", "name": "abs_diff", "prototype": prototype("abs_diff"),
+              "c_source": "int abs_diff(int a, int b) { return a - ; }"}
+
+    async def steps(c):
+        await c.call_tool("drdoom_open", {"binary": binary, "out_dir": "o"})
+        await c.call_tool("drdoom_prove", pragma)
+        b = await c.call_tool("drdoom_prove", broken)
+        await c.call_tool("drdoom_status", {"binary": binary})
+        return b
+    b = call(mcp_server.create_server(store(x86, tmp_path)), steps).structured_content
+    assert b["verdict"] == "BUILD ERROR"
+    out = tmp_path / "o"
+    doc = json.loads((out / "report.json").read_text())
+    verdicts = {f["name"]: f["verdict"] for f in doc["functions"]}
+    assert verdicts == {"clamp": "REJECTED", "abs_diff": "BUILD_ERROR"}
+    assert (out / "attempts" / "clamp.c").read_text().startswith("/* drdoom: REJECTED: ")
+    assert (out / "attempts" / "abs_diff.c").read_text().startswith("/* drdoom: BUILD_ERROR: ")
+    assert "FAILED" not in (out / "attempts" / "clamp.c").read_text().splitlines()[0]
+    # A restarted server reads them back.
+    s = store(x86, tmp_path).open(binary, "o")
+    assert s.states[x86.functions["clamp"].addr].status == "rejected"
+    assert s.states[x86.functions["abs_diff"].addr].rep.verdict == "BUILD_ERROR"
+
+
+def test_docs_do_not_hard_code_the_loop_bound():
+    from pathlib import Path
+    root = Path(__file__).parent.parent
+    for doc in (root / "skills" / "prove" / "SKILL.md", root / "src" / "drdoom" / "prompts" / "agent_rules.md"):
+        t = doc.read_text()
+        assert "K=8" not in t and "BOUNDED (K=…)" in t, doc

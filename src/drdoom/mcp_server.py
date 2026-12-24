@@ -126,6 +126,9 @@ _RANK = {PROVEN: 6, PROVEN_ASSUMING: 5, BOUNDED: 4, BOUNDED_ASSUMING: 3, TESTED:
 DONE = tuple(v.lower() for v in FINAL)             # statuses that need no more work
 _STATUS_OF_KIND = {"counterexample": "counterexample", "build error": "build_error", "lint": "rejected"}
 _LABEL_OF_KIND = {"counterexample": "COUNTEREXAMPLE", "build error": "BUILD ERROR", "lint": "REJECTED"}
+REJECTED, BUILD_ERROR = "REJECTED", "BUILD_ERROR"   # report.json verdicts of attempts drdoom's checks or clang refused
+_VERDICT_OF_KIND = {"build error": BUILD_ERROR, "lint": REJECTED}
+REPORT_VERDICTS = (*pipeline.VERDICTS, REJECTED, BUILD_ERROR)
 
 INSTRUCTIONS = """\
 drdoom recovers C from a stripped binary and checks it: for each function you write C, drdoom recompiles \
@@ -375,8 +378,17 @@ class Session:
             if progress is not None:
                 progress(f"{PHASE_TEXT.get(p, p)}: {cand.name} for {self.shown(e)} @ {e:#x} (attempt {rnd + 1})")
         try:
-            check = pipeline.check_candidate(ctx, rep, rnd, request, cand, code, callee_sigs,
-                                             original_prototype=f.signature or "", phase=phase)
+            # The text rules build.py enforces before clang runs (no pragma, no ##, no stray control
+            # characters) are drdoom's checks on the C, so they are REJECTED, not a BUILD ERROR.
+            build._clean_source(cand.c_source)
+        except build.BuildError as err:
+            text_rule: str | None = err.msg
+        else:
+            text_rule = None
+        try:
+            check = (pipeline._reject(rep, rnd, [text_rule]) if text_rule else
+                     pipeline.check_candidate(ctx, rep, rnd, request, cand, code, callee_sigs,
+                                              original_prototype=f.signature or "", phase=phase))
         except Exception as err:  # noqa: BLE001 - report it to the agent; the server keeps going
             log.exception("check_candidate crashed on %#x", e)
             rep.verdict, rep.detail = FAILED, f"internal error: {type(err).__name__}: {err}"
@@ -392,7 +404,8 @@ class Session:
                 rep.verdict = COUNTEREXAMPLE
                 rep.detail = f"differs in {(rep.counterexample or {}).get('differs') or 'behaviour'}"
             else:
-                rep.verdict = FAILED
+                # report.json and the attempts/ header name the outcome the agent was shown.
+                rep.verdict = _VERDICT_OF_KIND.get(check.kind, FAILED)
                 rep.detail = f"{check.kind}: {rep.rounds[-1].detail[:200] if rep.rounds else ''}"
         old = st.rep
         keep_old = (old is not None and old.verdict in FINAL
@@ -672,7 +685,7 @@ def _restored_report(d: Any) -> FunctionReport | None:
     for k, t in _REPORT_FIELDS.items():
         if k in d and (not isinstance(d[k], t) or (t is int and isinstance(d[k], bool))):
             return None
-    if d.get("verdict", FAILED) not in pipeline.VERDICTS or not 0 <= d.get("attempts", 0) <= 10_000:
+    if d.get("verdict", FAILED) not in REPORT_VERDICTS or not 0 <= d.get("attempts", 0) <= 10_000:
         return None
     if not all(isinstance(k, str) and isinstance(v, int) for k, v in d.get("tokens", {}).items()):
         return None
