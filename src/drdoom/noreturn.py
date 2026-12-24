@@ -747,6 +747,79 @@ class Analysis:
 RETURNS_TWICE = frozenset({"setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp", "savectx", "vfork", "getcontext"})
 
 
+# =========================================================================== what the prover asks
+
+# A part a compiler split off a function: GCC's hot/cold partitioning names it f.cold (f.cold.N in some
+# versions). It is not a function: the parent jumps into it, at any of several places, with its own registers
+# and stack frame, and it may jump back.
+_SPLIT = re.compile(r"(.+?)\.cold(?:\.\d+)?")
+
+
+def split_parent(name: str) -> str | None:
+    """The function `name` is a split-off part of, else None."""
+    m = _SPLIT.fullmatch(name)
+    return m.group(1) if m else None
+
+
+class PathEnds:
+    """The questions the prover asks about an address the code calls or jumps to (spike/noreturn-jumps/
+    DESIGN.md). Every answer comes from the ORIGINAL binary, and both versions get the same one: recovered C
+    reaches its callees at their addresses in the original."""
+
+    def __init__(self, image: binfmt.Image, analysis: Analysis | None = None):
+        self.image = image
+        self.analysis = analysis if analysis is not None else Analysis(image, image.functions.values())
+        self._symbols = {f.addr: f.name for f in image.functions.values()}
+        self._parts = sorted((f.addr, f.addr + f.size, f.name) for f in image.functions.values()
+                             if f.size > 0 and split_parent(f.name) is not None)
+
+    def cold_parts(self, entry: int) -> tuple[tuple[int, bytes], ...]:
+        """(address, bytes) of the parts split off the function at `entry`, found by symbol name. The prover
+        executes them as part of the function. (A name shared by two static functions can only make it follow
+        a jump into the other one's part, which is what the machine does too: never a wrong proof.)"""
+        names = {f.name for f in self.image.functions.values() if f.addr == entry}
+        return tuple((lo, self.image.read(lo, hi - lo)) for lo, hi, name in self._parts
+                     if split_parent(name) in names)
+
+    def split_part(self, addr: int) -> str:
+        """The split part holding `addr` ("" if none): never a callee."""
+        return next((name for lo, hi, name in self._parts if lo <= addr < hi), "")
+
+    def decision(self, addr: int) -> Decision | None:
+        """Why the code at `addr` never returns; None if it may return (or nothing is known)."""
+        try:
+            d = self.analysis.decision(addr)
+        except Exception:  # noqa: BLE001 - no answer: it may return, so no path ends there
+            return None
+        return d if d is not None and d.never_returns else None
+
+    def stops_at(self, addr: int) -> bool:
+        """For the concrete runs: stop at a call to `addr`, as the proof's paths end there."""
+        return not self.split_part(addr) and self.decision(addr) is not None
+
+    def returns_twice(self, addr: int) -> str:
+        """The name of the returns-twice function (setjmp, vfork...) at `addr`, else ""."""
+        try:
+            name = self.analysis.import_of(addr) or self._symbols.get(addr, "")
+        except Exception:  # noqa: BLE001
+            name = self._symbols.get(addr, "")
+        return name if name in RETURNS_TWICE else ""
+
+    def name_of(self, addr: int) -> str:
+        """The import or symbol name at `addr` ("" if unknown)."""
+        return self.analysis.import_of(addr) or self._symbols.get(addr, "")
+
+    def function_at(self, addr: int) -> bool:
+        """Whether `addr` is certainly the entry of a function: an import's stub, or a function in the
+        binary's own symbol table that is not a split part. What a JUMP must land on to count as a call."""
+        if self.analysis.import_of(addr):
+            return True
+        return addr in self._symbols and not self.split_part(addr)
+
+    def why(self, addr: int) -> list[str]:
+        return self.analysis.why(addr)
+
+
 def analyze(image: binfmt.Image, functions: Iterable[binfmt.Function] | None = None) -> Analysis:
     """Decide which of `functions` (default: the image's symbols) never return. Other call targets (stubs,
     code inside a function) are decided on demand by `Analysis.decision`."""

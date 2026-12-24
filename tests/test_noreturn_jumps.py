@@ -1,0 +1,314 @@
+"""Paths that end in a call that never returns (spike/noreturn-jumps/DESIGN.md).
+
+Originals are dynamically linked ELF executables, so abort and exit are imports bound by name; `die` and
+friends are the program's own code, judged by their instructions. The wrong pairs must never be PROVEN.
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import tempfile
+from pathlib import Path
+
+import lief
+import pytest
+
+from drdoom import binfmt, build, contract, equiv, noreturn, verify
+from drdoom.arch import AARCH64, X86_64
+from drdoom.symex import Signature
+
+ARCHES = {"x86_64-elf": X86_64, "aarch64-elf": AARCH64}
+GCC = {"x86_64": "gcc", "aarch64": "aarch64-linux-gnu-gcc"}
+
+LIB = r"""
+void abort(void) { __builtin_trap(); }
+void exit(int c) { __builtin_trap(); }
+void pthread_exit(void *p) { __builtin_trap(); }
+int setjmp(long *b) { return 0; }
+void longjmp(long *b, int v) { __builtin_trap(); }
+void log_msg(const char *m) {}
+void __stack_chk_fail(void) { __builtin_trap(); }
+unsigned long __stack_chk_guard = 0x1234567890ab00UL;
+void note(const char *m) {}
+int observe(int x) { return x; }
+"""
+
+PROJ = r"""
+extern _Noreturn void abort(void);
+extern _Noreturn void exit(int);
+extern void log_msg(const char *);
+int err_code;
+_Noreturn void die(const char *m) { log_msg(m); exit(1); }
+void check(int x) { if (x > 5) abort(); }              /* returns for x <= 5 */
+const char s_a[] = "a";
+const char s_b[] = "b";
+"""
+
+DECLS = r"""
+extern _Noreturn void abort(void);
+extern _Noreturn void exit(int);
+extern _Noreturn void pthread_exit(void *);
+extern int setjmp(long *);
+extern _Noreturn void longjmp(long *, int);
+extern void log_msg(const char *);
+extern int observe(int);
+extern __attribute__((cold)) void note(const char *);
+extern _Noreturn void die(const char *);
+extern void check(int);
+extern int err_code;
+extern const char s_a[], s_b[];
+"""
+
+CALLEES = {"abort": (0, []), "exit": (0, [4]), "pthread_exit": (0, [8]), "setjmp": (4, [8]),
+           "longjmp": (0, [8, 4]), "log_msg": (0, [8]), "observe": (4, [4]), "die": (0, [8]), "check": (0, [4]), "note": (0, [8])}
+
+
+def _cc(compiler, arch, src: Path, obj: Path, extra=()):
+    flags = [*build.COMMON_CFLAGS, "-fno-pic", "-w", *arch.extra_cflags, *extra]
+    cmd = [build.clang(), f"--target={arch.clang_target_elf}"] if compiler == "clang" else [shutil.which(GCC[arch.name])]
+    build._run([*cmd, *flags, "-c", "-o", str(obj), str(src)], "compile", workdir=obj.parent, read=(src,))
+
+
+def _build(fn: str, target: str, compiler: str = "clang", suffix: str = ".c", extra=()) -> binfmt.Image:
+    arch = ARCHES[target]
+    work = Path(tempfile.mkdtemp(prefix="drdoom-nrj-"))
+    (work / "lib.c").write_text(LIB)
+    (work / "proj.c").write_text(PROJ)
+    (work / f"fn{suffix}").write_text(DECLS + fn if suffix == ".c" else fn)
+    _cc("clang", arch, work / "lib.c", work / "lib.o", ("-fPIC",))
+    build._run([build.tool("ld.lld"), "-shared", "-o", str(work / "libstub.so"), str(work / "lib.o")], "link",
+               workdir=work)
+    _cc("clang", arch, work / "proj.c", work / "proj.o")
+    if compiler == "clang":
+        _cc("clang", arch, work / f"fn{suffix}", work / "fn.o", extra)
+    else:
+        import subprocess
+        subprocess.run([GCC[arch.name], *build.COMMON_CFLAGS, "-fno-pie", "-w", "-c", "-o", str(work / "fn.o"),
+                        str(work / "fn.c")], check=True)
+    build._run([build.tool("ld.lld"), "--no-pie", "--entry=0", "--dynamic-linker=/lib/ld.so", "-z", "now", "-o",
+                str(work / "orig.elf"), str(work / "fn.o"), str(work / "proj.o"), str(work / "libstub.so")], "link",
+               workdir=work)
+    return binfmt.load(work / "orig.elf")
+
+
+def _addresses(image: binfmt.Image) -> dict[str, int]:
+    plt = lief.parse(str(image.path)).get_section(".plt")
+    a = noreturn.Analysis(image, image.functions.values())
+    out = dict(image.symbols)
+    for addr in range(plt.virtual_address, plt.virtual_address + plt.size, 16):
+        if a.import_of(addr):
+            out[a.import_of(addr)] = addr
+    return out
+
+
+def _pair(image: binfmt.Image, recovered: str, sig: Signature, func: str = "f") -> verify.Pair:
+    at = _addresses(image)
+    src = DECLS + recovered
+    pinned = {n: a for n, a in at.items() if n != func and re.fullmatch(r"\w+", n) and re.search(rf"\b{n}\b", src)}
+    rec = build.recompile(src, func, image.arch, pinned, base=build.recompile_base(image),
+                          abi=contract.abi_of(image))
+    callees = {at[n]: Signature(r, list(a)) for n, (r, a) in CALLEES.items() if n in at}
+    entry, code = image.function_bytes(func)
+    return verify.Pair(image, entry, code, rec, sig, callees, func)
+
+
+INT1 = Signature(4, [4])
+VOID1 = Signature(0, [4])
+
+# name -> (signature, original, [wrong recovered C])
+CASES = {
+    "abort": (INT1, "int f(int x) { if (x < 0) abort(); return x * 3; }", {
+        "other inputs": "int f(int x) { if (x <= 0) abort(); return x * 3; }",
+        "missing": "int f(int x) { return x * 3; }",
+        "returns instead": "int f(int x) { if (x < 0) return 0; return x * 3; }",
+        "other callee": "int f(int x) { if (x < 0) exit(1); return x * 3; }",
+        "aborts more": "int f(int x) { if (x < 0 || x == 77) abort(); return x * 3; }",
+        "extra call": "int f(int x) { if (x < 0) { log_msg(s_a); abort(); } return x * 3; }",
+    }),
+    "exit": (INT1, "int f(int x) { if (x == 9) exit(2); return x + 1; }", {
+        "other argument": "int f(int x) { if (x == 9) exit(3); return x + 1; }",
+    }),
+    "die": (INT1, "int f(int x) { if (x > 10) die(s_a); return x + 1; }", {
+        "other argument": "int f(int x) { if (x > 10) die(s_b); return x + 1; }",
+        "missing": "int f(int x) { return x + 1; }",
+    }),
+    "memory": (INT1, "int f(int n) { if (n > 16) { err_code = 7; abort(); } return n + 1; }", {
+        "other value": "int f(int n) { if (n > 16) { err_code = 8; abort(); } return n + 1; }",
+        "no store": "int f(int n) { if (n > 16) abort(); return n + 1; }",
+        "store on the other path too": "int f(int n) { err_code = 7; if (n > 16) abort(); return n + 1; }",
+    }),
+    "frame": (VOID1, "void f(int c) { char m[4]; m[0] = (char)c; m[1] = 0; die(m); }", {
+        "other bytes": "void f(int c) { char m[4]; m[0] = (char)(c + 1); m[1] = 0; die(m); }",
+    }),
+    "tail": (VOID1, "void f(int x) { if (x < 0) die(s_a); else err_code = x; }", {
+        "other argument": "void f(int x) { if (x < 0) die(s_b); else err_code = x; }",
+    }),
+    "loop": (Signature(4, [8]),
+             "int f(const int *a) { int s = 0; for (int i = 0; i < 3; i++) { if (a[i] < 0) abort(); s += a[i]; }"
+             " return s; }", {
+        "one check short": "int f(const int *a) { int s = 0; for (int i = 0; i < 3; i++) "
+                           "{ if (i < 2 && a[i] < 0) abort(); s += a[i]; } return s; }",
+    }),
+    # `check` returns for small x: nothing may treat it as never returning.
+    "returning callee": (INT1, "int f(int x) { check(x); return x + 1; }", {
+        "wrong code after it": "int f(int x) { check(x); return x + 2; }",
+        "declared noreturn": "extern _Noreturn void check(int);\nint f(int x) { check(x); __builtin_unreachable(); }",
+    }),
+}
+
+
+@pytest.fixture(scope="module", params=list(ARCHES))
+def target(request):
+    return request.param
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_same_code_is_proven(target, case):
+    sig, orig, _ = CASES[case]
+    pair = _pair(_build(orig, target), orig, sig)
+    res = pair.prove()
+    assert res.verdict == equiv.PROVEN, res.reason
+    rep = pair.fuzz(60)
+    assert rep.ok, rep.failure
+
+
+@pytest.mark.parametrize("case,wrong", [(c, w) for c, v in CASES.items() for w in v[2]])
+def test_wrong_code_is_not_proven(target, case, wrong):
+    sig, orig, bad = CASES[case]
+    res = _pair(_build(orig, target), bad[wrong], sig).prove()
+    assert res.verdict not in (equiv.PROVEN, equiv.BOUNDED), (res.verdict, res.reason)
+
+
+def test_counterexample_replays_and_certificate_says_why(target):
+    sig, orig, bad = CASES["abort"]
+    image = _build(orig, target)
+    pair = _pair(image, bad["returns instead"], sig)
+    res = pair.prove()
+    assert res.verdict == equiv.COUNTEREXAMPLE, res.reason
+    assert any("never returns" in d for d in pair.replay(res.counterexample))
+    good = _pair(image, orig, sig).prove()
+    assert good.noreturn_facts and "abort is imported" in " ".join(good.noreturn_facts)
+    assert "; never returns (A12):" in good.smt2
+
+
+def test_stack_protector_is_not_a_counterexample(target):
+    """A callee that can write the frame can overwrite the guard, which recompiled C doesn't have."""
+    src = "int f(int c) { char m[16]; m[0] = (char)c; m[1] = 0; log_msg(m); return 0; }"
+    work = _build(src, target, extra=("-fstack-protector-strong",))
+    res = _pair(work, src, INT1).prove()
+    assert res.verdict == equiv.UNSUPPORTED and "stack" in res.reason, (res.verdict, res.reason)
+
+
+def test_recovered_c_need_not_declare_noreturn(target):
+    """clang then emits a return after the call; no path reaches it."""
+    sig, orig, _ = CASES["exit"]
+    plain = "extern void exit(int);\nint f(int x) { if (x == 9) exit(2); return x + 1; }"
+    image = _build(orig, target)
+    at = _addresses(image)
+    rec = build.recompile(plain, "f", image.arch, {"exit": at["exit"]}, base=build.recompile_base(image),
+                          abi=contract.abi_of(image))
+    entry, code = image.function_bytes("f")
+    res = verify.Pair(image, entry, code, rec, sig, {at["exit"]: Signature(0, [4])}).prove()
+    assert res.verdict == equiv.PROVEN, res.reason
+
+
+@pytest.mark.parametrize("src,why", [
+    ("long b[64]; int f(int x) { if (setjmp(b)) return 1; if (x) longjmp(b, 1); return 0; }", "returns twice"),
+    ("void f(int x) { if (x) pthread_exit(0); err_code = 1; }", "unwinding"),
+])
+def test_refused(target, src, why):
+    res = _pair(_build(src, target), src, VOID1).prove()
+    assert res.verdict == equiv.UNSUPPORTED and why in res.reason, (res.verdict, res.reason)
+
+
+def test_call_to_a_cold_part_is_refused(target):
+    src = ('extern void part(void) __asm__("g.cold");\n'
+           '__attribute__((noinline)) void part(void) { abort(); }\n'
+           "void f(int x) { if (x) part(); err_code = x; }")
+    image = _build(src, target)
+    entry, code = image.function_bytes("f")
+    rec = build.recompile(DECLS + "void f(int x) { err_code = x; }", "f", image.arch,
+                          {"err_code": image.symbols["err_code"]}, base=build.recompile_base(image),
+                          abi=contract.abi_of(image))
+    res = verify.Pair(image, entry, code, rec, VOID1, {}).prove()
+    assert res.verdict == equiv.UNSUPPORTED and "cold part" in res.reason, (res.verdict, res.reason)
+
+
+# A function with a split-off cold part, written out: the part reads a register only the parent sets (r8d /
+# w9), so it is no function of its arguments.
+SPLIT = {
+    "x86_64-elf": """
+.text
+.globl f
+.type f,@function
+f:  movl $5, %r8d
+    testl %edi, %edi
+    js {part}
+    leal 1(%rdi), %eax
+    retq
+.size f, .-f
+{symbol}
+{part}:
+    movl %r8d, err_code(%rip)
+    callq abort@PLT
+{size}
+""",
+    "aarch64-elf": """
+.text
+.globl f
+.type f,%function
+f:  mov w9, #5
+    tbnz w0, #31, {part}
+    add w0, w0, #1
+    ret
+.size f, .-f
+{symbol}
+{part}:
+    adrp x8, err_code
+    str w9, [x8, :lo12:err_code]
+    bl abort
+{size}
+""",
+}
+
+
+def _split_asm(target: str, part: str, symbol: bool) -> str:
+    kind = "%function" if target == "aarch64-elf" else "@function"
+    return SPLIT[target].format(part=part, symbol=f".type {part},{kind}" if symbol else "",
+                                size=f".size {part}, .-{part}" if symbol else "")
+
+
+def test_own_cold_part_is_executed(target):
+    image = _build(_split_asm(target, "f.cold", True), target, suffix=".s")
+    good = "int f(int x) { if (x < 0) { err_code = 5; abort(); } return x + 1; }"
+    pair = _pair(image, good, INT1)
+    assert pair.parts
+    res = pair.prove()
+    assert res.verdict == equiv.PROVEN, res.reason
+    assert pair.fuzz(60).ok
+    res = _pair(image, good.replace("= 5", "= 6"), INT1).prove()
+    assert res.verdict == equiv.COUNTEREXAMPLE, (res.verdict, res.reason)
+
+
+def test_jump_to_an_unnamed_noreturn_fragment_is_refused(target):
+    """No symbol says where the jump lands: it may be a cold part of this function, not a tail call."""
+    image = _build(_split_asm(target, ".Lfragment", False), target, suffix=".s")
+    res = _pair(image, "int f(int x) { if (x < 0) abort(); return x + 1; }", INT1).prove()
+    assert res.verdict == equiv.UNSUPPORTED and "not known to be a function" in res.reason, (res.verdict, res.reason)
+
+
+@pytest.mark.parametrize("target", list(ARCHES))
+def test_gcc_cold_part(target):
+    if not shutil.which(GCC[ARCHES[target].name]):
+        pytest.skip("no gcc for this target")
+    src = "int f(int x) { if (x < 0) { note(s_a); err_code += 2; } return x + 1; }"
+    image = _build(src, target, compiler="gcc")
+    pair = _pair(image, src, INT1)
+    if target == "x86_64-elf":
+        assert pair.parts, "gcc did not split the function"
+    res = pair.prove()
+    assert res.verdict == equiv.PROVEN, res.reason
+    assert pair.fuzz(60).ok
+    res = _pair(image, src.replace("+= 2", "+= 3"), INT1).prove()
+    assert res.verdict not in (equiv.PROVEN, equiv.BOUNDED), (res.verdict, res.reason)

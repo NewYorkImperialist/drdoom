@@ -20,7 +20,7 @@ import dataclasses
 import random
 from dataclasses import dataclass, field
 
-from drdoom import binfmt, build, equiv, replay
+from drdoom import binfmt, build, equiv, noreturn, replay
 from drdoom.arch import Arch
 from drdoom.symex import Signature
 
@@ -151,8 +151,11 @@ RETRY_STEPS = 64 * 200_000      # steps for the slower version when only one ret
 class Pair:
     def __init__(self, original: binfmt.Image, entry: int, code: bytes, rec: build.Recompiled,
                  sig: Signature, callee_sigs: dict[int, Signature], name: str = "",
-                 floats: replay.FloatLayout | None = None):
-        """floats: where the float values are (float_layout); needed for TESTED when `sig` or a callee has one."""
+                 floats: replay.FloatLayout | None = None, analysis: noreturn.Analysis | None = None):
+        """analysis: noreturn.py's analysis of `original` (default: one over the image's symbols): where the
+        proof and the concrete runs end a path, and which cold parts belong to the function.
+
+        floats: where the float values are (float_layout); needed for TESTED when `sig` or a callee has one."""
         self.original = original
         self.floats = floats
         self.arch: Arch = original.arch
@@ -167,7 +170,11 @@ class Pair:
         self.segments = [(s.addr, s.data) for im in images for s in im.segments if not s.writable]
         self.fixed = ([(a, a + len(d)) for im in images for a, d in im.rodata]
                       + [(s.addr, s.addr + len(s.data)) for im in images for s in im.segments if s.executable])
+        # An image with no function table (a hand-built one): every call returns, as with no analysis.
+        self.ends = noreturn.PathEnds(original, analysis) if getattr(original, "functions", None) is not None else None
+        self.parts = self.ends.cold_parts(entry) if self.ends else ()
         self.code_ranges = [(entry, entry + len(code)), (rec.base, rec.base + len(rec.code))]
+        self.code_ranges += [(a, a + len(d)) for a, d in self.parts]
         # Where a store crashes on hardware: read-only data, and every segment that isn't writable while the
         # code runs (code, __DATA_CONST, RELRO), including slots whose loaded value is unknown.
         self.readonly = ([(a, a + len(d)) for im in images for a, d in im.rodata if d]
@@ -179,11 +186,12 @@ class Pair:
         """timeout_ms: wall-clock backstop only; rlimit: the final query's work budget (equiv.check)."""
         return equiv.check(
             self.arch,
-            equiv.Version(self.code, self.entry, f"original {self.name}"),
+            equiv.Version(self.code, self.entry, f"original {self.name}", self.parts),
             equiv.Version(self.rec.code, self.rec.base, f"recovered {self.name}"),
             self.sig, self.callee_sigs,
             rodata=binfmt.merged_rodata(self.original, self.rec.image),
             timeout_ms=timeout_ms, loop_bound=loop_bound, readonly=self.readonly, rlimit=rlimit,
+            ends=self.ends,
         )
 
     def run(self, sc: replay.Scenario) -> tuple[list[str], bool]:
@@ -219,7 +227,7 @@ class Pair:
 
     def _execute(self, sc: replay.Scenario, count_visits: bool = False) -> tuple[replay.Run, replay.Run]:
         kw = dict(protect=self.code_ranges, fixed=self.fixed, readonly=self.readonly, count_visits=count_visits,
-                  floats=self.floats)
+                  floats=self.floats, never_returns=self.ends.stops_at if self.ends else None)
         ra = replay.execute(self.arch, self.segments, self.entry, sc, self.callee_sigs, self.callees, **kw)
         rb = replay.execute(self.arch, self.segments, self.rec.base, sc, self.callee_sigs, self.callees, **kw,
                             side="recompiled")
