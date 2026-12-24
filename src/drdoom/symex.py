@@ -240,8 +240,14 @@ class Inputs:
     """Symbolic inputs shared by both versions: entry registers, initial memory, callee results."""
 
     def __init__(self, arch: Arch, rodata: list[tuple[int, bytes]], stack_max: int = 0x10000,
-                 readonly: list[tuple[int, int]] | None = None):
+                 readonly: list[tuple[int, int]] | None = None, placement=None,
+                 images: list[tuple[int, int]] | None = None):
+        """placement: placement.Placement, the recompiled code's own sections at symbolic addresses
+        (assumption A16; None: at drdoom's addresses, given as rodata like the original's). images: the
+        original's segments (equiv.check's `images`), where A16 puts none of the C's own sections."""
         self.arch = arch
+        self.placement = placement
+        self.images = _merge_ranges(list(images or []))
         self.regs = register_table(arch)
         self.named: dict[str, z3.BitVecRef] = {}
         self._byte_owner: dict[int, tuple[z3.BitVecRef, int]] = {}
@@ -495,7 +501,13 @@ class Memory:
         # already have equal sorts, 64-bit addresses and 8-bit bytes), without the wrapper's checks. Python
         # evaluates `a == sa` as sa.__eq__(a) when sa is a numeral and a is not (BitVecNumRef subclasses
         # BitVecRef), so the operands are swapped then, as z3.If(a == sa, ...) would have them.
-        expr = self._base_byte(a, concrete)
+        expr = self._overlay(a, base, off, self._base_byte(a, concrete))
+        self._bytes[a.get_id()] = (a, expr)
+        return expr
+
+    def _overlay(self, a: z3.BitVecRef, base, off: int, expr: z3.BitVecRef) -> z3.BitVecRef:
+        """`expr` (the byte at `a` before this Memory's stores; `base`, `off`: `_split(a)`) with the stores
+        laid over it."""
         ctx = a.ctx
         cref, aa = ctx.ref(), a.as_ast()
         for sa, sv, (sbase, soff) in self.stores:     # oldest first, so the newest ends up outermost
@@ -508,7 +520,6 @@ class Memory:
             else:
                 c = z3.BoolRef(_z3c.Z3_mk_eq(cref, aa, sa.as_ast()), ctx)
             expr = z3.BitVecRef(_z3c.Z3_mk_ite(cref, c.as_ast(), sv.as_ast(), expr.as_ast()), ctx)
-        self._bytes[a.get_id()] = (a, expr)
         return expr
 
     def _base_byte(self, a: z3.BitVecRef, concrete: int | None) -> z3.BitVecRef:
@@ -517,6 +528,16 @@ class Memory:
                 v = self.inputs.rodata_value(concrete)
                 if v is not None:
                     return z3.BitVecVal(v, 8)
+            pl = self.inputs.placement
+            if pl is not None and concrete is None and pl.mentions_own(a):
+                v = pl.view(a, self.base)
+                if v is not None:
+                    return v                # the C's own read-only data, wherever it is placed
+                # An address computed from an own address in another shape (`movl $.L.str` then a cmov:
+                # review finding 6): the C's read-only data there as placed, else initial memory. Addresses
+                # not computed from own addresses (the original's tables, pointers) read initial memory even
+                # where an own section may sit: in both versions alike, so that only adds differences.
+                return pl.chain(a, z3.Select(self.base, a))
             return z3.Select(self.base, a)
         inp = self.inputs
         sp_call, fresh = self.below
@@ -552,8 +573,42 @@ class Memory:
         return z3.If(below, z3.Select(fresh, a), expr)
 
     def load(self, a: z3.BitVecRef, nbytes: int) -> z3.BitVecRef:
+        pl = self.inputs.placement
+        if pl is not None and self.prev is None and nbytes in (4, 8):
+            a = simplify(a)
+            if not z3.is_bv_value(a) and pl.mentions_own(a) and self._stores_miss_own():
+                # An aligned word of the C's own read-only data as one term (a jump table entry is
+                # `entry + own_text_shift`, which the jump's enumeration can take apart).
+                w = pl.view_word(a, nbytes)
+                if isinstance(w, tuple):        # (inside the section, the word there)
+                    inside, word = w
+                    # Outside the section (or straddling its end): initial memory, unconstrained there, under
+                    # the stores made so far (review finding 1: they may hit exactly that address).
+                    rest = []
+                    for i in range(nbytes):
+                        ai = simplify(a + i)
+                        rest.append(self._overlay(ai, *_split(ai), z3.Select(self.base, ai)))
+                    return simplify(z3.If(inside, word, join_bytes(rest)))
+                if w is not None:
+                    return w
         parts = [self.byte(a + i) for i in range(nbytes)]
         return join_bytes(parts)
+
+    def _stores_miss_own(self) -> bool:
+        """Every store so far is in the stack window or at a constant address in the original's image, where
+        A16 puts none of the C's own sections (so a load from those sections sees their contents)."""
+        inp = self.inputs
+        for _, _, (base, off) in self.stores:
+            if base is None:
+                if not any(lo <= off < hi for lo, hi in inp.images):
+                    return False
+            elif base == inp.sp0.get_id():
+                off = off - 2**64 if off >= 2**63 else off
+                if not -inp.stack_max <= off < STACK_ABOVE:
+                    return False
+            else:
+                return False
+        return True
 
 
 def sp_offset(a: z3.BitVecRef, sp0: z3.BitVecRef) -> int | None:
@@ -1038,8 +1093,13 @@ class Executor:
                  assume: list[z3.BoolRef] | None = None, loop_bound: int = 0, ret_two_regs: bool = False,
                  site_sigs: dict[int, Signature] | None = None,
                  call_refusal: "Callable[[int], str | None] | None" = None, ends=None,
-                 self_sig: Signature | None = None, self_target: int | None = None, self_mode: str = "call"):
-        """self_sig, self_target, self_mode: a call to this code's own entry (equiv.py, assumption A15).
+                 self_sig: Signature | None = None, self_target: int | None = None, self_mode: str = "call",
+                 placement=None):
+        """placement: placement.Placement when this is the recompiled code whose own sections are placed
+        (assumption A16): its constants and direct addresses that are addresses in its own sections are read as
+        placed there (drdoom's address plus the section's variable).
+
+        self_sig, self_target, self_mode: a call to this code's own entry (equiv.py, assumption A15).
         "call": an ordinary call event, to self_target (the ORIGINAL's entry, in both versions) with signature
         self_sig; what equiv must then check is recorded (self_calls, writes_above, abi_breaks). "inline": the
         call is executed like a jump, and the matching return comes back here (bounded by loop_bound).
@@ -1103,13 +1163,26 @@ class Executor:
         self.max_steps = max_steps
         self._undefined = 0             # undefined values made so far (sleigh_fixes.UNDEFINED)
         self.float_ops = 0              # floating-point P-code ops executed (equiv picks its solver by it)
+        self.placement = placement
+        self._moved: Program | None = None      # the code in placement's third link
+        self._out_shift: tuple | None = None    # (output varnode, section) of the op being stepped
+        if placement is not None and placement.text is not None:
+            if placement.moved_program is None:     # one per proof: lifting contexts are slow to make
+                t = placement.layout.sections[placement.text]
+                placement.moved_program = Program(program.arch, placement.layout.moved_code, program.base + t.delta)
+            self._moved = placement.moved_program
 
     # ---- varnode access
     def _space(self, vn) -> str:
         return vn.space.name
 
-    def read(self, st: State, vn) -> z3.BitVecRef:
+    def read(self, st: State, vn, shift: int | None = None) -> z3.BitVecRef:
+        """shift: the own section (placement) the varnode's constant or direct address lies in."""
         space = self._space(vn)
+        if shift is not None and space == "ram":
+            return st.mem.load(z3.BitVecVal(vn.offset, 64) + self.placement.shifted(shift, 64), vn.size)
+        if shift is not None and space == "const":
+            return z3.BitVecVal(vn.offset, vn.size * 8) + self.placement.shifted(shift, vn.size * 8)
         if space == "const":
             return z3.BitVecVal(vn.offset, vn.size * 8)
         if space == "register":
@@ -1160,6 +1233,8 @@ class Executor:
             target = st.uniq
         elif space == "ram":            # a store to a fixed address (e.g. x86 RIP-relative)
             addr = z3.BitVecVal(vn.offset, 64)
+            if self._out_shift is not None and vn is self._out_shift[0]:
+                addr = simplify(addr + self.placement.shifted(self._out_shift[1], 64))
             self._readonly_store(st, addr, vn.size)
             st.mem = st.mem.store(addr, value, vn.size)
             return
@@ -1373,10 +1448,26 @@ class Executor:
 
     # ---- one P-code op
     def step(self, st: State, insn: Insn, op):
+        if self._moved is not None:
+            shifts = self.placement.shifts(insn, self._moved.insn(insn.addr + (self._moved.base - self.p.base)).ops)
+            if any(shifts):
+                sh = shifts[next(i for i, x in enumerate(insn.ops) if x is op)]
+                if sh:
+                    saved = self._out_shift
+                    self._out_shift = (op.output, sh[-1]) if -1 in sh else None
+                    try:
+                        return self._step(st, insn, op, lambda i: self.read(st, op.inputs[i], sh.get(i)))
+                    finally:
+                        self._out_shift = saved
+        return self._step(st, insn, op, None)
+
+    def _step(self, st: State, insn: Insn, op, r):
+        """step(), with `r(i)` reading input i (placed operands shifted: step)."""
         o = op.opcode
         ins = op.inputs
         out = op.output
-        r = lambda i: self.read(st, ins[i])  # noqa: E731
+        if r is None:
+            r = lambda i: self.read(st, ins[i])  # noqa: E731
 
         if o == OP.COPY:
             self.write(st, out, r(0))
@@ -1665,6 +1756,8 @@ class Executor:
 
     def _indirect(self, st: State, insn: Insn, target: z3.BitVecRef, tail: bool):
         target = simplify(self._addr64(target))
+        if self._moved is not None:
+            return self._indirect_placed(st, insn, target)
         if z3.is_bv_value(target):
             addr = target.as_long()
             if self.p.contains(addr):
@@ -1703,6 +1796,68 @@ class Executor:
             else:
                 self._extra_exits.append(self._leave(f, z3.BitVecVal(v, 64)))
         return ("fork", forks)
+
+    def _indirect_placed(self, st: State, insn: Insn, target: z3.BitVecRef):
+        """An indirect jump in code whose own sections are placed (A16). A target built from the code's placed
+        address (an own jump table's entry, `entry + own_text_shift`) is enumerated as an offset from it: every
+        target is that offset plus the code's distance, so this covers them all, and each must be in the
+        function. A target not built from it (a pointer, the original's table, a number) is enumerated as
+        before (review finding 12), but may not be in the C's code at drdoom's layout: that is the C's own
+        code only where drdoom links it."""
+        pl = self.placement
+        sec = pl.layout.sections[pl.text]
+        if pl.text in pl.own_vars(target):
+            rel = simplify(target - pl.vars[pl.text])
+            forks = []
+            for v in self._enumerate(st, insn, rel):
+                if not self.p.contains(v):
+                    raise Unsupported(f"indirect jump at {insn.addr:#x} to an address computed from the C's own code "
+                                      "that is not in the function")
+                f = st.fork()
+                f.cond.append(rel == v)
+                self._goto(f, v)                # an offset of drdoom's layout of the placed code
+                forks.append(f)
+            return ("fork", forks)
+
+        def elsewhere(v: int) -> None:
+            if sec.addr <= v < sec.addr + sec.size:
+                raise Unsupported(f"indirect jump at {insn.addr:#x} to {v:#x}, which is the C's own code only where "
+                                  "drdoom links it (an address not computed from the code's own address)")
+
+        if z3.is_bv_value(target):
+            elsewhere(target.as_long())
+            return ("exit", self._leave(st, target))
+        for v in (values := self._enumerate(st, insn, target)):
+            elsewhere(v)
+        forks = []
+        for v in values:
+            f = st.fork()
+            f.cond.append(target == v)
+            self._extra_exits.append(self._leave(f, z3.BitVecVal(v, 64)))
+        return ("fork", forks)
+
+    def _enumerate(self, st: State, insn: Insn, what: z3.BitVecRef) -> list[int]:
+        """The values `what` can take on this path, for an indirect jump (at most 511)."""
+        s = budget(z3.Solver(), ENUM_RLIMIT)
+        s.add(*st.cond)
+        s.add(self._assumptions_for_enum())
+        seen: list[int] = []
+        while len(seen) < 512:
+            t0 = time.monotonic()
+            res = _enum_check(s)
+            secs = time.monotonic() - t0
+            if res == z3.unsat:
+                break
+            if res != z3.sat:
+                why = ("the wall-clock backstop fired: depends on machine load, not reproducible"
+                       if hit_backstop(s, secs) else f"{res}, work budget {ENUM_RLIMIT:,} units")
+                raise Unsupported(f"jump-table targets at {insn.addr:#x}: the solver gave up ({why})")
+            v = s.model().eval(what, model_completion=True).as_long()
+            seen.append(v)
+            s.add(what != v)
+        if len(seen) >= 512:
+            raise Unsupported("unbounded indirect jump")
+        return seen
 
     def _assumptions_for_enum(self):
         return z3.And(*self.assume) if self.assume else z3.BoolVal(True)
@@ -1886,7 +2041,10 @@ class Executor:
     def _return_inlined(self, st: State, target: z3.BitVecRef):
         """The return of an inlined activation: it must go back to its caller."""
         back = st.returns[-1]
-        if self._feasible(st, target != back):
+        pl = self.placement
+        # The return address the call left is the placed code's (the pushed or linked constant is placed).
+        expect = (z3.BitVecVal(back, 64) + pl.vars[pl.text]) if self._moved is not None else back
+        if self._feasible(st, target != expect):
             raise Unsupported("an unrolled recursive call may not return to its caller (its return address may be "
                               "overwritten, e.g. by a callee that can reach the frame)")
         st.returns = st.returns[:-1]
@@ -2393,6 +2551,13 @@ class Executor:
     def _readonly_store(self, st: State, addr: z3.BitVecRef, n: int) -> None:
         """Record when this n-byte store hits read-only data or code: a crash on hardware, where the
         model would otherwise let it overwrite bytes the proof assumes never change."""
+        # The C's own read-only sections as placed, for both versions: as with the unplaced proof's `readonly`,
+        # both run in one program that holds the original and the recompiled code.
+        placed = self.inputs.placement.readonly_spans() if self.inputs.placement is not None else []
+        if placed and not self._off_placed(addr, n):
+            hit = simplify(z3.Or(*[z3.ULT(addr - (start - (n - 1)), size + n - 1) for start, size in placed]))
+            if not z3.is_false(hit):
+                st.ro_faults.append((hit, len(st.events)))
         ranges = self.inputs.readonly
         if not ranges:
             return
@@ -2412,6 +2577,17 @@ class Executor:
         hit = simplify(z3.Or(*[z3.ULT(addr - start, size) for start, size in spans]))
         if not z3.is_false(hit):
             st.ro_faults.append((hit, len(st.events)))
+
+    def _off_placed(self, addr: z3.BitVecRef, n: int) -> bool:
+        """A store that A16 keeps off the C's own sections: in the stack window or just above it (A2), or at a
+        constant address inside the original's image."""
+        base, off = _split(addr)
+        if base is not None and base == self._sp_base:
+            off = off - 2**64 if off >= 2**63 else off
+            return -self.inputs.stack_max <= off and off + n <= STACK_ABOVE
+        if base is None:
+            return any(lo <= off and off + n <= hi for lo, hi in self.inputs.images)
+        return False
 
     def _may_point_into_frame(self, st: State, v: z3.BitVecRef) -> bool:
         """Whether v could be an address in this function's stack window on this path. Values not

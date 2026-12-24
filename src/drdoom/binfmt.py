@@ -68,6 +68,36 @@ class Image:
     # [(address, size)] of code bytes the loader rewrites with an address that moves with the image (text
     # relocations, written here at the link address): an absolute operand there is not a plain number.
     moving: tuple[tuple[int, int], ...] = ()
+    # Every 8-byte slot the loader rewrites with an address that moves with the image (ELF RELATIVE, Mach-O
+    # rebases), code or data, written here at the link address: a word there is a pointer, not a number.
+    relocated: frozenset[int] = frozenset()
+    # [lo, hi) of the sections that hold the program's own data (constants, strings, tables, variables), not
+    # the loader's tables (.dynsym, .rela.dyn, .hash, .dynamic, notes, unwind tables, the GOT), whose words
+    # include every exported symbol's address as a number. Read from the section headers.
+    program_data: tuple[tuple[int, int], ...] = ()
+
+    def holds_plain(self, value: int, width: int) -> bool:
+        """Whether the original's read-only program data holds `value` as a plain number: a `width`-byte word
+        (4 or 8) at an address aligned to its width, inside program_data, and in no slot the loader relocates.
+        A search of the bytes, per value asked (callers ask only about a few)."""
+        if not 0 <= value < 1 << (8 * width):
+            return False
+        needle = value.to_bytes(width, "little")
+        for addr, data in self.rodata:
+            i = data.find(needle)
+            while i >= 0:
+                a = addr + i
+                if a % width == 0 and self._in_program_data(a, width) and not self._relocated_at(a, width):
+                    return True
+                i = data.find(needle, i + 1)
+        return False
+
+    def _in_program_data(self, a: int, n: int) -> bool:
+        i = bisect.bisect_right(self.program_data, (a, float("inf"))) - 1
+        return i >= 0 and self.program_data[i][0] <= a and a + n <= self.program_data[i][1]
+
+    def _relocated_at(self, a: int, n: int) -> bool:
+        return any(s in self.relocated for s in range(a - 7, a + n))
 
     def read(self, addr: int, n: int) -> bytes:
         for s in self.segments:
@@ -588,7 +618,22 @@ def _load_elf(path: Path, b: lief.ELF.Binary, arch: Arch) -> Image:
         if sym.type == lief.ELF.Symbol.TYPE.FUNC and sym.value and sym.size:
             funcs[sym.name] = Function(sym.name, sym.value, sym.size)
     return Image(path, arch, segs, rodata, funcs, syms, "elf",
-                 fixed=b.header.file_type == lief.ELF.Header.FILE_TYPE.EXEC, moving=moving)
+                 fixed=b.header.file_type == lief.ELF.Header.FILE_TYPE.EXEC, moving=moving,
+                 relocated=frozenset(resolved), program_data=_elf_program_data(b))
+
+
+# The loader's sections and unwind tables among an ELF's allocated, non-code PROGBITS sections.
+_ELF_NOT_PROGRAM_DATA = (".eh_frame", ".gcc_except_table", ".note", ".got", ".dynamic", ".interp")
+
+
+def _elf_program_data(b: lief.ELF.Binary) -> tuple[tuple[int, int], ...]:
+    """Image.program_data of an ELF: its allocated, non-code PROGBITS sections that hold the program's data
+    (.rodata, .data.rel.ro, .data, ...), not the loader's (.dynsym, .rela.dyn and .hash are not PROGBITS)."""
+    F = lief.ELF.Section.FLAGS
+    return tuple(_merge((s.virtual_address, s.virtual_address + s.size) for s in b.sections
+                        if s.type == lief.ELF.Section.TYPE.PROGBITS and s.flags & F.ALLOC.value
+                        and not s.flags & F.EXECINSTR.value and s.size
+                        and not s.name.startswith(_ELF_NOT_PROGRAM_DATA)))
 
 
 def _in_code(segs: list[Segment], slots) -> tuple[tuple[int, int], ...]:
@@ -691,7 +736,21 @@ def _load_macho(path: Path, b: lief.MachO.Binary, arch: Arch) -> Image:
     pie = bool(b.header.flags & 0x200000)                 # MH_PIE
     return Image(path, arch, segs, rodata, funcs, syms, "macho",
                  fixed=b.header.file_type == lief.MachO.Header.FILE_TYPE.EXECUTE and not pie,
-                 moving=_in_code(segs, resolved))
+                 moving=_in_code(segs, resolved), relocated=frozenset(resolved),
+                 program_data=_macho_program_data(b))
+
+
+# Mach-O sections that hold code, the loader's pointers or unwind tables rather than the program's data.
+_MACHO_NOT_PROGRAM_DATA = ("__text", "__stubs", "__stub_helper", "__auth_stubs", "__unwind_info", "__eh_frame",
+                           "__got", "__la_symbol_ptr", "__auth_got", "__nl_symbol_ptr")
+
+
+def _macho_program_data(b: lief.MachO.Binary) -> tuple[tuple[int, int], ...]:
+    """Image.program_data of a Mach-O: its sections but code, stubs, GOTs and unwind tables. The program's
+    constants sit in __TEXT,__const, inside the executable segment, so sections are picked by name."""
+    return tuple(_merge((s.virtual_address, s.virtual_address + s.size) for seg in b.segments
+                        if seg.name != "__LINKEDIT" for s in seg.sections
+                        if s.size and s.name not in _MACHO_NOT_PROGRAM_DATA))
 
 
 # Comments, string and character literals (skipped), and integer literals (checked).

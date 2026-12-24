@@ -488,10 +488,22 @@ A proof is only as good as what it rests on. DrDoom assumes:
   0x800 * 4`, or an address of its own object plus a constant): every constant the
   recompiled code computes that falls in the image counts, except what is computed
   from the original's symbols (DrDoom links the recompiled code a second time with
-  those moved, and sees what moves). A constant added to such an address only at run
-  time is not seen. The other way round, C that names a symbol where the original uses the
-  same value as a plain number (also one it compares with in pieces) is sent back too,
+  those moved, and sees what moves). Where the image can move, the words of the C's
+  own read-only data (its constant tables) are checked the same way. The other way
+  round, C that names a symbol where the original uses the same value as a plain
+  number (also one it compares with in pieces, or holds in a table) is sent back too,
   unless the image can't move (an x86-64 non-PIE executable).
+- The recompiled C's own objects (its code, constants, string literals, jump tables,
+  static variables) may sit anywhere a linker can put them, and the proof covers every
+  such place, not just the one DrDoom links them at (assumption A16): each output
+  section of the C's link gets an unknown distance from DrDoom's address for it,
+  aligned as the section requires, within the reach of the code model clang compiled
+  for, and clear of the original's segments, of the stack and of the C's other
+  sections. DrDoom learns which values are addresses of the C's own objects by linking
+  the C a third time with each section moved by its own distance. C that matches the
+  original only at DrDoom's layout (say, its own buffer's address plus a number chosen
+  at run time, which lands on a global of the original there) is sent back. The
+  original's symbols that the C names stay where the original has them.
 - The stack pointer is ABI-aligned on entry, and that is all that is assumed of where
   it is: the 64 KiB below it (the function's frame, as DrDoom takes it) and the 64 KiB
   above it (the caller's frame and stack arguments) don't wrap around either end of
@@ -703,7 +715,7 @@ hidden pointer, a frame the two versions lay out differently), that covers:
   `sqdmlsl`, and `sqdmulh` and `sqrdmulh` by element).
 
 Certificates refer to "the assumptions in drdoom/equiv.py": that file's docstring lists
-them, numbered A1-A15, in the prover's own terms.
+them, numbered A1-A16, in the prover's own terms.
 
 The proof is about the recovered C **as compiled by clang with the recorded
 flags**. A different compiler, different flags, or undefined behavior that another
@@ -730,13 +742,19 @@ a function proven equal can still be badly named.
 > And calls and jumps to GCC's `.cold` parts are refused by their name, so in a stripped
 > binary, where that name is gone and Ghidra turns the cold part into a function of its
 > own (`FUN_...`), the refusal doesn't see it.
-> In an x86-64 program loaded at a fixed address, a number in the recovered C can equal
-> the address of something in the original. DrDoom tells the two apart by linking the C a
-> second time with its symbols moved. Two cases get past that: an address of the C's own
-> plus a constant chosen at run time (`k[(x*x+x)&1]`), and numbers kept in the C's own
-> read-only data. In both, the C can be PROVEN equal while it uses a number where the
-> original used an address, or the reverse (`tests/test_x86_literals.py` keeps the first
-> as an expected failure).
+> A number in the recovered C can equal the address of something in the original. DrDoom
+> tells the two apart by linking the C again with the original's symbols moved, and
+> places the C's own sections symbolically (A16), which three cases still get past, all
+> needing deliberately crafted C. Where the image can move (a shared library, a dylib or
+> a PIE), two numbers, neither of them an address, added at run time to make one
+> (`(A + 2**32) + t[(x*x+x)&1]` with `t[0] = -2**32`) are not seen: closing that needs the
+> original image at an unknown base too (`tests/test_x86_literals.py` keeps it as an
+> expected failure). Each output section of the C's link gets one unknown distance, not
+> each input section: the linker merges the C's constants and string literals into one
+> section, so the proof takes the distance between a string literal and a constant
+> table as fixed, though a real link may place them apart (C that computes with that
+> distance can be PROVEN). And the C's tables are checked for numbers only in aligned
+> 4- and 8-byte words.
 > Details: `spike/SOUNDNESS-AUDIT.md`, `spike/SEMANTICS-VALIDATION.md`, `spike/review/`
 > and the status table in `spike/launch/READINESS.md`.
 
