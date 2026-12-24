@@ -21,7 +21,7 @@ import pytest
 
 from drdoom import build, equiv, pipeline
 from drdoom.scribe import Callee, ScribeRequest, ScribeResult
-from drdoom.equiv import BOUNDED, COUNTEREXAMPLE, PROVEN, UNSUPPORTED
+from drdoom.equiv import BOUNDED, COUNTEREXAMPLE, PROVEN, UNKNOWN, UNSUPPORTED
 from drdoom.symex import Signature as S
 from tests.helpers import _pair, original, prove, prove_and_replay
 
@@ -236,9 +236,13 @@ MIX_REC = H + "unsigned mix(unsigned n) { if (n == 0) return 0; return (mix(n - 
 
 @pytest.mark.parametrize("target", ELF)
 def test_loop_original_against_a_recursive_rewrite(target):
+    """BOUNDED is a claim about the original's trips (loops-redteam F1b). clang's loop runs once for
+    n = 0xffffffff (its trip count n + 1 wraps to 0; i <= n never fails there, and a loop with no side effects
+    may be assumed to end), where the recursive rewrite recurses n deep: no bound for the original covers what
+    the rewrite does, so no claim (it was BOUNDED, leaving those inputs out). A difference is still found."""
     orig = original(MIX_LOOP, target)
     r = _pair(orig, "mix", MIX_REC, INT1, {}, []).prove(loop_bound=2)
-    assert r.verdict == BOUNDED, (r.verdict, r.reason)
+    assert r.verdict == UNKNOWN and "loops past the loop bound" in r.reason, (r.verdict, r.reason)
     r = _pair(orig, "mix", MIX_REC.replace("return 0;", "return 1;"), INT1, {}, []).prove(loop_bound=2)
     assert r.verdict == COUNTEREXAMPLE, (r.verdict, r.reason)
 

@@ -1684,6 +1684,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     k_b, orig_bound = k, None
     if ex_b.cuts and paths_a and paths_b:
         orig_bound = _original_bound(assume, paths_a, ex_b.cuts, k, timeout_ms)
+        rung = (ex_b, paths_b, k_b, orig_bound)
         while orig_bound[0] != k and k_b < MAX_RECOVERED_BOUND:
             kb2 = 2 * k_b + 1
             ex_b2 = _Executor(Program(arch, b.code, b.base, b.parts), inputs, "B", callee_sigs, assume=assume,
@@ -1701,6 +1702,10 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                 break
             ex_b, paths_b, k_b = ex_b2, paths_b2, kb2
             orig_bound = _original_bound(assume, paths_a, ex_b.cuts, k, timeout_ms) if ex_b.cuts else (k, "", False, None)
+        if orig_bound[0] is None:
+            # No bound for the original either way: the query at the rung's own bound, smaller, can still find a
+            # counterexample (and its UNKNOWN reads the same).
+            ex_b, paths_b, k_b, orig_bound = rung
     cuts = ex_a.cuts + ex_b.cuts
     facts = list(dict.fromkeys(line for t in sorted(ex_a.noreturn_targets | ex_b.noreturn_targets)
                                for line in ends.why(t)))
