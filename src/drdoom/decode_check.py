@@ -544,16 +544,50 @@ _X86_NP = frozenset("ldmxcsr stmxcsr emms fxsave fxsave64 fxrstor fxrstor64 xsav
 _X86_LEGACY = frozenset(b"\x66\xf2\xf3\xf0\x2e\x36\x3e\x26\x64\x65\x67")
 
 
+def _x86_prefix_bytes(raw: bytes) -> tuple[bytes, int | None, int | None]:
+    """(the legacy prefixes, the REX byte or None, the byte after them or None)."""
+    i = 0
+    while i < len(raw) and raw[i] in _X86_LEGACY:
+        i += 1
+    rex = raw[i] if i < len(raw) and 0x40 <= raw[i] <= 0x4f else None
+    j = i + (rex is not None)
+    return raw[:i], rex, raw[j] if j < len(raw) else None
+
+
 def _x86_np_prefix(raw: bytes) -> int | None:
     """The first 66/F2/F3 among the legacy prefixes in front of a 0F opcode (no VEX/EVEX), or None."""
-    i, seen = 0, None
-    while i < len(raw) and raw[i] in _X86_LEGACY:
-        if seen is None and raw[i] in (0x66, 0xf2, 0xf3):
-            seen = raw[i]
-        i += 1
-    if i < len(raw) and 0x40 <= raw[i] <= 0x4f:
-        i += 1
-    return seen if i < len(raw) and raw[i] == 0x0f else None
+    legacy, _, op = _x86_prefix_bytes(raw)
+    return next((b for b in legacy if b in (0x66, 0xf2, 0xf3)), None) if op == 0x0f else None
+
+
+# Prefix patterns where SLEIGH and the CPU disagree though both decoders print the same thing
+# (decode-check-review2.md):
+# * 0x67 (32-bit addresses): SLEIGH sign-extends a register-based address where the CPU zero-extends it (G1),
+#   and its string instructions and LOOP keep the upper halves of RSI/RDI/RCX, which the CPU clears (G2).
+#   Allowed where it does nothing: lea (SLEIGH zero-extends there), NOPs, and a direct call or jmp (the linker
+#   rewrites `call *foo@GOTPCREL(%rip)` into `67 e8 rel32`).
+# * Two or more 0x66: SLEIGH toggles the operand size at each one, the CPU sees one; the width check misses the
+#   forms whose width doesn't show in the text (`66 66 d1 e0`: SHL EAX,0x1 to SLEIGH, shl ax to the CPU; push
+#   imm, leave, enter) (G4). Allowed on NOPs (clang's padding `66 66 2e 0f 1f 84 ...`), on call (the TLS
+#   sequence `66 66 48 e8`) and with REX.W, which fixes the size at 64 bits for both (lld's TLS relaxation
+#   `66 66 66 64 48 8b 04 25`).
+# * 66/F2/F3 or REX in front of VEX (C4, C5) or EVEX (62): #UD (Intel SDM vol. 2, 2.3.2); SLEIGH's 66 toggle
+#   cancels for two and LLVM accepts any number (G5).
+_X86_67_OK = frozenset("lea nop".split())
+
+
+def _x86_prefix_rules(raw: bytes, g: _Llvm) -> str | None:
+    legacy, rex, op = _x86_prefix_bytes(raw)
+    if op in (0xc4, 0xc5, 0x62) and (rex is not None or any(b in (0x66, 0xf2, 0xf3) for b in legacy)):
+        what = f"{rex:02x} (REX)" if rex is not None else next(f"{b:02x}" for b in legacy if b in (0x66, 0xf2, 0xf3))
+        return f"it has a {what} prefix in front of a VEX or EVEX prefix (#UD in the Intel SDM)"
+    if 0x67 in legacy and g.mnem not in _X86_67_OK and not (g.mnem in ("call", "jmp") and op in (0xe8, 0xe9, 0xeb)):
+        return ("it has a 0x67 (32-bit address) prefix, which SLEIGH models otherwise than the CPU (it sign-extends "
+                "the address, or keeps the upper halves of RSI, RDI and RCX)")
+    if legacy.count(0x66) >= 2 and g.mnem not in ("nop", "call") and not (rex is not None and rex & 0x08):
+        return ("it has 0x66 twice, which SLEIGH reads as two operand-size changes and the CPU as one (a 32-bit "
+                "operation to SLEIGH, 16-bit to the CPU)")
+    return None
 
 
 def _reserved(arch, sl, g: _Llvm, raw: bytes = b"") -> str | None:
@@ -572,7 +606,7 @@ def _reserved(arch, sl, g: _Llvm, raw: bytes = b"") -> str | None:
         return "it moves into CS, which raises #UD"
     if g.mnem in _X86_NP and (pre := _x86_np_prefix(raw)) is not None:
         return f"it has a {pre:02x} prefix on {g.mnem}, which allows none (#UD in the Intel SDM)"
-    return None
+    return _x86_prefix_rules(raw, g)
 
 
 def check_programs(progs: Sequence) -> list[list[Problem]]:

@@ -125,6 +125,45 @@ def test_x86_prefix_on_no_prefix_instructions(hexbytes):
     assert len(p) == 1 and "which allows none" in p[0].why
 
 
+@pytest.mark.parametrize("hexbytes", [
+    "678b07",                     # G1: mov eax, [edi]: SLEIGH sign-extends the address, the CPU zero-extends it
+    "67488b0437", "67418b00",     # [edi+esi], [r8d]
+    "67a4", "67f3ab", "67e200",   # G2: movsb, rep stosd, loop: SLEIGH keeps the upper halves of RSI/RDI/RCX
+])
+def test_x86_address_size_prefix(hexbytes):
+    p = problems(X86_64, hexbytes)
+    assert len(p) == 1 and "0x67" in p[0].why
+
+
+@pytest.mark.parametrize("hexbytes", [
+    "6666d1e0", "66666a05", "6666c9", "6666c8080000",   # G4: shl by 1, push imm8, leave, enter
+    "6666416a05",                                       # REX without W leaves the size to the prefixes
+])
+def test_x86_doubled_operand_size_prefix_without_a_width(hexbytes):
+    p = problems(X86_64, hexbytes)
+    assert len(p) == 1 and "0x66 twice" in p[0].why
+
+
+@pytest.mark.parametrize("hexbytes", ["6666c5f97ec0", "666666 66c5f97ec0".replace(" ", ""), "2e6666c5f97ec0",
+                                      "6666c4e1f97ec0", "6666c5f877", "6666c4e27d5807"])
+def test_x86_prefix_in_front_of_vex(hexbytes):
+    """G5: 66 before VEX is #UD; SLEIGH's toggle cancels for two, and LLVM accepts any number."""
+    p = problems(X86_64, hexbytes)
+    assert len(p) == 1 and "in front of a VEX" in p[0].why
+
+
+@pytest.mark.parametrize("hexbytes", [
+    "67e800000000", "67e900000000",                     # addr32 call/jmp: the linker's GOTPCREL relaxation
+    "67488d0437", "678d0437",                           # lea with 32-bit addresses (SLEIGH zero-extends)
+    "66662e0f1f840000000000", "6766662e0f1f840000000000",  # clang's NOP padding
+    "666648e800000000",                                 # the TLS general-dynamic call
+    "66666664488b042500000000",                         # lld's TLS relaxation (REX.W fixes the size)
+    "66664801f0",                                       # REX.W: 64-bit whatever the 66s
+])
+def test_x86_prefix_patterns_compilers_and_linkers_emit(hexbytes):
+    assert problems(X86_64, hexbytes) == []
+
+
 def test_x86_mov_to_cs():
     probs = problems(X86_64, "8e0e")
     assert len(probs) == 1 and "CS" in probs[0].why
