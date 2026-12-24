@@ -62,6 +62,11 @@ class FuzzReport:
     # nothing there. Then no TESTED either, however many other runs agree (review F3).
     refused: int = 0
     refused_detail: str = ""
+    # Runs that reached a system instruction (replay.LIMIT_MACHINE: a system call, a privileged instruction, a
+    # machine id or counter) and stopped there, and the first one's detail: the emulator runs those as the
+    # kernel, with its own CPU's values, so it can't test them. Then no TESTED either (red team merge-3 F1).
+    machine: int = 0
+    machine_detail: str = ""
     # What the comparison left out that differed between the versions in at least one conclusive run with no
     # difference (replay.skips_that_mattered: replay.SKIP_* keys, in replay.SKIP_ORDER), and the label text of
     # each: what a TESTED verdict then rests on.
@@ -79,9 +84,10 @@ class FuzzReport:
 
     @property
     def enough(self) -> bool:
-        """No difference, enough conclusive runs (MIN_CONCLUSIVE), every float value compared and no run
-        reaching code the prover refused as no C function: TESTED."""
-        return self.ok and self.conclusive >= MIN_CONCLUSIVE and not self.float_blind and not self.refused
+        """No difference, enough conclusive runs (MIN_CONCLUSIVE), every float value compared, no run
+        reaching code the prover refused as no C function and none reaching a system instruction: TESTED."""
+        return self.ok and self.conclusive >= MIN_CONCLUSIVE and not self.float_blind and not self.refused \
+            and not self.machine
 
     def within_bound(self, bound: int) -> bool:
         """Whether the failing run stayed inside a loop bound of `bound` iterations in both versions: then a
@@ -97,6 +103,8 @@ class FuzzReport:
             d["float_blind"] = self.float_blind
         if self.refused:
             d["refused"], d["refused_detail"] = self.refused, self.refused_detail
+        if self.machine:
+            d["machine"], d["machine_detail"] = self.machine, self.machine_detail
         if self.skipped:
             d["skipped"] = list(self.skipped)
         if self.relaxed:
@@ -366,7 +374,11 @@ class Pair:
             return (f"the jump to {addr:#x} is taken for a tail call, but the code there is not a C function of "
                     f"what a call passes (a part of a function split by the compiler, say): it {uses[0]}; the "
                     "prover does not compare that")
-        if unfollowed and not self._names.get(addr):
+        # Code outside the original's executable segments is no part of one of its functions: an external
+        # callee (a function pointer the caller passed, say), which the prover takes for an ordinary C callee
+        # (it asks this only of a constant target, never of a pointer it was given).
+        if unfollowed and not self._names.get(addr) and any(p.base <= addr < p.base + len(p.code)
+                                                             for p in self._programs):
             return (f"the jump to {addr:#x} is taken for a tail call to code with no symbol, which may be a part "
                     "of a function split by the compiler (GCC's cold parts in a stripped binary) that uses values "
                     "its jumper left in registers, flags or stack no call passes; the check for that could not "
@@ -594,6 +606,34 @@ class Pair:
         why = replay.inconclusive_reason(ra, rb) or replay.refused_reason(ra, rb, diffs)
         return ReplayReport(diffs, why is None, "" if why is None else why[1])
 
+    # Bytes of the integer result register (Arch.ret_reg) to watch though the Signature doesn't compare them: set
+    # by the caller (pipeline.check_candidate) when Ghidra's prototype of the original has an integer result
+    # where the C's is a float (source-holes review S2). Two runs that leave different values there agree on
+    # nothing the original's callers read: no TESTED (fuzz).
+    watch_ret: int = 0
+
+    def watched_ret(self, ra: replay.Run, rb: replay.Run) -> str:
+        """Why the watched integer result (watch_ret) rules out TESTED for these two runs, or ""."""
+        n = self.watch_ret
+        if not n or (self.sig.ret_bytes >= n and not self.sig.has_float and not self.sig.sret):
+            return ""
+        r = self.arch.ret_reg
+        m = (1 << (8 * n)) - 1
+        if (ra.regs.get(r, 0) & m) == (rb.regs.get(r, 0) & m):
+            return ""
+        return (f"Ghidra's prototype of the original returns an integer in {r}, where the C returns a "
+                f"floating-point value, and the two versions leave different values there")
+
+    def system_instruction(self) -> str:
+        """The first system instruction in the original's code (its main part, then its cold parts), decoded
+        from each start, and why ("" when none): random testing can't test one even when no run reaches it, and
+        the prover refuses it (replay.LIMIT_MACHINE, red team merge-3 F1)."""
+        for addr, code in ((self.entry, self.code), *self.parts):
+            why = replay.machine_instruction(self.arch, addr, code)
+            if why:
+                return why
+        return ""
+
     @property
     def float_blind(self) -> str:
         """What float value fuzzing leaves uncompared ("" when none)."""
@@ -647,12 +687,17 @@ class Pair:
                     relaxed |= used
                     if self.float_aware and not rep.float_blind:
                         rep.float_blind = replay.uncompared_vectors(self.arch, ra, rb)
+                    if not rep.float_blind:
+                        rep.float_blind = self.watched_ret(ra, rb)
                     skipped |= replay.skips_that_mattered(self.arch, self.sig, ra, rb, self.floats)
             else:
                 rep.inconclusive[why[0]] = rep.inconclusive.get(why[0], 0) + 1
                 if why[0] == replay.LIMIT_REFUSED:
                     rep.refused += 1
                     rep.refused_detail = rep.refused_detail or why[1]
+                elif why[0] == replay.LIMIT_MACHINE:
+                    rep.machine += 1
+                    rep.machine_detail = rep.machine_detail or why[1]
             if diffs:
                 regs = self.floats.args if self.floats is not None else \
                     tuple((r, 8) for r in range(8)) if self.sig.has_float else ()

@@ -92,6 +92,7 @@ def test_used_up_budget_reported_as_canceled_is_not_the_backstop(monkeypatch):
     (seen on copy_bytes' final query at 100M units, after 17 CPU s). Only a check that ran as long as the
     backstop is reported as the backstop."""
     monkeypatch.setattr(equiv, "_main_check", lambda s: z3.unknown)
+    monkeypatch.setattr(equiv, "_pair_check", lambda s: z3.unknown)     # the per-pair split asks through it
     monkeypatch.setattr(z3.Solver, "reason_unknown", lambda s: "canceled")
     r = _check(DOUBLE_A, DOUBLE_B)
     assert r.verdict == UNKNOWN and not r.backstop, (r.reason, r.backstop)

@@ -252,6 +252,7 @@ def test_wrong_double_result_is_never_tested_when_the_prover_gives_up(monkeypatc
     from tests.test_types_from_ir import check
     monkeypatch.setattr(equiv, "_fp_check", lambda s: z3.unknown)
     monkeypatch.setattr(equiv, "_main_check", lambda s: z3.unknown)
+    monkeypatch.setattr(equiv, "_pair_check", lambda s: z3.unknown)     # the per-pair split asks through it
     orig = "double f(double x) { return x / 2; }\n"
     for rec in ("double f(double x) { return x * 7 + 1; }\n", "double f(double x) { return x * 0.5; }\n"):
         rep, _ = check("x86_64-elf", orig, rec, "double f(double x)")
@@ -268,6 +269,7 @@ def test_float_value_left_uncompared_is_unknown_not_tested(monkeypatch):
     from tests.test_types_from_ir import check
     monkeypatch.setattr(equiv, "_fp_check", lambda s: z3.unknown)
     monkeypatch.setattr(equiv, "_main_check", lambda s: z3.unknown)
+    monkeypatch.setattr(equiv, "_pair_check", lambda s: z3.unknown)     # the per-pair split asks through it
     src = "long f(double (*fp)(double), double x) { return (long)fp(x * 2); }\n"
     rep, _ = check("x86_64-elf", src, src, "long f(double (*fp)(double), double x)")
     assert rep.verdict == pipeline.UNKNOWN, (rep.verdict, rep.detail)
