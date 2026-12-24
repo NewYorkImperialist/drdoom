@@ -42,7 +42,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
-from drdoom import abi_facts, binfmt, build, contract, cproto, equiv, noreturn, outdir, retuse, verify
+from drdoom import abi_facts, binfmt, build, contract, cproto, equiv, noreturn, outdir, replay, retuse, verify
 from drdoom import decompile as _decompile
 from drdoom import scribe as _scribe
 from drdoom.decompile import DecompiledFunction
@@ -247,6 +247,8 @@ def verdict_text(rep: FunctionReport) -> str:
         return f"TESTED (no proof{tail})"
     if v == UNKNOWN:
         fz = rep.fuzz or {}
+        if fz.get("system") or (isinstance(fz.get("machine"), int) and fz["machine"] > 0):
+            return f"UNKNOWN (uses machine state random testing can't test{tail})"
         if fz.get("float_blind"):
             return f"UNKNOWN (floating-point values not compared{tail})"
         if isinstance(fz.get("refused"), int) and fz["refused"] > 0:
@@ -1393,7 +1395,21 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
     # Values the comparison left out that differed between the versions (verify.FuzzReport.assumes): the
     # verdict rests on them as a labelled proof does, so it says so.
     labels = f"; assumes {'; '.join(fz.assumes)}" if fz.assumes else ""
-    if fz.enough:
+    # Machine state (red team merge-3 F1): the emulator runs the code as the kernel, with no system calls and
+    # its own CPU's ids, so random testing can't stand in for the proof the prover refused for it.
+    refused_state = machine_refusal(ctx.image.arch, res)
+    system = refused_state or pair.system_instruction()
+    if system:
+        rep.fuzz["system"] = system
+        what = ("that is machine state, which" if refused_state else
+                f"the original runs a system instruction ({system}), which")
+        rep.verdict, rep.detail = UNKNOWN, (f"{why}; {agree}, but {what} random testing can't test: the emulator "
+                                            f"runs code as the kernel, with its own CPU's values{labels}")
+    elif fz.machine:
+        rep.verdict, rep.detail = UNKNOWN, (f"{why}; {agree}, but in {fz.machine} of {fz.runs} runs random testing "
+                                            f"reached a system instruction, which it can't test "
+                                            f"({fz.machine_detail}){labels}")
+    elif fz.enough:
         rep.verdict, rep.detail = TESTED, f"{why}; {agree}{labels}"
     elif fz.float_blind:
         rep.verdict, rep.detail = UNKNOWN, f"{why}; {agree}, but {fz.float_blind}{labels}"
@@ -1408,6 +1424,30 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
     rep.assumes = list(fz.assumes)
     rep.label = verdict_text(rep) if fz.assumes else ""
     return Check(True)
+
+
+# The prover's refusals of machine state: a system register read or written (symex), and the CALLOTHER of an
+# instruction it does not model, with the instruction's disassembly last (symex: "CALLOTHER <op> at <address>
+# (<instruction>)"; sleigh_fixes' "drdoom_refused: <why>" is one).
+_SYSTEM_REGISTER = "a system register"
+_CALLOTHER_AT = re.compile(r"CALLOTHER .* at 0x[0-9a-f]+ \(([^()]*(?:\([^()]*\))?[^()]*)\)$")
+
+
+def machine_refusal(arch, res: equiv.Result) -> str:
+    """The prover's reason when it refused machine state, else "": a system register (a counter, an id, a
+    status or control register), or an instruction that is a system call, a privileged instruction or a read
+    of machine state (replay.machine_reason). Random testing can't stand in for such a proof: it runs the code
+    in an emulator that runs it as the kernel (red team merge-3 F1)."""
+    if res.verdict != equiv.UNSUPPORTED or not res.reason:
+        return ""
+    if _SYSTEM_REGISTER in res.reason:
+        return res.reason
+    m = _CALLOTHER_AT.search(res.reason)
+    if m:
+        mnem, _, body = m.group(1).strip().partition(" ")
+        if replay.machine_reason(arch.name, mnem, body.strip()):
+            return res.reason
+    return ""
 
 
 def inconclusive_text(inconclusive: dict[str, int]) -> str:

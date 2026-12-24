@@ -62,6 +62,11 @@ class FuzzReport:
     # nothing there. Then no TESTED either, however many other runs agree (review F3).
     refused: int = 0
     refused_detail: str = ""
+    # Runs that reached a system instruction (replay.LIMIT_MACHINE: a system call, a privileged instruction, a
+    # machine id or counter) and stopped there, and the first one's detail: the emulator runs those as the
+    # kernel, with its own CPU's values, so it can't test them. Then no TESTED either (red team merge-3 F1).
+    machine: int = 0
+    machine_detail: str = ""
     # What the comparison left out that differed between the versions in at least one conclusive run with no
     # difference (replay.skips_that_mattered: replay.SKIP_* keys, in replay.SKIP_ORDER), and the label text of
     # each: what a TESTED verdict then rests on.
@@ -79,9 +84,10 @@ class FuzzReport:
 
     @property
     def enough(self) -> bool:
-        """No difference, enough conclusive runs (MIN_CONCLUSIVE), every float value compared and no run
-        reaching code the prover refused as no C function: TESTED."""
-        return self.ok and self.conclusive >= MIN_CONCLUSIVE and not self.float_blind and not self.refused
+        """No difference, enough conclusive runs (MIN_CONCLUSIVE), every float value compared, no run
+        reaching code the prover refused as no C function and none reaching a system instruction: TESTED."""
+        return self.ok and self.conclusive >= MIN_CONCLUSIVE and not self.float_blind and not self.refused \
+            and not self.machine
 
     def within_bound(self, bound: int) -> bool:
         """Whether the failing run stayed inside a loop bound of `bound` iterations in both versions: then a
@@ -97,6 +103,8 @@ class FuzzReport:
             d["float_blind"] = self.float_blind
         if self.refused:
             d["refused"], d["refused_detail"] = self.refused, self.refused_detail
+        if self.machine:
+            d["machine"], d["machine_detail"] = self.machine, self.machine_detail
         if self.skipped:
             d["skipped"] = list(self.skipped)
         if self.relaxed:
@@ -594,6 +602,16 @@ class Pair:
         why = replay.inconclusive_reason(ra, rb) or replay.refused_reason(ra, rb, diffs)
         return ReplayReport(diffs, why is None, "" if why is None else why[1])
 
+    def system_instruction(self) -> str:
+        """The first system instruction in the original's code (its main part, then its cold parts), decoded
+        from each start, and why ("" when none): random testing can't test one even when no run reaches it, and
+        the prover refuses it (replay.LIMIT_MACHINE, red team merge-3 F1)."""
+        for addr, code in ((self.entry, self.code), *self.parts):
+            why = replay.machine_instruction(self.arch, addr, code)
+            if why:
+                return why
+        return ""
+
     @property
     def float_blind(self) -> str:
         """What float value fuzzing leaves uncompared ("" when none)."""
@@ -653,6 +671,9 @@ class Pair:
                 if why[0] == replay.LIMIT_REFUSED:
                     rep.refused += 1
                     rep.refused_detail = rep.refused_detail or why[1]
+                elif why[0] == replay.LIMIT_MACHINE:
+                    rep.machine += 1
+                    rep.machine_detail = rep.machine_detail or why[1]
             if diffs:
                 regs = self.floats.args if self.floats is not None else \
                     tuple((r, 8) for r in range(8)) if self.sig.has_float else ()

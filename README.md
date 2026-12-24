@@ -311,7 +311,12 @@ testing: it runs the original and recompiled functions in the
 [Unicorn](https://www.unicorn-engine.org/) emulator on fuzzed inputs and compares
 their observables. If they always agree and at least 50 runs ran to completion,
 the function is TESTED; with fewer, or when a floating-point value was left
-uncompared, it is UNKNOWN.
+uncompared, it is UNKNOWN. Unicorn runs code as the kernel, with no system calls
+and its own CPU's ids, so random testing never stands in for a proof of machine
+state: a function whose original makes a system call, runs a privileged
+instruction (`mov cr0`, `cli`, `wrmsr`, `msr daifset`...) or reads a machine id,
+counter or random number (`cpuid`, `rdtsc`, `mrs midr_el1`...) is UNKNOWN, and a
+run that reaches such an instruction stops there and counts for nothing.
 
 **Counterexample.** If the solver or the fuzzer finds an input where the two
 versions differ, DrDoom records that input and replays it on both versions to
