@@ -452,3 +452,132 @@ def test_check_pairs_catches_a_missing_whole_pair(str_len_orig):
     assert any("header says" in b for b in bad), bad
     bad = equiv.check_pairs(_drop_block(text, "pair 0"))[1]
     assert any("not numbered" in b for b in bad), bad
+
+
+# -- 7. what a pairs (or lemma) file may make a solver run ---------------------------------------------------
+
+
+def _toy_split(tmp_path, parted=None) -> tuple[Path, str]:
+    """A small split proof: y = 0 and x < 100 are the assumptions; pair 0 is x < 10 and x = 20, pair 1 is x > 50
+    and (x = 5 or x = 200), both unsat. Returns (main path, pairs text); parted={1: 2} proves pair 1 by parts."""
+    x, y = z3.BitVecs("x y", 8)
+    assume = [y == 0, z3.ULT(x, 100)]
+    pairs = [z3.And(z3.ULT(x, 10), x == 20), z3.And(z3.UGT(x, 50), z3.Or(x == 5, x == 200))]
+    s = z3.Solver()
+    s.add(*assume, z3.Or(*pairs))
+    main = tmp_path / "f.smt2"
+    main.write_text(s.to_smt2())
+    return main, equiv.pairs_certificate(s.to_smt2(), assume, pairs, "toy", parted=parted)
+
+
+def _recheck_pairs(main: Path, text: str):
+    (main.parent / "f.pairs.smt2").write_text(text)
+    return _pairs_result(recheck.check_set(main, _opts()))
+
+
+def _with_pair_0(text: str, body: str) -> str:
+    out, n = re.subn(r"^; pair 0\n\(push 1\)\n.*?\n\(pop 1\)$", lambda m: f"; pair 0\n(push 1)\n{body}\n(pop 1)", text,
+                     count=1, flags=re.S | re.M)
+    assert n == 1
+    return out
+
+
+@pytest.mark.parametrize("parted", [None, {1: 2}])
+def test_toy_split_certificate_rechecks(tmp_path, parted):
+    """Both a whole-pair file and a mixed one (pair 0 whole, pair 1 by parts) recheck."""
+    main, text = _toy_split(tmp_path, parted)
+    assert ("; pair 1 part 1\n" in text) == bool(parted)
+    pairs = _recheck_pairs(main, text)
+    assert pairs.ok, pairs.problems
+
+
+# The review's tricks (spike/patches/burn/pair-parts-review.md, F1b): each makes the z3 command line answer
+# unsat for a block whose assertion the link reads as `true`, or makes the link read a different formula.
+TRICKS = {
+    "echo then exit": ('(assert true)\n(echo "unsat")\n(exit)\n(check-sat)', "a echo command"),
+    "output to /dev/null": ('(assert true)\n(echo "unsat")\n(set-option :regular-output-channel "/dev/null")\n'
+                            "(check-sat)", "a set-option command"),
+    "spaced assert": ("(assert true)\n( assert false)\n(check-sat)", "not written (name ...)"),
+    "check-sat in a quoted symbol": ("(assert true)\n(set-info :source |\n(check-sat)\n|)\n(check-sat-assuming (false))",
+                                     "a set-info command"),
+    "reset and define": ("(reset)\n(define-fun x () (_ BitVec 8) #x00)\n(assert (not (= x #x00)))\n(check-sat)",
+                         "a reset command"),
+}
+
+
+@pytest.mark.parametrize("trick", list(TRICKS))
+def test_pairs_block_commands_are_refused(tmp_path, trick):
+    body, want = TRICKS[trick]
+    main, text = _toy_split(tmp_path)
+    pairs = _recheck_pairs(main, _with_pair_0(text, body))
+    assert not pairs.ok
+    assert any(want in p for p in pairs.problems), pairs.problems
+
+
+def test_check_sat_assuming_and_define_fun_are_refused_in_a_block(tmp_path):
+    main, text = _toy_split(tmp_path)
+    for body, want in (("(assert true)\n(check-sat-assuming (false))", "a check-sat-assuming command"),
+                       ("(define-fun z () Bool false)\n(assert z)\n(check-sat)", "a define-fun command"),
+                       ("(declare-fun z () Bool)\n(assert (and z (not z)))\n(check-sat)", "a declare-fun command")):
+        pairs = _recheck_pairs(main, _with_pair_0(text, body))
+        assert not pairs.ok and any(want in p for p in pairs.problems), (body, pairs.problems)
+
+
+def test_pairs_prelude_must_be_the_main_declarations_and_assumptions(tmp_path):
+    """F1: a declared constant turned into a define-fun that contradicts an assumption (y = 0) makes every
+    block unsat for no reason, while the link, which reads the main's declarations, still holds."""
+    main, text = _toy_split(tmp_path)
+    tampered = text.replace("(declare-fun y () (_ BitVec 8))", "(define-fun y () (_ BitVec 8) #x01)")
+    assert tampered != text
+    pairs = _recheck_pairs(main, tampered)
+    assert not pairs.ok
+    assert any("define-fun" in p for p in pairs.problems), pairs.problems
+    assert any("declarations are not exactly" in p for p in pairs.problems), pairs.problems
+    # An extra shared assertion (here a contradiction) is refused too, though every block is then unsat.
+    extra = text.replace("\n; pair 0\n", "\n(assert (= y #x01))\n; pair 0\n", 1)
+    pairs = _recheck_pairs(main, extra)
+    assert any("shared assertions are not" in p for p in pairs.problems), pairs.problems
+
+
+def test_lemma_block_commands_are_refused():
+    r = _double()
+    first = re.search(r"^; lemma: .*?\n\(push 1\)\n", r.lemmas_smt2, re.M)
+    tampered = r.lemmas_smt2[:first.end()] + '(echo "unsat")\n(exit)\n' + r.lemmas_smt2[first.end():]
+    _, _, problems = recheck.split_blocks(tampered, "lemmas")
+    assert any("a echo command" in p for p in problems), problems
+    assert not recheck.split_blocks(r.lemmas_smt2, "lemmas")[2]
+
+
+def test_only_check_sat_answers_count():
+    z3_cmd = recheck.find_z3(None)
+    if z3_cmd is None:
+        pytest.skip("no z3 program for recheck")
+    answers, err, _ = recheck.run_z3(z3_cmd, '(echo "hello")\n(assert false)\n(check-sat)\n', 10)
+    assert answers == ["unsat"] and "unexpected output" in err, (answers, err)
+    c = recheck.z3_check(z3_cmd, [("b", '(echo "unsat")\n(assert true)\n(check-sat)\n')], 10, 1)
+    assert c.error and not c.all_are("unsat"), (c.error, c.blocks)
+
+
+def test_link_rejects_part_or_cover_terms_that_are_not_the_pairs(tmp_path):
+    """F2's reproducer, on recheck: the pair (x < 10 and (x = 5 or x = 20)) is sat, but its part blocks are
+    replaced by an unsat term (and then the cover block too). Every block is unsat and the shape is right; only
+    the link (main AND NOT (shared AND some block)), which is sat, shows the file proves nothing."""
+    x = z3.BitVec("x", 8)
+    assume = [z3.ULT(x, 100)]
+    d = z3.And(z3.ULT(x, 10), z3.Or(x == 5, x == 20))
+    s = z3.Solver()
+    s.add(*assume, d)
+    main = tmp_path / "f.smt2"
+    main.write_text(s.to_smt2())
+    text = equiv.pairs_certificate(s.to_smt2(), assume, [d], "toy", parted={0: 2})
+    fake = "(assert (and (bvult x #x0a) (= x #x14)))"
+    for blocks in (["pair 0 part 0", "pair 0 part 1"], ["pair 0 part 0", "pair 0 part 1", "pair 0 covered by its parts"]):
+        tampered = text
+        for name in blocks:
+            tampered, n = re.subn(rf"^; {name}\n\(push 1\)\n.*?\n\(check-sat\)",
+                                  f"; {name}\n(push 1)\n{fake}\n(check-sat)", tampered, count=1, flags=re.S | re.M)
+            assert n == 1
+        pairs = _recheck_pairs(main, tampered)
+        assert pairs.checks[0].all_are("unsat"), pairs.checks[0].blocks
+        assert not pairs.ok
+        assert any("not linked" in p and "answers sat" in p for p in pairs.problems), (blocks, pairs.problems)
