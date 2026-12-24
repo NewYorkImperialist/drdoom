@@ -315,9 +315,11 @@ def test_check_lemmas_compares_block_counts():
 
 
 def test_old_lemma_files_still_check():
-    """examples/ holds format-1 certificate sets (regenerated later): drdoom's lemma check still reads them."""
-    text = (ROOT / "examples" / "clamp" / "clamp.lemmas.smt2").read_text()
+    """A format-1 certificate set (examples/clamp as shipped before format 2, kept in tests/fixtures/format1):
+    drdoom's lemma check still reads it."""
+    old = ROOT / "tests" / "fixtures" / "format1"
+    text = (old / "clamp.lemmas.smt2").read_text()
     n, bad = equiv.check_lemmas(text)
     assert n and not bad, bad
-    h = recheck.parse_header((ROOT / "examples" / "clamp" / "clamp.smt2").read_text())
+    h = recheck.parse_header((old / "clamp.smt2").read_text())
     assert h.format == 1 and h.normalised and h.sha_a is None

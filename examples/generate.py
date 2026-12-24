@@ -4,28 +4,40 @@
 
 Needs clang and ld.lld (and, for the arm64 Mach-O example, macOS with Xcode's SDK), but no Ghidra,
 no Java and no model: the "recovered" C below is written by hand, standing in for what the model
-would write. Everything else is DrDoom's own code path: build the original, recompile the recovered C
-pinned to the original's addresses and for the original's calling convention (contract.abi_of), run
-the equivalence check (verify.Pair.prove), replay a counterexample, and fuzz a proof. Each certificate
-gets the `; recompiled with: ...` and `; drdoom ...` header lines the pipeline writes
-(pipeline.build_record), with clang's resource folder replaced by "<clang resource dir>/include" so that
-no local path is checked in. You only need this script to rebuild the examples; checking them
+would write. It goes through DrDoom's own pipeline (pipeline.run), with the offline stand-ins that
+`spike/run_spike.py --canned` and the tests use (tests/fakes.py): FakeScribe hands the pipeline the C
+below as the model's one answer (no repairs), and fake_analyze stands in for Ghidra with the
+unstripped build's symbols. Everything else is the real thing: lint, recompile pinned to the
+original's addresses and for its calling convention, the ABI facts from clang's IR, the proof (policy
+U3), random testing of a proof, the replay of a counterexample, and the files the pipeline writes
+(<name>.c, the certificate and its companions, with their `; recompiled with: ...`, `; drdoom ...` and
+sha256 header lines). Those files are copied here unchanged except that clang's resource folder in the
+flags becomes "<clang resource dir>/include", so that no local path is checked in (only comment lines
+change). A counterexample has no certificate in the pipeline's output: its query (<name>.query.smt2) is
+the prover's own, from the same run. You only need this script to rebuild the examples; checking them
 needs nothing but z3 (see examples/README.md).
 """
 
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from drdoom import binfmt, build, contract, cproto, equiv, pipeline, verify
-from drdoom.arch import AARCH64, X86_64
-
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))     # for tests.fakes, as spike/run_spike.py --canned
+
+from rich.console import Console
+
+from drdoom import binfmt, build, contract, equiv, pipeline
+from drdoom.arch import AARCH64, X86_64
+from drdoom.persona import Output
+from tests.fakes import FakeScribe, answer, fake_analyze
+
 TARGET_C = HERE.parent / "spike" / "target.c"
 TARGETS = {"x86_64-elf": (X86_64, "elf"), "aarch64-macho": (AARCH64, "macho")}
 H = "#include <stddef.h>\n#include <stdint.h>\n\n"
@@ -38,7 +50,7 @@ class Example:
     target: str            # a key of TARGETS
     prototype: str         # the recovered prototype: the widths the proof is about
     recovered_c: str
-    expect: str            # the verdict this example demonstrates
+    expect: str            # the pipeline's verdict this example demonstrates
     about: str             # one line for verdict.json
 
 
@@ -49,7 +61,7 @@ EXAMPLES = [
             "    if (value < low)\n        return low;\n"
             "    if (value > high)\n        return high;\n"
             "    return value;\n}\n",
-        equiv.PROVEN,
+        pipeline.PROVEN,
         "Loop-free function, proven equal to the original x86-64 machine code."),
     Example(
         "header_sum", "header_sum", "aarch64-macho", "uint32_t header_sum(const uint8_t *header)",
@@ -62,16 +74,18 @@ EXAMPLES = [
             "    sum += (uint32_t)header[5] << 16;\n"
             "    sum += (uint32_t)header[4] << 8;\n"
             "    return sum;\n}\n",
-        equiv.PROVEN,
+        pipeline.PROVEN_ASSUMING,
         "Byte loads and a weighted sum in a different order, proven on arm64; the query is "
-        "normalised, so it comes with the un-normalised query and one lemma per rewrite."),
+        "normalised, so it comes with the un-normalised query and one lemma per rewrite. The original "
+        "computes part of the sum in vector registers and leaves it in v0, so the proof assumes callers "
+        "read no floating-point result from this int-returning function (label fret, A14)."),
     Example(
         "str_len", "str_len", "x86_64-elf", "size_t str_len(const char *s)",
         H + "size_t str_len(const char *s)\n{\n"
             "    const char *p = s;\n"
             "    while (*p)\n        p++;\n"
             "    return (size_t)(p - s);\n}\n",
-        equiv.BOUNDED,
+        pipeline.BOUNDED,
         "A strlen-like loop: proven equal for every input on which the loops stay within the bound "
         "(here, every string of up to 8 characters)."),
     Example(
@@ -80,7 +94,7 @@ EXAMPLES = [
             "    if (value <= low)          /* wrong: the original uses < */\n        return low;\n"
             "    if (value > high)\n        return high;\n"
             "    return value;\n}\n",
-        equiv.COUNTEREXAMPLE,
+        pipeline.COUNTEREXAMPLE,
         "A planted off-by-one: z3 finds an input where the two versions differ, and replaying "
         "that input on both versions in the emulator shows the difference."),
 ]
@@ -115,6 +129,21 @@ def _local_path(arg: str) -> str:
     return arg
 
 
+def _local_paths(arch, abi: str) -> dict[str, str]:
+    """This machine's folders in the recompile flags, and what the checked-in files say instead."""
+    try:
+        flags = build.frontend_flags(arch, abi)[1:]
+    except ValueError:
+        return {}
+    return {a: _local_path(a) for a in flags if _local_path(a) != a}
+
+
+def _unlocal(text: str, paths: dict[str, str]) -> str:
+    for a, b in sorted(paths.items(), key=lambda kv: -len(kv[0])):
+        text = text.replace(a, b)
+    return text
+
+
 def _build_record(arch, abi: str) -> dict:
     """pipeline.build_record (what the certificate headers and report.json record), without this machine's
     paths: clang's resource folder in the flags becomes "<clang resource dir>/include"."""
@@ -123,82 +152,121 @@ def _build_record(arch, abi: str) -> dict:
     return rec
 
 
-def generate(ex: Example, images: dict[str, binfmt.Image], out_root: Path) -> equiv.Result:
+def _run_pipeline(ex: Example, image: binfmt.Image, out: Path) -> tuple[pipeline.FunctionReport, pipeline.Proof]:
+    """pipeline.run on one function with the recovered C as the model's only answer. Returns the function's
+    report and the proof the pipeline settled on (prove_u3's result, which the report keeps only in part)."""
+    proofs: list[pipeline.Proof] = []
+    real = pipeline.prove_u3
+
+    def keep(*a, **kw):
+        proofs.append(real(*a, **kw))
+        return proofs[-1]
+    scribe = FakeScribe({ex.function: [answer(ex.function, ex.recovered_c, prototype=ex.prototype)]})
+    pipeline.prove_u3 = keep
+    try:
+        report = pipeline.run(image.path, out, scribe, Output("quiet", console=Console(quiet=True)),
+                              functions=[ex.function], analyze=fake_analyze(image, [ex.function], calls={}, data={}),
+                              options=pipeline.Options(max_repairs=0))
+    finally:
+        pipeline.prove_u3 = real
+    (rep,) = report.functions
+    if rep.verdict != ex.expect:
+        raise SystemExit(f"{ex.directory}: expected {ex.expect}, got {rep.verdict} ({rep.detail})")
+    if len(proofs) != 1:
+        raise SystemExit(f"{ex.directory}: expected one proof attempt, got {len(proofs)}")
+    return rep, proofs[0]
+
+
+def generate(ex: Example, images: dict[str, binfmt.Image], out_root: Path, work: Path) -> pipeline.FunctionReport:
     orig = images[ex.target]
     arch = orig.arch
     abi = contract.abi_of(orig)
     record = _build_record(arch, abi)
+    local = _local_paths(arch, abi)
     entry, code = orig.function_bytes(ex.function)
-    sig = cproto.parse_prototype(ex.prototype)
-    with tempfile.TemporaryDirectory(prefix="drdoom-example-") as work:
-        rec = build.recompile(ex.recovered_c, ex.function, arch, {}, workdir=Path(work),
-                              base=build.recompile_base(orig), abi=abi)
-        pair = verify.Pair(orig, entry, code, rec, sig, {}, ex.function)
-        res = pair.prove(60000)
-        if res.verdict != ex.expect:
-            raise SystemExit(f"{ex.directory}: expected {ex.expect}, got {res.verdict} ({res.reason})")
-        replay = pair.replay(res.counterexample) if res.counterexample else None
-        fuzz = pair.fuzz(200, seed=f"example:{ex.directory}") if res.verdict != equiv.COUNTEREXAMPLE else None
-    if fuzz is not None and not fuzz.ok:
-        raise SystemExit(f"{ex.directory}: proven, but fuzzing found a difference: {fuzz.failure}")
-    if res.counterexample and not replay:
-        raise SystemExit(f"{ex.directory}: the counterexample did not replay")
+    rep, proof = _run_pipeline(ex, orig, work / ex.directory)
+    res = proof.res
+    if rep.entry != entry:
+        raise SystemExit(f"{ex.directory}: the pipeline checked {rep.entry:#x}, not {ex.function} at {entry:#x}")
+    if rep.verdict == pipeline.COUNTEREXAMPLE and not (rep.counterexample and rep.counterexample.get("replayed")):
+        raise SystemExit(f"{ex.directory}: the counterexample did not replay: {rep.counterexample}")
 
     d = out_root / ex.directory
     shutil.rmtree(d, ignore_errors=True)
     d.mkdir(parents=True)
     stem = ex.function
-    (d / f"{stem}.c").write_text(
-        f"/* drdoom: {res.verdict}. Recovered C for {ex.function} in spike/target.c, "
-        f"{ex.target} build. */\n" + ex.recovered_c)
-    files: dict[str, str] = {f"{stem}.c": "the recovered C"}
+    c_file = Path(rep.c_file)
+    if c_file.name != f"{stem}.c":
+        raise SystemExit(f"{ex.directory}: the pipeline saved the C as {c_file.name}")
+    (d / c_file.name).write_text(_unlocal(c_file.read_text(), local))
+    files: dict[str, str] = {c_file.name: "the recovered C, as the pipeline saved it"}
 
-    def write(name: str, smt2: str, what: str) -> None:
-        # the `; recompiled with: ...` and `; drdoom ...` lines drdoom's own certificates carry
-        (d / name).write_text(pipeline._with_build_lines(smt2, record))
-        files[name] = what
-    if res.verdict == equiv.COUNTEREXAMPLE:
-        write(f"{stem}.query.smt2", res.smt2, "sat: an input where the versions differ exists")
+    what = {".smt2": "unsat", ".original.smt2": "unsat (the query before the rewriting)",
+            ".lemmas.smt2": "unsat for every block", ".link.smt2": "the lemma instances tying this query to "
+            "the original (checked by spike/recheck, not by a solver)",
+            ".assumptions.smt2": "sat: the assumptions alone allow some input",
+            ".feasible.smt2": "unsat for every block", ".pairs.smt2": "unsat for every block"}
+    if rep.verdict in pipeline.CERTIFIED:
+        written = {".smt2": rep.certificate, **rep.certificate_extra}
+        for suffix in pipeline.CERT_SUFFIXES:
+            if suffix in written:
+                src = Path(written[suffix])
+                (d / f"{stem}{suffix}").write_text(_unlocal(src.read_text(), local))
+                files[f"{stem}{suffix}"] = what[suffix]
+        extra = set(rep.certificate_extra) - set(pipeline.CERT_SUFFIXES)
+        if extra:
+            raise SystemExit(f"{ex.directory}: certificate files this script doesn't know: {sorted(extra)}")
     else:
-        write(f"{stem}.smt2", res.smt2, "unsat")
-        if res.original_smt2:
-            write(f"{stem}.original.smt2", res.original_smt2, "unsat")
-        if res.lemmas_smt2:
-            write(f"{stem}.lemmas.smt2", res.lemmas_smt2, "unsat for every block")
+        # the prover's query, with the header lines the pipeline gives its certificates
+        (d / f"{stem}.query.smt2").write_text(pipeline._with_build_lines(res.smt2, record, rep_source(c_file)))
+        files[f"{stem}.query.smt2"] = "sat: an input where the versions differ exists"
+    sig = proof.pair.sig
     doc = {
         "example": ex.directory, "about": ex.about,
         "function": ex.function, "source": "spike/target.c", "target": ex.target, "arch": arch.name,
         "entry": f"{entry:#x}", "original_bytes": code.hex(),
-        "prototype": ex.prototype,
-        "signature": {"ret_bytes": sig.ret_bytes, "arg_bytes": list(sig.arg_bytes)},
-        "verdict": res.verdict, "reason": res.reason, "bound": res.bound,
-        "paths": list(res.paths),
+        "prototype": rep.prototype or ex.prototype,
+        # the declared widths (from clang's IR of the C), and the widths the proof compared (policy U3: the
+        # whole return register unless the proof had to trust the declared type)
+        "signature": rep.signature,
+        "compared": {"ret_bytes": sig.ret_bytes, "arg_bytes": list(sig.arg_bytes)},
+        "verdict": rep.verdict, "shown": pipeline.verdict_text(rep),
+        "reason": res.reason, "bound": res.bound, "paths": list(res.paths),
+        "detail": rep.detail,
         "abi": abi, "compiler": record["clang"], "recompile_flags": record["cflags"],
         "drdoom_version": record["drdoom_version"], "compiler_sandbox": record["sandbox"],
         "files": files,
     }
+    if rep.assumes:                   # the declared types a PROVEN_ASSUMING proof relies on, and its label
+        doc["assumes"], doc["label"] = rep.assumes, rep.label
     if res.assumptions:
         doc["assumptions"] = res.assumptions
-    if res.counterexample:
+    if rep.verdict == pipeline.COUNTEREXAMPLE:
         doc["counterexample"] = _counterexample(res.counterexample, arch, sig)
-        doc["replay"] = replay
-    if fuzz is not None:
-        doc["fuzz"] = fuzz.to_dict()
-    (d / "verdict.json").write_text(json.dumps(doc, indent=2) + "\n")
-    return res
+        doc["replay"] = rep.counterexample["replay"]
+        doc["replay_conclusive"] = rep.counterexample.get("replay_conclusive")
+    if rep.fuzz is not None:
+        doc["fuzz"] = rep.fuzz
+    (d / "verdict.json").write_text(_unlocal(json.dumps(doc, indent=2), local) + "\n")
+    return rep
+
+
+def rep_source(c_file: Path) -> str:
+    """The recovered C as the pipeline hashes it: the saved file without its one-line drdoom comment."""
+    return c_file.read_text().split("\n", 1)[1]
 
 
 def main() -> int:
     work = Path(tempfile.mkdtemp(prefix="drdoom-examples-"))
+    os.environ["DRDOOM_HOME"] = str(work / "home")      # a fresh config, not this machine's settings
     images = {}
     for name in sorted({ex.target for ex in EXAMPLES}):
         arch, fmt = TARGETS[name]
         out = work / ("target.dylib" if fmt == "macho" else "target.elf")
         images[name] = binfmt.load(build.build_original(TARGET_C, arch, out, fmt))
     for ex in EXAMPLES:
-        res = generate(ex, images, HERE)
-        extra = f" ({res.reason})" if res.reason else ""
-        print(f"{ex.directory:<22} {res.verdict}{extra}")
+        rep = generate(ex, images, HERE, work)
+        print(f"{ex.directory:<22} {pipeline.verdict_text(rep)}  {rep.detail}")
     shutil.rmtree(work, ignore_errors=True)
     return 0
 

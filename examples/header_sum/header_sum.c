@@ -1,4 +1,4 @@
-/* drdoom: PROVEN. Recovered C for header_sum in spike/target.c, aarch64-macho build. */
+/* drdoom: PROVEN (assumes callers read no floating-point value from this function's vector result registers (v0-v3): its declared return type has no floating-point part (wrong if the original returns a float or double, which its callers read in d0)): equal to the machine code on every input, and only if callers and callees use values as the named declared types say; certificate header_sum.smt2. header_sum recovered from header_sum @ 0x484. */
 #include <stddef.h>
 #include <stdint.h>
 
