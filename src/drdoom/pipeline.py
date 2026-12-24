@@ -963,6 +963,8 @@ def _refuted_return_label(ctx: CheckContext, entry: int, plan: Plan, proof: Proo
     return ""
 
 
+# AArch64 ELF marks code and data with `$x`, `$d` (and `$d.N`) symbols: not names the C could declare.
+_MAPPING_SYMBOL = re.compile(r"^\$[adtx](\.|$)")
 NEAR = 0x1000                   # a literal and the constant clang made of it (an address plus an offset it folded)
 
 
@@ -987,7 +989,8 @@ def address_literal_problems(image: binfmt.Image, entry: int, code: bytes, c_sou
     orig_abs, orig_rel = retuse.placed_constants(arch, entry, code)
     names = {}
     for n, a in sorted(image.symbols.items(), key=lambda t: t[1]):
-        names.setdefault(a, n)
+        if not _MAPPING_SYMBOL.match(n):
+            names.setdefault(a, n)
     starts = sorted(names)
     problems, seen = [], set()
     for text, value, _ in hits:

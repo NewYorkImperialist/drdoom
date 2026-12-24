@@ -163,8 +163,14 @@ def setup(ctx: click.Context, ghidra_path: Path | None, yes: bool) -> None:
         got = _offer_ghidra_download(out, yes, instead=_setup.wrong_config_ghidra(found, cfg) == "user")
         if got:
             found = _setup.GhidraFind(got[0], got[1], "download", [])
-            checks = [_setup.check_ghidra(found) if c.name == "Ghidra" else c for c in checks]
-            _print_check(out, next(c for c in checks if c.name == "Ghidra"))
+            ghidra_check = _setup.check_ghidra(found)
+            checks = [ghidra_check if c.name == "Ghidra" else c for c in checks]
+            _print_check(out, ghidra_check)
+            minimum = _setup.ghidra_java_min(found.path)
+            if minimum > _setup.JAVA_MIN:      # the Ghidra just downloaded may need a newer JDK
+                java = _setup.check_java(minimum)
+                checks = [java if c.name.startswith("JDK ") else c for c in checks]
+                _print_check(out, java)
             update = _setup.remember_ghidra(cfg, found, explicit=False)
             _say(out, update.message)
     ok = not _setup.missing(checks)
