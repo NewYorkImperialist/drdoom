@@ -10,6 +10,7 @@ The short version:
 | `PROVEN (assumes ...)` | The same, but only if each assumption named in the label holds. |
 | `BOUNDED (K=8)` | Proven for every input on which each loop runs at most K times; longer runs are not covered. |
 | `TESTED` | No proof. The two versions agreed on at least 50 random runs. |
+| `TESTED (...; assumes ...)` | The same, but values that differed were left out of the comparison, and the label says what that rests on. |
 | `UNKNOWN` | No proof, and too little could be tested. Nothing is checked. |
 | `COUNTEREXAMPLE` | The two versions behave differently, and here is an input that shows it. |
 | `FAILED` | The C never got through drdoom's checks or the compiler. |
@@ -94,7 +95,20 @@ Reasons for no proof: the solver ran out of its work budget (`UNKNOWN`); the pro
 
 **Does not promise.** Anything about inputs the random generator did not try. It favors small numbers, powers of two, edge values and plausible pointers, but a wrong comparison that triggers on one 64-bit value will pass. Callees are not executed: they return random values, the same in both versions.
 
-Testing also leaves out what the prover leaves out at a call with no known prototype: a register holding what an earlier call left there, the second result register in the cases the `ret2` label covers, and an argument register the original never set past this function's declared parameters (`replay._skip_arg`). A proof would carry a label for these (`clobber`, `ret2`, `entry`); a `TESTED` verdict carries none. When both versions end in a tail call, no return value is compared. A float argument register the original never set is not compared either.
+**What testing leaves out.** Testing leaves out what the prover leaves out at a call with no known prototype: a register holding what an earlier call left there, the second result register in the cases the `ret2` label covers, and an argument register the original never set past this function's declared parameters (`replay._skip_reason`). It also leaves out a floating-point argument register the original never set, and which NaN a floating-point result is (any two NaNs count as equal). When both versions end in a tail call, no return value is compared.
+
+**Labelled TESTED.** When a value left out this way held different values in the two versions in at least one completed run that agreed, the verdict says what it rests on, like a labelled proof does. For example:
+
+> TESTED (no proof; 500/500 random runs completed and agree; assumes callees with no known signature read no argument register the original leaves untouched past this function's 1 declared parameter(s))
+
+The three call-model cases use the prover's own label texts (`clobber`, `ret2`, `entry`, see [trusted-base.md](trusted-base.md#labels-from-the-call-model)). The other two have their own (`verify.SKIP_LABELS`):
+
+| Key in `fuzz.skipped` | Label text |
+|---|---|
+| `unset` | callees read no floating-point argument register the original leaves unset (random testing passed a value there in the recovered C only) |
+| `nan` | callers don't depend on the sign or payload bits of a NaN result (random testing saw the two versions return NaNs with different bits) |
+
+No label means that nothing left out ever differed. A labelled `TESTED` ranks the same as a plain one in the plugin. The label is in `report.json` (`label`, `assumes`, `fuzz.skipped`, `fuzz.assumes`) and in the plugin's result, whose `next_step` tells the agent to always show the verdict with it.
 
 ### UNKNOWN (function verdict)
 
@@ -103,6 +117,8 @@ Testing also leaves out what the prover leaves out at a call with no known proto
 - `UNKNOWN (too few test runs: 10/500 completed, 50 needed)`: fewer than 50 of the 500 random runs ran to completion. The detail says why the others said nothing.
 - `UNKNOWN (floating-point values not compared)`: the runs agreed, but some floating-point value could not be compared (an x87 `long double`, a float passed on the stack or through a function pointer, or a float that only Ghidra's view of the original has). A run that can't see a value can't vouch for it, so this is **never** `TESTED`, however many runs agreed.
 - `UNKNOWN (not checked)`: no run completed.
+
+Each of these can end with the same `; assumes ...` text as a labelled `TESTED`, when a left-out value differed in a run that agreed.
 
 The `.c` file goes to `attempts/<name>.c`, not next to the accepted files.
 
@@ -176,10 +192,10 @@ The plugin's server keeps a status per function (`mcp_server.FunctionState`):
 | `failed` | Internal error (or a restored result whose saved status is not one of the above) |
 | `prover_bug` | See `PROVER_BUG` |
 
-Each row also has `verdict_text`, the verdict as it must be shown, with K or the label. A `drdoom_prove` call answers with the verdict, or `COUNTEREXAMPLE`, `BUILD ERROR` or `REJECTED` when the attempt is not done, or `SETUP_ERROR` when the machine can't compile (no clang, no compiler sandbox, a broken header setup), and gives the feedback to fix. A SETUP_ERROR is not counted as an attempt. After 4 attempts, `next` stops pointing at the function. Results read back from `report.json` in a later session are shown as "restored, not re-checked". Lists come 50 rows at a time (`offset`, `limit`, `next_offset`), and file paths are relative to `out_dir`.
+Each row also has `verdict_text`, the verdict as it must be shown, with K or the label. A `drdoom_prove` call answers with the verdict, or `COUNTEREXAMPLE`, `BUILD ERROR` or `REJECTED` when the attempt is not done, or `SETUP_ERROR` when the machine can't compile (no clang, no compiler sandbox, a broken header setup), and gives the feedback to fix. A SETUP_ERROR is not counted as an attempt. After 4 attempts, `next` stops pointing at the function. Once a function is done, the `drdoom_prove` result leaves out the declared widths (`signature`) and the prover's path count and time; `report.json` keeps them. Results read back from `report.json` in a later session are shown as "restored, not re-checked". Lists come 50 rows at a time (`offset`, `limit`, `next_offset`), and file paths are relative to `out_dir`.
 
 ## Where you see them
 
 - Terminal (CLI): one line per function with the verdict and detail; `--json` for one JSON document.
-- `report.json`: per function `verdict`, `detail`, `prover` (`verdict`, `reason`, `paths`, `seconds`, `bound`), `fuzz` (`runs`, `conclusive`, `failure`, `inconclusive`, and `float_blind` when a float value was not compared), `counterexample`, `rounds` (what happened at each repair round), `c_file`, `certificate`, `label`, `assumes`, `signature` (declared widths from clang's IR), `abi`. The run as a whole has a `build` record (`drdoom_version`, `clang`, `cflags`, `sandbox`).
+- `report.json`: per function `verdict`, `detail`, `prover` (`verdict`, `reason`, `paths`, `seconds`, `bound`), `fuzz` (`runs`, `conclusive`, `failure`, `inconclusive`, `float_blind` when a float value was not compared, and `skipped` and `assumes` when a left-out value differed), `counterexample`, `rounds` (what happened at each repair round), `c_file`, `certificate`, `label` and `assumes` (for labelled proofs, and for labelled `TESTED` and `UNKNOWN`), `signature` (declared widths from clang's IR), `abi`. The run as a whole has a `build` record (`drdoom_version`, `clang`, `cflags`, `sandbox`).
 - `<name>.c` first line: `/* drdoom: <verdict text>: <what it means>; certificate <name>.smt2. <new name> recovered from <old name> @ <entry>. */`, for example `/* drdoom: BOUNDED (K=8): proven for every input on which each loop runs at most 8 iterations ... */`.

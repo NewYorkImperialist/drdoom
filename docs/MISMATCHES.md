@@ -2,59 +2,55 @@
 
 Places where the README, the agent-facing texts, the docstrings or the examples still disagree with the code. This file lists only what is **still open**. Everything that has been fixed was removed.
 
-Checked on 2026-12-23 against `main`. Line numbers are for the maintainer's local `main` at `6ac5ea6`, which is `origin/main` (`f7efbd2`) plus one commit that changes only `README.md`. For every file except `README.md` the two are the same. "By reading" means I traced the code but did not run it.
+Checked on 2026-12-23 against `main`. Line numbers are for the maintainer's local `main` at `f27b690`, which is `origin/main` (`5cbbfb8`) plus the merge of the last two `rd/linux-e2e2` commits (`symex.py`, `tests/test_z3_jvm.py` and `spike/linux-e2e2/REPORT.md`). For every other file the two are the same. "By reading" means I traced the code but did not run it.
 
-Nothing outside `docs/` was changed on this branch, apart from merging `main`. The entries are for whoever owns those files. They keep their numbers from the previous version of this page, so that earlier references still point at the right entry; the gaps are entries that have been fixed (1, 2, 3, 4, 7, 8 and 9, all fixed in the README by `6ac5ea6`).
+Nothing outside `docs/` was changed on this branch, apart from earlier merges of `main`. The entries are for whoever owns those files. They keep their numbers from the previous version of this page, so that earlier references still point at the right entry; the gaps are entries that have been fixed (1 to 4 and 7 to 9 earlier; 14 to 20 by `34a48e3` and the candidate-check commits, see the end of this page).
 
 ## README versus the code
 
 **5. The README says nothing is benchmarked; prover-only measurements exist.**
-`README.md:10`, `:169` and `:593`. zlib, liblzma, a fresh corpus, a mutation test and the evaluation harness have prover-only results (`spike/measure-2026-12-23/RESULTS.md`, `LZMA-FRESH.md`; summary in [limits.md](limits.md#measured-coverage)). No model has been benchmarked, so "no model benchmark" is still true.
+`README.md:10`, `:179` and `:617`. zlib, liblzma, a fresh corpus, a mutation test and the evaluation harness have prover-only results (`spike/measure-2026-12-23/RESULTS.md`, `LZMA-FRESH.md`, and now `spike/rd11b/results/RESULTS.md`; summary in [limits.md](limits.md#measured-coverage)). No model has been benchmarked, so "no model benchmark" is still true.
 
 **6. "The CLI is under construction".**
-`README.md:11`, `:47` and `:710`. `drdoom setup`, `prove`, `mcp` and `version` are implemented (`cli.py`); only `conquer` is not wired (`cli.py:16`). `README.md:47` is marked as illustrative.
+`README.md:11`, `:47` and `:747`. `drdoom setup`, `prove`, `mcp` and `version` are implemented (`cli.py`); only `conquer` is not wired (`cli.py:16`). `README.md:47` is marked as illustrative.
 
 **10. Wording for the owner to review (not code drift).**
-`README.md:3`, `:5`, `:19` and `:726`, and `pyproject.toml:4` ("mathematically proven", "mathematically guaranteed", "world's first"). Owner decisions; no replacement text here.
+`README.md:3`, `:5`, `:19` and `:763`, and `pyproject.toml:4` ("mathematically proven", "mathematically guaranteed", "world's first"). Owner decisions; no replacement text here.
 
-## Docstrings, examples and setup versus the code
+**21. The README asks for JDK 21; setup asks for what the Ghidra needs.**
+`README.md:651`, `:709-711` and `:727` say JDK 21. `drdoom setup` now reads `application.java.min` from the Ghidra it finds (`setup.ghidra_java_min`, `setup.py:277-287`) and asks for that version: JDK 25 for Ghidra 12.2, the release `drdoom setup --yes` downloaded on 2026-12-23. The plugin's SETUP ERROR names the same version (`mcp_server.py:810`). `spike/linux-e2e2/REPORT.md:38` notes this too. A user who follows the README installs JDK 21, and Ghidra 12.2 then fails to start.
+
+**22. "The Linux backends ... have not yet run in this test suite".**
+`README.md:526-527`. `rd/linux-e2e` and `rd/linux-e2e2` are merged, and `spike/linux-e2e2/REPORT.md` ("Sandbox and watchdog") ran `tests/test_sandbox.py` and `tests/test_build.py` on Ubuntu 24.04 with and without bubblewrap. Only the AppArmor case is still unrun (simulated).
+
+## Docstrings, examples and spike notes versus the code
 
 **11. The module docstring says assumptions are "recorded in every certificate"; they are not.**
-`equiv.py:17`. The certificate header only says "under the assumptions in drdoom/equiv.py" (`equiv.py:1128`). Some assumptions appear as `(assert ...)` lines, and the rest are in the structure of the formula ([certificates.md](certificates.md)).
+`equiv.py:17`. The certificate header only says "under the assumptions in drdoom/equiv.py" (`equiv.py:1128`). Some assumptions appear as `(assert ...)` lines, and the rest are in the structure of the formula ([certificates.md](certificates.md)). The examples' `verdict.json` files do list A1-A11 in full.
 
 **12. Two different "A8"s.**
 `sleigh_fixes.py:32`, `:45`, `:423`, `:460`, `:641` and `:667` say "A8" for the float assumption (round to nearest even, default MXCSR and FPCR). That is assumption A8 of `spike/floats/PLAN.md`. In `equiv.py:48`, which certificates point to, A8 is the stack-argument-slot assumption. `replay.py:216` says "the float plan's assumption A8", which is clear; the others are not.
 
-**13. `examples/` predate the current certificate format.**
-`examples/*/*.smt2` headers lack the `; Asked of z3 ...`, `; recompiled with: ...` and `; drdoom ..., compiler sandbox: ...` lines, and `examples/*/verdict.json` lists only A1-A5, split into line fragments by the old `_assumption_text` (which has been fixed, `equiv.py:1041-1055`). The certificates still check `unsat`. Regenerate with `examples/generate.py` (the arm64 example needs macOS).
+**13. `examples/` were built without `-std=gnu17`.**
+The examples were regenerated in the current format by `70d0a8f` (all header lines, A1-A11 in `verdict.json`), so the old entry is fixed. But that was before `0bce635` pinned `-std=gnu17` in `build.RECOMPILE_CFLAGS` (`build.py:40`), so the flags recorded in `examples/*/verdict.json` (`recompile_flags`) and in each certificate's `; recompiled with:` line are not the flags drdoom uses now. The certificates still check (`unsat`, `sat` for the counterexample; [certificates.md](certificates.md#re-check-with-the-re-checker-spikerecheck)). Regenerate with `examples/generate.py` (the arm64 example needs macOS).
 
-**14. `drdoom setup` passes Python 3.13.**
-`setup.py:148-150` accepts any version `>= 3.12`, while `pyproject.toml:8` requires `>=3.12,<3.13`, so a 3.13 interpreter passes the check and then cannot install the package. The README says uv supplies 3.12.
-
-**15. `drdoom prove --function` help.**
-`cli.py:230-232` says "Default: all functions". Thunks and import stubs are skipped (`pipeline.py:327-331`).
-
-## Agent-facing texts versus the code
-
-**16. Marker names.**
-`mcp_server.py:134-135` (the server's instructions) says `BEGIN-BINARY-DATA` and `END-BINARY-DATA`. The real markers have a random suffix: `BEGIN-BINARY-DATA-<hex>` (`scribe.py:204`).
-
-**17. UNKNOWN for floats is missing from the agent texts.**
-`skills/prove/SKILL.md:27` and `src/drdoom/prompts/agent_rules.md:25` describe UNKNOWN only as "fewer than 50 random test runs ran to completion". The float case (`UNKNOWN (floating-point values not compared)`, `pipeline.py:231-232`, `pipeline.py:1172-1173`; the README now has it) is not mentioned.
-
-**18. Rules the prompt states but nothing checks.**
-`src/drdoom/prompts/scribe_system.md:32` ("no vector types, no `__attribute__` annotations") and `:34` (a `_Static_assert` per struct field) are not enforced by `scribe.check` or `pipeline.lint`. C that breaks them compiles, and the prover then decides.
-
-**19. A planning note says every function gets a `.c` file.**
-`spike/OUTPUT-AND-UI-OPTIONS.md:51` says `.c` files are written for "any verdict". Rejected attempts and `UNKNOWN` go to `attempts/<name>.c`.
-
-**20. Labels are described as being about declared types only.**
-`skills/prove/SKILL.md:25` and `src/drdoom/prompts/agent_rules.md:25` say a labelled verdict holds "only if callers and callees use values as the named declared types say". The README was fixed for this (it was entry 4), but these two were not. Some labels rest on something else: `clobber` and `result` on the calling convention and on what the compiler kept in registers (A10), `stack` on no argument having gone on the stack (`equiv.py:93-102`, label texts at `equiv.py:874-896`).
+**23. The re-checker's README miscounts one lemma file.**
+`spike/recheck/README.md:101` says the three example lemma files have "46, 156 and 125 blocks". `examples/header_sum/header_sum.lemmas.smt2` has 157, as its own header and `examples/README.md` say; `recheck.py` itself reports "157 of 157".
 
 ## Things in these docs I could not check
 
-- **The test suite and a full plugin run** were not run for this update (the suite takes about 45 minutes). The test counts in older versions of [install.md](install.md) came from `spike/launch/DOCS-DRIFT.md` and are left out now.
-- **The Ghidra download** in `drdoom setup`: no network access to GitHub from this machine.
-- **Linux sandbox and memory watchdog under bubblewrap, and Ubuntu 24.04 with AppArmor on**: the end-to-end work is on `rd/linux-e2e`, not merged. [security.md](security.md) says what is and is not known.
-- **The coverage numbers** in [limits.md](limits.md) are from runs on `c46cc83` (zlib, mutation test) and `ceec6a1` (liblzma, fresh corpus), before the Part B, A6, A7 and address-literal changes of the afternoon. They have not been re-measured.
+- **The test suite and a full plugin run** were not run for this update (the suite takes about 45 minutes).
+- **The Ghidra download** in `drdoom setup`: no network access to GitHub from this machine (the lookup fails with an SSL error, output in [install.md](install.md)).
+- **Linux**: everything in [install.md](install.md#linux-notes) and [security.md](security.md) about Linux comes from `spike/linux-e2e2/REPORT.md` and from reading `setup.py` and `sandbox.py`. I did not run drdoom on Linux. Ubuntu 23.10+ with its AppArmor restriction on has not been run by anyone yet (only simulated).
+- **JDK 25 on macOS**: the report says Ghidra 12.2 probably needs JDK 25 on macOS too; not tested there.
+- **The coverage numbers** in [limits.md](limits.md) are from runs on `c46cc83` (zlib, mutation test) and `ceec6a1` (liblzma, fresh corpus), before the Part B, A6, A7 and address-literal changes. They have not been re-measured. `spike/rd11b/results/RESULTS.md` (a newer true-source survey on the dev split) is not summarised in these docs yet.
 - **Pending work that will change some "not supported" reasons**: ending paths at calls that never return (`spike/noreturn/DESIGN.md`), a label for memory faults (`spike/rd-memfault/DESIGN.md`), float proofs (`spike/floats/PLAN.md`) and a fix for recursive calls (`spike/review/RECURSION-CX.md`). Re-check [limits.md](limits.md) and [trusted-base.md](trusted-base.md) when they land.
+
+## Fixed since the last version of this page
+
+- 14 (`drdoom setup` passed Python 3.13): setup now checks for exactly 3.12.
+- 15 (`--function` help): now says thunks and import stubs are never proved.
+- 16 (marker names in the server's instructions): now `BEGIN-BINARY-DATA-<random>`.
+- 17 (UNKNOWN for floats missing from the agent texts) and 20 (labels described as about declared types only): `skills/prove/SKILL.md` and `src/drdoom/prompts/agent_rules.md` now cover both, and labelled `TESTED` too.
+- 18 (rules the prompt states but nothing checks): attributes, vector types and the per-field `_Static_assert` are now enforced by `scribe.check`.
+- 19 (the planning note on `.c` files): `spike/OUTPUT-AND-UI-OPTIONS.md` now puts UNKNOWN and rejected attempts in `attempts/`.

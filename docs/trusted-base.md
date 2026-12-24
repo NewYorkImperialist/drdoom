@@ -27,7 +27,7 @@ These are not in the numbered list, except A1, but every proof depends on them.
 
 **Z3.**
 *In short:* the solver's "no difference exists" answer is trusted, unless you re-check it.
-*Precisely:* drdoom asks Z3 whether the formula is satisfiable and takes `unsat` as the proof. A bug in Z3 could give a wrong `unsat`. The certificate lets you ask a second solver ([certificates.md](certificates.md)). That removes the need to trust Z3 alone. It does not remove the need to trust A1 and the executor, because they built the formula.
+*Precisely:* drdoom asks Z3 whether the formula is satisfiable and takes `unsat` as the proof. A bug in Z3 could give a wrong `unsat`. (A crash is a different matter: Z3 and Ghidra's Java runtime share the drdoom process, and Java's memory cleanup used to free Z3's data while the prover was using it, which crashed the process. Z3's thread-safe cleanup is now turned on when drdoom starts, `symex.py`.) The certificate lets you ask a second solver ([certificates.md](certificates.md); `spike/recheck/recheck.py` asks z3 and cvc5 without any drdoom code). That removes the need to trust Z3 alone. It does not remove the need to trust A1 and the executor, because they built the formula.
 
 **Reading the binary.**
 *In short:* drdoom trusts its file parser and Ghidra's idea of where each function starts and ends.
@@ -146,7 +146,7 @@ These are not in the numbered list.
 
 **The compiler and its flags.**
 *In short:* the proof is about what this clang made from the C, not about the C itself.
-*Precisely:* the flags are fixed in `build.py` and recorded in `report.json` and in each certificate's header (listed in [how-it-works.md](how-it-works.md)). The recompiled code is always built as a Linux ELF, even when the original is a Mach-O; for arm64 Mach-O originals, drdoom compiles with Apple's calling rules and then retargets the result (`build._compile_apple_arm64`). Another clang version, other flags, or undefined behavior that another compiler treats differently is outside the proof.
+*Precisely:* the flags are fixed in `build.py`, including the C dialect (`-std=gnu17`, C17 with GNU extensions, so that drdoom's own text checks and clang agree on where every comment and literal ends), and recorded in `report.json` and in each certificate's header (listed in [how-it-works.md](how-it-works.md)). The recompiled code is always built as a Linux ELF, even when the original is a Mach-O; for arm64 Mach-O originals, drdoom compiles with Apple's calling rules and then retargets the result (`build._compile_apple_arm64`). Another clang version, other flags, or undefined behavior that another compiler treats differently is outside the proof.
 
 **What counts as a difference.**
 *In short:* only the things listed in [verdicts.md](verdicts.md#what-equivalent-means) are compared.
@@ -155,6 +155,8 @@ These are not in the numbered list.
 ## What testing adds
 
 The random runs in the Unicorn emulator are not part of the proof. They catch some prover bugs after the fact (`PROVER_BUG`). They use the same callee model and the same entry-state assumptions as the prover, so they cannot find a wrong assumption.
+
+When there is no proof, a `TESTED` verdict rests on the same kind of facts as a labelled proof: testing leaves out the registers the call-model labels cover, a float argument register the original never set, and the bits of NaN results. If a left-out value differed in a run, the verdict carries the label ([verdicts.md](verdicts.md#tested)).
 
 ## Known weak points
 

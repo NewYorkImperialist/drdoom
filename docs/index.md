@@ -1,6 +1,6 @@
 # drdoom
 
-> **Draft.** First written against the code at commit `82dd86d`, and updated on 2026-12-23 against the maintainer's local `main` at `6ac5ea6` (`origin/main` at `f7efbd2` plus one README commit). Where a page says "I could not run this", it means it. Places where the README, the code and the agent texts still disagree are listed in [MISMATCHES.md](MISMATCHES.md).
+> **Draft.** First written against the code at commit `82dd86d`, and updated on 2026-12-23 against the maintainer's local `main` at `f27b690` (`origin/main` at `5cbbfb8` plus the merge of `rd/linux-e2e2`'s last two commits: the z3 and JVM crash fix and its report). Where a page says "I could not run this", it means it. Places where the README, the code and the agent texts still disagree are listed in [MISMATCHES.md](MISMATCHES.md).
 
 ## What it is
 
@@ -12,7 +12,7 @@ You give it a stripped binary. For each function, a language model writes C. drd
 
 If the solver says no, the function gets the verdict `PROVEN` and a certificate file you can re-check with another solver. If it says yes, you get that input. The model sees it and tries again, up to three times.
 
-When no proof is possible (loops that are too long, instructions or values the prover does not model), drdoom runs both versions on random inputs and reports `TESTED`. That is weaker evidence, and the verdict says so. TESTED needs at least 50 random runs that ran to completion; with fewer, the verdict is `UNKNOWN`.
+When no proof is possible (loops that are too long, instructions or values the prover does not model), drdoom runs both versions on random inputs and reports `TESTED`. That is weaker evidence, and the verdict says so. TESTED needs at least 50 random runs that ran to completion; with fewer, the verdict is `UNKNOWN`. If testing had to leave out values that differed between the two versions, a TESTED verdict carries a label that says what it rests on, as a labelled proof does.
 
 ## What it is not
 
@@ -37,7 +37,7 @@ Reverse engineers and security people who want decompiler output they can trust 
 - **The MCP server from a checkout**, for Codex, Cursor or any other MCP client. Your own agent writes the C. No API key.
 - **The standalone CLI** (`drdoom prove`), still under construction. drdoom calls the Claude API itself and needs a key.
 
-All three need uv, clang and lld, a JDK 21, Ghidra and a compiler sandbox. `drdoom setup` checks them and prints the fix for each. Step by step: [install.md](install.md).
+All three need uv, clang and lld, a JDK (21 or newer, as your Ghidra asks: Ghidra 12.2 needs 25), Ghidra and a compiler sandbox. `drdoom setup` checks them and prints the fix for each. Step by step: [install.md](install.md).
 
 ## A two-minute tour
 
@@ -74,7 +74,7 @@ A full example with real output is in [how-it-works.md](how-it-works.md).
 | [install.md](install.md) | The three quick starts (plugin, MCP server, CLI), `drdoom setup`, where files go |
 | [how-it-works.md](how-it-works.md) | The pipeline, with one worked example |
 | [verdicts.md](verdicts.md) | Every verdict, what it promises, what it does not |
-| [certificates.md](certificates.md) | The `.smt2` files and how to re-check them |
+| [certificates.md](certificates.md) | The `.smt2` files and how to re-check them, by hand or with `spike/recheck/recheck.py` |
 | [trusted-base.md](trusted-base.md) | Every assumption a proof relies on |
 | [security.md](security.md) | Threat model and what is not protected |
 | [limits.md](limits.md) | Targets, loops, floats, measured coverage |

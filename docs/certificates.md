@@ -19,7 +19,7 @@ Certificates are written for `PROVEN` and `BOUNDED` functions only (including th
 
 ## What is inside `<name>.smt2`
 
-Look at a real one: `examples/clamp/clamp.smt2`, or run `drdoom` and open one. The shipped examples were generated before the work budget and build lines were added, so their headers lack the `Asked of z3 ...`, `; recompiled with: ...` and `; drdoom ..., compiler sandbox: ...` lines described below; they still check `unsat`. The structure (from `equiv._certificate`):
+Look at a real one: `examples/clamp/clamp.smt2`, or run `drdoom` and open one. The shipped examples were regenerated in the current format, so their headers have every line described below. They were made just before drdoom pinned the C dialect, so their `recompiled with` flags lack `-std=gnu17` (see [MISMATCHES.md](MISMATCHES.md)). The structure (from `equiv._certificate`):
 
 1. **Comment header.**
    - `A = original <name> @ <address> (<n> bytes), B = recovered <name> @ <address> (<n> bytes)`: the two versions and the sizes of their code.
@@ -46,33 +46,60 @@ z3 clamp.original.smt2                  # unsat (may take long on big functions)
 z3 clamp.lemmas.smt2 | sort | uniq -c   # e.g. "46 unsat", and nothing else
 ```
 
-If you have no z3, `uv sync` installs the z3 command in the project's environment (`uv run z3 FILE`), and `uvx --from z3-solver z3 FILE` works without a checkout. I ran these on the shipped examples:
+If you have no z3, `uv sync` installs the z3 command in the project's environment (`uv run z3 FILE`), and `uvx --from z3-solver z3 FILE` works without a checkout.
 
-| File | Result |
-|---|---|
-| `examples/clamp/clamp.smt2` | `unsat` |
-| `examples/clamp/clamp.lemmas.smt2` | 46 x `unsat` |
-| `examples/str_len/str_len.smt2` (BOUNDED, K = 8) | `unsat` |
-| `examples/str_len/str_len.lemmas.smt2` | 125 x `unsat` |
-| `examples/clamp-counterexample/clamp.query.smt2` | `sat` (this one is meant to) |
+`z3 FILE` on a lemma file runs all its blocks in one z3 process, one after the other. The re-checker below runs each block on its own instead.
 
-## Re-check with cvc5
+## Re-check with the re-checker (`spike/recheck/`)
+
+`spike/recheck/recheck.py` re-checks certificates without drdoom. It is one Python file that uses only the standard library (Python 3.10 or later), reads the files as plain text, and gives them to z3, and to cvc5 if the `cvc5` Python package can be imported.
+
+```sh
+python3 spike/recheck/recheck.py examples/             # every certificate under a folder
+python3 spike/recheck/recheck.py drdoom-out/clamp/     # an output folder: also checks report.json
+python3 spike/recheck/recheck.py drdoom-out/clamp/clamp.smt2   # one certificate; its companion files are found
+```
+
+In the repository, `uv run python spike/recheck/recheck.py ...` has both the z3 program and the cvc5 package. It looks for z3 as `--z3 PATH`, then `z3` on `PATH`, then the `z3` next to the Python running it, then `uv run z3`.
+
+What it checks:
+
+- **`<name>.smt2`**: `unsat` with z3 and with cvc5.
+- **`<name>.lemmas.smt2`**: each `(push)`/`(pop)` block on its own, in a fresh solver, `unsat`. Also the file's shape: the lemma count in the header equals the number of blocks, no command sits outside a block, and the header names the same two functions as the certificate. A certificate whose header says it was normalised but has no lemma file fails.
+- **`<name>.pairs.smt2`**: every pair block `unsat`, plus a link query that checks with z3 that the pairs really cover the main query. When that holds, the main query may time out without failing.
+- **`<name>.original.smt2`**: only with `--originals`, because it can take z3 many minutes. Its header (bound, `ASSUMES` lines) must match the certificate's.
+- **A folder with `report.json`**: every `PROVEN`, `BOUNDED` or labelled function has its certificate and the companion files the report lists; each header agrees with the verdict as drdoom shows it (a `; BOUNDED:` line only for `BOUNDED`, the same K, `ASSUMES` lines only for labelled verdicts and one for each named assumption, the same compiler and flags); the report's `counts` match its functions; `report_hmac` is present. The signature itself is not verified, since that needs the key on the machine that wrote the report. `drdoom prove` writes `report.json` unsigned, so use `--allow-unsigned` there.
+- **A folder with `verdict.json`** (the `examples/` layout): the expected answer of each file comes from its `files` entry (`sat` for the counterexample query).
+
+It prints one row per file, then any problems. It exits 0 only if everything passed, 1 on a `sat` where `unsat` was claimed, `unknown`, a timeout, a solver error, a malformed file or a report mismatch, and 2 if it could not run (no z3, no certificates). Options: `--timeout S` per query (default 300), `--block-timeout S` per lemma or pair block (default 60), `--no-cvc5`, `--originals`, `--allow-unsigned`, `--jobs N`, `--z3 PATH`. The timeouts are wall-clock time, so raise them on a busy machine.
+
+Queries that use z3-only extensions (floating point, `fp.to_ieee_bv`) can't be parsed by cvc5. They are listed separately and don't fail, as long as z3 answers as claimed. drdoom's shipped prover writes no such certificates today.
+
+I ran it on `main`'s `examples/` (z3 5.1.0, cvc5 1.5.0 Python API, macOS arm64), then again with `--originals` on `clamp` and `str_len`:
+
+| File | z3 | cvc5 |
+|---|---|---|
+| `examples/clamp/clamp.smt2` | `unsat` | `unsat` |
+| `examples/clamp/clamp.lemmas.smt2` | 46 of 46 `unsat` | 46 of 46 `unsat` |
+| `examples/header_sum/header_sum.smt2` (arm64) | `unsat` | `unsat` |
+| `examples/header_sum/header_sum.lemmas.smt2` | 157 of 157 `unsat` | 157 of 157 `unsat` |
+| `examples/str_len/str_len.smt2` (BOUNDED, K = 8) | `unsat` | `unsat` |
+| `examples/str_len/str_len.lemmas.smt2` | 125 of 125 `unsat` | 125 of 125 `unsat` |
+| `examples/clamp/clamp.original.smt2`, `examples/str_len/str_len.original.smt2` | `unsat` | `unsat` |
+| `examples/clamp-counterexample/clamp.query.smt2` | `sat` (this one is meant to) | `sat` |
+
+`header_sum.original.smt2` is left out: when the examples were made, z3 gave up on it after 50 minutes (`examples/README.md`). The whole run without `--originals` took under 4 seconds.
+
+`spike/recheck/README.md` also has results for a fresh offline run of 24 certified functions: z3 agreed on every certificate and every lemma block. cvc5 agreed on every one it finished, never answered `sat`, but timed out on one large certificate and on some multiplication-heavy lemma blocks.
+
+## Re-check with the cvc5 command line
 
 ```sh
 cvc5 clamp.smt2
 cvc5 clamp.lemmas.smt2 | sort | uniq -c
 ```
 
-**I did not run the `cvc5` command-line program: it is not installed here.** The project's dev dependency `cvc5` is the Python package, and no test in the repository uses it. I fed the same files to that package's SMT-LIB parser instead, with a small script:
-
-| File | cvc5 (Python API) |
-|---|---|
-| `examples/clamp/clamp.smt2`, `examples/str_len/str_len.smt2` | `unsat` |
-| `examples/clamp-counterexample/clamp.query.smt2` | `sat` |
-| A fresh `abs_diff` run (see [how-it-works.md](how-it-works.md)): `.smt2`, `.original.smt2` | `unsat`, `unsat` |
-| Its `.lemmas.smt2` | 50 x `unsat` |
-
-So the files are readable by a second solver and it agrees. The command-line form should behave the same, but that is not tested.
+**I did not run the `cvc5` command-line program: it is not installed here.** The re-checker uses cvc5's Python API (the `cvc5` package, a dev dependency of the project), which reads the same SMT-LIB files. The command-line form should give the same answers, but that is not tested.
 
 ## What a re-check proves, and what it does not
 
