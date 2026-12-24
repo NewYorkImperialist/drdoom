@@ -12,6 +12,7 @@ observable behaviour:
 return register; a narrow callee result is then shared only in the bytes the ABI makes the callee define,
 see symex.Signature.)
   * the same values in every callee-saved register (and the stack pointer),
+  * (x86-64) the same direction flag at a return or tail call (the ABI requires it clear there),
   * the same contents of every memory byte outside the caller's stack window.
 
 Assumptions (part of the trusted base, recorded in every certificate):
@@ -21,8 +22,25 @@ Assumptions (part of the trusted base, recorded in every certificate):
       and overlap no segment of either binary image (equiv.check's `images`; without them, the read-only
       ranges). Nothing more: a real stack may sit anywhere else (arm64 macOS 0x16f..., Linux 0xffff...,
       a thread stack on the heap; main review 5 F4).
-  A3. No integer argument register points into the stack window (callers don't pass pointers into a
-      callee's future frame), nor, on x86-64, at the return address the call pushed.
+  A3. Of the integer argument registers, only those the original reads are assumed to hold an argument. A
+      register counts as read when its entry value occurs, at any width, in the original's own path conditions
+      (its branches, and the A6 facts of its accesses through addresses not computed from the stack pointer),
+      in a value it loads and uses, in the address or value of a store it makes, in its return or callee-saved
+      registers at its exit (unless the register there still holds its own entry value untouched), in a call's
+      target, or in a call's argument: one computed from it, or the entry value passed on untouched as an
+      argument the callee's signature declares (not a variadic callee's extra ones, nor at a call to the
+      function itself, whose signature comes from the recovered C). The set is read off the original's paths
+      alone, explored without A3 and before the recovered C is, so nothing the recovered C does or declares
+      can widen it, and those paths hold under any assumption added later. Every other argument register is
+      the caller's junk, which may point anywhere, a dead callee's frame just below the stack pointer
+      included, so nothing is assumed about it: a recovered C that declares a parameter the original lacks,
+      and tests where it points, is compared on every value. (Why this is enough: A3 is a fact about the
+      values callers pass, and callers pass a value only in a register the function takes as a parameter. One
+      the original's behaviour depends on is such a parameter as far as its callers can tell; one it never
+      looks at, or only passes on to a callee not declared to take it, may be junk, whatever the recovered C
+      declares. Leaving A3 out for a register only adds entry states to the check.) An argument register so
+      read doesn't point into the stack window (callers don't pass pointers into a callee's future frame),
+      nor, on x86-64, at the return address the call pushed.
   A4. Callees behave as functions of what they can observe (same inputs -> same results). Of a callee's
       result register, only the bytes its Signature says the callee defines are such a function; the bits
       above are separate unknowns per version, unless the Signature trusts the declared type (a proof that
@@ -205,8 +223,12 @@ class Result:
     relaxed_detail: list[str] = field(default_factory=list)
 
 
-def assumptions(arch: Arch, inputs: Inputs, images: list[tuple[int, int]] | None = None) -> list[z3.BoolRef]:
+def assumptions(arch: Arch, inputs: Inputs, images: list[tuple[int, int]] | None = None,
+                reads: frozenset[str] | tuple = ()) -> list[z3.BoolRef]:
     """Facts about the inputs every proof rests on (README, "Trusted base and assumptions").
+
+    A3 is stated only for the argument registers in `reads`, the ones the original reads (original_reads):
+    check() first explores the original without it, then explores the recovered C and asks the query with it.
 
     A6, addresses not computed from the entry stack pointer stay out of the frame, is added per memory
     access by the executor (symex.Executor._assume_outside_frame), since it constrains values the function
@@ -252,6 +274,8 @@ def assumptions(arch: Arch, inputs: Inputs, images: list[tuple[int, int]] | None
     for start, end in _merge_ranges(images):
         a.append(z3.Or(z3.ULE(end, sp0 - lo), z3.ULE(sp0 + above, start)))
     for name in arch.arg_regs:
+        if name not in reads:
+            continue                    # the caller's junk: it may point anywhere (A3)
         v = inputs.named[name]
         a.append(z3.Not(inputs.in_stack_window(v)))
         if arch.call_pushes_return:     # the return-address slot only exists once the call is made
@@ -260,6 +284,88 @@ def assumptions(arch: Arch, inputs: Inputs, images: list[tuple[int, int]] | None
         a.append(inputs.named["DF"] == 0)
     a.extend(inputs.facts)              # initial memory holds both binaries' read-only data
     return a
+
+
+def _untouched(x: z3.BitVecRef, entry: z3.BitVecRef) -> bool:
+    """Whether x is the register's entry value itself, or its low bytes zero-extended (an argument read at a
+    declared width by symex.args_by_signature): passed on untouched."""
+    while z3.is_app_of(x, z3.Z3_OP_ZERO_EXT):
+        x = x.arg(0)
+    if z3.is_app_of(x, z3.Z3_OP_EXTRACT) and x.params()[1] == 0:
+        x = x.arg(0)
+    return x.eq(entry)
+
+
+def original_reads(arch: Arch, inputs: Inputs, paths: list[PathResult], cuts: list[list[z3.BoolRef]],
+                   entry: int) -> frozenset[str]:
+    """The argument registers the original reads (A3): those whose entry value occurs, at any width, in its own
+    path conditions (not the A7 facts about what callees returned) on complete and cut paths, in the address
+    or value of a store, in a register it leaves at its exit (unless that register still holds its own entry
+    value), a return target, a read-only-store crash condition, or a call's target or arguments. A call
+    argument that is the register's entry value passed on untouched counts only where the callee's signature
+    declares that argument (not a variadic callee's extra registers), and not at a call to `entry`, the
+    function itself, whose signature is the recovered C's. Built from the original's paths only."""
+    nregs = len(arch.arg_regs)
+    want = {inputs.named[n].get_id(): n for n in arch.arg_regs}
+    found: set[str] = set()
+    seen: set[int] = set()
+    roots: list[z3.ExprRef] = []
+    mems: set[int] = set()
+
+    def memory(m) -> None:
+        while m is not None and id(m) not in mems:
+            mems.add(id(m))
+            for addr, byte, _ in m.stores:
+                roots.extend((addr, byte))
+            m = m.prev
+
+    for c in cuts:
+        roots.extend(c)
+    for p in paths:
+        roots.extend(p.cond[:len(p.cond) - p.facts])
+        roots.extend(h for h, _ in p.ro_faults)
+        if p.ret_target is not None:
+            roots.append(p.ret_target)
+        for name, v in p.regs.items():
+            if name in inputs.named and name in arch.arg_regs and v.eq(inputs.named[name]):
+                continue                # never touched: nothing read
+            roots.append(v)
+        memory(p.mem)
+        for ev in p.events:
+            roots.append(ev.target)
+            memory(ev.mem)
+            self_call = z3.is_bv_value(ev.target) and ev.target.as_long() == entry
+            declared = len(ev.sig.arg_bytes) if ev.sig is not None and not self_call else 0
+            for i, x in enumerate(ev.args):
+                if i < nregs and i >= declared and _untouched(x, inputs.named[arch.arg_regs[i]]):
+                    continue            # passed on as the caller left it: maybe junk the callee never reads
+                roots.append(x)
+            if ev.sret_ptr is not None:
+                roots.append(ev.sret_ptr)
+            roots.extend(ev.vraw)
+    stack = list(roots)
+    while stack and len(found) < len(want):
+        t = stack.pop()
+        i = t.get_id()
+        if i in seen:
+            continue
+        seen.add(i)
+        if i in want:
+            found.add(want[i])
+            continue
+        stack.extend(t.children())
+    return frozenset(found)
+
+
+class _Executor(Executor):
+    """symex.Executor that also reports the x86-64 direction flag at each exit (return or tail call): the ABI
+    requires it clear there, so a version that leaves it set behaves differently (Differ._parts)."""
+
+    def _exit(self, st, kind, ret_target):
+        res = super()._exit(st, kind, ret_target)
+        if "DF" in self.inputs.named:
+            res.regs["DF"] = self.reg(st, "DF")
+        return res
 
 
 # Parts of a difference that mean "the two frames are laid out differently where a callee can see them": the
@@ -758,6 +864,11 @@ class Differ:
         if pa.kind != "fault":          # at a trap only the calls made and memory written so far are observable
             for name in self.arch.callee_saved:
                 out.append((f"callee-saved {name}", pa.regs[name] != pb.regs[name]))
+            if "DF" in pa.regs and "DF" in pb.regs:
+                # x86-64: the ABI requires the direction flag clear at a return and at a call (a tail call
+                # too); a version that leaves it set makes the caller's or callee's string instructions run
+                # backwards.
+                out.append(("direction flag (DF) at the exit", pa.regs["DF"] != pb.regs["DF"]))
         out.append(("memory", self.mem_differs(pa.mem, pb.mem, self.probe)))
         return out
 
@@ -817,7 +928,10 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         return Result(UNSUPPORTED, "the prototype has floating-point or vector values, which the prover "
                       "does not compare yet", seconds=0.0)
     inputs = Inputs(arch, rodata or [], readonly=readonly)
-    assume = assumptions(arch, inputs, images)
+    # Every assumption but A3, which is stated only for the argument registers the original reads: the
+    # original is explored under these alone, the recovered C (and the query) under these plus A3 for what
+    # the original's paths read (original_reads). Exploring with fewer assumptions only keeps more paths.
+    base = assumptions(arch, inputs, images)
     # The bounds are tried bottom-up (1, 2, 4, ..., loop_bound) and the first one that is too big ends the
     # search. Path counts only grow with K: a path either finishes within K, and then exists unchanged at
     # every larger K, or is cut and continues there. So a bound above a too-big one is too big as well and
@@ -830,31 +944,34 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     chosen, rung_backstop = None, False
     for k in reversed(rungs):
         two = sig.ret_bytes > 8 and not sig.sret
-        ex_a = Executor(Program(arch, a.code, a.base), inputs, "A", callee_sigs, assume=assume, loop_bound=k,
-                        ret_two_regs=two, call_refusal=call_refusal)
-        ex_b = Executor(Program(arch, b.code, b.base), inputs, "B", callee_sigs, assume=assume, loop_bound=k,
-                        ret_two_regs=two, site_sigs=site_sigs, call_refusal=call_refusal)
+        ex_a = _Executor(Program(arch, a.code, a.base), inputs, "A", callee_sigs, assume=base, loop_bound=k,
+                         ret_two_regs=two, call_refusal=call_refusal)
+        ex_b = None
         try:
             try:
                 paths_a = ex_a.run()
+                assume = assumptions(arch, inputs, images, original_reads(arch, inputs, paths_a, ex_a.cuts, a.base))
+                ex_b = _Executor(Program(arch, b.code, b.base), inputs, "B", callee_sigs, assume=assume,
+                                 loop_bound=k, ret_two_regs=two, site_sigs=site_sigs, call_refusal=call_refusal)
                 paths_b = ex_b.run()
             finally:
-                rung_backstop = rung_backstop or ex_a.backstop or ex_b.backstop
+                rung_backstop = rung_backstop or ex_a.backstop or (ex_b is not None and ex_b.backstop)
         except LoopFound as e:
             return Result(LOOP, str(e), seconds=time.monotonic() - t0)
         except Unsupported as e:
-            if chosen is not None and (ex_a.looped or ex_b.looped) and ("paths" in str(e) or "step limit" in str(e)):
+            looped = ex_a.looped or (ex_b is not None and ex_b.looped)
+            if chosen is not None and looped and ("paths" in str(e) or "step limit" in str(e)):
                 break                   # too big: the previous bound is the answer
             return Result(UNSUPPORTED, str(e), seconds=time.monotonic() - t0, backstop=rung_backstop)
         if not ex_a.cuts and not ex_b.cuts:
-            chosen = (k, ex_a, ex_b, paths_a, paths_b)
+            chosen = (k, ex_a, ex_b, paths_a, paths_b, assume)
             break                       # nothing reached the bound: every larger K explores these same paths
         if len(paths_a) * len(paths_b) > MAX_LOOP_PAIRS:
             if chosen is None:          # already at the smallest bound: the query is asked anyway
-                chosen = (k, ex_a, ex_b, paths_a, paths_b)
+                chosen = (k, ex_a, ex_b, paths_a, paths_b, assume)
             break                       # the query would be too big for the solver: unroll less
-        chosen = (k, ex_a, ex_b, paths_a, paths_b)
-    k, ex_a, ex_b, paths_a, paths_b = chosen
+        chosen = (k, ex_a, ex_b, paths_a, paths_b, assume)
+    k, ex_a, ex_b, paths_a, paths_b, assume = chosen
     cuts = ex_a.cuts + ex_b.cuts
     if not paths_a or not paths_b:
         return Result(UNKNOWN, f"every path of {'A' if not paths_a else 'B'} runs past the loop bound ({k})",
