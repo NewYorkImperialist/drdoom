@@ -523,7 +523,7 @@ class Session:
         rep.c_file = str(self.out.write_text(f"{stem}.c", text, sub=None if accepted else pipeline.ATTEMPTS))
         self.out.unlink(f"{stem}.c", sub=pipeline.ATTEMPTS if accepted else None)
         if rep.certificate:
-            cert = pipeline.write_certificate(rep, self.out, stem, self.build())
+            cert = pipeline.write_certificate(rep, self.out, stem, self.build(), cand.c_source)
             rep.detail = f"certificate {cert.name}; {rep.detail}"
         else:
             for suffix in pipeline.CERT_SUFFIXES:

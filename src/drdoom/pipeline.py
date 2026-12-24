@@ -139,7 +139,8 @@ class FunctionReport:
         return d
 
 
-CERT_SUFFIXES = (".smt2", ".original.smt2", ".lemmas.smt2", ".pairs.smt2")
+CERT_SUFFIXES = (".smt2", ".original.smt2", ".lemmas.smt2", ".pairs.smt2", ".link.smt2", ".assumptions.smt2",
+                 ".feasible.smt2")
 
 
 def certificate_extra(res: equiv.Result, header: list[str] = ()) -> dict[str, str]:
@@ -152,6 +153,10 @@ def certificate_extra(res: equiv.Result, header: list[str] = ()) -> dict[str, st
         out[".lemmas.smt2"] = res.lemmas_smt2
     if res.pairs_smt2:                # proven one path pair at a time (equiv.check_pairs re-checks it)
         out[".pairs.smt2"] = _with_header(res.pairs_smt2, list(header))
+    for suffix in (".link.smt2", ".assumptions.smt2", ".feasible.smt2"):     # format 2 (equiv.certificate_files)
+        text = equiv.certificate_files(res).get(suffix)
+        if text:
+            out[suffix] = text
     return out
 
 
@@ -187,29 +192,35 @@ def _clang_version() -> str:
     return _CLANG_VERSION[cc]
 
 
-def _with_build_lines(smt2: str, record: dict[str, Any] | None) -> str:
-    """The certificate with `; recompiled with: ...` and `; drdoom <version>` after its comment header."""
-    if not record or not smt2:
+def _with_build_lines(smt2: str, record: dict[str, Any] | None, c_source: str | None = None) -> str:
+    """The certificate with `; recompiled with: ...` and `; drdoom <version>` after its comment header, and
+    with c_source, the recovered C's sha256 (spike/recheck checks it against <name>.c)."""
+    if not smt2 or (not record and c_source is None):
         return smt2
     lines = smt2.split("\n")
     i = next((k for k, ln in enumerate(lines) if not ln.startswith(";")), len(lines))
-    flags = " ".join(record.get("cflags") or [])
-    add = [f"; recompiled with: {record.get('clang', '?')}" + (f", flags: {flags}" if flags else ""),
-           f"; drdoom {record.get('drdoom_version', '?')}, compiler sandbox: {record.get('sandbox', '?')}"]
+    add = [] if c_source is None else [equiv.source_sha256_line(c_source)]
+    if record:
+        flags = " ".join(record.get("cflags") or [])
+        add += [f"; recompiled with: {record.get('clang', '?')}" + (f", flags: {flags}" if flags else ""),
+                f"; drdoom {record.get('drdoom_version', '?')}, compiler sandbox: {record.get('sandbox', '?')}"]
     return "\n".join(lines[:i] + add + lines[i:])
 
 
-def write_certificate(rep: FunctionReport, out: OutDir, stem: str, record: dict[str, Any] | None = None) -> Path:
+def write_certificate(rep: FunctionReport, out: OutDir, stem: str, record: dict[str, Any] | None = None,
+                      c_source: str | None = None) -> Path:
     """Write rep's certificate to <stem>.smt2 in `out` and its companions next to it; keep the paths in rep.
-    `record` (`build_record`): the build the proof is about, written into each file's header."""
-    cert = out.write_text(f"{stem}.smt2", _with_build_lines(rep.certificate, record))
+    `record` (`build_record`): the build the proof is about, written into each file's header; `c_source`: the
+    recovered C saved as <stem>.c, whose sha256 goes into the header."""
+    cert = out.write_text(f"{stem}.smt2", _with_build_lines(rep.certificate, record, c_source))
     rep.certificate = str(cert)
     for suffix in CERT_SUFFIXES[1:]:
         text = rep.certificate_extra.get(suffix)
         if text is None:
             out.unlink(stem + suffix)
         else:
-            rep.certificate_extra[suffix] = str(out.write_text(stem + suffix, _with_build_lines(text, record)))
+            rep.certificate_extra[suffix] = str(out.write_text(stem + suffix, _with_build_lines(text, record,
+                                                                                                c_source)))
     return cert
 
 
@@ -1520,7 +1531,7 @@ class Pipeline:
         sub = None if rep.verdict in ACCEPTED else ATTEMPTS
         rep.c_file = str(self.outdir.write_text(f"{stem}.c", header + result.c_source.rstrip() + "\n", sub=sub))
         if rep.certificate:
-            cert = write_certificate(rep, self.outdir, stem, getattr(self, "record", None))
+            cert = write_certificate(rep, self.outdir, stem, getattr(self, "record", None), result.c_source)
             rep.detail = f"certificate {cert.name}; {rep.detail}"
         # Callers get this function's recovered name and prototype, even when it isn't proven; they compare
         # their calls to it at the signature its C compiled to only when it is proven (caller_signature).
