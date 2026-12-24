@@ -184,12 +184,82 @@ def _first_line(text: str) -> str:
 # -- individual checks -----------------------------------------------------------
 
 
+ARM64_PYTHON = "cpython-3.12-macos-aarch64"     # uv's name for an arm64 CPython 3.12 on macOS
+ROSETTA_DETAIL = (f"this Python runs under Rosetta; use an arm64 Python: `uv venv --python "
+                  f"/path/to/arm64/python3.12` or `uv python install {ARM64_PYTHON}`")
+
+
+def _sysctl_int(name: str) -> int | None:
+    """``sysctl -n <name>`` as an int, or None when it can't be read (not a Mac, unknown name)."""
+    r = _run(["/usr/sbin/sysctl", "-n", name], timeout=5)
+    if not r or r.returncode != 0:
+        return None
+    try:
+        return int(r.stdout.strip())
+    except ValueError:
+        return None
+
+
+def under_rosetta() -> bool:
+    """Whether this Python is an x86_64 build running on an Apple Silicon Mac. uv can pick its own x86_64 Python
+    there; packages with native code (cryptography) then fail to import, and the MCP server crashes on start."""
+    if sys.platform != "darwin" or platform.machine() != "x86_64":
+        return False
+    return _sysctl_int("sysctl.proc_translated") == 1 or _sysctl_int("hw.optional.arm64") == 1
+
+
+def rosetta_hint() -> str:
+    """Rebuild drdoom's environment with an arm64 Python (``uv sync --python`` replaces an environment whose
+    Python doesn't match)."""
+    cmd = (_uv_command("sync", "--python", ARM64_PYTHON)
+           or f"uv sync --python {ARM64_PYTHON} --extra ghidra   # in the drdoom checkout")
+    return f"{cmd}\n# uv downloads an arm64 Python 3.12 if it has none, and rebuilds the environment with it"
+
+
 def check_python() -> Check:
     # pyproject.toml's requires-python is ">=3.12,<3.13": a 3.13 interpreter can't install drdoom either.
     v = sys.version_info
+    ver = f"{v.major}.{v.minor}.{v.micro}"
     ok = (v.major, v.minor) == (3, 12)
-    return Check("Python 3.12", ok, f"{v.major}.{v.minor}.{v.micro}",
-                 "" if ok else f"uv python install 3.12 && {sync_command()}")
+    if ok and under_rosetta():
+        return Check("Python 3.12", False, f"{ver}, x86_64: {ROSETTA_DETAIL}", rosetta_hint())
+    return Check("Python 3.12", ok, ver, "" if ok else f"uv python install 3.12 && {sync_command()}")
+
+
+SERVER_IMPORT = "import drdoom.mcp_server"
+SERVER_IMPORT_TIMEOUT = 180     # a first import with no bytecode compiled took 23 s on a loaded machine
+
+
+def _error_line(stderr: str) -> str:
+    """The line of a traceback that says what went wrong: its last line."""
+    lines = [ln.strip() for ln in stderr.splitlines() if ln.strip()]
+    return lines[-1][:400] if lines else ""
+
+
+def check_server_import(timeout: float = SERVER_IMPORT_TIMEOUT) -> Check:
+    """Import the MCP server in a new process of this same Python, as `drdoom mcp` does: the module checks import
+    only a few packages, and a broken one (cryptography under Rosetta) passed them while the server crashed."""
+    name = "MCP server imports"
+    note = "without them the plugin's server (drdoom mcp) crashes on start"
+    try:
+        r = subprocess.run([sys.executable, "-c", SERVER_IMPORT], capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return Check(name, False, f"{SERVER_IMPORT} did not finish in {timeout:g} s", sync_command(), note=note)
+    except OSError as e:
+        return Check(name, False, f"could not start {sys.executable}: {e}", sync_command(), note=note)
+    if r.returncode == 0:
+        return Check(name, True, f"{SERVER_IMPORT} works")
+    why = _error_line(r.stderr) or f"exit code {r.returncode}"
+    if under_rosetta():
+        return Check(name, False, f"{why}. {ROSETTA_DETAIL[0].upper()}{ROSETTA_DETAIL[1:]}", rosetta_hint(),
+                     note=note)
+    return Check(name, False, why, f"{sync_command()}\n{_reinstall_command()}   # if that doesn't fix it",
+                 note=note)
+
+
+def _reinstall_command() -> str:
+    return _uv_command("sync", "--reinstall") or "uv sync --extra ghidra --reinstall"
 
 
 def _find_tool(name: str) -> str | None:
@@ -318,6 +388,82 @@ def check_java(minimum: int = JAVA_MIN) -> Check:
             seen.append(f"{source}: {java} did not run")
     detail = "; ".join(seen) if seen else "no java found"
     return Check(name, False, detail, hint, note="Ghidra needs it")
+
+
+# -- disk space --------------------------------------------------------------------
+
+
+MIN_FREE_BYTES = 2_000_000_000   # about 2 GB: Ghidra's projects and temporary files; on a full disk Ghidra fails
+                                 # with an error that doesn't say why
+DISK_HINT = ("# free some space on that disk, or put drdoom's folders on another one:\n"
+             "export DRDOOM_GHIDRA_PROJECTS=/path/on/another/disk/ghidra-projects   # Ghidra's projects\n"
+             "export TMPDIR=/path/on/another/disk/tmp                                # temporary files")
+
+
+def _disk(path: Path) -> tuple[int, int]:
+    """(device, free bytes) of the disk that holds `path`."""
+    return path.stat().st_dev, shutil.disk_usage(path).free
+
+
+def _nearest_existing(path: Path) -> Path:
+    for p in (path, *path.parents):
+        if p.exists():
+            return p
+    return path
+
+
+def _gb(n: int) -> str:
+    return f"{n / 1e9:.1f} GB"
+
+
+def _free_space(paths) -> list[tuple[Path, int]]:
+    """(folder, free bytes) for each disk the folders are on, in order; a folder that doesn't exist yet is
+    measured at its nearest parent that does. Folders that can't be measured are left out."""
+    seen: set[int] = set()
+    out = []
+    for p in paths:
+        p = Path(p).expanduser()
+        try:
+            dev, free = _disk(_nearest_existing(p))
+        except OSError:
+            continue
+        if dev not in seen:
+            seen.add(dev)
+            out.append((p, free))
+    return out
+
+
+def disk_space_problem(paths, minimum: int = MIN_FREE_BYTES) -> str | None:
+    """What to tell the user when a disk holding one of `paths` has less than `minimum` bytes free, else None.
+    Run before Ghidra analysis (with ghidra_work_folders()) and by drdoom setup."""
+    low = [f"{p} has {_gb(free)} free" for p, free in _free_space(paths) if free < minimum]
+    if not low:
+        return None
+    return (f"not enough free disk space for Ghidra: {'; '.join(low)}. Ghidra needs about {minimum / 1e9:g} GB "
+            "there for its projects and temporary files, and on a full disk it fails with an error that doesn't "
+            "say why. Free some space on that disk, or set DRDOOM_GHIDRA_PROJECTS (Ghidra's projects) or TMPDIR "
+            "(temporary files) to a folder on another disk.")
+
+
+def ghidra_work_folders() -> list[Path]:
+    """The folders Ghidra analysis writes to: drdoom's Ghidra project folder and the temp folder."""
+    folders = []
+    try:
+        folders.append(_config.ghidra_project_root())
+    except (OSError, RuntimeError, ValueError):
+        pass          # analysis reports that itself
+    folders.append(Path(tempfile.gettempdir()))
+    return folders
+
+
+def check_disk_space() -> Check:
+    """Room for Ghidra's projects, temporary files and a Ghidra download (drdoom's home)."""
+    folders = [*ghidra_work_folders(), _config.home()]
+    problem = disk_space_problem(folders)
+    if problem:
+        return Check("Disk space", False, problem, DISK_HINT)
+    measured = _free_space(folders)
+    return Check("Disk space", True, ", ".join(f"{_gb(free)} free in {p}" for p, free in measured) or "not measured")
 
 
 # -- Ghidra ------------------------------------------------------------------------
@@ -829,10 +975,12 @@ def run_checks(ghidra_arg: str | None, cfg: _config.Config) -> tuple[list[Check]
     if sdk:
         checks.append(sdk)
     checks += check_modules()
+    checks.append(check_server_import())
     found = find_ghidra(ghidra_arg, cfg)
     checks.append(check_java(ghidra_java_min(found.path)))
     checks.append(check_ghidra(found))
     checks += sandbox_checks()
+    checks.append(check_disk_space())
     checks.append(check_credentials())
     checks.append(check_z3_cli())
     return checks, found

@@ -808,10 +808,15 @@ paste into a terminal.
 git clone https://github.com/NewYorkImperialist/drdoom.git
 cd drdoom
 uv sync --extra ghidra         # keep --extra ghidra: a plain uv sync removes pyghidra
-uv run drdoom setup            # checks Python, clang, Ghidra + the JDK it needs, the compiler sandbox and z3,
+uv run drdoom setup            # checks Python, clang, Ghidra + the JDK it needs, the compiler sandbox, z3,
+                               # free disk space and that the MCP server's packages import,
                                # prints the command that fixes each missing one, then
                                # offers to download Ghidra if it's missing
 ```
+
+On an Apple Silicon Mac, uv can pick an x86_64 Python that runs under Rosetta; some packages then fail
+to load and the server can't start. `drdoom setup` says so and prints the command that rebuilds the
+environment with an arm64 Python, `uv sync --python cpython-3.12-macos-aarch64 --extra ghidra`.
 
 Then add the server to your client with the `claude mcp add` or `codex mcp add` line above.
 
@@ -827,6 +832,23 @@ github.com to download Ghidra, download the
 `ghidra_*_PUBLIC_*.zip` from the [releases page](https://github.com/NationalSecurityAgency/ghidra/releases),
 unzip it, and run `uv run drdoom setup --ghidra /path/to/ghidra`. Run the `uv run` commands in
 the checkout folder, or add `--project /path/to/drdoom` after `uv run`.
+
+**Your first binary.** [`spike/target.c`](spike/target.c) holds thirteen small test functions
+(`clamp`, `abs_diff`, a `switch`, three loops, ...). Build it in a clone of this repo:
+
+```sh
+clang -O2 -dynamiclib -o target.dylib spike/target.c   # macOS: an arm64 Mach-O library
+clang --target=x86_64-linux-gnu -O2 -ffreestanding -fno-pic -c spike/target.c -o target.o \
+  && ld.lld --entry=0 -o target.elf target.o           # Linux: a static x86-64 ELF
+```
+
+Then ask Claude: *Decompile clamp in /full/path/to/target.dylib with drdoom.* The first
+`drdoom_open` runs Ghidra's analysis (about 20-60 seconds) and lists the functions it can prove (12 or
+13, depending on the build), callees first, starting with `clamp`. Claude reads `clamp` with
+`drdoom_function`, writes C for it, and `drdoom_prove` answers `PROVEN: clamp for _clamp @ 0x4c0
+(attempt 1)` (the address depends on your clang). It writes `clamp.c` and its certificate `clamp.smt2`
+to `drdoom-out/target.dylib/` in Claude's working folder; `z3 clamp.smt2` there prints `unsat` (no z3?
+`uv run --project /path/to/drdoom z3 clamp.smt2`).
 
 **Standalone CLI** (`drdoom prove`). This one is still under construction. It calls the Claude
 API itself, so after the checkout steps above it also needs credentials:

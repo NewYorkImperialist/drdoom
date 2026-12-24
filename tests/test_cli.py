@@ -48,6 +48,8 @@ def fast_checks(monkeypatch):
     monkeypatch.setattr(dsetup, "check_lld", ok("ld.lld"))
     monkeypatch.setattr(dsetup, "check_macos_sdk", ok("macOS SDK"))
     monkeypatch.setattr(dsetup, "check_modules", lambda: [dsetup.Check("python module z3", True)])
+    monkeypatch.setattr(dsetup, "check_server_import", ok("MCP server imports"))
+    monkeypatch.setattr(dsetup, "check_disk_space", ok("Disk space"))
     monkeypatch.setattr(dsetup, "check_java", ok("JDK 21+"))
     monkeypatch.setattr(dsetup, "check_credentials", ok("Claude credentials"))
     monkeypatch.setattr(dsetup, "check_sandbox", ok("Compiler sandbox"))
