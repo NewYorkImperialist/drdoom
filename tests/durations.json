@@ -18,6 +18,7 @@
  "tests/test_pipeline.py": 114,
  "tests/test_prover.py": 119,
  "tests/test_replay_fixes.py": 394,
+ "tests/test_replay_holes.py": 550,
  "tests/test_replay_labels.py": 152,
  "tests/test_replay_model.py": 76,
  "tests/test_replay_verdicts.py": 78,
