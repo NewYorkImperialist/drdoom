@@ -13,12 +13,11 @@ docstring what the callee must do on hardware.
 from __future__ import annotations
 
 import re
-import shutil
 import subprocess
 
 import pytest
 
-from drdoom import equiv
+from drdoom import build, equiv
 from drdoom.arch import X86_64
 from drdoom.equiv import COUNTEREXAMPLE, PROVEN
 from drdoom.symex import Signature as S
@@ -208,7 +207,7 @@ CALL_H = f"movabs r11, {H:#x}; call r11"
 
 
 def asm(text: str) -> bytes:
-    mc = shutil.which("llvm-mc") or shutil.which("llvm-mc-18") or "/opt/homebrew/opt/llvm/bin/llvm-mc"
+    mc = build.tool("llvm-mc")
     src = ".intel_syntax noprefix\n" + text.replace(";", "\n") + "\n"
     out = subprocess.run([mc, "-triple=x86_64", "-show-encoding"], input=src, capture_output=True, text=True,
                          check=True).stdout

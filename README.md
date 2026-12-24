@@ -967,7 +967,11 @@ uv run pytest -m slow --shard=2/4   # one of the four nightly shards
 uv run pytest                       # everything
 ```
 
-CI (`.github/workflows/ci.yml` and `slow.yml`) runs on Ubuntu with Ubuntu's clang, lld, z3 and
+The tests also run LLVM's `llvm-mc`, `llvm-objcopy`, `llvm-readelf` and `llvm-strip`: Homebrew's
+`llvm` has them; on Debian or Ubuntu install `llvm` too (`sudo apt-get install -y llvm`), which puts
+them next to clang in `/usr/lib/llvm-<N>/bin`, where DrDoom looks.
+
+CI (`.github/workflows/ci.yml` and `slow.yml`) runs on Ubuntu with Ubuntu's clang, lld, LLVM tools, z3 and
 bubblewrap, and without Ghidra, so Mach-O tests (macOS only) and tests that start Ghidra skip there.
 A manual run of `ci.yml` can add the fast tier on macOS. The fast job fails if a test file outside
 the slow tier takes more than 120 seconds (`--fast-file-budget`), so mark a new file slow if it takes

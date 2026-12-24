@@ -61,11 +61,22 @@ class Unsupported(Exception):
 
 
 def tool(name: str) -> str:
-    """An LLVM tool: Homebrew's copy on macOS, else the one on PATH (Linux distributions)."""
+    """An LLVM tool: Homebrew's copy on macOS, else the one on PATH (Linux distributions), else the one
+    installed next to the clang on PATH. Debian and Ubuntu put only some tools on PATH under their own names
+    (clang, ld.lld); llvm-strip, llvm-readelf, llvm-objcopy and the like live in /usr/lib/llvm-<N>/bin, where
+    /usr/bin/clang leads, and on PATH only as llvm-strip-<N>."""
     for p in (LLVM_BIN / name, LLD if name == "ld.lld" else None):
         if p is not None and p.exists():
             return str(p)
-    return shutil.which(name) or name
+    found = shutil.which(name)
+    if found:
+        return found
+    cc = shutil.which("clang")
+    if cc and name != "clang":
+        beside = Path(os.path.realpath(cc)).parent / name
+        if os.access(beside, os.X_OK):
+            return str(beside)
+    return name
 
 
 def clang() -> str:

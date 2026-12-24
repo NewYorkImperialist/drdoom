@@ -14,12 +14,11 @@ Signature(sret=True).
 from __future__ import annotations
 
 import re
-import shutil
 import subprocess
 
 import pytest
 
-from drdoom import equiv
+from drdoom import build, equiv
 from drdoom.arch import AARCH64, X86_64
 from drdoom.equiv import COUNTEREXAMPLE, PROVEN, UNSUPPORTED
 from drdoom.symex import Signature as S
@@ -62,7 +61,7 @@ def test_function_returning_a_struct_with_a_different_field_is_a_counterexample(
 # ------------------------------------------------------------------ machine-code pairs (llvm-mc)
 
 def asm(text: str, triple: str) -> bytes:
-    mc = shutil.which("llvm-mc") or shutil.which("llvm-mc-18") or "/opt/homebrew/opt/llvm/bin/llvm-mc"
+    mc = build.tool("llvm-mc")
     src = (".intel_syntax noprefix\n" if triple == "x86_64" else "") + text.replace(";", "\n") + "\n"
     out = subprocess.run([mc, f"-triple={triple}", "-show-encoding"], input=src, capture_output=True, text=True,
                          check=True).stdout
