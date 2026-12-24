@@ -22,6 +22,7 @@
  "tests/test_replay_holes.py": 550,
  "tests/test_replay_labels.py": 152,
  "tests/test_replay_model.py": 76,
+ "tests/test_replay_tested.py": 222,
  "tests/test_replay_verdicts.py": 78,
  "tests/test_return_label_chain.py": 54,
  "tests/test_signature_review9.py": 223,
