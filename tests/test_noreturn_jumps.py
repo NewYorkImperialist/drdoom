@@ -60,6 +60,10 @@ extern int err_code;
 extern const char s_a[], s_b[];
 """
 
+# The recovered C's declarations: build refuses attributes in recovered C (build._check_attributes), and the
+# cold attribute only moves the original's code.
+REC_DECLS = DECLS.replace("__attribute__((cold)) ", "")
+
 CALLEES = {"abort": (0, []), "exit": (0, [4]), "pthread_exit": (0, [8]), "setjmp": (4, [8]),
            "longjmp": (0, [8, 4]), "log_msg": (0, [8]), "observe": (4, [4]), "die": (0, [8]), "check": (0, [4]), "note": (0, [8])}
 
@@ -104,7 +108,7 @@ def _addresses(image: binfmt.Image) -> dict[str, int]:
 
 def _pair(image: binfmt.Image, recovered: str, sig: Signature, func: str = "f") -> verify.Pair:
     at = _addresses(image)
-    src = DECLS + recovered
+    src = REC_DECLS + recovered
     pinned = {n: a for n, a in at.items() if n != func and re.fullmatch(r"\w+", n) and re.search(rf"\b{n}\b", src)}
     rec = build.recompile(src, func, image.arch, pinned, base=build.recompile_base(image),
                           abi=contract.abi_of(image))
@@ -228,7 +232,7 @@ def test_call_to_a_cold_part_is_refused(target):
            "void f(int x) { if (x) part(); err_code = x; }")
     image = _build(src, target)
     entry, code = image.function_bytes("f")
-    rec = build.recompile(DECLS + "void f(int x) { err_code = x; }", "f", image.arch,
+    rec = build.recompile(REC_DECLS + "void f(int x) { err_code = x; }", "f", image.arch,
                           {"err_code": image.symbols["err_code"]}, base=build.recompile_base(image),
                           abi=contract.abi_of(image))
     res = verify.Pair(image, entry, code, rec, VOID1, {}).prove()
