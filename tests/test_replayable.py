@@ -65,15 +65,21 @@ def test_counterexample_survives_an_unwanted_address(name):
 
 
 def test_no_budget_keeps_the_model(monkeypatch):
-    """A preference that runs out of work changes nothing."""
+    """A preference that runs out of work changes nothing: prefer hands back the very model it was given.
+    (Two separate proofs can't be compared model for model: z3 may pick a different model each time.)"""
     a, b, sig = UNREPLAYED["field"]
     pair = _pair(original(a, "x86_64-elf"), "f", b, sig, {}, [])
-    with monkeypatch.context() as m:
-        _off(m)
-        old = pair.prove()
+    real, calls = replayable.prefer, []
+
+    def watched(s, model, *args, **kw):
+        out = real(s, model, *args, **kw)
+        calls.append(out is model)
+        return out
+
+    monkeypatch.setattr(replayable, "prefer", watched)
     monkeypatch.setattr(replayable, "TOTAL_RLIMIT", 0)
     new = pair.prove()
-    assert new.verdict == equiv.COUNTEREXAMPLE and new.counterexample.regs == old.counterexample.regs
+    assert new.verdict == equiv.COUNTEREXAMPLE and calls and all(calls)
 
 
 @pytest.mark.parametrize("target", ["x86_64-elf", "aarch64-elf"])
