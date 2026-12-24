@@ -21,6 +21,11 @@ P-code of these instructions:
                                                       the old value goes to (LDADD w, CASB) and compares whole
                                                       registers in byte/halfword min/max (liftfuzz)
   AArch64 SBCS/NGCS wzr with wzr as a source too       the flags read the result, not the zero (liftfuzz)
+  AArch64 SQNEG/SQABS/SUQADD/USQADD (scalar, vector)   rebuilt lane by lane with saturation; SLEIGH wraps, and
+                                                      as one 128-bit op for vectors (tests/test_neon_saturating.py)
+  AArch64 SQDMULL/SQDMLAL/SQDMLSL, SQ(R)DMULH by element
+                                                      refused: lifted without saturation (and any other
+                                                      saturating instruction not lifted as a CALLOTHER)
 
 Instructions are matched by mnemonic and operands from the disassembler, and the rewrite then checks
 that the P-code has the shape these notes describe. If the shape differs (a future SLEIGH that fixed
@@ -146,6 +151,8 @@ def patch(arch_name: str, mnem: str, body: str, ops: list, registers: dict) -> l
         if _LSE.fullmatch(m):
             return _refuse(f"{m} {b}: SLEIGH gets LSE atomics wrong (bits 63:32 of a W register kept, byte and "
                            f"halfword min/max comparing the whole register; spike/liftfuzz)")
+        if m.startswith(("sq", "uq")) or m in ("suqadd", "usqadd"):
+            return _saturating_arm64(m, b, ops, registers)
         return _float_arm64(m, b, ops, registers)
     elif arch_name == "x86_64":
         if m == "lzcnt":
@@ -162,6 +169,100 @@ def patch(arch_name: str, mnem: str, body: str, ops: list, registers: dict) -> l
 # All of them are refused (recovered C has no atomics to match them anyway), the ST* aliases (no result
 # register) too.
 _LSE = re.compile(r"((ld|st)(add|clr|eor|set|smax|smin|umax|umin)|swp|casp?)(a|al|l)?(b|h)?")
+
+
+# ---- arm64 saturating integer NEON (and SVE) instructions: every mnemonic starting sq/uq, suqadd, usqadd
+
+# Rebuilt lane by lane from the operands (_sat_unary).
+_A64_SAT_UNARY = ("sqneg", "sqabs", "suqadd", "usqadd")
+_A64_SAT_SCALAR = re.compile(r"([bhsd])(\d+)")
+_A64_SAT_VECTOR = re.compile(r"v(\d+)\.(\d+)([bhsd])")
+_ESIZE = {"b": 1, "h": 2, "s": 4, "d": 8}
+
+
+def _saturating_arm64(m: str, b: str, ops: list, registers: dict) -> list:
+    """The saturating integer instructions, every mnemonic starting sq/uq plus suqadd and usqadd (swept against
+    the M1 and Unicorn; tests/test_neon_saturating.py). Ghidra lifts most as CALLOTHERs (NEON_sqadd, ...),
+    which the executor refuses unless symex.USEROPS models them (uqsub and uqxtn, which match the chip);
+    those are left alone. Some it lifts as plain wrapping arithmetic: sqneg and suqadd (the vector forms as
+    one 128-bit op, so carries cross lanes), and the scalar, by-element and second-half forms of sqdmull,
+    sqdmlal and sqdmlsl and the by-element sqdmulh and sqrdmulh (no saturation, no rounding for sqrdmulh).
+    sqneg, sqabs, suqadd and usqadd are rebuilt here from their operands with saturation (Arm SatQ; sqabs
+    and usqadd were CALLOTHERs, so refused before); every other saturating instruction lifted as anything
+    but CALLOTHERs is refused. QC (FPSR bit 27, set on saturation) is not modelled: reading FPSR is refused
+    (_float_arm64)."""
+    if m in _A64_SAT_UNARY:
+        return _sat_unary(m, b, registers)
+    if any(o.opcode == OP.CALLOTHER for o in ops) \
+            and all(o.opcode == OP.CALLOTHER or _is_zeroing(o) for o in ops):
+        return ops
+    return _refuse(f"{m} {b}: Ghidra lifts this saturating instruction as plain wrapping arithmetic, "
+                   "without the saturation; not modelled")
+
+
+def _sat_operand(s: str, registers: dict):
+    """(q register offset, element size, element count) of `v3.4s` or `s3`, or None."""
+    v = _A64_SAT_VECTOR.fullmatch(s)
+    if v:
+        n, k, e = int(v.group(1)), int(v.group(2)), _ESIZE[v.group(3)]
+        if k * e not in (8, 16):
+            return None
+    else:
+        v = _A64_SAT_SCALAR.fullmatch(s)
+        if not v:
+            return None
+        n, k, e = int(v.group(2)), 1, _ESIZE[v.group(1)]
+    q = registers.get(f"q{n}")
+    return None if q is None else (q.offset, e, k)
+
+
+def _sat_unary(m: str, b: str, registers: dict) -> list:
+    """SQNEG/SQABS Vd, Vn and SUQADD/USQADD Vd, Vn (accumulate into Vd), scalar and vector, every size:
+
+      sqneg   d = SatS(-sint(n))            sqabs   d = SatS(|sint(n)|)
+      suqadd  d = SatS(sint(d) + uint(n))   usqadd  d = SatU(uint(d) + sint(n))
+
+    each lane computed exactly in twice its width, then clamped to the signed (unsigned) range. All lanes are
+    computed before any is written; the rest of the 32-byte vector register is zeroed, as SLEIGH does."""
+    names = b.split(",")
+    parsed = [_sat_operand(s, registers) for s in names]
+    if len(names) != 2 or None in parsed or parsed[0][1:] != parsed[1][1:]:
+        return _refuse(f"{m}: unexpected operands {b}")
+    (qd, e, k), (qn, _, _) = parsed
+    w = 2 * e
+    c = _Code()
+    smax, smin = (1 << (8 * e - 1)) - 1, -(1 << (8 * e - 1))
+
+    def clamp(r, signed: bool):
+        hi, lo = (smax, smin) if signed else ((1 << 8 * e) - 1, 0)
+        over = c.op(OP.INT_SLESS, _const(hi, w), r, size=1)
+        under = c.op(OP.INT_SLESS, r, _const(lo, w), size=1)
+        t = c.op(OP.SUBPIECE, r, _const(0, 4), size=e)
+        return c.select(over, _const(hi, e), c.select(under, _const(lo, e), t))
+
+    lanes = []
+    for i in range(k):
+        d, n = Varnode(_REG, qd + i * e, e), Varnode(_REG, qn + i * e, e)
+        sn = c.op(OP.INT_SEXT, n, size=w)
+        if m == "sqneg":
+            r, signed = c.op(OP.INT_2COMP, sn, size=w), True
+        elif m == "sqabs":
+            neg = c.op(OP.INT_SLESS, sn, _const(0, w), size=1)
+            r, signed = c.select(neg, c.op(OP.INT_2COMP, sn, size=w), sn), True
+        elif m == "suqadd":
+            r = c.op(OP.INT_ADD, c.op(OP.INT_SEXT, d, size=w), c.op(OP.INT_ZEXT, n, size=w), size=w)
+            signed = True
+        else:
+            r, signed = c.op(OP.INT_ADD, c.op(OP.INT_ZEXT, d, size=w), sn, size=w), False
+        lanes.append(clamp(r, signed))
+    for i, v in enumerate(lanes):
+        c.op(OP.COPY, v, size=e, out=Varnode(_REG, qd + i * e, e))
+    at = k * e
+    while at < 0x20:
+        size = next(s for s in (8, 4, 2, 1) if at % s == 0)
+        c.ops.append(Op(OP.COPY, (_const(0, size),), Varnode(_REG, qd + at, size)))
+        at += size
+    return c.ops
 
 
 def _shift_of(ops: list, registers: dict) -> list:
