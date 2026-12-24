@@ -718,53 +718,18 @@ No benchmarks have been run and no results are claimed yet.
 
 ## Install and run
 
-### Install as a Claude Code plugin / MCP server
-
-No API key needed. Your own agent writes the C on your existing plan, and DrDoom supplies the
-tools: `drdoom_open`, `drdoom_function`, `drdoom_rules`, `drdoom_prove` and `drdoom_status`.
-
-```sh
-claude plugin marketplace add NewYorkImperialist/drdoom
-claude plugin install drdoom@drdoom
-```
-
-**Before the first run.** The plugin needs [uv](https://docs.astral.sh/uv/getting-started/installation/),
-clang and lld, and Ghidra with the Java version that Ghidra needs (Java 25 for Ghidra 12.2; see
-[Prerequisites](#prerequisites); no Claude API key). If Ghidra is missing, or Java is missing or older
-than that Ghidra needs, the first `drdoom_open` stops with a SETUP ERROR that gives the exact
-`drdoom setup` command to paste into a terminal (it runs in the plugin's own environment). It checks
-the toolchain and the compiler sandbox, and offers to download Ghidra. It saves the Ghidra it finds or
-downloads to DrDoom's config, so the plugin finds it without `GHIDRA_INSTALL_DIR`. On Linux the
-compiler sandbox needs bubblewrap (`sudo apt-get install -y bubblewrap`; `drdoom setup` prints the
-command for your distribution). The first start also installs DrDoom's
-Python packages (1-2 minutes); to avoid a start-up timeout, start Claude Code once with
-`MCP_TIMEOUT=180000 claude`. If it still reports that the server timed out, restart it once; later
-starts are fast.
-
-Then ask Claude to decompile a binary, or run `/drdoom:prove <binary>`. The plugin starts the
-server with `uv run drdoom mcp` from its own copy of this repo. Results go to
-`./drdoom-out/<binary name>/`: `<name>.c` per accepted function, the `.smt2` certificates,
-`report.json`, `SUMMARY.md`, and `attempts/` for C that was not accepted. Scratch build folders
-are kept for the session up to 1 GB (set `DRDOOM_MCP_SCRATCH_MB` to change it); past that, the
-oldest attempts that were not accepted are deleted.
-
-`drdoom mcp` is a plain stdio MCP server, so it works with any MCP client (Codex, Cursor, ...).
-From a checkout:
-
-```sh
-claude mcp add drdoom -- uv run --project /path/to/drdoom --extra ghidra drdoom mcp
-codex mcp add drdoom -- uv run --project /path/to/drdoom --extra ghidra drdoom mcp
-```
-
-It still needs the prerequisites below, except the Claude credentials.
+There are three ways in. The one-minute check below needs only uv and git. The Claude Code plugin and
+the MCP server from a checkout need the [prerequisites](#prerequisites) and no API key. Only the
+standalone `drdoom prove` command calls the Claude API itself.
 
 ### Try it in one minute, without Ghidra
 
-[`examples/`](examples/) holds four real results: two PROVEN functions, a BOUNDED loop and a
-COUNTEREXAMPLE, each with its recovered C and certificate files. Checking them needs only z3:
-
 You need [uv](https://docs.astral.sh/uv/getting-started/installation/) and git. On Linux and macOS,
 uv installs with `curl -LsSf https://astral.sh/uv/install.sh | sh` (restart your shell afterwards).
+
+[`examples/`](examples/) holds four real results: two PROVEN functions, a BOUNDED loop and a
+COUNTEREXAMPLE, each with its recovered C and certificate files. Checking them needs only z3, which
+uvx fetches:
 
 ```sh
 git clone https://github.com/NewYorkImperialist/drdoom.git
@@ -778,66 +743,84 @@ uvx --from z3-solver z3 examples/clamp-counterexample/clamp.query.smt2  # sat: t
 
 ### Prerequisites
 
+Install these before the plugin. Tools installed after Claude Code has started the plugin need a
+restart of Claude Code (Ghidra is the exception: see step 3 below).
+
 - **Python 3.12** and **[uv](https://docs.astral.sh/uv/getting-started/installation/)**
   (uv fetches Python 3.12 itself if your system Python is a different version)
-- **clang and lld.** macOS: `brew install llvm lld`. Debian/Ubuntu: `sudo apt-get install -y clang lld`.
-  Fedora: `sudo dnf install -y clang lld`.
+- **clang and lld** (the LLVM C compiler and linker).
+  - macOS: `brew install llvm lld`, plus Apple's command-line tools for the macOS SDK
+    (`xcode-select --install`, if you don't have Xcode). Homebrew doesn't put its llvm on your PATH,
+    and you don't need to: DrDoom and `drdoom setup` look in `/opt/homebrew/opt/llvm` and
+    `/usr/local/opt/llvm` themselves. Xcode's Apple clang isn't enough on its own: Apple ships no
+    `ld.lld`, so you need Homebrew's lld either way. If Homebrew's llvm is missing, DrDoom uses the
+    clang on your PATH (Apple's) and setup accepts it, but these docs assume Homebrew's llvm.
+  - Debian/Ubuntu: `sudo apt-get install -y clang lld`. Fedora: `sudo dnf install -y clang lld`.
 - **A compiler sandbox.** macOS has one built in (`sandbox-exec`). Linux: bubblewrap
   (Debian/Ubuntu `sudo apt-get install -y bubblewrap`, Fedora `sudo dnf install -y bubblewrap`, Arch
   `sudo pacman -S --needed bubblewrap`, openSUSE `sudo zypper install -y bubblewrap`, Alpine
   `sudo apk add bubblewrap`). Without it DrDoom falls back to Landlock (Linux 5.13+), which applies the
   same file rules but lets the compiler see which files exist outside its folder. With neither,
   DrDoom doesn't compile at all (see [Sandbox](#sandbox)).
-- **Ghidra, and the Java (JDK) version it needs.** `drdoom setup` offers to download Ghidra if it's
-  missing. Each Ghidra release names the oldest Java it runs on, and `drdoom setup` reads that from the
-  installed Ghidra and asks for it (never less than Java 21; after downloading Ghidra it checks again for
-  the Ghidra it just got). Ghidra 12.2, the latest release in December 2026 and so the one setup
-  downloads, needs Java 25; Ghidra 12.1 runs on Java 21. Java 25:
-  macOS `brew install --cask temurin@25`; Debian/Ubuntu `sudo apt-get install -y openjdk-25-jdk`;
-  Fedora `sudo dnf install -y java-25-openjdk-devel` (setup prints the command for the version your
-  Ghidra needs).
-- **Claude API credentials**, through the `ant` CLI or `ANTHROPIC_API_KEY` (only for `drdoom prove`)
+- **Java (a JDK) 25.** Ghidra needs it. `drdoom setup` reads the version from the Ghidra you have and
+  asks for that one: Java 25 for Ghidra 12.2 (the latest release in December 2026, and the one setup
+  downloads), Java 21 for Ghidra 12.1. macOS `brew install --cask temurin@25`; Debian/Ubuntu
+  `sudo apt-get install -y openjdk-25-jdk`; Fedora `sudo dnf install -y java-25-openjdk-devel`.
+- **Ghidra.** You don't have to install it yourself: `drdoom setup` offers to download it.
+
+`drdoom setup` checks all of these and prints the install command for your system (Homebrew, apt, dnf,
+pacman, zypper or apk) for anything missing.
+
+Claude API credentials (the `ant` CLI or `ANTHROPIC_API_KEY`) are needed only for the
+[standalone `drdoom prove`](#standalone-cli-drdoom-prove). The plugin and `drdoom mcp` don't use them.
+
+### Install as a Claude Code plugin / MCP server
+
+No API key needed. Your own agent writes the C on your existing plan, and DrDoom supplies the
+tools: `drdoom_open`, `drdoom_function`, `drdoom_rules`, `drdoom_prove` and `drdoom_status`.
+
+**How long the first run takes.** The first start installs DrDoom's Python packages (1-2 minutes).
+If you have no Ghidra, setup downloads it (it shows the size before asking). The first analysis of a
+binary takes about a minute. Later starts are fast.
+
+1. Install the plugin:
+
+   ```sh
+   claude plugin marketplace add NewYorkImperialist/drdoom
+   claude plugin install drdoom@drdoom
+   ```
+
+2. Start Claude Code the first time with a longer start-up timeout, so the package install fits in it:
+
+   ```sh
+   MCP_TIMEOUT=180000 claude
+   ```
+
+   If it still reports that the server timed out, restart it once. After the first start, plain
+   `claude` is enough.
+
+3. Ask Claude to decompile a binary, or run `/drdoom:prove <binary>` (see [Quick start](#quick-start)
+   for one to try). If Ghidra is missing, the first `drdoom_open` stops with a SETUP ERROR that gives
+   the exact `drdoom setup` command to paste into a terminal. It runs in the plugin's own environment,
+   checks the tools and the compiler sandbox, and offers to download Ghidra. It saves the Ghidra it
+   finds or downloads to DrDoom's config, so the plugin finds it without `GHIDRA_INSTALL_DIR`. Then ask
+   Claude to go on; there is no need to restart Claude Code. If Java is missing or older than that
+   Ghidra needs, the SETUP ERROR gives the command that installs the right one; run it and restart
+   Claude Code.
+
+The plugin starts the server with `uv run drdoom mcp` from its own copy of this repo. Results go to
+`./drdoom-out/<binary name>/`: `<name>.c` per accepted function, the `.smt2` certificates,
+`report.json`, `SUMMARY.md`, and `attempts/` for C that was not accepted. Scratch build folders
+are kept for the session up to 1 GB (set `DRDOOM_MCP_SCRATCH_MB` to change it); past that, the
+oldest attempts that were not accepted are deleted.
 
 ### Quick start
 
-**Claude Code plugin** (no API key, no `ant`). Run the two `claude plugin` commands
-[above](#install-as-a-claude-code-plugin--mcp-server), then ask Claude to decompile a binary. If
-Ghidra or anything else is missing, the first `drdoom_open` prints the `drdoom setup` command to
-paste into a terminal.
-
-**MCP server from a checkout** (Codex, Cursor or any MCP client; no API key, no `ant`):
-
-```sh
-git clone https://github.com/NewYorkImperialist/drdoom.git
-cd drdoom
-uv sync --extra ghidra         # keep --extra ghidra: a plain uv sync removes pyghidra
-uv run drdoom setup            # checks Python, clang, Ghidra + the JDK it needs, the compiler sandbox, z3,
-                               # free disk space and that the MCP server's packages import,
-                               # prints the command that fixes each missing one, then
-                               # offers to download Ghidra if it's missing
-```
-
-On an Apple Silicon Mac, uv can pick an x86_64 Python that runs under Rosetta; some packages then fail
-to load and the server can't start. `drdoom setup` says so and prints the command that rebuilds the
-environment with an arm64 Python, `uv sync --python cpython-3.12-macos-aarch64 --extra ghidra`.
-
-Then add the server to your client with the `claude mcp add` or `codex mcp add` line above.
-
-`drdoom setup` prints the exact install command for your system (Homebrew, apt, dnf, pacman, zypper
-or apk) for anything it finds missing. It saves the Ghidra it finds (through `--ghidra`,
-`GHIDRA_INSTALL_DIR` or an earlier download) or downloads as `ghidra_dir` in `~/.drdoom/config.toml`
-(or under `DRDOOM_HOME`), and says so, so the plugin and `drdoom mcp` find Ghidra without
-`GHIDRA_INSTALL_DIR`. A `ghidra_dir` you set yourself is never replaced, except by `--ghidra`. When
-`--ghidra`, `GHIDRA_INSTALL_DIR` or your `ghidra_dir` points somewhere that isn't Ghidra, setup says
-which one and how to fix it, after the check list. It doesn't offer a download over `--ghidra` or
-`GHIDRA_INSTALL_DIR`; for a wrong `ghidra_dir` it offers one as the other choice. If it can't reach
-github.com to download Ghidra, download the
-`ghidra_*_PUBLIC_*.zip` from the [releases page](https://github.com/NationalSecurityAgency/ghidra/releases),
-unzip it, and run `uv run drdoom setup --ghidra /path/to/ghidra`. Run the `uv run` commands in
-the checkout folder, or add `--project /path/to/drdoom` after `uv run`.
-
-**Your first binary.** [`spike/target.c`](spike/target.c) holds thirteen small test functions
-(`clamp`, `abs_diff`, a `switch`, three loops, ...). Build it in a clone of this repo:
+**Your first binary.** DrDoom reads ELF and Mach-O binaries for x86-64 and arm64 (an x86-64 Mach-O
+loads but is untested; see [Supported targets](#supported-targets)).
+[`spike/target.c`](spike/target.c) holds thirteen small test functions (`clamp`, `abs_diff`, a
+`switch`, three loops, ...). Build it in a clone of this repo (the one from
+[the one-minute check](#try-it-in-one-minute-without-ghidra) will do):
 
 ```sh
 clang -O2 -dynamiclib -o target.dylib spike/target.c   # macOS: an arm64 Mach-O library
@@ -845,21 +828,84 @@ clang --target=x86_64-linux-gnu -O2 -ffreestanding -fno-pic -c spike/target.c -o
   && ld.lld --entry=0 -o target.elf target.o           # Linux: a static x86-64 ELF
 ```
 
-Then ask Claude: *Decompile clamp in /full/path/to/target.dylib with drdoom.* The first
-`drdoom_open` runs Ghidra's analysis (about 20-60 seconds) and lists the functions it can prove (12 or
-13, depending on the build), callees first, starting with `clamp`. Claude reads `clamp` with
-`drdoom_function`, writes C for it, and `drdoom_prove` answers `PROVEN: clamp for _clamp @ 0x4c0
-(attempt 1)` (the address depends on your clang). It writes `clamp.c` and its certificate `clamp.smt2`
-to `drdoom-out/target.dylib/` in Claude's working folder; `z3 clamp.smt2` there prints `unsat` (no z3?
-`uv run --project /path/to/drdoom z3 clamp.smt2`).
+Then ask Claude: *Decompile clamp in /full/path/to/target.dylib with drdoom* (or run
+`/drdoom:prove /full/path/to/target.dylib clamp`). The first `drdoom_open` runs Ghidra's analysis
+(about 20-60 seconds) and lists the functions it can prove (12 or 13, depending on the build), callees
+first, starting with `clamp`. Claude reads `clamp` with `drdoom_function`, writes C for it, and
+`drdoom_prove` answers:
 
-**Standalone CLI** (`drdoom prove`). This one is still under construction. It calls the Claude
-API itself, so after the checkout steps above it also needs credentials:
+```
+PROVEN: clamp for _clamp @ 0x4c0 (attempt 1)
+```
+
+The address depends on your clang. `/drdoom:prove` ends with a table of every function it did, the
+verdict for each word for word, and the output folder. The table has the same columns as
+`SUMMARY.md`; the prototype is the one Claude wrote:
+
+| entry | Ghidra name | recovered as | verdict |
+|---|---|---|---|
+| 0x4c0 | _clamp | int clamp(int x, int lo, int hi) | PROVEN |
+
+It writes `clamp.c` and its certificate `clamp.smt2` to `drdoom-out/target.dylib/` in Claude's working
+folder; `uvx --from z3-solver z3 clamp.smt2` there prints `unsat`.
+
+### MCP server from a checkout
+
+`drdoom mcp` is a plain stdio MCP server (it talks to the client over standard input and output), so
+it works with any MCP client: Codex, Cursor, Claude Code without the plugin. It needs the
+[prerequisites](#prerequisites) and no API key.
+
+```sh
+git clone https://github.com/NewYorkImperialist/drdoom.git
+cd drdoom
+uv sync --extra ghidra
+uv run drdoom setup            # checks Python, clang, Ghidra + the JDK it needs, the compiler sandbox, z3,
+                               # free disk space and that the MCP server's packages import,
+                               # prints the command that fixes each missing one, then
+                               # offers to download Ghidra if it's missing
+```
+
+> **Keep `--extra ghidra` every time you sync.** It installs pyghidra, the Python bridge to Ghidra.
+> Without it, uv removes pyghidra again and DrDoom can no longer open binaries.
+
+On an Apple Silicon Mac, uv can pick an x86_64 Python that runs under Rosetta; some packages then fail
+to load and the server can't start. `drdoom setup` says so and prints the command that rebuilds the
+environment with an arm64 Python, `uv sync --python cpython-3.12-macos-aarch64 --extra ghidra`.
+
+Then, still in the checkout folder, add the server to your client (`"$PWD"` is the checkout's full
+path):
+
+```sh
+claude mcp add drdoom -- uv run --project "$PWD" --extra ghidra drdoom mcp
+codex mcp add drdoom -- uv run --project "$PWD" --extra ghidra drdoom mcp
+```
+
+Run the `uv run` commands in the checkout folder, or add `--project /path/to/drdoom` after `uv run`.
+
+### Standalone CLI (`drdoom prove`)
+
+This one is still under construction. It calls the Claude API itself, so after the checkout steps
+above it also needs credentials:
 
 ```sh
 ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
 uv run drdoom prove <binary>
 ```
+
+### Where DrDoom looks for Ghidra
+
+In this order: `drdoom setup --ghidra /path/to/ghidra`, the `GHIDRA_INSTALL_DIR` environment
+variable, `ghidra_dir` in `~/.drdoom/config.toml` (or under `DRDOOM_HOME`), and the Ghidra that setup
+downloaded into `~/.drdoom/ghidra`. Setup saves the Ghidra it finds or downloads as `ghidra_dir`, so
+the plugin and `drdoom mcp` find it without `GHIDRA_INSTALL_DIR`. A `ghidra_dir` you wrote yourself is
+kept, unless you pass `--ghidra`. If one of these points somewhere that isn't Ghidra, setup says which
+one and how to fix it. It doesn't offer a download over `--ghidra` or `GHIDRA_INSTALL_DIR`;
+for a wrong `ghidra_dir` it offers one as the other choice.
+
+If setup can't reach github.com, download the `ghidra_*_PUBLIC_*.zip` from the
+[releases page](https://github.com/NationalSecurityAgency/ghidra/releases), unzip it, and run
+`uv run drdoom setup --ghidra /path/to/ghidra` (plugin users: the `drdoom setup` command from the
+SETUP ERROR, with `--ghidra /path/to/ghidra` added).
 
 ## License
 
