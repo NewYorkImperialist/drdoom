@@ -13,6 +13,7 @@
  "tests/test_loops.py": 422,
  "tests/test_main_review5.py": 69,
  "tests/test_mcp_ux.py": 225,
+ "tests/test_noreturn_jumps.py": 190,
  "tests/test_outparams.py": 200,
  "tests/test_pipeline.py": 114,
  "tests/test_prover.py": 119,
@@ -27,5 +28,6 @@
  "tests/test_tested_holes.py": 497,
  "tests/test_types_from_ir.py": 536,
  "tests/test_vector_args_at_calls.py": 110,
+ "tests/test_x86_literals.py": 262,
  "tests/test_z3_jvm.py": 1
 }

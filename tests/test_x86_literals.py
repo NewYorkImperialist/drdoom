@@ -28,6 +28,8 @@ from drdoom.retuse import moved_constants, placed_constants
 from tests.helpers import original
 from tests.test_address_literals import check
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 X86 = "x86_64-linux-gnu"
 
 

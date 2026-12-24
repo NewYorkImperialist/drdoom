@@ -20,6 +20,8 @@ from drdoom import binfmt, build, contract, equiv, noreturn, verify
 from drdoom.arch import AARCH64, X86_64
 from drdoom.symex import Signature
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 ARCHES = {"x86_64-elf": X86_64, "aarch64-elf": AARCH64}
 # GCC drivers to try per arch, cross compilers first. Plain `gcc` is often clang (macOS) or targets the host's
 # arch, so each candidate is probed by _gcc rather than trusted by name.
