@@ -802,3 +802,19 @@ def test_read_text_of_a_directory_is_none_and_leaks_no_fd(tmp_path):
     fds = len(os.listdir("/dev/fd"))
     assert all(out.read_text("report.json") is None for _ in range(30))
     assert len(os.listdir("/dev/fd")) <= fds + 1
+
+
+@pytest.mark.parametrize("src, missing", [
+    ("extern const unsigned char tbl[4];\nconst unsigned char tbl[4] = {1, 2, 3, 4};\nint f(int i) { return tbl[i]; }\n",
+     []),
+    ("extern int g_unused;\nint f(int i) { return i; }\n", []),
+    ("typedef int fn_t(int);\nextern fn_t cb;\nint f(int i) { return cb(i); }\n", []),
+    ("typedef int (*fp_t)(int);\nextern fp_t hook;\nint f(int i) { return hook(i); }\n", ["hook"]),
+    ("extern int g_counter;\nint f(int i) { return g_counter + i; }\n", ["g_counter"]),
+])
+def test_precheck_flags_only_used_externs_the_c_does_not_define(src, missing):
+    from drdoom.scribe import ScribeResult
+    cand = ScribeResult(name="f", prototype="int f(int i)", c_source="#include <stdint.h>\n" + src, globals=[],
+                        callees_used=[], notes="", entry=0x1000, model="t")
+    got = [p.split("`")[1] for p in mcp_server.precheck(cand, [])]
+    assert got == missing

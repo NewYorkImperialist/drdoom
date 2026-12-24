@@ -665,9 +665,23 @@ def precheck(cand: ScribeResult, callees: list) -> list[str]:
     except build.BuildError as err:
         return [err.msg]
     given = {g.name for g in cand.globals} | {c.name for c in callees}
+    rest = _EXTERN.sub(" ", _scribe._code_text(cand.c_source))      # the C without its extern declarations
+    # Only an extern the C uses and does not define itself must come from `globals`.
+    wanted = [n for n in extern_objects(cand.c_source) if n not in given
+              and re.search(rf"\b{re.escape(n)}\b", rest) and not _defines(rest, n)]
     return [f"`{n}` is declared extern in c_source but is not in `globals`: add {{\"name\": \"{n}\", \"address\": "
             "...}} with its address from <data_refs> or <strings> (or call it by its name under <callees> if it "
-            "is a function)" for n in extern_objects(cand.c_source) if n not in given]
+            "is a function)" for n in wanted]
+
+
+def _defines(code: str, name: str) -> bool:
+    """Whether `code` (extern declarations removed) declares `name` as an object at a type: `T name;`,
+    `T name[...] = ...`, `T *name = ...`."""
+    return re.search(rf"(?<!\breturn)(?<!\bcase)(?<!\bsizeof)(?<!\bgoto)(?:\b[A-Za-z_]\w*|\*)\s*\b{re.escape(name)}"
+                     rf"\s*(?:\[[^\]]*\]\s*)*[=;,]", code) is not None
+
+
+_FN_TYPEDEF = re.compile(r"\btypedef\b([^;{}]*);")
 
 
 _EXTERN = re.compile(r"\bextern\b([^;{}]*);")
@@ -678,7 +692,12 @@ _DECLARED = re.compile(r"([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*$")
 def extern_objects(c_source: str) -> list[str]:
     """Names of the data objects c_source declares `extern` (not functions; comments and strings ignored)."""
     out: list[str] = []
-    for m in _EXTERN.finditer(_scribe._code_text(c_source)):
+    code = _scribe._code_text(c_source)
+    # `typedef int fn_t(int);` names a function type (not `typedef int (*fp_t)(int)`, a pointer): an extern
+    # of that type declares a function.
+    fn_types = {t.group(1) for m in _FN_TYPEDEF.finditer(code) if not re.search(r"\(\s*\*", m.group(1))
+                for t in [re.search(r"([A-Za-z_]\w*)\s*\(", m.group(1))] if t}
+    for m in _EXTERN.finditer(code):
         pieces, depth, cur = [], 0, ""
         for ch in m.group(1):
             depth += (ch in "([") - (ch in ")]")
@@ -689,8 +708,8 @@ def extern_objects(c_source: str) -> list[str]:
                 cur += ch
         pieces.append(cur)
         for piece in pieces:
-            if "=" in piece:
-                continue                          # an initializer makes it a definition
+            if "=" in piece or fn_types & set(re.findall(r"[A-Za-z_]\w*", pieces[0])):
+                continue                          # a definition, or a function of a typedef'd type
             fp = _FN_POINTER.search(piece)
             name = fp.group(1) if fp else None if "(" in piece else (
                 d.group(1) if (d := _DECLARED.search(piece.strip())) else None)
