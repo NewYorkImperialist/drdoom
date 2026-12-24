@@ -1,0 +1,323 @@
+"""Certificates that check out (unsat) only if they answer the real question.
+
+The holes closed here (spike/recheck/README.md, "What it checks"): a normalised certificate accepted without
+its original or without anything tying the two together; assumptions that contradict each other, so that
+every query is unsat; a header that says nothing of the code it is about; the feasibility queries that turn
+a cut loop into PROVEN; and drdoom's own lemma re-check missing blocks that recheck counts.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import re
+import sys
+from pathlib import Path
+
+import pytest
+import z3
+
+from drdoom import equiv
+from drdoom.arch import X86_64
+from drdoom.equiv import BOUNDED, PROVEN, UNKNOWN
+from drdoom.symex import Signature as S
+from tests.helpers import _pair, original
+
+ROOT = Path(__file__).resolve().parent.parent
+_spec = importlib.util.spec_from_file_location("recheck", ROOT / "spike" / "recheck" / "recheck.py")
+recheck = importlib.util.module_from_spec(_spec)
+sys.modules["recheck"] = recheck            # dataclasses look their module up there
+_spec.loader.exec_module(recheck)
+
+# x86-64: lea eax, [rdi+rdi]; ret   vs   add edi, edi; mov eax, edi; ret
+DOUBLE_A = bytes.fromhex("8d043f" "c3")
+DOUBLE_B = bytes.fromhex("01ff" "89f8" "c3")
+H = "#include <stdint.h>\n#include <stddef.h>\n"
+STR_LEN = "size_t str_len(const char *s) { const char *p = s; while (*p) p++; return (size_t)(p - s); }"
+TARGET = (ROOT / "spike" / "target.c").read_text()
+
+
+def _double(**kw) -> equiv.Result:
+    return equiv.check(X86_64, equiv.Version(DOUBLE_A, 0x100000, "original"),
+                       equiv.Version(DOUBLE_B, equiv.RECOMPILED_BASE, "recompiled"), S(4, [4]), **kw)
+
+
+def _write(r: equiv.Result, folder: Path, stem: str = "f") -> Path:
+    main = folder / f"{stem}.smt2"
+    main.write_text(r.smt2)
+    for suffix, text in equiv.certificate_files(r).items():
+        (folder / f"{stem}{suffix}").write_text(text)
+    return main
+
+
+def _opts(**kw):
+    z3_cmd = recheck.find_z3(None)
+    if z3_cmd is None:
+        pytest.skip("no z3 program for recheck")
+    return recheck.Options(z3_cmd, 60, False, False, 2, True, 60, **kw)
+
+
+def _problems(results) -> list[str]:
+    return [p for r in results for p in r.problems]
+
+
+@pytest.fixture(scope="module")
+def str_len_orig():
+    return original(TARGET, "x86_64-elf")
+
+
+# -- 2. assumptions that contradict each other ------------------------------------------------------------
+
+
+def test_contradictory_assumptions_give_no_proven():
+    """Two read-only images that disagree about one byte: no entry state satisfies the assumptions, so the
+    query is unsat for every pair of functions. That must not come out PROVEN."""
+    r = _double(rodata=[(0x200000, b"\x01"), (0x200000, b"\x02")])
+    assert r.verdict == UNKNOWN, (r.verdict, r.reason)
+    assert "contradict" in r.reason, r.reason
+    # The exported assumptions query shows it: unsat (a sound one must be sat).
+    assert r.assumptions_smt2 and "assume_rodata_0x200000" in r.assumptions_smt2
+    s = z3.Solver()
+    s.from_string(r.assumptions_smt2)
+    assert s.check() == z3.unsat
+    # The same functions with consistent assumptions are PROVEN, and their assumptions query is sat.
+    ok = _double(rodata=[(0x200000, b"\x01")])
+    assert ok.verdict == PROVEN, (ok.verdict, ok.reason)
+    s = z3.Solver()
+    s.from_string(ok.assumptions_smt2)
+    assert s.check() == z3.sat
+
+
+def test_undecided_assumptions_give_no_proven(monkeypatch):
+    monkeypatch.setattr(equiv, "_assumption_check", lambda s: z3.unknown)
+    r = _double()
+    assert r.verdict == UNKNOWN and "assumptions" in r.reason, (r.verdict, r.reason)
+
+
+def test_assumptions_are_named_apart_from_the_question():
+    r = _double()
+    assert r.verdict == PROVEN
+    for text in (r.smt2, r.original_smt2):
+        named, rest = recheck.named_assertions(text)
+        assert len(rest) == 1, rest                     # exactly one question
+        names = [n for n, _ in named]
+        assert "assume_A2_align" in names and "assume_A3_RDI" in names and "assume_A5_DF" in names, names
+        assert len(set(names)) == len(names)
+    assert recheck.named_assertions(r.smt2)[0][0][0] == recheck.named_assertions(r.assumptions_smt2)[0][0][0]
+
+
+def test_recheck_fails_contradictory_named_assumptions(tmp_path):
+    """recheck builds the assumptions-only query from the certificate's own named assertions: a certificate
+    whose assumptions contradict each other fails even if no .assumptions.smt2 file says so."""
+    r = _double()
+    main = _write(r, tmp_path)
+    (tmp_path / "f.assumptions.smt2").unlink()
+    bad = re.sub(r"\(assert \(! (.*?) :named assume_A2_low\)\)", "(assert (! false :named assume_A2_low))",
+                 r.smt2, count=1, flags=re.S)
+    assert bad != r.smt2
+    main.write_text(bad)
+    (tmp_path / "f.original.smt2").write_text(
+        re.sub(r"\(assert \(! (.*?) :named assume_A2_low\)\)", "(assert (! false :named assume_A2_low))",
+               r.original_smt2, count=1, flags=re.S))
+    probs = _problems(recheck.check_set(main, _opts()))
+    assert any("assumptions alone" in p for p in probs), probs
+
+
+# -- 1. a rewritten certificate needs its original, and a link to it ----------------------------------------
+
+
+def test_fresh_certificate_set_rechecks(tmp_path):
+    r = _double()
+    assert r.link_smt2 and r.lemmas_smt2 and r.original_smt2
+    results = recheck.check_set(_write(r, tmp_path), _opts())
+    assert all(x.ok for x in results), [(x.path.name, x.problems) for x in results]
+    assert {x.kind for x in results} >= {"query", "lemmas", "link", "assumptions", "original"}
+
+
+def test_missing_original_fails_recheck(tmp_path):
+    r = _double()
+    main = _write(r, tmp_path)
+    (tmp_path / "f.original.smt2").unlink()
+    results = recheck.check_set(main, _opts())
+    assert not results[0].ok
+    assert any("original.smt2 is missing" in p for p in results[0].problems), results[0].problems
+
+
+def test_missing_original_fails_even_for_a_legacy_certificate(tmp_path):
+    """--allow-legacy lets a format-1 certificate pass without what it couldn't carry yet, never without
+    its original."""
+    r = _double()
+    legacy = "\n".join(ln for ln in r.smt2.split("\n") if not ln.startswith("; drdoom certificate format"))
+    main = tmp_path / "f.smt2"
+    main.write_text(legacy)
+    (tmp_path / "f.lemmas.smt2").write_text(r.lemmas_smt2)
+    results = recheck.check_set(main, _opts(allow_legacy=True))
+    assert any("original.smt2 is missing" in p for p in results[0].problems), results[0].problems
+
+
+def test_missing_link_fails_recheck(tmp_path):
+    r = _double()
+    main = _write(r, tmp_path)
+    (tmp_path / "f.link.smt2").unlink()
+    results = recheck.check_set(main, _opts())
+    assert any("link.smt2 is missing" in p for p in results[0].problems), results[0].problems
+
+
+def _link_parts(fs: list[z3.BoolRef]):
+    norm, out = equiv._normalise(fs)
+    ls, inst = equiv._lemma_set(norm)
+    o, m = z3.Solver(), z3.Solver()
+    o.add(*fs)
+    m.add(*out)
+    return (o.to_smt2(), m.to_smt2(), equiv.lemma_certificate(norm, "t", ls),
+            equiv.link_certificate(norm, fs, out, "t", inst, ls))
+
+
+def test_link_check_follows_the_rewrites_and_catches_a_tampered_query():
+    x, y = z3.BitVecs("x y", 32)
+    b = z3.BitVec("b", 8)
+    fs = [x * 3 == y + x + x + 1, z3.ULT(y, 10), (z3.ZeroExt(24, b) | (x << 8)) == y ^ 5]
+    orig, main, lemmas, link = _link_parts(fs)
+    assert "; instance:" in link
+    assert recheck.link_check(orig, main, lemmas, link) == ""
+    # A rewritten query that asks something else: an assertion the original doesn't imply.
+    tampered = main.replace("(check-sat)", "(assert (bvult y (_ bv3 32)))\n(check-sat)")
+    assert "do not follow" in recheck.link_check(orig, tampered, lemmas, link)
+    # The question replaced by `false` (unsat for the wrong reason).
+    s = z3.Solver()
+    s.add(*equiv._normalise(fs)[1][:-1], z3.BoolVal(False))
+    assert "do not follow" in recheck.link_check(orig, s.to_smt2(), lemmas, link)
+    # The link file can't add facts: without its instances nothing follows, and a lemma body written into it
+    # is ignored (recheck takes the body from the lemma file).
+    bare = "\n".join(ln for ln in link.split("\n") if not ln.startswith(("; instance:", "(assert")))
+    assert recheck.link_check(orig, main, lemmas, bare) != ""
+    forged = re.sub(r"(; instance: [^\n]*\n\(assert ).*", r"\1false)", link, count=1)
+    assert recheck.link_check(orig, tampered, lemmas, forged) != ""
+
+
+def test_link_check_catches_a_wrong_rewrite(monkeypatch):
+    """A normaliser that rewrites ~x as -x (wrong): its lemma fails in the lemma file, and the link, built
+    from the lemma's statement, ties nothing the lemma file doesn't prove."""
+    real = equiv._Normaliser._lin
+
+    def broken(self, e):
+        if z3.is_app(e) and e.decl().kind() == z3.Z3_OP_BNOT:
+            return self.add(e.size(), self.lin(e.children()[0]), scale=[-1])
+        return real(self, e)
+
+    monkeypatch.setattr(equiv._Normaliser, "_lin", broken)
+    x, y = z3.BitVecs("x y", 32)
+    orig, main, lemmas, link = _link_parts([~x + y == 7, z3.ULT(x, 100)])
+    n, bad = equiv.check_lemmas(lemmas)
+    assert any(b.endswith("(sat)") for b in bad), bad
+
+
+def test_tampered_rewritten_query_fails_recheck(tmp_path, str_len_orig):
+    """A real normalised loop proof: replace the normalised question by `false` (trivially unsat); the lemma
+    blocks still check, but the link does not."""
+    r = _pair(str_len_orig, "str_len", H + STR_LEN, S(8, [8]), {}, []).prove()
+    assert r.verdict == BOUNDED, (r.verdict, r.reason)
+    main = _write(r, tmp_path)
+    assert all(x.ok for x in recheck.check_set(main, _opts())), "the untouched set must pass"
+    forms = recheck.top_level_forms(r.smt2)
+    question = [f for f in forms if f.startswith("(assert") and ":named assume_" not in f]
+    assert len(question) == 1
+    main.write_text(r.smt2.replace(question[0], "(assert false)"))
+    results = recheck.check_set(main, _opts())
+    link = next(x for x in results if x.kind == "link")
+    assert not link.ok and any("do not follow" in p for p in link.problems), link.problems
+
+
+# -- 3. the header ties the query to the code ---------------------------------------------------------------
+
+
+def test_header_has_the_code_hashes_and_recheck_verifies_them(tmp_path):
+    r = _double()
+    assert f"; sha256 A (original bytes): {hashlib.sha256(DOUBLE_A).hexdigest()}" in r.smt2
+    assert f"; sha256 B (recompiled bytes): {hashlib.sha256(DOUBLE_B).hexdigest()}" in r.smt2
+    # The recovered C's hash is added where the C is known (pipeline: the header's build lines).
+    c_source = "int f(int x) { return x + x; }\n"
+    lines = r.smt2.split("\n")
+    lines.insert(2, equiv.source_sha256_line(c_source))
+    main = _write(r, tmp_path)
+    main.write_text("\n".join(lines))
+    (tmp_path / "a.bin").write_bytes(DOUBLE_A)
+    (tmp_path / "image.bin").write_bytes(b"\x90" * 16 + DOUBLE_A + b"\xcc" * 8)
+    (tmp_path / "b.bin").write_bytes(DOUBLE_B)
+    (tmp_path / "f.c").write_text("/* drdoom: PROVEN: ... */\n" + c_source)
+    good = recheck.check_set(main, _opts(code_a=str(tmp_path / "image.bin") + "@16", code_b=str(tmp_path / "b.bin"),
+                                         source=str(tmp_path / "f.c")))
+    assert all(x.ok for x in good), _problems(good)
+    for kw in (dict(code_a=str(tmp_path / "b.bin")), dict(code_b=str(tmp_path / "a.bin")),
+               dict(code_a=str(tmp_path / "image.bin") + "@15")):
+        bad = recheck.check_set(main, _opts(**kw))
+        assert any("does not match" in p for p in _problems(bad)), (kw, _problems(bad))
+    (tmp_path / "g.c").write_text("/* drdoom: PROVEN: ... */\nint f(int x) { return 2 * x; }\n")
+    bad = recheck.check_set(main, _opts(source=str(tmp_path / "g.c")))
+    assert any("recovered C" in p and "does not match" in p for p in _problems(bad)), _problems(bad)
+
+
+def test_a_given_file_without_a_hash_in_the_header_fails(tmp_path):
+    r = _double()
+    main = _write(r, tmp_path)
+    (tmp_path / "f.c").write_text("int f(int x) { return x + x; }\n")
+    bad = recheck.check_set(main, _opts(source=str(tmp_path / "f.c")))
+    assert any("no sha256 for the recovered C" in p for p in _problems(bad)), _problems(bad)
+
+
+# -- 4. the feasibility queries behind PROVEN with cut paths ------------------------------------------------
+
+
+def test_unreachable_cuts_are_exported_and_rechecked(tmp_path, str_len_orig, monkeypatch):
+    """Plant the claim that no input reaches str_len's cut paths (it is false: long strings do). drdoom then
+    says PROVEN, with an UNROLLED header and the query that is supposed to show it; recheck asks that query
+    and finds it sat."""
+    monkeypatch.setattr(equiv, "_feasible", lambda assume, cuts, timeout_ms=None: (False, False))
+    r = _pair(str_len_orig, "str_len", H + STR_LEN, S(8, [8]), {}, []).prove()
+    assert r.verdict == PROVEN and r.bound is None, (r.verdict, r.reason)
+    assert "; UNROLLED: K=" in r.smt2 and "; BOUNDED:" not in r.smt2
+    assert "; UNROLLED: K=" in r.original_smt2
+    assert r.feasible_smt2 and "; query: an input reaches a path past the loop bound" in r.feasible_smt2
+    main = _write(r, tmp_path)
+    results = recheck.check_set(main, _opts())
+    feas = next(x for x in results if x.kind == "feasible")
+    assert not feas.ok
+    assert any("expected unsat, got" in p and "sat" in p for p in feas.problems), feas.problems
+    assert not any("assumptions are not those" in p for p in feas.problems), feas.problems
+    # Without the feasibility file the UNROLLED header can't be trusted.
+    (tmp_path / "f.feasible.smt2").unlink()
+    results = recheck.check_set(main, _opts())
+    assert any("feasible.smt2 (which shows it) is missing" in p for p in results[0].problems), results[0].problems
+
+
+def test_reachable_cuts_stay_bounded_without_a_feasibility_file(str_len_orig):
+    r = _pair(str_len_orig, "str_len", H + STR_LEN, S(8, [8]), {}, []).prove()
+    assert r.verdict == BOUNDED and "; BOUNDED:" in r.smt2 and "; UNROLLED" not in r.smt2
+    assert r.feasible_smt2 is None
+
+
+# -- 5. drdoom's own lemma re-check counts blocks the way recheck does --------------------------------------
+
+
+def test_check_lemmas_compares_block_counts():
+    r = _double()
+    n, bad = equiv.check_lemmas(r.lemmas_smt2)
+    assert n and not bad, bad
+    count = re.search(r"^; (\d+) lemmas", r.lemmas_smt2, re.M).group(1)
+    wrong = r.lemmas_smt2.replace(f"; {count} lemmas", f"; {int(count) + 1} lemmas", 1)
+    assert any("header says" in b for b in equiv.check_lemmas(wrong)[1])
+    # A block the pattern misses (here: written `(push  1)`) is not silently skipped.
+    hidden = r.lemmas_smt2.replace("\n(push 1)\n", "\n(push  1)\n", 1)
+    bad = equiv.check_lemmas(hidden)[1]
+    assert any("header says" in b or "check-sat" in b or "outside the blocks" in b for b in bad), bad
+    stray = r.lemmas_smt2 + "(assert false)\n"
+    assert any("outside the blocks" in b for b in equiv.check_lemmas(stray)[1])
+
+
+def test_old_lemma_files_still_check():
+    """examples/ holds format-1 certificate sets (regenerated later): drdoom's lemma check still reads them."""
+    text = (ROOT / "examples" / "clamp" / "clamp.lemmas.smt2").read_text()
+    n, bad = equiv.check_lemmas(text)
+    assert n and not bad, bad
+    h = recheck.parse_header((ROOT / "examples" / "clamp" / "clamp.smt2").read_text())
+    assert h.format == 1 and h.normalised and h.sha_a is None
