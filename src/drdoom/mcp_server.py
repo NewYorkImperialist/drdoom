@@ -375,6 +375,20 @@ class Session:
                    for c in self.pipe._callees(f)]
         return pipeline.build_request(self.image.arch.name, f, callees), callees
 
+    def library(self, callees: list) -> set[int]:
+        """The callees that are a shared library's functions: an import's thunk or PLT stub (Ghidra: a thunk
+        whose target is external), named by a plain identifier (`scribe.shown_name` keeps it) so the name can
+        be one a C library header declares. Not recovered (a stub is never one of the functions proven)."""
+        out = set()
+        for c in callees:
+            f = self.funcs.get(c.address)
+            if c.recovered or f is None or not f.is_external or not f.thunk_target:
+                continue
+            raw = f.thunk_target[1]
+            if shown_name(raw, c.address) == raw and c.name == raw:
+                out.add(c.address)
+        return out
+
     def prove(self, e: int, cand: ScribeResult,
               progress: ProgressFn | None = None) -> tuple[FunctionReport, pipeline.Check, FunctionState]:
         f, st = self.funcs[e], self.states[e]
@@ -653,6 +667,48 @@ class Session:
                     pass
             n += 1
         return n
+
+
+CALLEES_LIBRARY = "library function (declare it with its standard C prototype, e.g. from the C library headers):"
+_TWO_GROUPS = "<callees> lists the functions this function calls, in two groups."
+_LIBRARY_NOTE = (" A library function (an import from a shared library, called through its thunk or PLT stub) is "
+                 "listed with Ghidra's guess too, which often gets variadic and pointer arguments wrong: declare it "
+                 "extern with its standard C prototype, as the C library headers declare it (for example "
+                 "`int printf(const char *, ...)`), not one read off the registers.")
+
+
+def render_function(request, library: set[int], nonce: str) -> str:
+    """`scribe.render_request`, with the library functions among the callees not recovered yet (`library`:
+    their addresses, `Session.library`) moved to a third group of <callees>, after the other two. Their names
+    are plain identifiers (shown_name keeps them); the group's title and the note on it are drdoom's text."""
+    body = render_request(request, nonce=nonce)
+    lib = [c for c in request.callees if c.address in library and not c.recovered]
+    if not lib:
+        return body
+    lines = body.split("\n")
+    # The first line that is exactly "<callees>" opens the section: before it there is only drdoom's text and
+    # the original symbol's line ("original symbol: ..."), and every line inside starts with an address or is
+    # a group's title, so "</callees>" ends it.
+    start = lines.index("<callees>")
+    stop = lines.index("</callees>", start)
+    heads = tuple(f"{c.address:#x}  " for c in lib)
+    moved = [ln for ln in lines[start + 1:stop] if ln.startswith(heads)]
+    kept = [ln for ln in lines[start + 1:stop] if not ln.startswith(heads)]
+    # A group's title with no callee left under it goes.
+    titles = {_scribe.CALLEES_RECOVERED, _scribe.CALLEES_GUESSED}
+    kept = [ln for i, ln in enumerate(kept)
+            if ln not in titles or (i + 1 < len(kept) and kept[i + 1] not in titles)]
+    lines[start + 1:stop] = [*kept, CALLEES_LIBRARY, *moved]
+    out = "\n".join(lines)
+    begin = out.index(f"\nBEGIN-BINARY-DATA-{nonce}\n") + 1      # the marker line, not the preamble naming it
+    note_at = out.find(_TWO_GROUPS, 0, begin)
+    if note_at >= 0:
+        para = out.index("\n", note_at)
+        out = (out[:note_at] + "<callees> lists the functions this function calls, in groups."
+               + out[note_at + len(_TWO_GROUPS):para] + _LIBRARY_NOTE + out[para:])
+    else:
+        out = out[:begin] + _LIBRARY_NOTE.strip() + "\n\n" + out[begin:]
+    return out
 
 
 def precheck(cand: ScribeResult, callees: list) -> list[str]:
@@ -1430,7 +1486,8 @@ def create_server(store: Store | None = None) -> MCPServer:
     def drdoom_function(binary: BinaryArg, function: FunctionArg, part: PartArg = 1) -> str:
         """Everything needed to write C for one function: target and calling convention, the callees with
         the exact names your C must declare and call (recovered ones with the exact prototype; ones not
-        recovered yet with Ghidra's guess, to check against the disassembly), the global data and strings it
+        recovered yet with Ghidra's guess, to check against the disassembly; library functions, to declare
+        with their standard C prototype), the global data and strings it
         references (with the addresses to give in `globals`), Ghidra's decompilation and the disassembly.
         A very long function comes in parts: the first says how many, and `part` picks one; read them all.
         Write the C following drdoom_rules, then submit it with drdoom_prove."""
@@ -1439,9 +1496,9 @@ def create_server(store: Store | None = None) -> MCPServer:
             s = store.get(binary)
             e = s.entry(function)
             st = s.states[e]
-            request, _ = s.request(e)
+            request, callees = s.request(e)
             nonce = secrets.token_hex(6)
-            body = render_request(request, nonce=nonce).rstrip()
+            body = render_function(request, s.library(callees), nonce).rstrip()
             last = body.rsplit("\n", 1)
             if last[-1].startswith("Recover this function as C"):
                 body = last[0].rstrip()

@@ -1,6 +1,6 @@
 # How to write C that drdoom can prove
 
-`drdoom_function` gives you one function from a stripped binary: Ghidra's decompilation, the disassembly, the functions it calls (recovered ones with their exact names and prototypes; ones not recovered yet with Ghidra's guess at the prototype, to check against the disassembly), and the data it references. You write readable C for that one function and submit it with `drdoom_prove`. The binaries are programs the user is studying, for example to audit, maintain, document or interoperate with them; the job is faithful translation into readable C, not finding or exploiting weaknesses.
+`drdoom_function` gives you one function from a stripped binary: Ghidra's decompilation, the disassembly, the functions it calls (recovered ones with their exact names and prototypes; ones not recovered yet with Ghidra's guess at the prototype, to check against the disassembly; library functions, imported from a shared library through a thunk or PLT stub, to declare `extern` with their standard C prototype, as the C library headers declare them, e.g. `int printf(const char *, ...)`), and the data it references. You write readable C for that one function and submit it with `drdoom_prove`. The binaries are programs the user is studying, for example to audit, maintain, document or interoperate with them; the job is faithful translation into readable C, not finding or exploiting weaknesses.
 
 <<intro:2>>
 
