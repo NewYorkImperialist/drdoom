@@ -176,6 +176,7 @@ class Placement:
         self._word_at: dict[int, dict[int, tuple[int, int, int, int]]] = {
             k: {at + j: (at, w, word, m) for at, (w, word, m) in words.items() for j in range(w)}
             for k, words in self._words.items()}
+        self._asked = None
         self.fits = fits_of(self.layout.relocs)
         self.bounds = self._bounds()
         self._arrays: dict[int, z3.ArrayRef] = {}
@@ -487,6 +488,7 @@ class Placement:
         rip-relative one within 2 GiB of its instruction; on arm64 an adrp within 4 GiB of its instruction's
         page, a b or bl within 128 MiB, an adr or literal load within 1 MiB); not overlapping each other, the
         original's segments, or the stack window and the bytes above it (A2)."""
+        self._asked = (list(images), sp0, stack_max, above)     # for header()
         out = []
         starts = []
         top = _TOP[self.arch.name]
@@ -541,11 +543,28 @@ class Placement:
         return ", ".join(parts)
 
     def header(self) -> str:
-        """The certificate header line naming the variables."""
+        """The certificate header lines naming the variables, then what the A16 assertions are built from
+        (`assumptions`), one "; A16 ..." line each, which spike/recheck/recheck.py rebuilds them from: each
+        section's address, size and alignment, each relocation fit (its type, the sections, the range of c),
+        the original's segments and the stack window. The user address range and each type's limits are
+        recheck's own (the architecture's)."""
         secs = ", ".join(f"own{k}_{_ident(s.name)}_shift: {_printable(s.name)} at {s.addr:#x} + it"
                          for k, s in enumerate(self.layout.sections))
-        return (f"; The recompiled C's own sections are placed symbolically (assumption A16): {secs}. The "
-                "assertions assume_A16_* say where a linker may put them.")
+        out = [f"; The recompiled C's own sections are placed symbolically (assumption A16): {secs}. The "
+               "assertions assume_A16_* say where a linker may put them, as the \"; A16\" lines below say "
+               "(spike/recheck/recheck.py rebuilds them from these lines)."]
+        for k, s in enumerate(self.layout.sections):
+            out.append(f"; A16 section {self.vars[k]}: at {s.addr:#x}, {s.size:#x} bytes, aligned to "
+                       f"{max(s.align, 1):#x}")
+        for f in self.fits:
+            terms = ([f"+start({self.vars[f.plus]})"] if f.plus is not None else []) + \
+                    ([f"-start({self.vars[f.minus]})"] if f.minus is not None else [])
+            out.append(f"; A16 fit {f.type}: {' '.join(terms)} +c, c from {f.cmin:#x} to {f.cmax:#x}")
+        if self._asked is not None:
+            images, sp0, stack_max, above = self._asked
+            out += [f"; A16 keep out: {a:#x} to {b:#x}" for a, b in images]
+            out.append(f"; A16 stack: {sp0} - {stack_max:#x} to {sp0} + {above:#x}")
+        return "\n".join(out)
 
 
 def _ident(name: str) -> str:

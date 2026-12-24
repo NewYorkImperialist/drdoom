@@ -656,3 +656,82 @@ def test_link_rejects_part_or_cover_terms_that_are_not_the_pairs(tmp_path):
         assert pairs.checks[0].all_are("unsat"), pairs.checks[0].blocks
         assert not pairs.ok
         assert any("not linked" in p and "answers sat" in p for p in pairs.problems), (blocks, pairs.problems)
+
+
+# -- the placement of the C's own sections (A16): rebuilt from the header, so a narrowed one is caught --------
+# (red team of A16, F3 and F4: spike/patches/burn/a16-redteam.md)
+
+A16_SWITCH = ("int f(unsigned x, int a) { switch (x) { case 0: return a + 1; case 1: return a * 3; case 2: return "
+              "a - 7; case 3: return a ^ 5; case 4: return a << 2; case 5: return a >> 1; case 6: return ~a; "
+              "case 7: return a * a; default: return 0; } }\n")
+
+
+@pytest.fixture(scope="module", params=["x86_64-elf", "aarch64-elf"])
+def placed_switch(request):
+    """A PROVEN placed certificate set: the C's own jump table, read through the placement."""
+    img = original(A16_SWITCH, request.param)
+    r = _pair(img, "f", A16_SWITCH, S(4, [4, 4]), {}, []).prove()
+    assert r.verdict == PROVEN, (r.verdict, r.reason)
+    assert "assume_A16_" in r.smt2
+    return r
+
+
+def _narrowed(text: str) -> str:
+    """Every own section pinned to drdoom's layout, under the align assertions' names."""
+    out, n = re.subn(r"\(assert \(! (.*?) :named (assume_A16_(\d+)_\w+?_align)\)\)",
+                     lambda m: f"(assert (! (= {re.search(r'own' + m.group(3) + r'_[A-Za-z0-9_]*_shift', text).group(0)}"
+                               f" (_ bv0 64)) :named {m.group(2)}))", text, flags=re.S)
+    assert n
+    return out
+
+
+def test_placed_certificate_set_rechecks(tmp_path, placed_switch):
+    results = recheck.check_set(_write(placed_switch, tmp_path), _opts())
+    assert all(x.ok for x in results), [(x.path.name, x.problems) for x in results]
+
+
+def test_narrowed_placement_fails_recheck(tmp_path, placed_switch):
+    main = _write(placed_switch, tmp_path)
+    for name in ("f.smt2", "f.original.smt2"):
+        p = tmp_path / name
+        if p.exists():
+            p.write_text(_narrowed(p.read_text()))
+    probs = _problems(recheck.check_set(main, _opts()))
+    assert any("A16" in p and "narrow" in p for p in probs), probs
+
+
+def test_placement_without_its_header_lines_fails_recheck(tmp_path, placed_switch):
+    main = _write(placed_switch, tmp_path)
+    for p in tmp_path.glob("f*.smt2"):
+        p.write_text("\n".join(ln for ln in p.read_text().split("\n") if not ln.startswith("; A16 ")))
+    probs = _problems(recheck.check_set(main, _opts()))
+    assert any("A16" in p for p in probs), probs
+
+
+def test_sent_back_query_narrowed_to_drdoom_layout_fails_recheck(tmp_path):
+    """The red team's tamper: a pair drdoom sends back (it differs only away from drdoom's layout), with its
+    placement pinned to drdoom's layout and the normalisation lines dropped, was answered `ok`."""
+    from tests.test_x86_literals import GV, _own_plus_opaque
+    img = original(GV + "long f(long x) { return (long)&gv[1]; }\n", "x86_64-elf")
+    r = _pair(img, "f", _own_plus_opaque(img, img.symbols["gv"] + 4), S(8, [8]), {}, []).prove()
+    assert r.verdict == equiv.UNSUPPORTED and r.placed and r.smt2, (r.verdict, r.reason)
+    text = _narrowed(r.smt2)
+    text = "\n".join(ln for ln in text.split("\n") if not ln.startswith(("; Bit-vector arithmetic", "; <name>.")))
+    main = tmp_path / "f.smt2"
+    main.write_text(text)
+    probs = _problems(recheck.check_set(main, _opts()))
+    assert any("A16" in p and "narrow" in p for p in probs), probs
+
+
+def test_placement_variable_outside_a16_fails_recheck(tmp_path, placed_switch):
+    main = _write(placed_switch, tmp_path)
+    for name in ("f.smt2", "f.original.smt2"):
+        p = tmp_path / name
+        if p.exists():
+            t = p.read_text()
+            t, n = re.subn(r":named assume_A16_0_(\w+?)_align\)", r":named assume_A2_extra)", t, count=1)
+            assert n
+            p.write_text(t)
+    probs = _problems(recheck.check_set(main, _opts()))
+    assert any("assume_A2_extra" in p for p in probs), probs
+
