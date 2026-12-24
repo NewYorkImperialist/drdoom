@@ -111,12 +111,13 @@ cvc5 clamp.lemmas.smt2 | sort | uniq -c
 
 ## The assumptions in the file
 
-Some assumptions are written as `(assert ...)` lines near the top. You can recognise them on x86-64:
+Some assumptions are written as `(assert ...)` lines near the top. You can recognise them on x86-64 (on arm64 the stack pointer is `in_sp`, aligned to 16):
 
 | In the file | Meaning (see [trusted-base.md](trusted-base.md)) |
 |---|---|
 | `(bvand in_RSP 15) = 8` | Stack pointer alignment at entry: 16-byte aligned before the `call` pushed 8 bytes |
-| `in_RSP >= 0x7000_0000_0000` and `< 0x7FFF_FFFF_0000` | The stack lies in this range, away from the binary |
+| `(bvuge in_RSP (_ bv65536 64))` and `(bvule in_RSP (_ bv18446744073709486080 64))`, that is `0x10000 <= in_RSP <= 2^64 - 0x10000` | The 64 KiB below and above the stack pointer don't wrap around the address space |
+| one `(or (bvule end (in_RSP - 0x10000)) (bvule (in_RSP + 0x10000) start))` per segment of either image, with the segment's `start` and `end` as numbers (z3 writes it with `let`, and `in_RSP - 0x10000` as `bvadd in_RSP` plus a large constant) | Those 128 KiB around the stack pointer overlap no segment of the original binary or of the recompiled code |
 | `in_RDI < in_RSP - 0x10000` or `>= in_RSP` ... (one block per argument register) | No argument register points into the callee's own frame or at the return address |
 | `in_DF = 0` | x86 direction flag is clear |
 | `(select mem0 <address>) = <byte>` | Read-only data holds what the files say |

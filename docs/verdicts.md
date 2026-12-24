@@ -30,13 +30,14 @@ The prover's answers `UNSUPPORTED` and `LOOP` never end a function. They lead to
 
 *Precisely:* all verdicts that claim a proof (`PROVEN`, `BOUNDED` and their labelled forms) mean the same thing by "equivalent". For every entry state allowed by the [assumptions](trusted-base.md), the original machine code and the recompiled C agree on:
 
-- **The return value.** The whole return register (and the second one for 9 to 16 byte values). If the two differ only in bits the declared return type leaves unused, the proof is repeated at that width and the verdict is labelled (see [Labelled verdicts](#labelled-verdicts)).
+- **The return value.** The whole return register. If the two differ only in bits the declared return type leaves unused, the proof is repeated at that width and the verdict is labelled (see [Labelled verdicts](#labelled-verdicts)). The second result register (RDX, x1) is compared when the C declares a 9 to 16 byte result (an `__int128`, a `_BitInt(65)` to `_BitInt(128)`, a small struct in registers), and also when Ghidra's prototype of the original returns more than 8 bytes: then a narrower C type can at best be proven with a `return type` label. A C type of 8 bytes or less is sent back for repair when callers in the original binary read the second result register after calling the function. With neither, a result wider than the C declares goes unseen in the second register.
 - **Every call, in order.** For each call:
   - its target;
   - its argument registers, at 8 bytes. If the callee's own recovered C was proven (not just bounded) and calls nothing, only its declared registers are compared, since its proof bounds what it reads. If the callee has no known prototype (a call through a function pointer, say), registers the calling convention says it can't use are left out (assumption A10), and some others are left out only with a label (the call-model labels below);
   - its stack arguments, at 8 bytes: the declared ones, plus, where nothing declares them, the ones the original stored just above the stack pointer (A11);
   - every byte of memory the callee can see outside the caller's stack area, and, once a callee can reach the caller's frame (A7), the frame bytes it can see;
-  - on arm64, x8 (where a function that returns a struct takes the address to fill) is compared only for a callee declared to return a struct; otherwise it is left out with a label.
+  - on arm64, x8 (where a function that returns a struct takes the address to fill) is compared only for a callee declared to return a struct; otherwise it is left out with a label;
+  - the vector argument registers (XMM0-XMM7, v0-v7) are not compared, since the prover refuses any callee declared with a float. Where the two versions can pass different values in them, the verdict carries the `fargs` label: the callee is taken to read no floating-point argument the recovered C doesn't pass.
 - **What a callee returns** is the same in both versions only in the bits its ABI makes it define (the declared width; on Apple arm64, 32 bits for `char` and `short`). The bits above may differ, unless the proof needs them to be zero; then it is labelled.
 - **How the function exits** (a return or a tail call) and the return target.
 - **The callee-saved registers and the stack pointer** on return.
@@ -57,7 +58,7 @@ Source: `src/drdoom/equiv.py` (module docstring, `Differ`), `src/drdoom/symex.py
 **Promises.** For every input allowed by the assumptions, the things listed above are equal, for the C **as compiled by this clang with the recorded flags**. A function with loops can also be `PROVEN`, if no input can reach a path that goes past the loop bound (`equiv.check` asks the solver whether the cut paths can be reached).
 
 **Does not promise.**
-- Anything outside the assumptions: for example a caller that breaks the calling convention, a pointer argument into the callee's own frame, a callee that writes the caller's return address or a saved-register slot (A7), a caller that reads back its undeclared outgoing stack slots (A8), or an instruction Ghidra describes wrongly (A1).
+- Anything outside the assumptions: for example a caller that breaks the calling convention, a callee that breaks it in code past its first branch (calls to code that breaks it earlier are refused, see [trusted-base.md](trusted-base.md#other-facts-the-prover-takes-as-given)), a pointer argument into the callee's own frame, a callee that writes the caller's return address or a saved-register slot (A7), a caller that reads back its undeclared outgoing stack slots (A8), or an instruction Ghidra describes wrongly (A1).
 - That a version doesn't crash on a bad pointer where the other doesn't (A9).
 - The same behavior under another compiler or other flags, or when the C relies on undefined behavior that clang happens to treat a certain way.
 - That the names, types, comments and notes are right.
@@ -85,11 +86,13 @@ If unrolling the loops makes too many paths (more than 1024 pairs of paths, more
 
 **Does not promise.** Anything about longer runs. A vectorized original and a plain-loop rewrite have different loop shapes, so the bound applies to each version separately, and "within the bound" means both are within it.
 
+**When only the recovered C loops.** If the original has no loop where the recovered C runs past K on some inputs, there is no `BOUNDED` verdict: the bound would leave out exactly the inputs the C's own loop picks out, and hide whatever the C does on them. The prover answers `UNKNOWN` (`only the recovered C loops ...`) and the function goes to testing.
+
 ### TESTED
 
 **Meaning.** There is no proof. Of 500 random runs on both versions in the Unicorn emulator, none showed a difference, at least 50 ran to completion (`verify.MIN_CONCLUSIVE`), and every floating-point value the function returns or passes was compared. The detail says why there is no proof and how many runs completed, for example `TESTED (no proof; 130/500 random runs completed and agree)`. The `.c` file is written, with no certificate.
 
-Reasons for no proof: the solver ran out of its work budget (`UNKNOWN`); the prover does not model something (`UNSUPPORTED`: floating-point or vector values, an instruction or user operation it does not know, more than 256 paths, the 20 000 step limit, two frame layouts that differ where a callee can look, a struct returned through a hidden pointer or passed on the stack, Apple arm64 stack or variadic arguments, a call through a function pointer with float or stack arguments, more than 128 undeclared stack-argument slots); or loops with `--loop-bound 0` (`LOOP`).
+Reasons for no proof: the solver ran out of its work budget (`UNKNOWN`); the prover does not model something (`UNSUPPORTED`: floating-point or vector values, an instruction or user operation it does not know or refuses (such as the arm64 LSE atomics and `msr`), a system register it does not model, a call to a function that may return twice (`setjmp`), a call or jump to a cold part or into the middle of a function, a call to code that breaks the calling convention, more than 256 paths, the 20 000 step limit, two frame layouts that differ where a callee can look, a struct returned through a hidden pointer or passed on the stack, Apple arm64 stack or variadic arguments, a call through a function pointer with float or stack arguments, more than 128 undeclared stack-argument slots); only the recovered C loops past the bound (`UNKNOWN`); or loops with `--loop-bound 0` (`LOOP`).
 
 **Promises.** Only that random inputs found no difference. Runs that faulted or ran out of steps are not counted, and `report.json` records why each one said nothing (`fuzz.inconclusive`).
 
@@ -130,7 +133,7 @@ Do not confuse this with the prover's `UNKNOWN` (the solver ran out of its work 
 
 **Meaning.** The prover (or the random testing) found an input on which the two versions differ, and the model did not fix it within the repair limit. The `.c` goes to `attempts/<name>.c`.
 
-`report.json` keeps the input and the concrete replay in `counterexample`. For a prover counterexample, `replayed` says whether the emulator reproduced it. If not, the feedback to the model says so and tells it to trust the prover's description. A counterexample that does not replay can still be real; it can also be an input the emulator cannot model. On x86-64 a counterexample that needs memory above the 52-bit addresses the emulator can reach is reported as one that can't be replayed, not as "no difference".
+`report.json` keeps the input and the concrete replay in `counterexample`. For a prover counterexample, `replayed` says whether the emulator reproduced it. If not, the feedback to the model says so and tells it to trust the prover's description. A counterexample that does not replay can still be real; it can also be an input the emulator cannot model. On x86-64 a counterexample that needs memory above the 52-bit addresses the emulator can reach is reported as one that can't be replayed, not as "no difference". Assumption A2 allows the stack pointer almost anywhere, so drdoom first asks the solver for a counterexample with the stack where the emulator puts it (`0x7000_0000_0000` to `0x7FFF_FFFF_0000`), and otherwise keeps the solver's own choice (`equiv._friendly_model`).
 
 **Promises.** The solver found this state, and it is allowed by the assumptions. Most of the time a real caller could produce it. Some known false alarms remain on correct code (see [limits.md](limits.md#other-limits)).
 
@@ -154,7 +157,7 @@ Do not confuse this with the prover's `UNKNOWN` (the solver ran out of its work 
 
 | Prover answer | When | Leads to |
 |---|---|---|
-| `UNKNOWN` | The solver ran out of its work budget (or, rarely, the 30-minute wall-clock backstop fired), or every path of one version runs past the loop bound | testing: `TESTED` or `UNKNOWN` |
+| `UNKNOWN` | The solver ran out of its work budget (or, rarely, the 30-minute wall-clock backstop fired), every path of one version runs past the loop bound, or only the recovered C loops past the bound | testing: `TESTED` or `UNKNOWN` |
 | `UNSUPPORTED` | The code uses something the prover does not model (see TESTED) | testing: `TESTED` or `UNKNOWN` |
 | `LOOP` | A loop was found and the loop bound is 0 | testing: `TESTED` or `UNKNOWN` |
 
@@ -174,7 +177,7 @@ Labels about declared types:
 | `PROVEN (assumes result types of g)` | The bits of `g`'s result above its declared type are zero, as the prototype says. |
 | `BOUNDED (K=8, assumes ...)` | The same, for a bounded proof. |
 
-Labels from the call model (`entry`, `ret2`, `site`, `sret`, `x8`, `x8 entry`, `stack`, `clobber`, `result`) appear as their full sentence, for example `PROVEN (assumes callees with no known signature read no argument register the original leaves untouched past this function's 2 declared parameter(s))`. Each one, in plain words, is in [trusted-base.md](trusted-base.md#labels-from-the-call-model).
+Labels from the call model (`entry`, `ret2`, `site`, `sret`, `x8`, `x8 entry`, `stack`, `fargs`, `clobber`, `result`) appear as their full sentence, for example `PROVEN (assumes callees with no known signature read no argument register the original leaves untouched past this function's 2 declared parameter(s))`. Each one, in plain words, is in [trusted-base.md](trusted-base.md#labels-from-the-call-model).
 
 The certificate of a labelled proof has one `; ASSUMES (not checked): ...` line per place, for example `; ASSUMES (not checked): callers use only bits 0..31 of RAX (return type int)`. A label never disappears on the way up: a caller whose proof relies on a labelled callee gets its own label (`pipeline._assumptions`, `contract.label`).
 
@@ -188,7 +191,7 @@ The plugin's server keeps a status per function (`mcp_server.FunctionState`):
 | `proven`, `proven_assuming`, `bounded`, `bounded_assuming`, `tested`, `unknown` | Done. Resubmitting is allowed, but a weaker result never replaces a stronger one (rank: PROVEN, PROVEN_ASSUMING, BOUNDED, BOUNDED_ASSUMING, TESTED, UNKNOWN) |
 | `counterexample` | The last attempt differed. Written to `attempts/` |
 | `build_error` | clang or lld rejected the C |
-| `rejected` | drdoom's checks refused the C (before compiling, or before accepting a proof: a hard-coded address, a return type the original's callers contradict) |
+| `rejected` | drdoom's checks refused the C (before compiling, or before accepting a proof: a hard-coded address, a return type the original's callers contradict, including one of 8 bytes or less when they read the second result register) |
 | `failed` | Internal error (or a restored result whose saved status is not one of the above) |
 | `prover_bug` | See `PROVER_BUG` |
 

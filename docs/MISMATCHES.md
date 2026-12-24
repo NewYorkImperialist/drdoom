@@ -37,9 +37,25 @@ The examples were regenerated in the current format by `70d0a8f` (all header lin
 **23. The re-checker's README miscounts one lemma file.**
 `spike/recheck/README.md:101` says the three example lemma files have "46, 156 and 125 blocks". `examples/header_sum/header_sum.lemmas.smt2` has 157, as its own header and `examples/README.md` say; `recheck.py` itself reports "157 of 157".
 
+## After `main-holes-6` merges
+
+These are written against `main-holes-6` at `9f50cba`, not yet merged into `main`. Line numbers are for that commit.
+
+**24. The README doesn't mention the vector argument registers at calls, or the new refusals.**
+`README.md:342-363` (the "equivalent" section, on the sequence of calls) lists the argument registers compared at a call, but not the vector argument registers, which are now left out with the `fargs` label where they can differ (`equiv.py:105-109`, `equiv.Differ._vector_arg_twins`). The README's assumptions list (`README.md:387-501`) also doesn't say that calls to functions that return twice, to cold parts or into the middle of a function, and to code that breaks the calling convention are refused (`verify.Pair.call_refusal`), nor that reads of unmodelled system registers, every arm64 `msr`, `RMIF` and the LSE atomics are refused (`symex.Executor._entry_byte`, `sleigh_fixes.py`). The docs here cover them ([trusted-base.md](trusted-base.md)).
+
+**25. The examples' `verdict.json` will state the old A2.**
+`examples/*/verdict.json` (`assumptions`) quote A2 as "lies in [STACK_LO, STACK_HI); the stack window ... does not overlap either binary image". `equiv.py:19-23` now assumes only an aligned stack pointer whose 64 KiB on either side misses the images, and the certificates' `(assert ...)` lines change with it. Regenerate the examples after the merge (also fixes entry 13).
+
+**26. A test docstring points at a file that is not on the branch.**
+`tests/test_liftfuzz_findings.py:1-2` cites `spike/liftfuzz/LIFTFUZZ.md`, and `sleigh_fixes.py:145` and `:148` cite `spike/liftfuzz`. Neither is on `main-holes-6`; they are on `origin/rd/liftfuzz`.
+
+**27. "Known gaps" counts two ways to a wrong PROVEN; the tests keep a third.**
+`README.md:503-510` says every gap found is fixed or refused "except two". `tests/test_liftfuzz_findings.py:100-110` keeps x86 `LAHF` reading the AF flag, which Ghidra never computes, as a strict expected failure: there `equiv.check` says `PROVEN` for code that behaves differently. It is a known Ghidra limit (`spike/SEMANTICS-VALIDATION.md` 1.6), not new, but the README's count leaves it out.
+
 ## Things in these docs I could not check
 
-- **The test suite and a full plugin run** were not run for this update (the suite takes about 45 minutes).
+- **The test suite and a full plugin run** were not run for this update (the suite takes about 45 minutes). For `main-holes-6` I only ran one proof (`abs_diff`, x86-64) to see the new A2 lines in a certificate; it was `PROVEN`, and z3 answered `unsat` on the certificate.
 - **The Ghidra download** in `drdoom setup`: no network access to GitHub from this machine (the lookup fails with an SSL error, output in [install.md](install.md)).
 - **Linux**: everything in [install.md](install.md#linux-notes) and [security.md](security.md) about Linux comes from `spike/linux-e2e2/REPORT.md` and from reading `setup.py` and `sandbox.py`. I did not run drdoom on Linux. Ubuntu 23.10+ with its AppArmor restriction on has not been run by anyone yet (only simulated).
 - **JDK 25 on macOS**: the report says Ghidra 12.2 probably needs JDK 25 on macOS too; not tested there.
