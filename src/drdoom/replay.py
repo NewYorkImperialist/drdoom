@@ -2381,12 +2381,14 @@ SKIP_ORDER = (SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_VARARGS, SKIP_STACK, SKI
 
 def _x8_pairs(a: Run, b: Run):
     """(call index, the original's Run.x8 entry, the rewrite's) for each call both versions make to the same
-    target with x8 recorded and a frame address in neither (the frame model compares that by place)."""
+    target with x8 recorded, but not a frame address in both (the frame model compares those by place). A
+    frame address in one version only is no place the other's value can match (the frame is visible in one
+    version only, which _call_view_diffs leaves out): it counts as differing values (review-stack-fix S1)."""
     for kk in range(min(len(a.events), len(b.events))):
         xa, xb = a.x8.get(kk), b.x8.get(kk)
         if xa is None or xb is None or a.events[kk][0] != b.events[kk][0]:
             continue
-        if X8_FRAME in (xa[1], xb[1]):
+        if xa[1] == X8_FRAME and xb[1] == X8_FRAME:
             continue
         yield kk, xa, xb
 
@@ -2394,7 +2396,8 @@ def _x8_pairs(a: Run, b: Run):
 def _x8_diffs(a: Run, b: Run) -> list[str]:
     """arm64 x8 at a callee declared to return a struct through it: compared (equiv.Differ._sret_parts)."""
     return [f"call {kk} struct-return pointer (x8): original {xa[0]:#x}, recovered {xb[0]:#x}"
-            for kk, xa, xb in _x8_pairs(a, b) if (xa[2] or xb[2]) and xa[0] != xb[0]]
+            + (" (a pointer into the stack frame in one version only)" if X8_FRAME in (xa[1], xb[1]) else "")
+            for kk, xa, xb in _x8_pairs(a, b) if (xa[2] or xb[2]) and (xa[0] != xb[0] or X8_FRAME in (xa[1], xb[1]))]
 
 
 def _x8_skips(sig: Signature, a: Run, b: Run) -> set[str]:
@@ -2405,7 +2408,9 @@ def _x8_skips(sig: Signature, a: Run, b: Run) -> set[str]:
     for kk, xa, xb in _x8_pairs(a, b):
         if xa[2] or xb[2]:
             continue
-        if xa[1] == CLOBBER:
+        if X8_FRAME in (xa[1], xb[1]):
+            out.add(SKIP_X8)                    # a frame address in one version only
+        elif xa[1] == CLOBBER:
             first = xa[3]
             before_a = a.x8.get(first, (None,))[0]
             if xb[1] == CLOBBER:

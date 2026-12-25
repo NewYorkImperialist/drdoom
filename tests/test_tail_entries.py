@@ -519,3 +519,31 @@ def test_jump_that_never_returns_with_the_frame_allocated_is_refused(fmt):
     assert res.verdict == equiv.UNSUPPORTED and "stack frame still allocated" in res.reason, (res.verdict, res.reason)
     rep = p.fuzz(20)
     assert rep.refused and not rep.enough and "still allocated" in rep.refused_detail, rep.to_dict()
+
+
+X8_FRAME_SRC = r'''
+__asm__(".globl g\n.type g, %function\n.p2align 2\ng:\n str x0, [x8]\n str x0, [x8, #8]\n str x0, [x8, #16]\n ret\n"
+        ".size g, .-g\n");
+__asm__(".globl f\n.type f, %function\n.p2align 2\nf:\n stp x29, x30, [sp, #-48]!\n mov x29, sp\n str x19, [sp, #16]\n"
+        " mov x19, x0\n mov x9, #10\n udiv x10, x0, x9\n mov x9, #7\n udiv x10, x10, x9\n mov x9, #13\n"
+        " udiv x11, x0, x9\n msub x12, x11, x9, x0\n add x0, x10, x12\n add x8, sp, #24\n bl g\n"
+        " mov x0, x19\n ldr x19, [sp, #16]\n ldp x29, x30, [sp], #48\n ret\n.size f, .-f\n");
+'''
+
+
+def test_random_testing_sees_x8_holding_a_frame_address_in_one_version_only():
+    """review-stack-fix S1: the T3 fix skipped calls where either version's x8 held a frame address, leaving it
+    to the frame model, which compares only frames visible in both versions. The original passes g a frame
+    temporary in x8, the C (g declared as returning a long) clang's scratch value: TESTED with no label (the C
+    crashes on hardware). Now labelled "x8", and a difference where g is declared to return a struct."""
+    from drdoom import replay
+    from tests.helpers import _pair
+    img = original(X8_FRAME_SRC, "aarch64-elf")
+    g = img.symbols["g"]
+    rec = "long g(long);\nlong f(long x) { unsigned long u = x; g((long)(u / 10 / 7 + u % 13)); return x; }\n"
+    p = _pair(img, "f", rec, S(8, [8]), {g: S(8, [8])}, ["g"])
+    rep = p.fuzz(30)
+    assert rep.ok and replay.SKIP_X8 in rep.skipped, rep.to_dict()
+    p = _pair(img, "f", rec, S(8, [8]), {g: S(0, [8], sret=True)}, ["g"])
+    rep = p.fuzz(30)
+    assert not rep.ok and any("in one version only" in d for d in rep.failure), rep.to_dict()
