@@ -165,7 +165,10 @@ def test_e3_dropped_float_argument_is_not_tested(target, tmp_path):
 def test_e3_float_argument_passed_stays_tested(target, tmp_path):
     f = check(target, E3_ORIG, "long g(long, double);\nlong f(double d, long x) { return g(x, d * 2); }\n",
               ["g"], tmp_path)
-    assert f.verdict == pipeline.TESTED and plain(f), (f.verdict, f.label, f.detail)
+    # The original's call to g is a tail jump: since red team cert-3 T1 random testing labels a verdict that rests
+    # on A17 for its target, as the prover does. That label is the only one: the float argument costs nothing.
+    assert f.verdict == pipeline.TESTED, (f.verdict, f.label, f.detail)
+    assert f.assumes and all("A17" in a for a in f.assumes), (f.label, f.assumes)
 
 
 def test_e3_known_float_prototype_the_c_drops_is_blind():
