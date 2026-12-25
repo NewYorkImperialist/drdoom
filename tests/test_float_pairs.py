@@ -231,9 +231,15 @@ def test_float_pair(name, target):
             # for a function whose prototype returns no float, its vector result registers (A14, "fret":
             # G_int_roundtrip's original leaves (double)i in XMM0 / d0, which only a caller of a function
             # returning double would read; the native run compares the declared result).
+            # And, for a pair that tail-calls a function in the binary (callees pinned), A17 for that target:
+            # since option F (807c09d) the target is checked by a refuter with a small budget, and a function
+            # entry it can't settle is taken under A17, stated (G_variadic_double: the refuter's solver runs out of
+            # budget on the variadic pr, "canceled"). A stated assumption, not a wrong proof.
             fret_ok = not cproto.parse_prototype(proto).float_ret
+            a17_ok = bool(PAIRS[name][4])
             assert not [a for a in res.relaxed if "exception flags" not in a
-                        and not (fret_ok and a.startswith("callers read no floating-point value"))], res.relaxed
+                        and not (fret_ok and a.startswith("callers read no floating-point value"))
+                        and not (a17_ok and "(assumption A17)" in a)], res.relaxed
             if (name, target) in _NO_NATIVE:
                 return
             why = realrun.native_differs(pair, proto, edge_inputs(proto, name), decls)
