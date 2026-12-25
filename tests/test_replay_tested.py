@@ -107,8 +107,11 @@ T2 = {
     "ldmxcsr": (X + "push 0x7F80\\nldmxcsr [rsp]\\nadd rsp, 8\\nlea eax, [rdi+1]\\nret\\n", "MXCSR"),
     "fldcw": (X + "push 0x0C7F\\nfldcw [rsp]\\nadd rsp, 8\\nlea eax, [rdi+1]\\nret\\n", "x87 control word"),
     "fld1-left": (X + "fld1\\nlea eax, [rdi+1]\\nret\\n", "x87 stack"),
-    "fxrstor": (X + "push rbp\\nmov rbp, rsp\\nsub rsp, 1024\\nand rsp, -64\\nfxsave [rsp]\\n"
-                "mov dword ptr [rsp+24], 0x7F80\\nfxrstor [rsp]\\nmov rsp, rbp\\npop rbp\\nlea eax, [rdi+1]\\nret\\n",
+    # The header written by hand, not by fxsave: a store of MXCSR stops the run (review H3, test_replay_holes2).
+    # The x87 control word as at entry, every x87 register empty, MXCSR 0x7F80; the register images are junk.
+    "fxrstor": (X + "push rbp\\nmov rbp, rsp\\nsub rsp, 1024\\nand rsp, -64\\nmov qword ptr [rsp], 0x37F\\n"
+                "mov qword ptr [rsp+8], 0\\nmov qword ptr [rsp+16], 0\\nmov qword ptr [rsp+24], 0x7F80\\n"
+                "fxrstor [rsp]\\nmov rsp, rbp\\npop rbp\\nlea eax, [rdi+1]\\nret\\n",
                 "MXCSR"),
     "ldmxcsr-at-a-call": (X + "push rbx\\npush 0x7F80\\nldmxcsr [rsp]\\nadd rsp, 8\\ncall g\\npush 0x1F80\\n"
                           "ldmxcsr [rsp]\\nadd rsp, 8\\npop rbx\\ninc eax\\nret\\n", "call 0 MXCSR"),
