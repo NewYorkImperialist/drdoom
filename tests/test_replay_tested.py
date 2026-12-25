@@ -151,7 +151,7 @@ def test_t2_float_control_state_left_changed_is_not_tested(tmp_path, case):
 # so an original that parks a value in the upper half of v8 across a call agreed with C that keeps it properly.
 G64 = "__attribute__((noinline)) long g(long x) { return x * 3; }\n"
 Q8_C = "long g(long);\nlong f(long x) { g(x); return x; }\n"
-NEON = "urecpe v2.4s, v3.4s\\n"             # a NEON op the prover leaves UNSUPPORTED
+NEON = "urecpe v16.4s, v17.4s\\n"           # a NEON op the prover leaves UNSUPPORTED (v16: no argument)
 
 
 def q8_body(lane: str) -> str:
@@ -183,7 +183,9 @@ def test_t3_a_value_kept_in_the_upper_half_of_q8_is_not_tested(tmp_path):
 V = ("#include <stdarg.h>\n__attribute__((noinline)) long v(int n, ...) { va_list ap; va_start(ap, n); long s = 0;"
      " for (int i = 0; i < n; i++) s = s * 31 + va_arg(ap, long); va_end(ap); return s; }\n")
 UNDECIDED = {"x86_64-elf": '__asm__ volatile("pmaddwd %%xmm3, %%xmm2" ::: "xmm2");',
-             "aarch64-elf": '__asm__ volatile("urecpe v2.4s, v3.4s" ::: "v2");'}
+             "aarch64-elf": '__asm__ volatile("urecpe v16.4s, v17.4s" ::: "v16");'}
+# Not v0-v7: an arm64 original that writes a vector argument register before a call to a callee with no signature
+# or a variadic one, where the C leaves another value, gets no TESTED (replay.dropped_vector_args, review S3).
 # The original passes eight values to v; the C only those that go in the argument registers (x86 5, arm64 7).
 # Not as tail calls: a tail jump to v is refused (its prologue spills the argument registers).
 T4_C = {"x86_64-elf": "long v(int n, ...);\nlong f(long a) { return v(8, a, a, a, a, a) - 1; }\n",
