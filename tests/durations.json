@@ -22,6 +22,7 @@
  "tests/test_recursion.py": 1800,
  "tests/test_replay_fixes.py": 394,
  "tests/test_replay_holes.py": 550,
+ "tests/test_replay_holes2.py": 16,
  "tests/test_replay_labels.py": 152,
  "tests/test_replay_model.py": 76,
  "tests/test_replay_tested.py": 222,
