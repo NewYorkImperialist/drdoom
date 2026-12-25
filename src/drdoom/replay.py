@@ -2026,6 +2026,17 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
     ended = a.noreturn                        # both: no return value or registers to compare
     if faulted and a.fault_kind != b.fault_kind:
         return [f"the versions fault differently: original {a.error}, recovered {b.error}"]
+    # The exit kind, as the prover compares it (equiv: "exit kind (tailcall vs return)", "call k tail-call
+    # mismatch"): one version leaves by a tail call, the other by a call and a return (review H1). A tail call
+    # hands the callee this function's own incoming stack arguments, which the other version's call doesn't
+    # (_stack_arg_diffs compares only the slots the original stored), and the callee returns straight to the
+    # caller. A tail call is always a run's last call (the callee returns to the caller), so Run.tail says it.
+    # The rest is still compared, for the agent to see.
+    if not faulted and not ended and a.tail != b.tail:
+        kind = {True: "tail call", False: "return"}
+        diffs.append(f"exit kind ({kind[a.tail]} vs {kind[b.tail]}): the "
+                     f"{'original' if a.tail else 'recovered'} version leaves by a tail call, the "
+                     f"{'recovered' if a.tail else 'original'} version by a call and a return")
     # After a tail call in both versions the result is the callee's, which the prover leaves uncompared (equiv
     # compares a return value only at a return exit): under the strict model its upper bits are each version's
     # own junk, so comparing them would be a difference the code didn't make. The call itself is compared.
