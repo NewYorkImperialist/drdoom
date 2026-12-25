@@ -1900,6 +1900,9 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         backstop = backstop or twin_backstop
         if tails:
             relaxed = relaxed + [tail_entry_label(tails)]
+            # One ASSUMES line per target (the pipeline writes relaxed_detail so): the certificate's own record of
+            # the label, which recheck matches to it (review-borrow-f B1).
+            detail = detail + [a17_assumes_line(ln) for ln in tails]
         return Result(verdict, reason, paths=paths, seconds=time.monotonic() - t0, smt2=smt2,
                       pairs_smt2=pairs_smt2, assumptions=_assumption_text(arch, ("A17",) if tails else ()),
                       bound=bound, backstop=backstop, relaxed=relaxed, relaxed_detail=detail, noreturn_facts=facts,
@@ -2085,6 +2088,12 @@ def _tail_assumed(paths: list[PathResult], tail_assumed) -> list[str]:
         got = tail_assumed(t) or []
         lines += [got] if isinstance(got, str) else list(got)
     return list(dict.fromkeys(lines))
+
+
+def a17_assumes_line(line: str) -> str:
+    """The ASSUMES line for one A17 line: "A17: " and the text of the header's "; tail call to a function entry
+    (A17):" line (spike/recheck/recheck.py pairs the two)."""
+    return "A17: " + " ".join(line.split())
 
 
 def tail_entry_label(tails: list[str]) -> str:

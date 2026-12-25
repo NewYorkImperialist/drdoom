@@ -132,6 +132,27 @@ def test_pipeline_reports_proven_assuming_a17(tmp_path, monkeypatch):
     assert any("assumption A17" in a and "(t)" in a for a in f["assumes"]), f["assumes"]
     certs = [p.read_text() for p in out.rglob("*.smt2")]
     assert any("; tail call to a function entry (A17): t at " in c for c in certs), [c[:200] for c in certs]
+    assert any("; ASSUMES (not checked): A17: t at 0x" in c for c in certs), [c[:200] for c in certs]
+
+    # review-borrow-f B1: recheck accepts the honest report and rejects it relabelled as plain PROVEN, or with
+    # the certificate's ASSUMES lines taken out.
+    from tests.test_certificate_hardening import _opts, recheck
+    report = out / "report.json"
+    _, mism, _ = recheck.check_report(report, _opts())
+    assert not mism, mism
+    doc = json.loads(report.read_text())
+    honest = report.read_text()
+    for fn in doc["functions"]:
+        if fn["orig_name"] == "f":
+            fn.update(verdict=pipeline.PROVEN, assumes=[], label="PROVEN")
+    report.write_text(json.dumps(doc))
+    _, mism, _ = recheck.check_report(report, _opts())
+    assert any("A17 line" in m for m in mism), mism
+    report.write_text(honest)
+    for cert in out.rglob("*.smt2"):
+        cert.write_text("\n".join(ln for ln in cert.read_text().splitlines() if not ln.startswith("; ASSUMES")) + "\n")
+    _, mism, _ = recheck.check_report(report, _opts())
+    assert any("has no ASSUMES line for it" in m for m in mism), mism
 
 
 # ------------------------------------------------- what the refuter refuses, so A17 never covers it (round 4)
