@@ -215,3 +215,25 @@ def test_a_cycle_of_tail_calls_leaves_no_stale_acceptance():
         res, _, _ = prove_and_replay(img, name, rec, S(8, [8]), sigs, ["t" if name == "f" else "u"], fuzz=0)
         assert res.verdict == equiv.UNSUPPORTED and "not a C function" in res.reason, (name, res.verdict, res.reason)
         assert name == "f" or "it goes on to" in res.reason, res.reason
+
+
+def test_a17_is_kept_for_a_tail_target_that_never_returns():
+    """review-borrow-f B2: a jump to a function that never returns ends its path as "noreturn", not "tailcall".
+    T is accepted under A17 (its refuter gives up at the ud2), so the proof rests on A17 and must say so. Here
+    T hands g the R11 its jumper left, which the refuter never reached: without the label this was plain
+    PROVEN, though the original calls g(1) and the rewrite g(whatever R11 held)."""
+    from tests.helpers import _pair
+    fmt = "x86_64-elf"
+    branches = "".join(f" test ${1 << i}, %edi\\n jz 1{i}f\\n inc %rax\\n1{i}:\\n" for i in range(6))
+    t = " xor %eax, %eax\\n" + branches + " mov %r11, %rdi\\n call g\\n ud2\\n"
+    src = (asm_fn(fmt, "g", " ret\\n") + asm_fn(fmt, "T", t)
+           + asm_fn(fmt, "f", " mov $1, %r11d\\n lea 1(%rdi), %rdi\\n jmp T\\n"))
+    img = original(src, fmt)
+    sigs = {img.symbols["T"]: S(0, [8]), img.symbols["g"]: S(0, [8])}
+    p = _pair(img, "f", "void T(long);\nvoid f(long x) { T(x + 1); }\n", S(0, [8]), sigs, ["T"])
+    assert p.ends.decision(img.symbols["T"]) is not None        # T never returns
+    res = p.prove()
+    assert res.verdict == equiv.PROVEN, (res.verdict, res.reason)
+    assert len(res.tail_assumed) == 1 and res.tail_assumed[0].startswith("T at 0x"), res.tail_assumed
+    assert res.relaxed == [equiv.tail_entry_label(res.tail_assumed)], res.relaxed
+    assert any(a.startswith("A17") for a in res.assumptions), res.assumptions

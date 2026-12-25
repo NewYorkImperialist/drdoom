@@ -2076,8 +2076,10 @@ def _tail_assumed(paths: list[PathResult], tail_assumed) -> list[str]:
     calls included) of the constant tail-call targets some path reaches."""
     if tail_assumed is None:
         return []
+    # A jump to a function that never returns ends its path as "noreturn", not "tailcall", but its target was
+    # checked (and maybe accepted under A17) all the same (review-borrow-f B2).
     targets = sorted({p.events[-1].target.as_long() for p in paths
-                      if p.kind == "tailcall" and p.events and z3.is_bv_value(p.events[-1].target)})
+                      if p.kind in ("tailcall", "noreturn") and p.events and z3.is_bv_value(p.events[-1].target)})
     lines: list[str] = []
     for t in targets:
         got = tail_assumed(t) or []
