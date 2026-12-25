@@ -21,6 +21,8 @@ from drdoom.equiv import COUNTEREXAMPLE, PROVEN
 from drdoom.symex import Executor, Inputs, Program, Signature as S
 from tests.helpers import original, prove, prove_and_replay
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 RET = {AARCH64.name: bytes.fromhex("c0035fd6"), X86_64.name: b"\xc3"}
 
 
