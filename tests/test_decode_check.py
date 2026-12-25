@@ -175,9 +175,68 @@ def test_x86_prefix_in_front_of_vex(hexbytes):
     "662e0f1f840000000000", "66900f1f00",               # single-66 NOPs (nopw cs:..., xchg ax,ax)
     "66666664488b042500000000",                         # lld's TLS relaxation (REX.W fixes the size)
     "66664801f0",                                       # REX.W: 64-bit whatever the 66s
+    "66f30fb8c1", "66f30fbcc1", "66f30fbdc1",           # popcnt, tzcnt, lzcnt r16 (66 with F3: all agree)
+    "66f20f38f1c1", "f2660f38f1c1",                     # crc32 r16
+    "f2f30f58c1", "f3f20f58c1",                         # F2 with F3, no 66: the last one wins for all
+    "62f17c0810d3", "62f17c4810d3", "62f17c8910d3",     # EVEX vmovups xmm, zmm, and zeroing under k1
+    "62f17c5858d3",                                     # EVEX rounding control at 512 bits (L'L = 10, b = 1)
 ])
 def test_x86_prefix_patterns_compilers_and_linkers_emit(hexbytes):
     assert problems(X86_64, hexbytes) == []
+
+
+@pytest.mark.parametrize("hexbytes", ["f3660fefd2", "66f30fefd2", "f2660fefd2", "66f20fefd2", "f366410fefd2",
+                                      "f3660f3a0fc108", "66f30f6ec7", "66f30fd7c0", "66f30f10c1"])
+def test_x86_operand_size_with_rep_prefix_on_0f(hexbytes):
+    """Round 3 H1: 66 with F2/F3 on a 0F opcode: SLEIGH reads the 66 (XMM) form, LLVM the MMX one, Rosetta traps
+    (pxor, palignr, movd, pmovmskb; movss with 66 too: refused by the same rule, compilers never emit it)."""
+    p = problems(X86_64, hexbytes)
+    assert len(p) == 1 and "0x66 together with f" in p[0].why, p
+
+
+@pytest.mark.parametrize("hexbytes, what", [("62f17c6810d3", "L'L = 11"), ("62f17c681007", "L'L = 11"),
+                                            ("62f17c8810d3", "no mask register")])
+def test_x86_evex_reserved_fields(hexbytes, what):
+    """Round 3 H2: EVEX.L'L = 11 without rounding control, and z = 1 with aaa = 000: both decoders accept them,
+    the SDM and Intel's XED call them invalid."""
+    p = problems(X86_64, hexbytes)
+    assert len(p) == 1 and what in p[0].why, p
+
+
+@pytest.mark.parametrize("hexbytes", ["6666480ffec1", "66664c0f7ec0", "6666480fd7c0"])
+def test_x86_doubled_operand_size_prefix_with_rex_w_on_0f(hexbytes):
+    """Round 3 H3: REX.W exempts a doubled 66 only off the 0F map: `66 66 48 0f fe c1` is PADDD MM0,MM1 to SLEIGH
+    (its toggles cancel), paddd xmm0, xmm1 to LLVM and the CPU."""
+    p = problems(X86_64, hexbytes)
+    assert len(p) == 1 and "0x66 twice" in p[0].why, p
+
+
+@pytest.mark.parametrize("hexbytes", ["66c8080000", "66c9"])
+def test_x86_operand_size_prefix_on_enter_leave(hexbytes):
+    p = problems(X86_64, hexbytes)
+    assert len(p) == 1 and "enter or leave" in p[0].why, p
+
+
+@pytest.mark.parametrize("hexbytes, sleigh, llvm", [
+    ("62f17c1858d3", "XMM", "ZMM"),     # EVEX rounding control: 512 bits whatever L'L says; SLEIGH reads L'L
+    ("62f17c7858d3", "YMM", "ZMM"),
+    ("f3480f7e16", "XMM", "MM"),        # LLVM's misread of f3 REX.W 0f 7e: refused too (compilers don't emit it)
+])
+def test_x86_vector_register_class(hexbytes, sleigh, llvm):
+    """Round 3: the classes of the vector registers (MM, XMM, YMM, ZMM) must agree; the backstop for H1 and H2."""
+    p = problems(X86_64, hexbytes)
+    assert len(p) == 1 and f"as {llvm} where Ghidra reads {sleigh}" in p[0].why, p
+
+
+def test_x86_vector_register_class_rule_alone():
+    """The class comparison without the prefix rules in front of it: H1's bytes give the class reason too."""
+    sl = ("PXOR", "XMM2, XMM2", 5)
+    g = dc._Llvm("ok", 5, "pxor", "pxor mm2, mm2")
+    assert "as MM where Ghidra reads XMM" in dc._x86_vector_classes(sl, g)
+    assert dc._x86_vector_classes(("PXOR", "XMM2, XMM2", 4), dc._Llvm("ok", 4, "pxor", "pxor xmm2, xmm2")) is None
+    gather = ("VPGATHERQD", "YMM1{K1}, qword ptr [RAX*0x1]", 11)    # SLEIGH prints a VSIB index as a GPR
+    assert dc._x86_vector_classes(gather, dc._Llvm("ok", 11, "vpgatherqd",
+                                                   "vpgatherqd ymm1 {k1}, dword ptr [1*zmm0]")) is None
 
 
 def test_x86_mov_to_cs():
@@ -367,6 +426,8 @@ def test_mc_unknown_stderr_line_refuses(monkeypatch):
 
 
 @pytest.mark.parametrize("version", ["LLVM (http://llvm.org/):\n  LLVM version 18.1.3\n",
+                                     "LLVM (http://llvm.org/):\n  LLVM version 22.1.0\n",
+                                     "LLVM (http://llvm.org/):\n  LLVM version 24.0.0\n",
                                      "Apple LLVM version 17.0.0\n", "garbage\n"])
 def test_llvm_version_outside_the_tested_range_refuses(monkeypatch, version):
     real = dc._run
@@ -378,6 +439,21 @@ def test_llvm_version_outside_the_tested_range_refuses(monkeypatch, version):
     for arch, code in ((X86_64, "31c0c3"), (AARCH64, "c0035fd6")):
         probs = dc.check(arch, bytes.fromhex(code), 0x1000)
         assert len(probs) == 1 and "LLVM_TESTED" in probs[0].why
+
+
+@pytest.mark.parametrize("major", [21, 23])
+def test_tested_llvm_versions_pass(monkeypatch, major):
+    """LLVM_TESTED is exactly the surveyed versions (round 3: 22 was accepted without a survey)."""
+    real = dc._run
+
+    def fake(cmd, workdir, stdin):
+        return (0, f"LLVM (http://llvm.org/):\n  LLVM version {major}.1.0\n", "") if "--version" in cmd \
+            else real(cmd, workdir, stdin)
+    monkeypatch.setattr(dc, "_run", fake)
+    dc._MAJORS.clear()
+    assert dc.LLVM_TESTED == frozenset({21, 23}) and dc.tested_text() == "LLVM 21 or 23"
+    for tool in ("llvm-objdump", "llvm-mc"):
+        dc._tool(tool)
 
 
 def test_this_llvm_is_in_the_tested_range():

@@ -139,13 +139,14 @@ class Unavailable(Exception):
     """LLVM's disassembler could not be run (the check then refuses)."""
 
 
-# The LLVM major versions this module's parsers and alias table were tested with (inclusive). Another version
-# may print other text, accept other encodings or word its warnings differently (a SoftFail warning that is
-# not recognised would pass), so the check refuses with any other. To widen it: run tests/test_decode_check.py
-# and spike/rd/decode_check_survey.py with that LLVM's llvm-objdump and llvm-mc (the decode-check-survey CI
-# workflow does it on ubuntu-latest), and fix whatever they show, before changing this. 21: Ubuntu 26.04's
-# LLVM 21.1.8, surveyed on ubuntu-latest (spike/rd/decode-check.md); 23: Homebrew's 23.1.1.
-LLVM_TESTED = (21, 23)
+# The LLVM major versions this module's parsers and alias table were tested with: exactly these, no range
+# (decode-check-review3.md: 22 was accepted without a survey). Another version may print other text, accept
+# other encodings or word its warnings differently (a SoftFail warning that is not recognised would pass), so
+# the check refuses with any other. To add one: run tests/test_decode_check.py and
+# spike/rd/decode_check_survey.py with that LLVM's llvm-objdump and llvm-mc (the decode-check-survey CI workflow
+# does it on ubuntu-latest), and fix whatever they show, before changing this. 21: Ubuntu 26.04's LLVM 21.1.8,
+# surveyed on ubuntu-latest (spike/rd/decode-check.md); 23: Homebrew's 23.1.1.
+LLVM_TESTED = frozenset({21, 23})
 _MAJORS: dict[str, int | str] = {}
 
 
@@ -158,15 +159,19 @@ def _tool(name: str) -> str:
     if known is None:
         rc, out, err = _run([path, "--version"], None, None)
         m = re.search(r"^\s*(?:\w+ )?LLVM version (\d+)\.", out, re.M)
-        known = int(m.group(1)) if rc == 0 and m and "Apple" not in out else (out.strip() or err.strip())[:120]
+        known = int(m.group(1)) if rc == 0 and m and "Apple" not in out else ((out.strip() or err.strip()).splitlines() or [""])[0][:120]
         with _LOCK:
             _MAJORS[path] = known
-    lo, hi = LLVM_TESTED
-    if not isinstance(known, int) or not lo <= known <= hi:
+    if not isinstance(known, int) or known not in LLVM_TESTED:
         got = f"LLVM {known}" if isinstance(known, int) else f"an unknown version ({known!r})"
-        span = f"LLVM {lo}" if lo == hi else f"LLVM {lo} to {hi}"
-        raise Unavailable(f"{name} is {got}; decode_check is tested with {span} only (LLVM_TESTED)")
+        raise Unavailable(f"{name} is {got}; decode_check is tested with {tested_text()} only (LLVM_TESTED)")
     return path
+
+
+def tested_text() -> str:
+    """LLVM_TESTED in words: "LLVM 21 or 23"."""
+    v = [str(n) for n in sorted(LLVM_TESTED)]
+    return "LLVM " + (v[0] if len(v) == 1 else ", ".join(v[:-1]) + " or " + v[-1])
 
 
 # x86 prefixes LLVM prints as words of their own, on the instruction's line ("rep movsq") or on a line of
@@ -469,9 +474,8 @@ def _compare(arch, length: int, sl, g: _Llvm, raw: bytes = b"") -> str | None:
     if not same_family(arch, sl[0], g.mnem):
         return f"LLVM decodes another instruction ({g.text!r})"
     if arch.name == "x86_64":
-        why = _x86_widths(sl, g)
-        if why:
-            return why
+        # The named prefix rules before the register classes: their reasons say more.
+        return _x86_widths(sl, g) or _reserved(arch, sl, g, raw) or _x86_vector_classes(sl, g)
     return _reserved(arch, sl, g, raw)
 
 
@@ -529,6 +533,32 @@ def _x86_widths(sl, g: _Llvm) -> str | None:
     return None
 
 
+# Vector register classes (x86; decode-check-review3.md H1, H2): SLEIGH and LLVM can read one encoding with the
+# same name, length and integer widths but other vector registers (`f3 66 0f ef d2`: PXOR XMM2,XMM2 against
+# pxor mm2, mm2; EVEX L'L = 11: VMOVUPS YMM2,YMM3 against vmovups zmm2, zmm3). The classes (MMX, XMM, YMM, ZMM)
+# of the vector registers each names must be the same. Register numbers are not compared: LLVM is no authority
+# on them (it reads `f3 48 0f 7e` as a store from mm2 where SLEIGH and the CPU load xmm2).
+_VCLASS = re.compile(r"\b([xyz]?mm)\d+\b")
+
+
+def _vector_classes(text: str) -> frozenset[str]:
+    """The vector register classes named outside memory operands (a gather's VSIB index is left out: SLEIGH
+    prints it as a general-purpose register)."""
+    return frozenset(_VCLASS.findall(re.sub(r"\[[^\]]*\]", "", text.lower())))
+
+
+def _x86_vector_classes(sl, g: _Llvm) -> str | None:
+    words = g.text.lower().split()
+    while words and words[0] in _X86_PREFIXES:
+        words.pop(0)
+    a, b = _vector_classes(sl[1]), _vector_classes(" ".join(words[1:]))
+    if (a or b) and a != b:
+        def name(c):
+            return " and ".join(sorted(x.upper() for x in c)) or "none"
+        return (f"LLVM reads its vector registers as {name(b)} where Ghidra reads {name(a)} ({g.text!r})")
+    return None
+
+
 # Encodings both decoders accept that the architecture leaves undefined (found by running the random sweep
 # on the CPU, spike/rd/decode-check.md).
 _X86_STRING = re.compile(r"^(?:movs|stos|lods|cmps|scas|ins|outs)[bwdq]?$")
@@ -575,7 +605,19 @@ def _x86_np_prefix(raw: bytes) -> int | None:
 #   ignores it, AMD truncates the target to 16 bits; compilers don't emit it.
 # * 66/F2/F3 or REX in front of VEX (C4, C5) or EVEX (62): #UD (Intel SDM vol. 2, 2.3.2); SLEIGH's 66 toggle
 #   cancels for two and LLVM accepts any number (G5).
+# (decode-check-review3.md)
+# * 0x66 together with F2 or F3 on a 0F-map opcode (any order): SLEIGH reads the 66 form (`f3 66 0f ef d2` is
+#   PXOR XMM2,XMM2), LLVM the no-prefix MMX form (pxor mm2, mm2), Rosetta 2 traps and Intel's XED calls it
+#   invalid (H1). Allowed where the 66 sizes an F2/F3 instruction and all agree: popcnt, lzcnt, tzcnt r16 and
+#   crc32 r16. (F2 with F3 and no 66 is "the last one wins" in SLEIGH, LLVM and Rosetta alike.)
+# * The doubled-0x66 REX.W exemption holds only off the 0F map: `66 66 48 0f fe c1` is PADDD MM0,MM1 to SLEIGH
+#   (the toggles cancel) and paddd xmm0, xmm1 to LLVM and the CPU (H3).
+# * EVEX with z = 1 and aaa = 000 (zeroing with no mask: XED's BAD_EVEX_Z_NO_MASKING), and EVEX.L'L = 11 except
+#   with EVEX.b on a register form (rounding control): reserved in the SDM, accepted by SLEIGH and LLVM (H2).
+# * 0x66 on enter or leave: SLEIGH's 16-bit ENTER writes all of RBP where the CPU writes BP; compilers never emit
+#   either.
 _X86_67_OK = frozenset("lea nop".split())
+_X86_66_F2F3_OK = frozenset("popcnt lzcnt tzcnt crc32".split())
 
 
 def _x86_near_branch(raw: bytes) -> bool:
@@ -587,18 +629,43 @@ def _x86_near_branch(raw: bytes) -> bool:
         or (op == 0xff and nxt is not None and (nxt >> 3) & 7 in (2, 4))
 
 
+def _x86_evex_reserved(raw: bytes) -> str | None:
+    """A reserved field in an EVEX prefix (62 P0 P1 P2) at the opcode position, or None."""
+    legacy, rex, op = _x86_prefix_bytes(raw)
+    i = len(legacy) + (rex is not None)
+    if op != 0x62 or len(raw) < i + 4:
+        return None
+    p2 = raw[i + 3]
+    z, ll, b, aaa = p2 >> 7, (p2 >> 5) & 3, (p2 >> 4) & 1, p2 & 7
+    if z and not aaa:
+        return "its EVEX prefix asks for zeroing (z = 1) with no mask register (aaa = 000), which is #UD"
+    modrm = raw[i + 5] if len(raw) > i + 5 else None
+    if ll == 3 and not (b and modrm is not None and modrm >> 6 == 3):
+        return "its EVEX prefix has the reserved vector length L'L = 11 (#UD in the Intel SDM)"
+    return None
+
+
 def _x86_prefix_rules(raw: bytes, g: _Llvm) -> str | None:
     legacy, rex, op = _x86_prefix_bytes(raw)
     if op in (0xc4, 0xc5, 0x62) and (rex is not None or any(b in (0x66, 0xf2, 0xf3) for b in legacy)):
         what = f"{rex:02x} (REX)" if rex is not None else next(f"{b:02x}" for b in legacy if b in (0x66, 0xf2, 0xf3))
         return f"it has a {what} prefix in front of a VEX or EVEX prefix (#UD in the Intel SDM)"
+    evex = _x86_evex_reserved(raw)
+    if evex:
+        return evex
+    if op == 0x0f and 0x66 in legacy and any(b in (0xf2, 0xf3) for b in legacy) and g.mnem not in _X86_66_F2F3_OK:
+        rep_ = next(f"{b:02x}" for b in legacy if b in (0xf2, 0xf3))
+        return (f"it has 0x66 together with {rep_} on a 0F opcode, which SLEIGH reads as the 66 (XMM) form and LLVM "
+                "as another (the CPU may reject it: Intel's XED calls it invalid)")
     if 0x67 in legacy and g.mnem not in _X86_67_OK and not (g.mnem in ("call", "jmp") and op in (0xe8, 0xe9, 0xeb)):
         return ("it has a 0x67 (32-bit address) prefix, which SLEIGH models otherwise than the CPU (it sign-extends "
                 "the address, or keeps the upper halves of RSI, RDI and RCX)")
     wide = rex is not None and bool(rex & 0x08)
-    if legacy.count(0x66) >= 2 and g.mnem != "nop" and not wide:
+    if legacy.count(0x66) >= 2 and g.mnem != "nop" and not (wide and op != 0x0f):
         return ("it has 0x66 twice, which SLEIGH reads as two operand-size changes and the CPU as one (a 32-bit "
-                "operation to SLEIGH, 16-bit to the CPU)")
+                "operation to SLEIGH, 16-bit to the CPU; on a 0F opcode an MMX form to SLEIGH, an XMM one to the CPU)")
+    if 0x66 in legacy and op in (0xc8, 0xc9):
+        return "it has a 0x66 prefix on enter or leave (16-bit forms SLEIGH models otherwise than the CPU)"
     if 0x66 in legacy and not wide and _x86_near_branch(raw):
         return "it has a 0x66 prefix on a near branch, call or return (vendor-dependent: AMD truncates the target)"
     return None
