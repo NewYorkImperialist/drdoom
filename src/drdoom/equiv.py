@@ -1871,7 +1871,8 @@ def _relaxation_labels(arch: Arch, sig: Signature) -> dict[str, str]:
                      "where its caller would put the address for one, holds nothing its callees read)"),
         "stack": ("callees read no stack argument at calls where the original leaves its last argument register "
                   "unset (wrong if an argument went on the stack anyway: a struct passed in memory, an __int128 "
-                  "or long double, a floating-point argument past the vector registers)"),
+                  "or long double, a floating-point argument past the vector registers, or, on Apple arm64, any "
+                  "argument to a variadic function such as printf, which Apple passes on the stack)"),
         "clobber": ("a register the original left untouched across earlier calls holds nothing the next callee "
                     "reads, as the C calling convention says (wrong if the compiler kept a value there across "
                     "those calls, as GCC's -fipa-ra does)"),

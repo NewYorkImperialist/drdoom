@@ -273,10 +273,6 @@ E3D = ("#include <stdarg.h>\n__attribute__((noinline)) long v(long n, ...) { va_
 E3D_REC = "long v(long n);\nlong f(long n, long x) { return v(1) + 1; }\n"
 
 
-# The label text lives in equiv._relaxation_labels, which this branch doesn't edit: the hunk is in
-# spike/patches/burn/apple-stack-equiv.diff for the coordinator to land.
-@pytest.mark.xfail(reason="needs the equiv._relaxation_labels hunk in spike/patches/burn/apple-stack-equiv.diff",
-                   strict=True)
 def test_stack_label_names_apple_variadic_arguments():
     text = equiv._relaxation_labels(AARCH64, S(8, [8, 8]))["stack"]
     assert "Apple arm64" in text and "variadic" in text
