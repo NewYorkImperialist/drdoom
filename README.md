@@ -1081,8 +1081,15 @@ restart of Claude Code (Ghidra is the exception: see step 3 below).
     and you don't need to: DrDoom and `drdoom setup` look in `/opt/homebrew/opt/llvm` and
     `/usr/local/opt/llvm` themselves. Xcode's Apple clang isn't enough on its own: Apple ships no
     `ld.lld`, so you need Homebrew's lld either way. If Homebrew's llvm is missing, DrDoom uses the
-    clang on your PATH (Apple's) and setup accepts it, but these docs assume Homebrew's llvm.
+    clang on your PATH (Apple's) and setup accepts it, but these docs assume Homebrew's llvm. Proofs are
+    then refused: Xcode's `llvm-objdump` is Apple LLVM 17 and Xcode has no `llvm-mc` (see the next item).
   - Debian/Ubuntu: `sudo apt-get install -y clang lld`. Fedora: `sudo dnf install -y clang lld`.
+- **`llvm-objdump` and `llvm-mc` from LLVM 21 or 23.** Every proof checks Ghidra's decoding of the
+  machine code against LLVM's disassembler. macOS: Homebrew's `llvm` (above) has both; Xcode's LLVM is
+  not enough. Debian/Ubuntu: the `llvm` package is LLVM 21 on Ubuntu 26.04 but 18 on 24.04 LTS, so use
+  apt.llvm.org's `llvm-21` there and put `/usr/lib/llvm-21/bin` first on your PATH. With any other
+  version, or without them, every proof comes back UNKNOWN with the reason "LLVM's disassembler could
+  not cross-check the code". `drdoom setup` reports the version it finds.
 - **A compiler sandbox.** macOS has one built in (`sandbox-exec`). Linux: bubblewrap
   (Debian/Ubuntu `sudo apt-get install -y bubblewrap`, Fedora `sudo dnf install -y bubblewrap`, Arch
   `sudo pacman -S --needed bubblewrap`, openSUSE `sudo zypper install -y bubblewrap`, Alpine
@@ -1186,8 +1193,9 @@ it works with any MCP client: Codex, Cursor, Claude Code without the plugin. It 
 git clone https://github.com/NewYorkImperialist/drdoom.git
 cd drdoom
 uv sync --extra ghidra
-uv run drdoom setup            # checks Python, clang, Ghidra + the JDK it needs, the compiler sandbox, z3,
-                               # free disk space and that the MCP server's packages import,
+uv run drdoom setup            # checks Python, clang, llvm-objdump and llvm-mc, Ghidra + the JDK it needs,
+                               # the compiler sandbox, z3, free disk space and that the MCP server's
+                               # packages import,
                                # prints the command that fixes each missing one, then
                                # offers to download Ghidra if it's missing
 ```

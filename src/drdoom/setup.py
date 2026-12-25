@@ -135,6 +135,15 @@ INSTALL = {
               "other": "install clang from https://releases.llvm.org"},
     "lld": {"brew": "brew install lld", **_linux_commands("lld"),
             "other": "install lld (the LLVM linker) from https://releases.llvm.org"},
+    # llvm-objdump and llvm-mc (decode_check). Ubuntu 26.04's llvm is 21, but 24.04 LTS's is 18: there, LLVM 21
+    # from apt.llvm.org, whose tools live in /usr/lib/llvm-21/bin (build.tool looks on PATH, then beside clang).
+    "llvm": {"brew": "brew install llvm   # Xcode's LLVM (Apple LLVM) is not enough",
+             **_linux_commands("llvm"),
+             "apt": "sudo apt-get install -y llvm   # Ubuntu 26.04 (LLVM 21)\n"
+                    "wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s 21 && sudo apt-get install -y llvm-21"
+                    "   # Ubuntu 24.04 LTS (its llvm is 18), Debian\n"
+                    "export PATH=/usr/lib/llvm-21/bin:$PATH   # with apt.llvm.org's llvm-21",
+             "other": "install LLVM (llvm-objdump and llvm-mc) from https://releases.llvm.org"},
     "java": {"brew": "brew install --cask temurin@21", "apt": "sudo apt-get install -y openjdk-21-jdk",
              "dnf": "sudo dnf install -y java-21-openjdk-devel", "pacman": "sudo pacman -S --needed jdk21-openjdk",
              "zypper": "sudo zypper install -y java-21-openjdk-devel", "apk": "sudo apk add openjdk21",
@@ -395,6 +404,56 @@ def check_lld() -> Check:
     if not path:
         return Check("ld.lld", False, "not found", install_hint("lld"))
     return Check("ld.lld", True, path)
+
+
+def _llvm_versions(tested) -> str:
+    """decode_check.LLVM_TESTED as text: "LLVM 21 or 23"."""
+    v = [str(x) for x in sorted(tested)]
+    return "LLVM " + (v[0] if len(v) == 1 else ", ".join(v[:-1]) + " or " + v[-1])
+
+
+def _llvm_disasm_note(tested) -> str:
+    want = f" from {_llvm_versions(tested)}" if tested else ""
+    return (f"proofs need llvm-objdump and llvm-mc{want}; without them every proof is UNKNOWN "
+            "(LLVM's disassembler could not cross-check the code)")
+
+
+def _llvm_version(path: str) -> str:
+    """The LLVM version `path --version` prints ("LLVM 23.1.1", "Apple LLVM 17.0.0"), else its first line."""
+    r = _run([path, "--version"])
+    if not r or r.returncode != 0:
+        return "version unknown"
+    m = re.search(r"((?:Apple )?LLVM) version (\S+)", r.stdout)
+    return f"{m.group(1)} {m.group(2)}" if m else (_first_line(r.stdout) or "version unknown")
+
+
+def _check_llvm_disasm(name: str) -> Check:
+    """llvm-objdump or llvm-mc, the copy decode_check runs, accepted only if decode_check._tool accepts its
+    version (decode_check.LLVM_TESTED): with any other, every proof comes back UNKNOWN."""
+    tested = None
+    try:
+        dc = native_module("decode_check")
+        tested = dc.LLVM_TESTED
+        path = _find_tool(name)
+    except ModuleImportError as e:
+        return import_failure_check(name, e, note=_llvm_disasm_note(tested))
+    note = _llvm_disasm_note(tested)
+    if not path:
+        return Check(name, False, "not found", install_hint("llvm"), note=note)
+    ver = _llvm_version(path)
+    try:
+        dc._tool(name)
+    except Exception as e:  # noqa: BLE001 - Unavailable, or anything else: proofs would refuse
+        return Check(name, False, f"{path} ({ver}): {_short_line(str(e))}", install_hint("llvm"), note=note)
+    return Check(name, True, f"{path} ({ver})")
+
+
+def check_llvm_objdump() -> Check:
+    return _check_llvm_disasm("llvm-objdump")
+
+
+def check_llvm_mc() -> Check:
+    return _check_llvm_disasm("llvm-mc")
 
 
 def check_macos_sdk() -> Check | None:
@@ -1107,6 +1166,8 @@ def run_checks(ghidra_arg: str | None, cfg: _config.Config) -> tuple[list[Check]
     checks = _guarded("Python 3.12", check_python)
     checks += _guarded("clang", check_clang)
     checks += _guarded("ld.lld", check_lld)
+    checks += _guarded("llvm-objdump", check_llvm_objdump)
+    checks += _guarded("llvm-mc", check_llvm_mc)
     checks += _guarded("macOS SDK", check_macos_sdk)
     checks += _guarded("Python modules", check_modules)
     checks += _guarded("MCP server imports", check_server_import)

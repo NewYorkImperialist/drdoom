@@ -46,6 +46,8 @@ def fast_checks(monkeypatch):
     monkeypatch.setattr(dsetup, "check_python", ok("Python 3.12"))
     monkeypatch.setattr(dsetup, "check_clang", ok("clang"))
     monkeypatch.setattr(dsetup, "check_lld", ok("ld.lld"))
+    monkeypatch.setattr(dsetup, "check_llvm_objdump", ok("llvm-objdump"))
+    monkeypatch.setattr(dsetup, "check_llvm_mc", ok("llvm-mc"))
     monkeypatch.setattr(dsetup, "check_macos_sdk", ok("macOS SDK"))
     monkeypatch.setattr(dsetup, "check_modules", lambda: [dsetup.Check("python module z3", True)])
     monkeypatch.setattr(dsetup, "check_server_import", ok("MCP server imports"))

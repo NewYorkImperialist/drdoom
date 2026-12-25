@@ -1,6 +1,6 @@
 """`drdoom setup`: the Ghidra it finds or downloads goes into config.toml (never replacing a path the user
-set), and the compiler sandbox check (bubblewrap on Linux). Every test runs in a temporary DRDOOM_HOME,
-with no network."""
+set), the compiler sandbox check (bubblewrap on Linux) and the llvm-objdump/llvm-mc checks. Every test runs in a
+temporary DRDOOM_HOME, with no network."""
 
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ def no_network(monkeypatch):
 def fast_checks(monkeypatch):
     ok = lambda name: (lambda *a, **k: dsetup.Check(name, True, "stub"))  # noqa: E731
     for fn, name in (("check_python", "Python 3.12"), ("check_clang", "clang"), ("check_lld", "ld.lld"),
+                     ("check_llvm_objdump", "llvm-objdump"), ("check_llvm_mc", "llvm-mc"),
                      ("check_macos_sdk", "macOS SDK"), ("check_java", "JDK 21+"),
                      ("check_credentials", "Claude credentials"), ("check_z3_cli", "z3 command"),
                      ("check_server_import", "MCP server imports"), ("check_disk_space", "Disk space")):
@@ -258,8 +259,8 @@ def test_sandbox_not_tested_without_clang_says_so(linux, monkeypatch):
 def test_sandbox_rows_are_printed_with_the_fix(linux, monkeypatch, tmp_path):
     monkeypatch.setenv("GHIDRA_INSTALL_DIR", str(make_ghidra(tmp_path)))
     ok = lambda name: (lambda *a, **k: dsetup.Check(name, True, "stub"))  # noqa: E731
-    for fn in ("check_python", "check_clang", "check_lld", "check_macos_sdk", "check_java",
-               "check_credentials", "check_z3_cli"):
+    for fn in ("check_python", "check_clang", "check_lld", "check_llvm_objdump", "check_llvm_mc",
+               "check_macos_sdk", "check_java", "check_credentials", "check_z3_cli"):
         monkeypatch.setattr(dsetup, fn, ok(fn))
     monkeypatch.setattr(dsetup, "check_modules", lambda: [])
     monkeypatch.setattr(sandbox, "pick", lambda: sandbox.LANDLOCK)
@@ -299,6 +300,48 @@ def test_clang_and_lld_are_found_where_the_build_looks(monkeypatch, tmp_path):
     monkeypatch.setattr(build, "tool", lambda name: name)
     monkeypatch.setattr(dsetup.shutil, "which", lambda name: None)
     assert not dsetup.check_clang().ok and not dsetup.check_lld().ok
+
+
+@pytest.mark.parametrize("name, check", [("llvm-objdump", "check_llvm_objdump"), ("llvm-mc", "check_llvm_mc")])
+def test_llvm_disassembler_is_found_where_the_build_looks_and_its_version_checked(monkeypatch, tmp_path, name,
+                                                                                    check):
+    """decode_check's llvm-objdump and llvm-mc: setup reports the path and LLVM version, fails (not optional:
+    without them every proof is UNKNOWN) when decode_check._tool refuses the version or the tool is missing."""
+    from drdoom import build, decode_check
+    tool = tmp_path / name
+    tool.write_text("#!/bin/sh\necho 'Homebrew LLVM version 99.1.2'\n")
+    tool.chmod(0o755)
+    monkeypatch.setattr(build, "tool", lambda n: str(tool))
+    monkeypatch.setattr(decode_check, "LLVM_TESTED", frozenset({21, 23}))
+    monkeypatch.setattr(decode_check, "_tool", lambda n: str(tool))
+    c = getattr(dsetup, check)()
+    assert c.ok and c.name == name and c.detail == f"{tool} (LLVM 99.1.2)"
+
+    def refuse(n):
+        raise decode_check.Unavailable(f"{n} is LLVM 99; decode_check is tested with LLVM 21 and 23 only")
+    monkeypatch.setattr(decode_check, "_tool", refuse)
+    monkeypatch.setattr(dsetup, "package_manager", lambda: "brew")
+    c = getattr(dsetup, check)()
+    assert not c.ok and not c.optional and str(tool) in c.detail and "LLVM 99" in c.detail
+    assert c.hint.startswith("brew install llvm")
+    assert "llvm-objdump and llvm-mc from LLVM 21 or 23" in c.note and "every proof is UNKNOWN" in c.note
+
+    monkeypatch.setattr(decode_check, "_tool", lambda n: (_ for _ in ()).throw(OSError("exec format error")))
+    monkeypatch.setattr(dsetup, "package_manager", lambda: "apt")
+    c = getattr(dsetup, check)()
+    assert not c.ok and "exec format error" in c.detail
+    assert "sudo apt-get install -y llvm-21" in c.hint and "/usr/lib/llvm-21/bin" in c.hint
+
+    monkeypatch.setattr(build, "tool", lambda n: n)
+    monkeypatch.setattr(dsetup.shutil, "which", lambda n: None)
+    c = getattr(dsetup, check)()
+    assert not c.ok and c.detail == "not found" and "llvm-objdump and llvm-mc" in c.note
+
+
+def test_llvm_versions_text_follows_llvm_tested():
+    assert dsetup._llvm_versions(frozenset({21, 23})) == "LLVM 21 or 23"
+    assert dsetup._llvm_versions(frozenset({23})) == "LLVM 23"
+    assert dsetup._llvm_versions({23, 21, 22}) == "LLVM 21, 22 or 23"
 
 
 @pytest.mark.parametrize("present", [True, False])
