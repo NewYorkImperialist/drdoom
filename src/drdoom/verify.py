@@ -948,6 +948,8 @@ class Pair:
                     relaxed |= used
                     if self.float_aware and not rep.float_blind:
                         rep.float_blind = replay.uncompared_vectors(self.arch, ra, rb)
+                    elif not rep.float_blind:
+                        rep.float_blind = replay.dropped_vector_args(self.arch, ra, rb)
                     if not rep.float_blind:
                         rep.float_blind = self.watched_ret(ra, rb)
                     skipped |= replay.skips_that_mattered(self.arch, self.sig, ra, rb, self.floats)

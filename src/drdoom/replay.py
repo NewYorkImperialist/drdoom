@@ -194,6 +194,8 @@ class Run:
     # frame model). compare() and skips_that_mattered treat it as equiv.Differ._sret_parts does (red team
     # cert-3 T3: testing never compared it, so a wrongly declared struct-returning callee got TESTED).
     x8: dict[int, tuple[int, str, bool, int | None]] = field(default_factory=dict)
+    # x86: AL at each call to a callee with no Signature or a variadic one (dropped_vector_args).
+    al_calls: dict[int, int] = field(default_factory=dict)
     # The system instruction the run stopped at (machine_reason, LIMIT_MACHINE), and why.
     machine: str | None = None
     # x86: the direction flag at each call (call index: 0 or 1) and at the exit (None: not read). The ABI requires
@@ -1168,6 +1170,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         run.tail = sp_now == sp0 and back == ret_target
         if sig is None or sig.variadic:
             run.origins[kk] = tuple(origin(n, f) for n, f in zip(arch.arg_regs, full))
+            if x86:
+                run.al_calls[kk] = mu_.reg_read(X86.UC_X86_REG_AL)
             if sig is not None:
                 run.var_fixed[kk] = len(sig.arg_bytes)
         run.events.append((address, args))
@@ -1610,6 +1614,32 @@ def uncompared_vectors(arch: Arch, a: Run, b: Run) -> str:
                 return (f"call {k} (to {ta:#x}): the original passes a value in {_vector_name(arch, r)} where the C "
                         f"passes no floating-point argument, and the rewrite's value there differs (a dropped "
                         f"floating-point argument is not compared)")
+    return ""
+
+
+def dropped_vector_args(arch: Arch, a: Run, b: Run) -> str:
+    """For a function whose C has no float anywhere (verify.Pair.float_aware is false, so uncompared_vectors is not
+    asked): a call to a callee with no Signature or a variadic one (Run.origins) where the original passes a value
+    in a vector argument register it wrote and the rewrite's value there differs. The prover compares those
+    registers there (equiv.Differ._float_arg_parts, _al_parts); random testing doesn't, so the verdict can't be
+    TESTED (review-stack-fix S3: a double the original passes to a variadic callback, dropped by the C). On x86-64
+    only XMM i below the original's AL when AL is a vector-register count (1 to 8), the registers a variadic
+    callee reads: vectorized integer code leaves scratch in the others. "" when there is none. `a` is the
+    original."""
+    if not conclusive(a, b):
+        return ""
+    for k in sorted(a.origins):
+        if k >= len(a.events) or k >= len(b.events) or a.events[k][0] != b.events[k][0] or k not in b.origins:
+            continue
+        al = a.al_calls.get(k) if arch.name == "x86_64" else None
+        if arch.name == "x86_64" and not (al is not None and 1 <= al <= 8):
+            continue
+        va, vb = a.vec_args.get(k, {}), b.vec_args.get(k, {})
+        for r, (x, was_set) in sorted(va.items()):
+            if (al is None or r < al) and was_set and r in vb and vb[r][0] != x:
+                return (f"call {k} (to {a.events[k][0]:#x}): the original passes a value in {_vector_name(arch, r)} "
+                        f"to a callee with no known signature (or a variadic one), and the rewrite's value there "
+                        f"differs (a dropped floating-point argument is not compared)")
     return ""
 
 

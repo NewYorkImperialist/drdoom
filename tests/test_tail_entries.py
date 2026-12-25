@@ -547,3 +547,19 @@ def test_random_testing_sees_x8_holding_a_frame_address_in_one_version_only():
     p = _pair(img, "f", rec, S(8, [8]), {g: S(0, [8], sret=True)}, ["g"])
     rep = p.fuzz(30)
     assert not rep.ok and any("in one version only" in d for d in rep.failure), rep.to_dict()
+
+
+def test_random_testing_sees_a_float_dropped_at_a_variadic_call_through_a_pointer():
+    """review-stack-fix S3: the original passes a double to a variadic callback (GCC's code for
+    `return fp(x, 1.5);`: XMM0 = 1.5, AL = 1, jmp *r11); the C drops it and has no float anywhere, so testing
+    compared no vector register (float_aware is false) and AL only at variadic signatures: TESTED with no
+    label (on hardware a callback summing its va_args returns 4 against 7 for x = 1). No TESTED now."""
+    from tests.helpers import _pair
+    fmt = "x86_64-elf"
+    f = (" mov %rdi, %r11\\n mov %rsi, %rdi\\n movabs $0x3ff8000000000000, %rax\\n movq %rax, %xmm0\\n"
+         " mov $1, %eax\\n jmp *%r11\\n")
+    img = original(asm_fn(fmt, "f", f), fmt)
+    p = _pair(img, "f", "typedef long (*cb_t)(long);\nlong f(cb_t fp, long x) { return fp(x); }\n",
+              S(8, [8, 8]), {}, [])
+    rep = p.fuzz(30)
+    assert rep.ok and not rep.enough and "xmm0" in rep.float_blind, rep.to_dict()
