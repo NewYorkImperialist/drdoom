@@ -486,7 +486,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             readonly: list[tuple[int, int]] = (), count_visits: bool = False,
             floats: FloatLayout | None = None, side: str = "original",
             never_returns: Callable[[int], bool] | None = None, max_calls: int | None = None,
-            refused: Callable[[int, bool], str | None] | None = None, stack_layout: str = SLOTS,
+            refused: Callable[..., str | None] | None = None, stack_layout: str = SLOTS,
             stack_need: dict[int, tuple[int, ...]] | None = None) -> Run:
     """Run one function on a scenario.
 
@@ -498,9 +498,11 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     never_returns(address): the callee at address never returns (the prover's answer, noreturn.PathEnds, from
     the original): the run stops at a call to it.
 
-    refused(address, jump): why the prover would not take the code at address, reached by a call (jump False)
-    or by a jump out of the code (True), for a C function, or None (verify.Pair.target_refusal). The run still
-    models it as a callee, and notes the first such address in Run.refused (refused_reason).
+    refused(address, jump[, junk]): why the prover would not take the code at address, reached by a call (jump
+    False) or by a jump out of the code (True), for a C function, or None (verify.Pair.target_refusal). The run
+    still models it as a callee, and notes the first such address in Run.refused (refused_reason). At a jump,
+    junk (passed only when not empty): the argument registers holding what an earlier call left there, as the
+    prover's symex._tail_junk finds them (red team cert-3 T4).
 
     side: "original" or "recompiled", the version this is (a counterexample's per-version junk, ret_junk).
 
@@ -798,6 +800,9 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     vset: dict[int, tuple[int, bool]] = {
         r: (v & (2**128 - 1), floats is not None and any(r == a for a, _ in floats.args))
         for r, v in sc.vregs.items()}
+    # What the last call left in the vector argument registers that is not its declared float result, and in
+    # arm64 x8: {register number / "x8": value} (symex's CLOBBER origin, for tail_junk).
+    vclob: dict = {}
     entry_saved: dict[str, int] = {}            # entry values of callee-saved registers and the link register
     entry_args: dict[str, int] = {}             # entry values of the argument registers
     # What the last call left in each argument register: {register: (value, kind as in Run.origins, call)}.
@@ -910,10 +915,16 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         else:
             mu_.reg_write(A64.UC_ARM64_REG_NZCV, junk_rng.getrandbits(4) << 28)
         vec = random.Random(f"vec:{sc.call_seed}:{kk}")
+        fret = {i for i, _ in getattr(sig, "float_ret", ())} if sig is not None else set()
+        vclob.clear()
         for n, rid in _vector_ids(arch):
             v = float_value(vec)
             mu_.reg_write(rid, v)
             vset[n] = (v, n < 2)                # xmm0/xmm1 (v0/v1) may be the callee's float result
+            if n < len(arch.vector_arg_regs) and n not in fret:
+                vclob[n] = mu_.reg_read(rid)
+        if not x86:
+            vclob["x8"] = mu_.reg_read(ids["x8"])
         if not x86:
             # AAPCS64: a callee keeps only d8-d15, the low halves of q8-q15: the upper halves are junk after the
             # call, different in each version, as the prover's (red team T3).
@@ -1005,6 +1016,21 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     def in_code(a: int) -> bool:
         return any(lo <= a < hi for lo, hi in code)
 
+    def tail_junk(mu_, address: int) -> tuple:
+        """At a jump out of the code to `address`: the argument registers holding what an earlier call left
+        there, as symex._tail_junk finds them for the prover's check of the target (integer ones only for a
+        callee with no signature; vector ones its signature declares no float argument in, none for an x86-64
+        variadic callee; arm64 x8)."""
+        sig = callee_sigs.get(address)
+        out = [n for n in arch.arg_regs if sig is None and origin(n, mu_.reg_read(ids[n]))[0] in (CLOBBER, CLOBBER2)]
+        fdecl = {i for i, _ in sig.float_args} if sig is not None else set()
+        if not (sig is not None and sig.variadic and x86):
+            out += [name for i, name in enumerate(arch.vector_arg_regs) if i not in fdecl and i in vclob
+                    and mu_.reg_read(_vector_id(arch, i)) == vclob[i]]
+        if "x8" in vclob and mu_.reg_read(ids["x8"]) == vclob["x8"]:
+            out.append("x8")
+        return tuple(out)
+
     def called(mu_, address: int) -> bool:
         """Whether control reached `address` by a call from the code: a call instruction of the code ran and
         went to `address` (on_call, which works out its target before it runs), and the return address it left
@@ -1067,7 +1093,9 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             mu_.emu_stop()
             return
         if refused is not None and run.refused is None:
-            why = refused(address, not called(mu_, address))
+            jump = not called(mu_, address)
+            junk = tail_junk(mu_, address) if jump else ()
+            why = refused(address, jump, junk) if junk else refused(address, jump)
             if why:
                 run.refused = f"the {side} version reached {address:#x}: {why}"
         last_call[0] = None                     # handled: a later transfer here needs a call of its own

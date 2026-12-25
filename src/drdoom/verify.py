@@ -257,7 +257,7 @@ class Pair:
                          + [(s.addr, s.addr + len(s.data)) for im in images for s in im.segments
                             if not s.writable])
         self._refusals: dict[tuple[int, bool], str | None] = {}
-        self._targets: dict[tuple[int, bool], str | None] = {}
+        self._targets: dict[tuple[int, bool, tuple], str | None] = {}
         self._names: dict[int, list[str]] | None = None
         self._rax_kept: set[int] = set()            # tail-call targets that may return their jumper's RAX
         self._a17: dict[int, list[str]] = {}        # tail-call targets accepted under A17: certificate lines
@@ -294,7 +294,7 @@ class Pair:
             self._borrow_frames[-1][1]["lines"].extend(self._a17[addr])    # what an enclosing check rests on
         return self._refusals[key]
 
-    def target_refusal(self, addr: int, jump: bool) -> str | None:
+    def target_refusal(self, addr: int, jump: bool, junk: tuple = ()) -> str | None:
         """Why random testing can't model the code at `addr`, reached by a call (or, `jump`, by a jump out of
         the function), as a callee, or None: the prover's reasons for refusing it as code that is not a C
         function (call_refusal: a split-off part, code inside a function, one breaking the convention, at a
@@ -306,15 +306,20 @@ class Pair:
 
         A function that returns twice (setjmp, by symbol or import name) is refused too: the prover refuses
         it, and random testing models only its first return, so code that differs only after a longjmp back
-        to it agrees on every run (review R2)."""
-        key = (addr, jump)
+        to it agrees on every run (review R2).
+
+        junk: at a jump, the argument registers holding what an earlier call left there (replay's tail_junk),
+        leftovers in the target check as in the prover's (symex._tail_junk, review-borrow-f B4; red team cert-3
+        T4: without them testing accepted a target the prover refused for reading one)."""
+        junk = tuple(junk) if jump else ()
+        key = (addr, jump, junk)
         if key not in self._targets:
             twice = self._returns_twice(addr) or (self.ends.returns_twice(addr) if self.ends is not None else "")
             d = None if twice or self.ends is None or self.ends.split_part(addr) else self.ends.decision(addr)
             # A jump to a function that never returns: the prover checks it with the callee-saved registers and
             # the return address as leftovers too (symex._call, red team cert-3 T6), so testing asks the same.
-            junk = noreturn_jump_leftovers(self.arch) \
-                if jump and d is not None and not d.unwinds and self.ends.function_at(addr) else ()
+            if jump and d is not None and not d.unwinds and self.ends.function_at(addr):
+                junk = junk + noreturn_jump_leftovers(self.arch)
             why = (f"{shown_name(twice, addr)} returns twice, and random testing models only its first return"
                    if twice else self.call_refusal(addr, jump, junk))
             d = None if why else d

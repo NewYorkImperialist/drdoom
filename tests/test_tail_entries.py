@@ -364,3 +364,23 @@ def test_compiled_c_that_never_returns_and_saves_registers_is_still_accepted(fmt
     assert res.verdict == equiv.PROVEN, (res.verdict, res.reason)
     assert res.relaxed == [equiv.tail_entry_label(res.tail_assumed)], res.relaxed
 
+
+@pytest.mark.parametrize("fmt", ["x86_64-elf", "aarch64-elf"])
+def test_random_testing_refuses_a_tail_target_that_reads_a_callees_junk(fmt):
+    """Red team cert-3 T4: B4 made the prover refuse the jump to T (T returns RSI / x1, which g left there), but
+    random testing asked its target check with no junk, accepted T, and agreed on every run: TESTED (on hardware
+    the two versions return different stack addresses). Testing now passes the same junk registers."""
+    from tests.helpers import _pair
+    if fmt == "x86_64-elf":
+        g, t, f = (" lea -16(%rsp), %rsi\\n ret\\n", " mov %rsi, %rax\\n ret\\n",
+                   " sub $8, %rsp\\n call g\\n add $8, %rsp\\n jmp T\\n")
+    else:
+        g, t, f = (" sub x1, sp, #16\\n ret\\n", " mov x0, x1\\n ret\\n",
+                   " stp x29, x30, [sp, #-16]!\\n mov x29, sp\\n bl g\\n ldp x29, x30, [sp], #16\\n b T\\n")
+    img = original(asm_fn(fmt, "g", g) + asm_fn(fmt, "T", t) + asm_fn(fmt, "f", f), fmt)
+    rec = ("void g(void);\nlong T(void);\n"
+           "long f(void) { volatile long pad[8]; pad[0] = 0; pad[7] = 0; g(); return T(); }\n")
+    p = _pair(img, "f", rec, S(8, []), {img.symbols["g"]: S(0, [])}, ["g", "T"])     # T: no signature
+    rep = p.fuzz(30)
+    assert rep.refused and not rep.enough, rep.to_dict()
+    assert "depends on" in rep.refused_detail, rep.refused_detail
