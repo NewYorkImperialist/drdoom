@@ -495,3 +495,27 @@ def test_compiled_c_passing_on_a_narrow_argument_is_still_accepted():
     res = p.prove()
     assert res.verdict == equiv.PROVEN, (res.verdict, res.reason)
     assert res.relaxed in ([], [equiv.tail_entry_label(res.tail_assumed)]), res.relaxed
+
+
+NORETURN_FRAME = {   # (nr, T, f): T never returns and hands nr what is at its stack pointer; f jumps with its frame
+    "x86_64-elf": (" ud2\\n", " mov (%rsp), %rdi\\n call nr\\n", " sub $24, %rsp\\n movq $7, (%rsp)\\n jmp T\\n"),
+    "aarch64-elf": (" udf #0\\n", " ldr x0, [sp]\\n bl nr\\n",
+                    " sub sp, sp, #32\\n mov x9, #7\\n str x9, [sp]\\n b T\\n"),
+}
+
+
+@pytest.mark.parametrize("fmt", ["x86_64-elf", "aarch64-elf"])
+def test_jump_that_never_returns_with_the_frame_allocated_is_refused(fmt):
+    """review-stack-fix S2: at a jump to code that never returns equiv compares no stack pointer, and the target
+    check takes what is at and above it for the caller's memory. f jumps to T with its frame still allocated;
+    T reads its return-address slot: plain PROVEN (x86-64) against `T();`, though on hardware nr gets 7 from the
+    original and the caller's return address from the C. Refused now, in the prover and in random testing."""
+    from tests.helpers import _pair
+    nr, t, f = NORETURN_FRAME[fmt]
+    img = original(asm_fn(fmt, "nr", nr) + asm_fn(fmt, "T", t) + asm_fn(fmt, "f", f), fmt)
+    p = _pair(img, "f", "void T(void);\nvoid f(void) { T(); }\n", S(0, []),
+              {img.symbols["T"]: S(0, []), img.symbols["nr"]: S(0, [8], trusted=True)}, ["T"])
+    res = p.prove()
+    assert res.verdict == equiv.UNSUPPORTED and "stack frame still allocated" in res.reason, (res.verdict, res.reason)
+    rep = p.fuzz(20)
+    assert rep.refused and not rep.enough and "still allocated" in rep.refused_detail, rep.to_dict()

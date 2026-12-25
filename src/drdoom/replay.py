@@ -1115,6 +1115,12 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 run.jumped.append(address)
             junk = tail_junk(mu_, address) if jump else ()
             why = refused(address, jump, junk) if junk else refused(address, jump)
+            if not why and jump and never_returns is not None and never_returns(address) \
+                    and mu_.reg_read(ids[arch.sp]) != sp0:
+                # As the prover refuses it (symex._call): the target would take this function's frame for its
+                # return address and stack arguments (review-stack-fix S2).
+                why = ("a jump to code that never returns with this function's stack frame still allocated, "
+                       "which the prover refuses")
             if why:
                 run.refused = f"the {side} version reached {address:#x}: {why}"
         last_call[0] = None                     # handled: a later transfer here needs a call of its own

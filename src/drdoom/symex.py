@@ -2278,6 +2278,13 @@ class Executor:
         x8, x8_declared, x8_origin, x8_by = self._sret_ptr(st, csig or site)
         vec = self._vector_args(st, csig or site)
         # A jump frees this function's frame, so it is checked as a tail call is, with the same leftovers.
+        if noreturn_tail and sp_offset(self.reg(st, self.arch.sp), self.inputs.sp0) != 0:
+            # equiv compares no stack pointer at such an exit (A12), and the target check takes what is at and
+            # above it for the caller's memory: a jump with this function's frame still allocated hands the
+            # target that frame where its return address and stack arguments belong (review-stack-fix S2).
+            raise Unsupported(f"jump to {t.as_long():#x}, which never returns, with this function's stack frame still "
+                              "allocated (the stack pointer is not its entry value): the target would read that "
+                              "frame as its return address and stack arguments, which are not compared")
         # At a jump to code that never returns equiv compares no callee-saved register and no return address
         # (A12), which the target inherits from its jumper as they are: leftovers too (red team cert-3 T6).
         junk = (self._tail_junk(csig or site, origin, vec, x8_origin) + noreturn_jump_leftovers(self.arch)
