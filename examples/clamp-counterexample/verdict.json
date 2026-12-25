@@ -63,8 +63,8 @@
   },
   "counterexample": {
     "arguments": [
-      "RDI = 10 (0xa)",
-      "RSI = 10 (0xa)",
+      "RDI = 3 (0x3)",
+      "RSI = 3 (0x3)",
       "RDX = 0 (0x0)"
     ],
     "registers": {
@@ -84,11 +84,11 @@
       "RAX": "0x0",
       "RBP": "0x0",
       "RBX": "0x0",
-      "RCX": "0x1",
-      "RDI": "0xa",
+      "RCX": "0x2",
+      "RDI": "0x3",
       "RDX": "0x0",
-      "RSI": "0xa",
-      "RSP": "0x79fffffefff8",
+      "RSI": "0x3",
+      "RSP": "0x7fffffe08008",
       "SF": "0x0",
       "ZF": "0x0"
     },
@@ -151,14 +151,14 @@
       "0x20018d": "0x0",
       "0x20018e": "0x0",
       "0x20018f": "0x0",
-      "0x79fffffefff8": "0x0",
-      "0x79fffffefff9": "0x0",
-      "0x79fffffefffa": "0x0",
-      "0x79fffffefffb": "0x0",
-      "0x79fffffefffc": "0x0",
-      "0x79fffffefffd": "0x0",
-      "0x79fffffefffe": "0x0",
-      "0x79fffffeffff": "0x0"
+      "0x7fffffe08008": "0x0",
+      "0x7fffffe08009": "0x0",
+      "0x7fffffe0800a": "0x0",
+      "0x7fffffe0800b": "0x0",
+      "0x7fffffe0800c": "0x0",
+      "0x7fffffe0800d": "0x0",
+      "0x7fffffe0800e": "0x0",
+      "0x7fffffe0800f": "0x0"
     },
     "call_results": {},
     "differs": [
@@ -166,7 +166,7 @@
     ]
   },
   "replay": [
-    "return value: original 0x0, recovered 0xa"
+    "return value: original 0x0, recovered 0x3"
   ],
   "replay_conclusive": true
 }
