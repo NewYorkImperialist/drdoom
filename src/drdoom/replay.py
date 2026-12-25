@@ -94,6 +94,9 @@ LIMIT_REFUSED = "reached code the prover refuses to take for a C function"
 # system calls and its own CPU's ids, so what such a run does there is not what a user program does on
 # hardware (red team merge-3 F1). The run stops there, and it says nothing.
 LIMIT_MACHINE = "ran a system instruction, which the emulator does not run as a user program does"
+# A call's run of undeclared stack-argument slots reached STACK_RUN_SLOTS (execute's stack_args): the slots past
+# it are not compared, and the prover refuses such a call (symex.MAX_STACK_RUN), so the run says nothing.
+LIMIT_STACK_RUN = "a run of undeclared stack-argument slots too long to compare"
 BOTH_FAILED = "both versions faulted or ran out of steps"
 
 # Faults the prover models, so two runs that both stop with one are still compared (review F5).
@@ -117,7 +120,7 @@ class FrameView:
     defined: frozenset[int] = frozenset()     # bytes this function (or an earlier callee) set before the call
 
 
-STACK_RUN_SLOTS = 16            # undeclared stack-argument slots read at a call (the prover's MAX_STACK_RUN: 128)
+STACK_RUN_SLOTS = 128           # most undeclared stack-argument slots read at a call (symex.MAX_STACK_RUN)
 STACK_RUN_GAP = 3               # most empty slots in a row in the run (as symex.STACK_RUN_GAP)
 
 
@@ -915,7 +918,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         need: more slots to read (stack_need). As symex._stack_run: the run of slots this function stored to
         from the first undeclared one, up to STACK_RUN_GAP empty slots in a row, ending below the entry stack
         pointer (nothing above it is an argument): empty at a tail call (`at` at or above the entry stack
-        pointer), where the callee loads this function's own incoming stack arguments, read for `need`."""
+        pointer), where the callee loads this function's own incoming stack arguments, read for `need`. A run
+        that reaches STACK_RUN_SLOTS slots makes the run inconclusive, as the prover refuses one."""
         nregs = len(arch.arg_regs)
         first = max(0, len(sig.arg_bytes) - nregs) if sig is not None else 0
         end = min(first + STACK_RUN_SLOTS, max(first, (sp0 - at) // 8))
@@ -947,6 +951,10 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 empty += 1
                 if empty > STACK_RUN_GAP:
                     break
+        else:
+            if end == first + STACK_RUN_SLOTS:
+                limit(LIMIT_STACK_RUN, f"a call may pass more than {STACK_RUN_SLOTS} undeclared stack-argument "
+                                       "slots, which random testing does not compare")
         for slot in need:
             if slot not in mem:
                 mem[slot] = word_mask(slot)[0]

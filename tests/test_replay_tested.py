@@ -367,3 +367,23 @@ def test_r4_a_slot_missing_from_the_rewrite_is_not_agreement():
 
 MASK8 = (1 << 64) - 1
 
+
+# ------------------------------------------------------------------------------------------- R5
+# A run of undeclared stack-argument slots is read up to the prover's MAX_STACK_RUN (128 slots), and one that
+# reaches it makes the run inconclusive (the prover refuses), instead of being cut at 16 slots with no label.
+def test_r5_the_run_goes_as_far_as_the_provers():
+    from drdoom import symex
+    assert replay.STACK_RUN_SLOTS == symex.MAX_STACK_RUN
+
+
+def test_r5_a_run_past_the_provers_limit_says_nothing():
+    from tests.test_holes_f2 import asm as x86_asm
+    from drdoom.arch import X86_64
+    n = replay.STACK_RUN_SLOTS + 2
+    code = x86_asm(f"sub rsp, {8 * n + 8}; " + "; ".join(f"mov qword ptr [rsp + {8 * i}], rcx" for i in range(n))
+                   + f"; mov rax, 0x200000; call rax; add rsp, {8 * n + 8}; ret")
+    sc = replay.random_scenario(X86_64, random.Random(1))
+    run = replay.execute(X86_64, [(0x10000, code)], 0x10000, sc, {}, {0x200000})
+    assert run.emulator_limit and "undeclared stack-argument slots" in run.emulator_limit, (run.emulator_limit,
+                                                                                              run.error)
+    assert replay.inconclusive_reason(run, run) is not None
