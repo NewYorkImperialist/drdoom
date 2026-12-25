@@ -39,6 +39,15 @@ BV64 = z3.BitVecSort(64)
 MEM_SORT = z3.ArraySort(BV64, z3.BitVecSort(8))
 
 
+def noreturn_jump_leftovers(arch: Arch) -> tuple[str, ...]:
+    """The registers equiv compares at an ordinary tail call but not at a jump to code that never returns (A12,
+    Differ._parts' "noreturn" exit): the callee-saved registers but the stack pointer, arm64's d8-d15, and the
+    return address register. The target finds them as its jumper left them, so its check (borrow_ni) takes them
+    for leftovers, as symex._call passes them in its `junk` (red team cert-3 T6)."""
+    return (tuple(n for n in arch.callee_saved if n != arch.sp) + tuple(arch.vector_callee_saved)
+            + ((arch.link_reg,) if arch.link_reg else ()))
+
+
 class Unsupported(Exception):
     """The function uses something the prover does not model yet (the verdict drops to testing)."""
 
@@ -2269,7 +2278,10 @@ class Executor:
         x8, x8_declared, x8_origin, x8_by = self._sret_ptr(st, csig or site)
         vec = self._vector_args(st, csig or site)
         # A jump frees this function's frame, so it is checked as a tail call is, with the same leftovers.
-        junk = self._tail_junk(csig or site, origin, vec, x8_origin) if noreturn_tail else ()
+        # At a jump to code that never returns equiv compares no callee-saved register and no return address
+        # (A12), which the target inherits from its jumper as they are: leftovers too (red team cert-3 T6).
+        junk = (self._tail_junk(csig or site, origin, vec, x8_origin) + noreturn_jump_leftovers(self.arch)
+                if noreturn_tail else ())
         self._check_call(st, t, k, args, tail=noreturn_tail, site=site, junk=junk)
         if myself:
             self._check_self_call(st, args)

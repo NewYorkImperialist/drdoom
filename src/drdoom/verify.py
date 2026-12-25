@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from drdoom import abi_facts, binfmt, build, contract, decode_check, equiv, noreturn, placement, replay
 from drdoom.arch import Arch
 from drdoom.scribe import shown_name
-from drdoom.symex import Signature
+from drdoom.symex import Signature, noreturn_jump_leftovers
 
 
 # Differential testing alone (no proof) gives TESTED only with at least this many conclusive runs; fewer is
@@ -310,9 +310,14 @@ class Pair:
         key = (addr, jump)
         if key not in self._targets:
             twice = self._returns_twice(addr) or (self.ends.returns_twice(addr) if self.ends is not None else "")
+            d = None if twice or self.ends is None or self.ends.split_part(addr) else self.ends.decision(addr)
+            # A jump to a function that never returns: the prover checks it with the callee-saved registers and
+            # the return address as leftovers too (symex._call, red team cert-3 T6), so testing asks the same.
+            junk = noreturn_jump_leftovers(self.arch) \
+                if jump and d is not None and not d.unwinds and self.ends.function_at(addr) else ()
             why = (f"{shown_name(twice, addr)} returns twice, and random testing models only its first return"
-                   if twice else self.call_refusal(addr, jump))
-            d = None if why or self.ends is None or self.ends.split_part(addr) else self.ends.decision(addr)
+                   if twice else self.call_refusal(addr, jump, junk))
+            d = None if why else d
             if d is not None and d.unwinds:
                 why = (f"{self.ends.describe(addr)} leaves by unwinding the stack through this function; the "
                        "unwind tables and saved registers it reads are not compared")

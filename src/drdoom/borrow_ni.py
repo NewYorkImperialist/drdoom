@@ -6,7 +6,9 @@ memory byte outside the jumper's stack window (with the x86-64 return address an
 it), the callee-saved registers, the stack pointer, DF (x86-64) and x30 (arm64). It never looks at what the
 target does next. That is sound only if the target reads nothing else: not the registers no call passes
 (`LEFTOVER_REGS`, the bytes of a vector register above its argument part, the argument registers past those a
-signature declares), and not the jumper's dead stack frame below the stack pointer.
+signature declares), and not the jumper's dead stack frame below the stack pointer. At a jump to code that never
+returns equiv compares no callee-saved register and no return address (A12), so there those are leftovers too
+(symex.noreturn_jump_leftovers).
 
 `check` asks Z3 exactly that. It runs the target's code twice with equiv's own executor, from entry states that
 agree on everything compared and differ in everything else (the leftover register bytes and every byte of the
@@ -36,7 +38,7 @@ import z3
 from drdoom import equiv
 from drdoom.arch import Arch
 from drdoom.symex import (_CALL_CLOBBERED, OP, Inputs, Program, ReservedRead, Signature, Unsupported, budget,
-                          register_table, simplify, sp_offset)
+                          noreturn_jump_leftovers, register_table, simplify, sp_offset)
 
 # Registers a C function finds holding its caller's leftovers: caller-saved and no argument, and every other
 # register a call clobbers (_CALL_CLOBBERED; the SVE bytes above q0-q31 in leftover_bytes). R10 and x18 too: the
@@ -58,7 +60,9 @@ def leftover_bytes(arch: Arch, regs: dict, variadic: bool, nargs: int | None, ju
     """Register byte -> what it holds at the target's entry, for every byte a tail call does not compare.
     variadic: AL is the vector-register count (compared). nargs: argument registers past this many are not
     compared either (None: all are). junk: argument registers (integer, vector, x8) holding what an earlier call
-    of the jumper left there, which the tail call may leave uncompared (symex._tailcall)."""
+    of the jumper left there, which the tail call may leave uncompared (symex._tail_junk); at a jump to code that
+    never returns also the registers equiv compares only at an ordinary tail call (symex.noreturn_jump_leftovers:
+    the callee-saved registers, arm64 d8-d15 and x30)."""
     out: dict[int, str] = {}
     for n in LEFTOVER_REGS[arch.name]:
         r = regs[n]
@@ -79,10 +83,13 @@ def leftover_bytes(arch: Arch, regs: dict, variadic: bool, nargs: int | None, ju
         r = regs[n]
         out.update({b: f"{n}, an argument register past those its signature declares"
                     for b in range(r.offset, r.offset + r.size)})
+    kept = set(noreturn_jump_leftovers(arch))
     for n in junk:
         r = regs[n]
-        out.update({b: f"{n}, which holds what an earlier call of its jumper left there (not compared at the tail "
-                    "call)" for b in range(r.offset, r.offset + r.size)})
+        what = (f"{n}, which its jumper left there (a jump to code that never returns compares no callee-saved "
+                "register or return address)" if n in kept else
+                f"{n}, which holds what an earlier call of its jumper left there (not compared at the tail call)")
+        out.update({b: what for b in range(r.offset, r.offset + r.size)})
     return out
 
 
@@ -235,10 +242,12 @@ class _Differ(equiv.Differ):
     (clang's `push rax` stack adjustment): compiled C reads neither. Only a refuter may leave them out; its
     answer can only refuse."""
 
-    def __init__(self, inputs: Inputs, second: _SplitInputs, arch: Arch, sig: Signature, tail_rax, refuting: bool):
+    def __init__(self, inputs: Inputs, second: _SplitInputs, arch: Arch, sig: Signature, tail_rax, refuting: bool,
+                 saved: tuple = ()):
         super().__init__(inputs, arch, sig, tail_rax)
         self._second = second
         self._refuting = refuting
+        self.saved = saved              # registers kept in the frame untouched count as stale (_rax_untouched)
         self.dropped: list = []         # the frame-byte parts left out of the last parts() (refuting)
 
     def parts(self, pa, pb):
@@ -345,13 +354,16 @@ class _Differ(equiv.Differ):
         return keep
 
     def _rax_untouched(self, va, vb) -> bool:
-        if self.arch.name != "x86_64":
-            return False
-        r = self.inputs.regs["RAX"]
+        """Whether the two runs' bytes are the same byte of a leftover register, untouched: the jumper's RAX
+        (x86-64), or, at a jump to code that never returns, a callee-saved register or x30 (`saved`), which
+        compiled C stores in its frame to keep it (`push rbx`, `stp x29, x30, [sp, #-16]!`)."""
+        names = (["RAX"] if self.arch.name == "x86_64" else []) + list(self.saved)
         va, vb = simplify(va), simplify(vb)
-        for i in range(r.size):
-            if va.eq(simplify(self.inputs.reg_byte(r.offset + i))):
-                return vb.eq(simplify(self._second.reg_byte(r.offset + i)))
+        for n in names:
+            r = self.inputs.regs[n]
+            for i in range(r.size):
+                if va.eq(simplify(self.inputs.reg_byte(r.offset + i))):
+                    return vb.eq(simplify(self._second.reg_byte(r.offset + i)))
         return False
 
 
@@ -423,7 +435,8 @@ def _check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict
         stats["secs"] = round(time.monotonic() - t0, 2)
         return Outcome(UNDECIDED, f"a path runs past the check's loop bound (K={limits.loop_bound})", stats)
     refuting = limits.cuts_ok
-    differ = _Differ(inputs, second, arch, sig, tail_rax, refuting)
+    saved = tuple(n for n in junk if n in set(noreturn_jump_leftovers(arch)))
+    differ = _Differ(inputs, second, arch, sig, tail_rax, refuting, saved)
     # Per path pair: (conditions, the parts compared, what only a proof compares: the twins, the frame bytes a
     # refuter leaves out). Proving compares both; refuting the first only, then both for an exact answer.
     pairs: list[tuple] = []

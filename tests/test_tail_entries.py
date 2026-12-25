@@ -315,3 +315,52 @@ def test_junk_argument_register_is_a_leftover_at_a_jump_that_never_returns():
     res = p.prove()
     assert not (res.verdict == equiv.PROVEN and not res.relaxed), (res.verdict, res.relaxed, res.reason)
     assert res.verdict == equiv.UNSUPPORTED and "depends on RSI" in res.reason, (res.verdict, res.reason)
+
+
+NORETURN_SAVED = {   # (nr, T, f): T never returns and passes nr its jumper's RBX / x19; f sets that register first
+    "x86_64-elf": (" ud2\\n", " mov %rbx, %rdi\\n push %rdi\\n push %rdi\\n xor %eax, %eax\\n call nr\\n",
+                   " mov $1, %ebx\\n jmp T\\n"),
+    "aarch64-elf": (" udf #0\\n", " mov x0, x19\\n bl nr\\n", " mov x19, #1\\n b T\\n"),
+}
+
+
+@pytest.mark.parametrize("fmt", ["x86_64-elf", "aarch64-elf"])
+def test_callee_saved_registers_are_leftovers_at_a_jump_that_never_returns(fmt):
+    """Red team cert-3 T6: at a jump to code that never returns equiv compares no callee-saved register (A12),
+    but the target check shared them between its two runs, as at an ordinary tail call. T reads RBX / x19, which
+    f sets to 1 and the C (`T();`) leaves as its caller had it: plain PROVEN, though on hardware nr gets 1 from
+    the original and the caller's value from the C. They are now leftovers there: refused."""
+    from tests.helpers import _pair
+    nr, t, f = NORETURN_SAVED[fmt]
+    img = original(asm_fn(fmt, "nr", nr) + asm_fn(fmt, "T", t) + asm_fn(fmt, "f", f), fmt)
+    p = _pair(img, "f", "void T(void);\nvoid f(void) { T(); }\n", S(0, []), {img.symbols["T"]: S(0, [])}, ["T"])
+    assert p.ends.decision(img.symbols["T"]) is not None        # T never returns
+    res = p.prove()
+    assert not (res.verdict == equiv.PROVEN and not res.relaxed), (res.verdict, res.relaxed, res.reason)
+    reg = "RBX" if fmt == "x86_64-elf" else "x19"
+    assert res.verdict == equiv.UNSUPPORTED and f"depends on {reg}" in res.reason, (res.verdict, res.reason)
+    rep = p.fuzz(20)            # random testing asks the same of the target (Pair.target_refusal)
+    assert rep.refused and not rep.enough, rep.to_dict()
+
+
+@pytest.mark.parametrize("fmt", ["x86_64-elf", "aarch64-elf"])
+def test_compiled_c_that_never_returns_and_saves_registers_is_still_accepted(fmt):
+    """The other side of T6: compiled C that never returns keeps its caller's callee-saved registers (and x30)
+    in its frame, where a callee with no stack arguments declared could read them. The refuter counts such an
+    untouched saved register as it counts the jumper's RAX in clang's `push rax`: not a dependence, but not an
+    exact answer either, so the jump rests on A17 (it was exact when the registers were shared)."""
+    from tests.helpers import _pair
+    jmp = " lea 1(%rdi), %rdi\\n jmp T\\n" if fmt == "x86_64-elf" else " add x0, x0, #1\\n b T\\n"
+    src = (asm_fn(fmt, "sink", " ret\\n") + asm_fn(fmt, "nr", NORETURN_SAVED[fmt][0])
+           + "void sink(long); void nr(void);\n"
+           "void T(long x) { long y = x * 3; sink(x); sink(y); nr(); for (;;) sink(y); }\n"
+           + asm_fn(fmt, "f", jmp))
+    img = original(src, fmt)
+    t = img.symbols["T"]
+    p = _pair(img, "f", "void T(long);\nvoid f(long x) { T(x + 1); }\n", S(0, [8]),
+              {t: S(0, [8]), img.symbols["sink"]: S(0, [8])}, ["T"])
+    assert p.ends.decision(t) is not None
+    res = p.prove()
+    assert res.verdict == equiv.PROVEN, (res.verdict, res.reason)
+    assert res.relaxed == [equiv.tail_entry_label(res.tail_assumed)], res.relaxed
+

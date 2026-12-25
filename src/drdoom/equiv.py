@@ -195,7 +195,9 @@ Assumptions (part of the trusted base, recorded in every certificate):
       function, which, as A4 and A10 assume of every callee, depends only on what a call passes it and the tail
       call compares: the argument registers its signature declares, memory outside the jumper's stack window,
       the callee-saved registers, the stack pointer and the return address (and, on x86-64, the direction
-      flag), never on what the jumper left in other registers, in the flags or in its dead stack frame.
+      flag), never on what the jumper left in other registers, in the flags or in its dead stack frame. (At a
+      jump to code that never returns the callee-saved registers and the return address are not compared, A12,
+      so there the target depends on them no more than on any other leftover.)
       drdoom/borrow_ni.py first runs the target twice, with a small budget (its loop bound 1, 20000 steps, 32
       paths, 20M z3 units, a 120 s backstop), from entry states that agree on all that and differ in everything
       else: a tail call whose two runs can differ is refused; one where that check ends with no answer, or
