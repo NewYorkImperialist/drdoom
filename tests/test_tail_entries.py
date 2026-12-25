@@ -462,7 +462,10 @@ def test_bits_above_a_declared_argument_are_leftovers_in_the_target_check(fmt):
     res = p.prove()
     assert res.verdict == equiv.PROVEN and res.relaxed == [equiv.tail_entry_label(res.tail_assumed)], \
         (res.verdict, res.relaxed, res.reason)
-    assert "above its declared argument" in res.tail_assumed[0], res.tail_assumed
+    # T declares no integer parameter, so its integer registers count too: both kinds are named.
+    assert "an argument register past, or the bits of one above, what its signature declares" in \
+        res.tail_assumed[0] and "XMM0 above its low 8" in res.tail_assumed[0].replace("q0 above", "XMM0 above"), \
+        res.tail_assumed
 
 
 def test_argument_register_past_a_declared_count_is_a_leftover_in_the_target_check():
@@ -480,6 +483,7 @@ def test_argument_register_past_a_declared_count_is_a_leftover_in_the_target_che
     res = p.prove()
     assert res.verdict == equiv.PROVEN and res.relaxed == [equiv.tail_entry_label(res.tail_assumed)], \
         (res.verdict, res.relaxed, res.reason)
+    assert "an argument register past those its signature declares" in res.tail_assumed[0], res.tail_assumed
 
 
 def test_compiled_c_passing_on_a_narrow_argument_is_still_accepted():

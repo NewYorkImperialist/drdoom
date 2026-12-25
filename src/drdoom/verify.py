@@ -568,8 +568,12 @@ class Pair:
                 not out.why.startswith(decode_check.REASON):
             wide, kept = self._borrow_check1(addr, code, parts, sig, nargs, csig, limits, kept_ok, junk, ())
             if wide.verdict != borrow_ni.DEPENDS:
-                why = ("its outcome may depend on the bits of an argument register above its declared argument: "
-                       + out.why.removeprefix("its ") + ("" if wide.exact else f"; {wide.why}"))
+                past, above = any(w == 0 for _, w in narrow), any(w > 0 for _, w in narrow)
+                what = ("an argument register past, or the bits of one above, what its signature declares"
+                        if past and above else "an argument register past those its signature declares" if past
+                        else "the bits of an argument register above its declared argument")
+                why = (f"its outcome may depend on {what}: " + out.why.removeprefix("its ")
+                       + ("" if wide.exact else f"; {wide.why}"))
                 return dataclasses.replace(wide, why=why, exact=False), kept
             return wide, kept
         return out, kept
