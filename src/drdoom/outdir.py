@@ -160,6 +160,10 @@ class OutDir:
 
     def write_text(self, name: str, text: str, sub: str | None = None) -> Path:
         """Write `name` atomically: a new temp file (O_EXCL, O_NOFOLLOW) renamed over the target."""
+        return self.write_bytes(name, text.encode("utf-8"), sub)
+
+    def write_bytes(self, name: str, data: bytes, sub: str | None = None) -> Path:
+        """Write `name` atomically: a new temp file (O_EXCL, O_NOFOLLOW) renamed over the target."""
         check_name(name)
         d = self._dir(sub)
         assert d is not None
@@ -167,8 +171,8 @@ class OutDir:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
                      0o644)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(text)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
             os.replace(tmp, d / name)
         except BaseException:
             try:

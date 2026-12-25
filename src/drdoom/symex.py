@@ -298,6 +298,14 @@ class Inputs:
         self._call_mems: dict[int, z3.ArrayRef] = {}
         self._frame_outs: dict[int, z3.ArrayRef] = {}
         self._args_outs: dict[int, z3.ArrayRef] = {}
+        # Call events that are calls of the function to itself (A15, Executor._call): their symbols are named
+        # self<k>_... instead of call<k>_..., so a certificate shows which calls the induction covers
+        # (certificate format 3, spike/patches/burn/cert-redteam.md C4). Names only: a symbol is made once per
+        # event index and shared, so one made first for another call at the same index keeps call<k>_.
+        self.self_events: set[int] = set()
+
+    def _call_name(self, k: int, what: str) -> str:
+        return f"{'self' if k in self.self_events else 'call'}{k}_{what}"
 
     def reg_byte(self, off: int) -> z3.BitVecRef:
         if off in self._byte_owner:
@@ -309,39 +317,39 @@ class Inputs:
 
     def call_result(self, k: int) -> z3.BitVecRef:
         if k not in self._call_results:
-            self._call_results[k] = z3.BitVec(f"call{k}_ret", 64)
+            self._call_results[k] = z3.BitVec(self._call_name(k, "ret"), 64)
         return self._call_results[k]
 
     def call_result_hi(self, k: int) -> z3.BitVecRef:
         """The second return register of call k, for callees returning 9-16 bytes."""
         if k not in self._call_results_hi:
-            self._call_results_hi[k] = z3.BitVec(f"call{k}_ret_hi", 64)
+            self._call_results_hi[k] = z3.BitVec(self._call_name(k, "ret_hi"), 64)
         return self._call_results_hi[k]
 
     def call_fresult(self, k: int, i: int) -> z3.BitVecRef:
         """The floating-point result call k leaves in vector register i (Signature.float_ret), shared by both
         versions: 64 bits, of which the declared width is used."""
         if (k, i) not in self._call_fresults:
-            self._call_fresults[(k, i)] = z3.BitVec(f"call{k}_fret{i}", 64)
+            self._call_fresults[(k, i)] = z3.BitVec(self._call_name(k, f"fret{i}"), 64)
         return self._call_fresults[(k, i)]
 
     def call_mem(self, k: int) -> z3.ArrayRef:
         if k not in self._call_mems:
-            self._call_mems[k] = z3.Array(f"call{k}_mem", BV64, z3.BitVecSort(8))
+            self._call_mems[k] = z3.Array(self._call_name(k, "mem"), BV64, z3.BitVecSort(8))
         return self._call_mems[k]
 
     def frame_out(self, k: int) -> z3.ArrayRef:
         """What callee k left in the caller's frame, indexed by offset from the entry stack pointer. Shared by
         both versions; used only when the callee could see the frame (a pointer into it was passed)."""
         if k not in self._frame_outs:
-            self._frame_outs[k] = z3.Array(f"call{k}_frame_out", BV64, z3.BitVecSort(8))
+            self._frame_outs[k] = z3.Array(self._call_name(k, "frame_out"), BV64, z3.BitVecSort(8))
         return self._frame_outs[k]
 
     def args_out(self, k: int) -> z3.ArrayRef:
         """What callee k left in its declared stack-argument slots (the ABI gives them to the callee), indexed
         by offset from the first slot. Shared by both versions: the callee's inputs are compared."""
         if k not in self._args_outs:
-            self._args_outs[k] = z3.Array(f"call{k}_stack_args_out", BV64, z3.BitVecSort(8))
+            self._args_outs[k] = z3.Array(self._call_name(k, "stack_args_out"), BV64, z3.BitVecSort(8))
         return self._args_outs[k]
 
     def in_stack_window(self, a: z3.BitVecRef) -> z3.BoolRef:
@@ -1096,7 +1104,7 @@ def _enum_check(s: z3.Solver):
     return s.check()
 
 
-_RESULT_NAME = re.compile(r"call(\d+)_ret(_hi)?")    # Inputs.call_result / call_result_hi
+_RESULT_NAME = re.compile(r"(?:call|self)(\d+)_ret(_hi)?")    # Inputs.call_result / call_result_hi
 
 
 class Executor:
@@ -2239,6 +2247,7 @@ class Executor:
         myself = self._is_self(t)
         if myself:
             t = target = z3.BitVecVal(self.self_target, 64)     # both versions: "a call of the original"
+            self.inputs.self_events.add(k)                      # its symbols: self<k>_... (Inputs._call_name)
         elif z3.is_bv_value(t):
             self.called.add(t.as_long())
         else:

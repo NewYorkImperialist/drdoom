@@ -585,7 +585,7 @@ class Twin:
     who: str = ""                   # the callee it is about, for a label that names it ("fargs": its address)
 
 
-_RESULT_VAR = re.compile(r"call\d+_(ret(_hi)?|fret\d+)")     # symex.Inputs.call_result / _hi / call_fresult
+_RESULT_VAR = re.compile(r"(?:call|self)\d+_(ret(_hi)?|fret\d+)")    # symex.Inputs.call_result / _hi / call_fresult
 
 
 class Differ:
@@ -1310,7 +1310,7 @@ def _self_a3(arch: Arch, me: Signature) -> frozenset[str]:
 
 # Inputs that two activations of the original with equal declared arguments have in common: the memory outside
 # their frames, and what their callees return and leave there (A4).
-_COMMON = re.compile(r"mem0|call\d+_(ret|ret_hi|fret\d+|mem|frame_out|stack_args_out)|probe_.*")
+_COMMON = re.compile(r"mem0|(?:call|self)\d+_(ret|ret_hi|fret\d+|mem|frame_out|stack_args_out)|probe_.*")
 
 
 def _leaves(terms) -> list[z3.ExprRef]:
@@ -1767,6 +1767,15 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                 return Result(UNSUPPORTED, decode_check.reason(bad, "the recovered C's build"),
                               seconds=time.monotonic() - t0)
     cuts = ex_a.cuts + ex_b.cuts
+    cut_sym = None
+    if cuts:
+        # The paths cut at the loop bound, named in the query (format 3): a definition of a fresh Bool adds no
+        # fact, and puts the bound into the query's terms, so a re-checker reads it there rather than from a
+        # header comment and ties the feasibility query to exactly these paths (cert-redteam.md C3).
+        cut_sym = z3.Bool(f"drdoom_cut_K{k}")
+        named = [*named, (f"assume_cut_K{k}", cut_sym == z3.Or(*[z3.And(*c) for c in cuts]))]
+        assume = [f for _, f in named]
+        names = [n for n, _ in named]
     facts = list(dict.fromkeys(line for t in sorted(ex_a.noreturn_targets | ex_b.noreturn_targets)
                                for line in ends.why(t)))
     tails = _tail_assumed(paths_a + paths_b, tail_assumed)
@@ -1843,12 +1852,12 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         if not consistent:
             return Result(UNKNOWN, why, paths=paths, seconds=time.monotonic() - t0, smt2=smt2,
                           assumptions_smt2=assumptions_certificate(named, about), backstop=backstop)
+        hashes = [f"; sha256 A (original bytes): {hashlib.sha256(a.code).hexdigest()}",
+                  f"; sha256 B (recompiled bytes): {hashlib.sha256(b.code).hexdigest()}",
+                  *[f"; sha256 A cold part {addr:#x}: {hashlib.sha256(code).hexdigest()}" for addr, code in a.parts]]
         if ex_a.self_calls or ex_b.self_calls:
             head = [f"; drdoom recursion side conditions (assumption A15) for the certificate of {about}",
-                    f"; drdoom certificate format {CERT_FORMAT}",
-                    f"; sha256 A (original bytes): {hashlib.sha256(a.code).hexdigest()}",
-                    f"; sha256 B (recompiled bytes): {hashlib.sha256(b.code).hexdigest()}",
-                    *[f"; sha256 A cold part {addr:#x}: {hashlib.sha256(code).hexdigest()}" for addr, code in a.parts]]
+                    f"; drdoom certificate format {CERT_FORMAT}", *hashes]
             why, side, side_backstop = _recursion_checks(arch, inputs, assume, ex_a, ex_b, paths_a, me, rlimit,
                                                          timeout_ms, names, head)
             backstop = backstop or side_backstop
@@ -1895,8 +1904,10 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             # PROVEN although paths were cut: the claim rests on no input reaching them. Say so in the header
             # (not BOUNDED) and export the query that shows it.
             smt2 = _unrolled(smt2, k)
+            # The query asks for exactly the paths the main query names cut (cut_sym, defined by assume_cut_K<k>
+            # among the assumptions): the same as asking for `unreachable`.
             extra["feasible_smt2"] = feasible_certificate(
-                [(f"an input reaches a path past the loop bound K={k}", [*assume, *unreachable])], names, about)
+                [(f"an input reaches a path past the loop bound K={k}", [*assume, cut_sym])], names, about, hashes)
         if used_norm and norm is not None:
             o = z3.Solver()
             o.add(*query)
@@ -2664,7 +2675,10 @@ def _name_assumptions(smt2: str, names: list[str]) -> str | None:
     return "".join(out)
 
 
-CERT_FORMAT = 2     # 2: named assumptions, code hashes, .assumptions/.feasible/.link companions (none: format 1)
+# 2: named assumptions, code hashes, .assumptions/.feasible/.link companions (none: format 1). 3: the paths cut at
+# the loop bound named in the query (drdoom_cut_K<k>, assume_cut_K<k>), a call of the function to itself named
+# self<k>_... (symex.Inputs), sha256 lines in <name>.feasible.smt2 (spike/patches/burn/cert-redteam.md C3, C4).
+CERT_FORMAT = 3
 
 
 def smt_logic(floats: bool) -> str:
@@ -2704,7 +2718,9 @@ def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: b
     ]
     if bound is not None:
         header += [f"; BOUNDED: {bound_text(bound)}.",
-                   "; Paths past that bound are left out, so unsat covers exactly the inputs within it."]
+                   "; Paths past that bound are left out, so unsat covers exactly the inputs within it.",
+                   f"; drdoom_cut_K{bound}, defined by the assumption assume_cut_K{bound}, names those paths; the "
+                   "question never asks about them."]
     if normalised:
         header += ["; Bit-vector arithmetic is in drdoom's linear normal form (equiv._Normaliser: identities only).",
                    "; <name>.lemmas.smt2 proves each rewrite; <name>.original.smt2 is the query before them;",
@@ -2793,12 +2809,15 @@ def assumptions_certificate(named: list[tuple[str, z3.BoolRef]], about: str) -> 
     ]) + "\n"
 
 
-def feasible_certificate(blocks: list[tuple[str, list[z3.BoolRef]]], names: list[str], about: str) -> str:
+def feasible_certificate(blocks: list[tuple[str, list[z3.BoolRef]]], names: list[str], about: str,
+                         hashes: list[str] = ()) -> str:
     """The feasibility queries a verdict depends on, one (push)/(pop) block each: (title, assumptions + what
-    must be unreachable). Every answer must be unsat."""
+    must be unreachable). Every answer must be unsat. hashes: the main certificate's sha256 lines, which tie
+    this file to it (spike/recheck compares them)."""
     lines = [
         f"; drdoom feasibility queries for the certificate of {about}",
         f"; drdoom certificate format {CERT_FORMAT}",
+        *hashes,
         f"; {len(blocks)} queries. Each asks for an input the assumptions allow (named as in <name>.smt2) that",
         "; reaches what the verdict says no input reaches; every answer must be unsat.",
     ]

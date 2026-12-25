@@ -142,6 +142,17 @@ class FunctionReport:
 
 CERT_SUFFIXES = (".smt2", ".original.smt2", ".lemmas.smt2", ".pairs.smt2", ".link.smt2", ".assumptions.smt2",
                  ".feasible.smt2", ".recursion.smt2")
+# A placed certificate's build files (assumption A16): the compiled C and the placement link its "; A16" lines come
+# from, copied next to it so that a re-checker can recompute those lines (spike/recheck --object, or found by
+# name). In certificate_extra they are paths: the build folder's until write_certificate copies them.
+BUILD_SUFFIXES = (".o", ".own.elf")
+
+
+def build_files(pair: verify.Pair) -> dict[str, str]:
+    """{".o": path, ".own.elf": path} of the recompiled C's object and placement link in its build folder (both
+    named after the function, build.recompile / build._own_layout), those that exist."""
+    work = pair.rec.path.parent
+    return {s: str(work / f"{pair.name}{s}") for s in BUILD_SUFFIXES if (work / f"{pair.name}{s}").is_file()}
 
 
 def certificate_extra(res: equiv.Result, header: list[str] = ()) -> dict[str, str]:
@@ -224,6 +235,13 @@ def write_certificate(rep: FunctionReport, out: OutDir, stem: str, record: dict[
         else:
             rep.certificate_extra[suffix] = str(out.write_text(stem + suffix, _with_build_lines(text, record,
                                                                                                 c_source)))
+    for suffix in BUILD_SUFFIXES:           # copied as they are: the header's sha256 lines are theirs
+        src = rep.certificate_extra.get(suffix)
+        if src is None or not Path(src).is_file():
+            rep.certificate_extra.pop(suffix, None)
+            out.unlink(stem + suffix)
+        else:
+            rep.certificate_extra[suffix] = str(out.write_bytes(stem + suffix, Path(src).read_bytes()))
     return cert
 
 
@@ -1435,6 +1453,8 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
         rep.label = verdict_text(rep) if proof.assumes else ""      # with K for BOUNDED_ASSUMING
         rep.certificate = _with_header(res.smt2, proof.header)
         rep.certificate_extra = certificate_extra(res, proof.header)
+        if "(assumption A16)" in (res.smt2 or ""):
+            rep.certificate_extra.update(build_files(proof.pair))
         rep.detail = (f"assumes {'; '.join(proof.assumes)}; " if proof.assumes else "") + \
             (f"{contract.bounded_text(res.bound)}; " if res.verdict == equiv.BOUNDED else "") + \
             f"{fz.conclusive} of {fz.runs} random runs ran to completion and agree" + \
