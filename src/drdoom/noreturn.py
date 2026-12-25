@@ -33,7 +33,8 @@ What it assumes (the same as the prover's trusted base, plus the names):
   * A callee returns, if it returns, to the address after its call (the ABI; symex assumes the same).
   * Code is not modified at run time; the bytes are the image's (binfmt, relocations applied).
   * An import slot holds what the dynamic loader binds to it (the program doesn't write its own GOT), and a
-    symbol with a name in KNOWN is that library function (C, POSIX and the C++ ABI reserve these names).
+    symbol with a name in KNOWN is that library function (C, POSIX and the C++ ABI reserve these names; this
+    is assumption A18 in equiv.py, and each certificate names the library functions it relies on).
 
 Indirect calls are assumed to return (that only adds paths). A call through a PLT slot bound to a symbol the
 binary itself defines and exports may reach another library's definition (ELF symbol interposition), or the
@@ -161,9 +162,9 @@ KNOWN: dict[str, Known] = {k.name: k for k in [
 
 def shown(name: str, addr: int | None = None) -> str:
     """A function's or import's name from the binary as drdoom's text may show it (reasons, refusals and the
-    certificate's "never returns (A12)" lines, which the agent reads): `scribe.shown_name`, so FUN_<addr> in
-    place of a name that is not a plain identifier of at most 40 characters. An import has no address of its
-    own: such a name is replaced by a description."""
+    certificate's "never returns (A12)" and "(A18)" lines, which the agent reads): `scribe.shown_name`, so
+    FUN_<addr> in place of a name that is not a plain identifier of at most 40 characters. An import has no
+    address of its own: such a name is replaced by a description."""
     if addr is not None:
         return shown_name(name, addr)
     return name if name and shown_name(name, 0) == name else "an import whose name is not shown"
@@ -750,8 +751,9 @@ class Analysis:
         key = self._slot_key(slot)
         return key is not None and self.decisions[key].never_returns
 
-    def why(self, key: int | str) -> list[str]:
-        """The chain of reasons a certificate records: this decision, then each callee it relies on."""
+    def chain(self, key: int | str) -> list[Decision]:
+        """The decisions a certificate records for `key`: its own, then each one it relies on (breadth first,
+        each once)."""
         out, seen, todo = [], set(), [key]
         while todo:
             k = todo.pop(0)
@@ -761,9 +763,13 @@ class Analysis:
             d = self.decision(k)
             if d is None:
                 continue
-            out.append(d.reason)
+            out.append(d)
             todo.extend(d.relies_on)
         return out
+
+    def why(self, key: int | str) -> list[str]:
+        """The chain of reasons a certificate records: this decision, then each callee it relies on."""
+        return [d.reason for d in self.chain(key)]
 
     def noreturn_calls(self, entry: int) -> list[NoReturnCall]:
         """The calls and tail calls inside the function at `entry` whose callee never returns: where the
@@ -874,6 +880,22 @@ class PathEnds:
 
     def why(self, addr: int) -> list[str]:
         return self.analysis.why(addr)
+
+    def assumed(self, addrs: Iterable[int]) -> tuple[list[str], list[tuple[str, str]]]:
+        """What paths that end at calls or jumps to `addrs` rest on (Analysis.chain), each once: (the reasons of
+        the code judged by its instructions never to return, assumption A12 in equiv.py; [(name, reason)] of the
+        imported library functions taken to never return by their name alone, KNOWN, assumption A18, sorted by
+        name). One code reason may name a library function too (a stub's tail call to the import): A18 covers
+        that function's part."""
+        code: dict[str, None] = {}
+        library: dict[str, str] = {}
+        for addr in sorted(addrs):
+            for d in self.analysis.chain(addr):
+                if d.kind == "import":
+                    library.setdefault(shown(d.key), d.reason)
+                else:
+                    code.setdefault(d.reason, None)
+        return list(code), sorted(library.items())
 
     def describe(self, addr: int) -> str:
         """The code at `addr` as refusal messages name it: its import or symbol name as `shown` allows, with

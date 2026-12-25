@@ -108,6 +108,25 @@ def test_abort_at_the_end(lib):
     assert a.noreturn_callee_names(fail) == ["abort"]
 
 
+def test_assumed_splits_code_from_library_names(lib):
+    """What a certificate lists for paths that end at fail, die and trap: the code judged by its instructions
+    (A12 lines: fail, die, trap and the stubs) and, by name alone, the library functions abort and exit (one A18
+    line each, sorted), each once."""
+    image, a = lib
+    ends = noreturn.PathEnds(image, a)
+    code, library = ends.assumed({_addr(image, n) for n in ("fail", "die", "trap")})
+    assert [name for name, _ in library] == ["abort", "exit"], library
+    assert all(why.startswith(f"{name} is imported") and "declared noreturn" in why for name, why in library)
+    assert not any(" is imported" in why for why in code), code
+    assert any(why.startswith("fail (") for why in code) and any(why.startswith("die (") for why in code), code
+    assert any("trap instruction" in why for why in code), code
+    assert len(code) == len(set(code))
+    assert ends.assumed({_addr(image, "trap")}) == ([a.why(_addr(image, "trap"))[0]], [])
+    # The same reasons as the chain a certificate recorded before (why), split in two.
+    both = {w for n in ("fail", "die", "trap") for w in a.why(_addr(image, n))}
+    assert both == set(code) | {why for _, why in library}
+
+
 def test_loop_ending_in_exit(lib):
     image, a = lib
     d = a.decision(_addr(image, "die"))

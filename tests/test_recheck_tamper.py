@@ -472,6 +472,32 @@ def test_object_files_are_matched_per_certificate(switch, strlen, tmp_path, caps
 # -- C2: the assumptions are drdoom's -------------------------------------------------------------------------------
 
 
+def test_never_returns_lines_are_read():
+    """The A12 and A18 lines are comments, as the ASSUMES lines are: recheck reads them, compares them between
+    the main and the original query, and names A18's library functions in a note."""
+    h = recheck.parse_header("; drdoom equivalence certificate (x86_64)\n"
+                             "; never returns (A12): stub for abort (0x401020) never returns: ...\n"
+                             "; never returns (A18): abort: abort is imported and declared noreturn (...)\n"
+                             "; never returns (A18): exit: exit is imported and declared noreturn (...)\n"
+                             "(set-logic QF_ABV)\n(assert (! true :named assume_A2_align))\n")
+    assert h.noreturn_code == ["stub for abort (0x401020) never returns: ..."]
+    assert h.noreturn_library == ["abort", "exit"]
+
+
+@pytest.mark.parametrize("name,stem", [("clamp", "c"), ("strlen", "str_len"), ("fact", "fact"), ("switch", "f")])
+def test_never_returns_line_in_one_query_only_fails(request, tmp_path, name, stem):
+    src = request.getfixturevalue(name)
+    if not (src / f"{stem}.original.smt2").exists():
+        pytest.skip("not normalised: no original query to compare with")
+    d = _copy(src, tmp_path)
+    line = "; never returns (A18): abort: abort is imported and declared noreturn (planted)"
+    _edit(d / f"{stem}.smt2", lambda t: t.replace("\n", "\n" + line + "\n", 1))
+    results = recheck.check_set(d / f"{stem}.smt2", _opts())
+    assert not _ok(results)
+    assert any("'never returns' lines" in p for p in _problems(results)), _problems(results)
+    assert any("A18" in n and "abort" in n for n in _notes(results)), _notes(results)
+
+
 def _with_assumption(add_xor: Path, tmp_path: Path, line: str) -> Path:
     """a + b vs a ^ b with one more named assumption before the question (and the normalised header lines
     dropped, so the query stands alone)."""

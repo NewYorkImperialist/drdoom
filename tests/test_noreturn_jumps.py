@@ -231,7 +231,29 @@ def test_counterexample_replays_and_certificate_says_why(target):
     assert any("never returns" in d for d in pair.replay(res.counterexample))
     good = _pair(image, orig, sig).prove()
     assert good.noreturn_facts and "abort is imported" in " ".join(good.noreturn_facts)
-    assert "; never returns (A12):" in good.smt2
+    assert "; never returns (A12):" in good.smt2           # the PLT stub, judged by its instructions
+    # abort itself, by its name alone (A18): one line, and no A12 line for it; no label.
+    head = [ln for ln in good.smt2.split("\n") if ln.startswith(";")]
+    assert [ln for ln in head if ln.startswith("; never returns (A18): ")] == \
+        [ln for ln in head if ln.startswith("; never returns (A18): abort: abort is imported")], head
+    assert len([ln for ln in head if ln.startswith("; never returns (A18): ")]) == 1, head
+    assert not any(ln.startswith("; never returns (A12): abort is imported") for ln in head), head
+    assert good.noreturn_library == ["abort"] and not good.relaxed
+    assert any(x.startswith("A18. ") for x in good.assumptions) and not good.tail_assumed
+
+
+def test_certificate_names_the_library_function_behind_local_code(target):
+    """A path that ends at the program's own die (judged by its instructions, A12) rests on exit never returning
+    (by name, A18): both are in the header. A function with no such path has no A18 line."""
+    sig, orig, _ = CASES["die"]
+    res = _pair(_build(orig, target), orig, sig).prove()
+    assert res.verdict == equiv.PROVEN, res.reason
+    assert res.noreturn_library == ["exit"] and not res.relaxed
+    assert any(ln.startswith("; never returns (A12): die (") for ln in res.smt2.split("\n")), res.smt2[:2000]
+    assert "\n; never returns (A18): exit: exit is imported" in res.smt2
+    sig, orig, _ = CASES["returning callee"]
+    plain = _pair(_build(orig, target), orig, sig).prove()
+    assert plain.verdict == equiv.PROVEN and plain.noreturn_library == [] and "(A18)" not in plain.smt2
 
 
 def test_stack_protector_is_not_a_counterexample(target):

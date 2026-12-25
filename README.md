@@ -704,9 +704,13 @@ A proof is only as good as what it rests on. DrDoom assumes:
   emulator maps memory wherever the function looks. Labelling such proofs "assumes valid
   pointers", or turning them into counterexamples, is planned (`spike/rd-memfault/DESIGN.md`).
 - On x86-64, the direction flag is clear at entry (the ABI requires it).
-- A call that never returns does not: an imported function on the list in `src/drdoom/noreturn.py`
-  (`abort`, `exit`, `__assert_fail`, `__stack_chk_fail`, ...) is that library function, and code in the
-  binary from which no return can be reached never returns. Each use is written in the certificate header.
+- A call that never returns does not: code in the binary from which no return can be reached never
+  returns (DrDoom reads its instructions to decide). Each use is written in the certificate header (A12).
+- An imported library function on the list in `src/drdoom/noreturn.py` (`abort`, `exit`,
+  `__assert_fail`, `__stack_chk_fail`, ...) is that library function, and never returns. Its code is in
+  another binary, so only its name is checked. The certificate header names each such function a proof
+  relies on, one line each, also where the path ends at the program's own code that calls it (A18). The
+  verdict gets no label for this: such a proof is still PROVEN.
 - Floating point runs in its default mode, in the function and in every callee:
   round to nearest, ties to even, no flush-to-zero or denormals-are-zero, exceptions
   masked (x86-64 MXCSR = 0x1F80; arm64 FPCR = 0). Code that writes the control
@@ -817,9 +821,13 @@ and instructions that machines run differently (pointer authentication, memory t
 `rdsspd`) rule out TESTED (see [How it works](#how-it-works)).
 
 Certificates refer to "the assumptions in drdoom/equiv.py": that file's docstring lists
-them, numbered A1-A17, in the prover's own terms (A17 is listed only when a proof uses
-it). A certificate lists those that apply to its architecture: an arm64 certificate
-leaves out A5 and the x86-64 parts of the others, and an x86-64 certificate the arm64 parts.
+them, numbered A1-A18, in the prover's own terms (A17 and A18 are listed only when a proof
+uses them). Those that apply to an architecture are the ones a proof for it rests on: arm64
+proofs leave out A5 and the x86-64 parts of the others, and x86-64 proofs the arm64 parts. The
+certificate file names only some of them: each assumption it asserts (`assume_A2_*`,
+`assume_A3_*`, `assume_A5_DF`, `assume_A16_*`), and in its header the uses of A12, A17 and A18
+(one line per callee or target), A13 (floating point), A15 (recursion), A16 (placement) and each
+labelled relaxation (`; ASSUMES` lines). The others hold for every proof.
 
 The proof is about the recovered C **as compiled by clang with the recorded
 flags**. A different compiler, different flags, or undefined behavior that another

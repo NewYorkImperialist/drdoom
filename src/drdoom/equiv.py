@@ -107,11 +107,11 @@ Assumptions (part of the trusted base, recorded in every certificate):
       first undeclared one, below the entry stack pointer, with at most three empty slots in a row (alignment
       padding, up to a 32-byte alignment). Those bytes are compared (compiled code stores every stack
       argument it passes, right above the stack pointer). A run longer than 128 slots is refused.
-  A12. A call or jump that noreturn.py shows never returns does not: an imported function with a name on its
-      list (abort, exit, __assert_fail, __stack_chk_fail, ...) is that library function, and code in the
-      binary from which no return can be reached never returns. Such a callee reads nothing of its caller but
-      what an ordinary callee may (arguments, memory, a frame it can reach), so the caller's callee-saved
-      registers and return address are not compared there. The certificate header lists each use.
+  A12. A call or jump that noreturn.py shows never returns does not: code in the binary from which no return
+      can be reached never returns (judged by its instructions; where it ends in a call of a library function,
+      A18 says that one never returns). Such a callee reads nothing of its caller but what an ordinary callee
+      may (arguments, memory, a frame it can reach), so the caller's callee-saved registers and return address
+      are not compared there; the same goes for a callee A18 covers. The certificate header lists each use.
   A13. Floating point runs in its default mode throughout, in this function and in every callee: round to
       nearest, ties to even, no flush-to-zero or denormals-are-zero, exceptions masked (MXCSR = 0x1F80 on
       x86-64; FPCR = 0 on arm64, so default-NaN and alternate handling are off). Code the proof covers that
@@ -202,6 +202,13 @@ Assumptions (part of the trusted base, recorded in every certificate):
       leaves out paths past its bound, frame bytes no run wrote or where an indirect jump lands in its own code,
       rests on this assumption. A jump to other code in the binary is proven by that check, with nothing left
       out and within a larger budget, or refused.
+  A18. (Stated only in a proof that uses it, with no label; its certificate header names each function.) An
+      imported function whose name is on noreturn.py's list of library functions declared noreturn
+      (noreturn.KNOWN: abort, exit, __assert_fail, __stack_chk_fail and others, each with the header
+      declaration or the implementation it is taken from) is that library function, and never returns. Its
+      code is in another binary and is not examined: the name is trusted, as C, POSIX and the C++ ABI reserve
+      it. The certificate header names each such function the proof relies on, one line each, whether a path
+      ends at a call of it or at code in the binary that ends in one (A12).
 Relaxations (only with a label: Result.relaxed names them, the certificate header lists each place):
   "entry": at a call whose callee has no signature, an argument register the original never writes, past
       the function's own declared parameters, is the caller's junk and is not compared (trusts the declared
@@ -371,8 +378,10 @@ class Result:
     # place for the certificate header. Empty when the proof holds without them (checked by the solver).
     relaxed: list[str] = field(default_factory=list)
     relaxed_detail: list[str] = field(default_factory=list)
-    # Why each callee a path ended at never returns (assumption A12; noreturn.Analysis.why).
+    # Why each callee a path ended at never returns (assumptions A12 and A18; noreturn.Analysis.why).
     noreturn_facts: list[str] = field(default_factory=list)
+    # The imported library functions the proof takes to never return by their name (assumption A18), sorted.
+    noreturn_library: list[str] = field(default_factory=list)
     # The tail-call targets the proof takes for C functions by assumption A17 (check's tail_assumed), one line
     # each, as the certificate header gives them.
     tail_assumed: list[str] = field(default_factory=list)
@@ -1793,6 +1802,9 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     if not paths_a or not paths_b:
         return Result(UNKNOWN, f"every path of {'A' if not paths_a else 'B'} runs past the loop bound ({k})",
                       seconds=time.monotonic() - t0)
+    # In the certificate: A12 lines for the code judged by its instructions, A18 lines for the library functions
+    # judged by their names (noreturn.PathEnds.assumed). `facts` (every reason) is Result.noreturn_facts.
+    code_facts, library = ends.assumed(ex_a.noreturn_targets | ex_b.noreturn_targets) if facts else ([], [])
 
     differ = Differ(inputs, arch, sig, tail_rax)
     disjuncts, explain, twins = [], [], []
@@ -1811,8 +1823,8 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     s = budget(z3.Solver(), rlimit, timeout_ms)
     s.add(*(normalised or query))
     note = k if cuts else None
-    smt2 = _certificate(s, arch, a, b, normalised is not None, note, rlimit, facts=facts, names=names, floats=floats,
-                        placement=placement, tails=tails)
+    smt2 = _certificate(s, arch, a, b, normalised is not None, note, rlimit, facts=code_facts,
+                        library=library, names=names, floats=floats, placement=placement, tails=tails)
     t1 = time.monotonic()
     res, s = _solve(s, normalised or query, query, floats, rlimit, timeout_ms)
     main_secs = time.monotonic() - t1
@@ -1822,8 +1834,8 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         # original query.
         s = budget(z3.Solver(), rlimit, timeout_ms)
         s.add(*query)
-        smt2 = _certificate(s, arch, a, b, False, note, rlimit, facts=facts, names=names, floats=floats,
-                            placement=placement, tails=tails)
+        smt2 = _certificate(s, arch, a, b, False, note, rlimit, facts=code_facts,
+                            library=library, names=names, floats=floats, placement=placement, tails=tails)
         used_norm = False
         t1 = time.monotonic()
         res, s = _solve(s, query, query, floats, rlimit, timeout_ms)
@@ -1924,8 +1936,8 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             o = z3.Solver()
             o.add(*query)
             ls, inst = _lemma_set(norm)
-            original = _certificate(o, arch, a, b, False, note, rlimit, facts=facts, names=names, floats=floats,
-                                    placement=placement, tails=tails)
+            original = _certificate(o, arch, a, b, False, note, rlimit, facts=code_facts,
+                                    library=library, names=names, floats=floats, placement=placement, tails=tails)
             original = _unrolled(original, k) if unreachable is not None else original
             extra.update(original_smt2=_rebounded(original, *rebound) if rebound else original,
                          lemmas_smt2=lemma_certificate(norm, about, ls),
@@ -1939,9 +1951,11 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             # One ASSUMES line per target (the pipeline writes relaxed_detail so): the certificate's own record of
             # the label, which recheck matches to it (review-borrow-f B1).
             detail = detail + [a17_assumes_line(ln) for ln in tails]
+        used = tuple(n for n, on in (("A17", tails), ("A18", library)) if on)     # _WHEN_USED this proof states
         return Result(verdict, reason, paths=paths, seconds=time.monotonic() - t0, smt2=smt2,
-                      pairs_smt2=pairs_smt2, assumptions=_assumption_text(arch, ("A17",) if tails else ()),
+                      pairs_smt2=pairs_smt2, assumptions=_assumption_text(arch, used),
                       bound=bound, backstop=backstop, relaxed=relaxed, relaxed_detail=detail, noreturn_facts=facts,
+                      noreturn_library=[name for name, _ in library],
                       tail_assumed=tails,
                       assumptions_smt2=assumptions_certificate(named, about), **extra)
     if res == z3.unknown:
@@ -2416,8 +2430,9 @@ _ARM64_ONLY_CLAUSES = (" (and arm64's saturation flag QC, which saturating NEON 
                        "reads or writes it there is refused (equiv.check's `apple`). ")
 
 
-# Assumptions stated only in a proof that uses them (A17: tail calls to function entries, check's tail_assumed).
-_WHEN_USED = ("A17",)
+# Assumptions stated only in a proof that uses them (A17: tail calls to function entries, check's tail_assumed; A18:
+# library functions taken by name to never return, Result.noreturn_library).
+_WHEN_USED = ("A17", "A18")
 
 
 def _assumption_text(arch: Arch, used: tuple[str, ...] = ()) -> list[str]:
@@ -2433,8 +2448,7 @@ def _assumption_text(arch: Arch, used: tuple[str, ...] = ()) -> list[str]:
         if number in _WHEN_USED:
             if number not in used:
                 continue
-            item = item.replace(" (Stated only in a proof that uses it, which is labelled, and whose certificate "
-                                "header lists each target.)", "")
+            item = re.sub(r" \(Stated only in a proof that uses it[^)]*\)", "", item, count=1)
         if arch.name != "x86_64":
             if item.split(" ", 1)[1].startswith("(x86-64)"):
                 continue
@@ -2688,8 +2702,13 @@ def _name_assumptions(smt2: str, names: list[str]) -> str | None:
 
 
 # 2: named assumptions, code hashes, .assumptions/.feasible/.link companions (none: format 1). 3: the paths cut at
-# the loop bound named in the query (drdoom_cut_K<k>, assume_cut_K<k>), a call of the function to itself named
-# self<k>_... (symex.Inputs), sha256 lines in <name>.feasible.smt2 (spike/patches/burn/cert-redteam.md C3, C4).
+# the loop bound named in the query (drdoom_cut_K<k>, assume_cut_K<k>), and for a BOUNDED claim about the
+# original the guard it rests on (drdoom_cutB_K<k_b>, assume_cutB_K<k_b>; drdoom_within_K<K'>,
+# assume_within_K<K'>), which <name>.feasible.smt2 asks for exactly; a call of the function to itself named
+# self<k>_... (symex.Inputs, keyed by the call's kind and index); sha256 lines in <name>.feasible.smt2; a placed
+# certificate's build files <stem>.o and <stem>.own.elf next to it (pipeline.BUILD_SUFFIXES); and one
+# "; never returns (A18): <name>: <reason>" header line per library function the proof takes by name to never
+# return (header comments, no label) (spike/patches/burn/cert-redteam.md C3, C4, C6; cert-writer-review.md).
 CERT_FORMAT = 3
 
 
@@ -2712,10 +2731,12 @@ def uses_fp(smt2: str) -> bool:
 
 def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: bool,
                  bound: int | None = None, rlimit: int = MAIN_RLIMIT, facts: list[str] = (),
-                 names: list[str] | None = None, floats: bool = False, placement=None, tails: list[str] = ()) -> str:
+                 names: list[str] | None = None, floats: bool = False, placement=None, tails: list[str] = (),
+                 library: list[tuple[str, str]] = ()) -> str:
     """The query in s as a certificate. tails: the tail-call targets taken for C functions (A17), one line
-    each. facts: why each callee a path ends at never returns (A12); names: the
-    assumptions' names (s asserts the assumptions first, then the question), see _name_assumptions; floats:
+    each. facts: why each callee a path ends at never returns, for the code judged by its instructions (A12);
+    library: (name, reason) of each library function taken by name to never return (A18), one line each; names:
+    the assumptions' names (s asserts the assumptions first, then the question), see _name_assumptions; floats:
     the code ran floating-point operations (the logic then has FP; so does a query with FP terms, uses_fp)."""
     header = [
         f"; drdoom equivalence certificate ({arch.name})",
@@ -2745,6 +2766,10 @@ def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: b
     header += [f"; never returns (A12): {' '.join(line.split())}" for line in facts]
     if facts:
         header += ["; The code each A12 line was decided from is not hashed: A12 is a stated assumption."]
+    header += [f"; never returns (A18): {name}: {' '.join(reason.split())}" for name, reason in library]
+    if library:
+        header += ["; Each A18 line names an imported library function taken to never return by its name alone",
+                   "; (assumption A18 in drdoom/equiv.py, the list in drdoom/noreturn.py): its code is not examined."]
     header += [f"; tail call to a function entry (A17): {' '.join(line.split())}" for line in tails]
     if tails:
         header += ["; Each A17 line's target is assumed to read only what a call passes it (a stated assumption: the",

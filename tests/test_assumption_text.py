@@ -56,5 +56,17 @@ def test_float_assumptions_are_per_architecture():
     assert "v0-v7" not in x["A14"] and "d8-d15" not in x["A14"] and "when AL > i" in x["A14"]
     assert "(arguments XMM0-7, results XMM0-1)" in x["A14"]
     for t in (*a.values(), *x.values()):
-        # " ." only as stray punctuation, not in an ellipsis (A12's "__stack_chk_fail, ...").
+        # " ." only as stray punctuation, not in an ellipsis.
         assert "  " not in t and " ," not in t and " ." not in t.replace(" ...", "") and " ;" not in t, t
+
+
+def test_library_functions_that_never_return_are_their_own_assumption():
+    """A18: an import trusted by its name to never return, apart from A12's code judged by its instructions. Like
+    A17, it is stated only in a proof that uses it."""
+    for arch in (X86_64, AARCH64):
+        assert "A18" not in by_number(arch)
+        t = {x.split(".", 1)[0]: x for x in equiv._assumption_text(arch, ("A17", "A18"))}
+        assert list(t) == [f"A{i}" for i in range(1, 19) if not (i == 5 and arch is AARCH64)], list(t)
+        assert t["A18"].startswith("A18. An imported function whose name is on noreturn.py's list"), t["A18"]
+        assert "Stated only" not in t["A18"] and "one line each" in t["A18"]
+        assert "abort" not in t["A12"] and "A18" in t["A12"], t["A12"]
