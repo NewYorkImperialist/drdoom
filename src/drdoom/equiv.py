@@ -2458,7 +2458,7 @@ def _keep_saved(inputs: Inputs, paths: list[PathResult]) -> list[z3.BoolRef]:
             if ev.frame and not ev.noreturn:
                 lo, before, now = ev.frame
                 saved = saved | now        # after the first such call the slots hold that callee's output
-                keep += [z3.Select(inputs.frame_out(k), z3.BitVecVal(x, 64)) == before[x - lo]
+                keep += [z3.Select(inputs.frame_out(k, ev.myself), z3.BitVecVal(x, 64)) == before[x - lo]
                          for x in sorted(saved) if x >= lo]
         if keep:
             out.append(z3.Implies(z3.And(*p.cond), z3.And(*keep)))
@@ -2883,8 +2883,19 @@ def _extract(m: z3.ModelRef, inputs: Inputs, differs: list[str], query: list[z3.
     for addr in _mem_reads(query, inputs.mem0_raw):
         a = m.eval(addr, model_completion=True).as_long()
         mem.setdefault(a, m.eval(z3.Select(inputs.mem0_raw, a), model_completion=True).as_long())
-    calls = {k: m.eval(v, model_completion=True).as_long() for k, v in inputs._call_results.items()}
-    calls_hi = {k: m.eval(v, model_completion=True).as_long() for k, v in inputs._call_results_hi.items()}
+    # The symbols of call k are keyed by its kind too (a call of the function to itself or not: Inputs): the
+    # model's pair of paths (events) says which kind call k is; past its calls either does (ordinary first).
+    def by_call(cache: dict) -> dict:
+        out = {}
+        for key, v in sorted(cache.items(), key=lambda kv: not kv[0][0]):     # self-calls first, then ordinary
+            myself, k, rest = key[0], key[1], key[2:]
+            if k < len(events) and events[k].myself != myself:
+                continue
+            out[(k, *rest) if rest else k] = v
+        return out
+
+    calls = {k: m.eval(v, model_completion=True).as_long() for k, v in by_call(inputs._call_results).items()}
+    calls_hi = {k: m.eval(v, model_completion=True).as_long() for k, v in by_call(inputs._call_results_hi).items()}
     # What callees left in the frame (on the model's pair of paths, as the first version saw it): only the
     # bytes they changed. Writing the others back is pointless, and wrong where replay stands in for a value
     # the model chose, such as a saved return address the CPU can't jump to.
@@ -2898,7 +2909,7 @@ def _extract(m: z3.ModelRef, inputs: Inputs, differs: list[str], query: list[z3.
         for x, old in zip(range(lo, 0), before):
             if x in saved:
                 continue
-            v = m.eval(z3.Select(inputs.frame_out(k), z3.BitVecVal(x, 64)), model_completion=True).as_long()
+            v = m.eval(z3.Select(inputs.frame_out(k, ev.myself), z3.BitVecVal(x, 64)), model_completion=True).as_long()
             if m.eval(old, model_completion=True).as_long() != v:
                 frame_out.setdefault(k, {})[x] = v
     # Callees' memory and stack-argument slots: the bytes the query reads, as for the initial memory.
@@ -2920,10 +2931,10 @@ def _extract(m: z3.ModelRef, inputs: Inputs, differs: list[str], query: list[z3.
     vregs = {name: m.eval(bv, model_completion=True).as_long() for name, bv in inputs.vectors.items()
              if bv.decl().name() in declared}
     fres: dict[int, dict[int, int]] = {}
-    for (k, i), v in sorted(inputs._call_fresults.items()):
+    for (k, i), v in sorted(by_call(inputs._call_fresults).items()):
         fres.setdefault(k, {})[i] = m.eval(v, model_completion=True).as_long()
     return Counterexample(regs, default, mem, calls, differs, calls_hi, frame_out,
-                          call_mem=reads(inputs._call_mems), args_out=reads(inputs._args_outs),
+                          call_mem=reads(by_call(inputs._call_mems)), args_out=reads(by_call(inputs._args_outs)),
                           ret_junk=junk[""], ret_hi_junk=junk["_hi"], vregs=vregs, call_fresults=fres)
 
 

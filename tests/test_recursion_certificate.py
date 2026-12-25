@@ -160,3 +160,29 @@ def test_old_recursion_certificate_fails_recheck(tmp_path, walk):
            "(check-sat-assuming (side0))\n")
     results = recheck.check_set(_set(tmp_path, walk, old), _opts())
     assert any("older drdoom's recursion file" in p for p in _problems(results)), _problems(results)
+
+
+# A call of the function to itself and an ordinary call at the same call index (0), on different paths.
+SHARED = H + "extern int helper(int);\nint f(int x) { if (x > 0) return helper(x) ^ 7; return (f(x + 1) * 3) ^ 5; }"
+SHARED_HELPER = "\n__attribute__((noinline)) int helper(int v) { static volatile int s; s = v; return v + 1; }\n"
+
+
+def test_self_call_is_named_apart_where_an_ordinary_call_shares_its_index(tmp_path):
+    """Call symbols are made once per (kind, call index) and shared by both versions and all paths. Keyed by
+    the index alone, the self-call reused the call0_ret an ordinary call at index 0 made first on another path,
+    so the query showed no sign of the recursion rule, and with its header line and <name>.recursion.smt2
+    deleted the set rechecked as an ordinary proof (cert-writer-review 1.4)."""
+    orig = original(SHARED + SHARED_HELPER, "x86_64-elf")
+    r = prove(orig, "f", SHARED, S(4, [4]), {orig.symbols["helper"]: S(4, [4])}, ["helper"])
+    assert r.verdict == PROVEN and r.recursion_smt2, (r.verdict, r.reason)
+    declared = set(re.findall(r"\(declare-fun ((?:call|self)\d+_\w+)", r.smt2))
+    assert {"call0_ret", "self0_ret"} <= declared, sorted(declared)
+    main = _write(r, tmp_path, "f")
+    assert not _problems(recheck.check_set(main, _opts()))
+    # The rule's header line and side conditions deleted: the self0_* symbols still show it.
+    main.write_text("\n".join(ln for ln in r.smt2.split("\n") if not ln.startswith("; Recursive calls")))
+    for p in tmp_path.glob("f.original.smt2"):
+        p.write_text("\n".join(ln for ln in p.read_text().split("\n") if not ln.startswith("; Recursive calls")))
+    (tmp_path / "f.recursion.smt2").unlink()
+    problems = _problems(recheck.check_set(main, _opts()))
+    assert any("calls of the function to itself" in p for p in problems), problems
