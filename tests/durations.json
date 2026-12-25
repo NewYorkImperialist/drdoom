@@ -31,6 +31,8 @@
  "tests/test_soundness.py": 63,
  "tests/test_survey_scripts.py": 111,
  "tests/test_symex_ops.py": 7,
+ "tests/test_sysreg3_fixes.py": 370,
+ "tests/test_sysreg3_holes.py": 800,
  "tests/test_tested_holes.py": 497,
  "tests/test_types_from_ir.py": 536,
  "tests/test_vector_args_at_calls.py": 110,
