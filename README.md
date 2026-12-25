@@ -853,44 +853,13 @@ a function proven equal can still be badly named.
 >   instruction that make the processor trap; on both architectures some invalid encodings
 >   that trap on the processor are lifted as ordinary instructions. Code like that can be
 >   PROVEN equal to C that behaves differently.
-> - On x86-64, a 32-bit `cmpxchg` whose comparison fails leaves the upper half of its
->   destination register unchanged in Ghidra's semantics; the processor writes the
->   destination back and clears that half. Code whose result depends on that half can be
->   PROVEN equal to C that behaves differently.
-> - On arm64, the prover takes x18 to keep its value across a call. It doesn't: on Apple
->   platforms the kernel clears it at any system call or preemption, and on Linux any callee
->   may use it as scratch. An original that keeps a value in x18 across a call can be PROVEN
->   equal to C that keeps the value safely, though the original then reads junk. So can a
->   recursive function whose inner calls change x18, against one whose calls don't (random
->   testing usually catches that one, as a PROVER_BUG).
-> - On arm64, a tail call doesn't compare x30, the register that holds the return address:
->   `mov x30, x1; b g` can be PROVEN equal to `b g`, though g then returns to the address in
->   x1 instead of to the caller. A return address that is still signed (pointer
->   authentication) gets past the same way through a tail call made with a conditional
->   branch or through a register (`br`).
-> - The check that a jump out of the function goes to code using nothing its jumper left
->   behind (see the trusted base) misses some leftovers, so a target that uses one can be
->   PROVEN equal to a real tail call. It doesn't count R10 or the AVX-512 mask registers
->   (K0-K7) on x86-64, or x18 and the SVE predicate registers on arm64, as left behind (and
->   the prover doesn't compare R10 or x18 at calls either; GCC's split-off cold code in a
->   stripped binary can have this shape). It looks for a leftover handed back only in the
->   first result register, not in the second (RDX, x1) or the floating-point one. It
->   follows a leftover into the target's frame but not out of it: through a pointer to
->   that frame passed to another function, as a stack argument, or as a divisor (which
->   faults when it is 0). And it loses a leftover that an instruction overwrites only on
->   some paths (`cmov`, `cmpxchg`, arm64 `fcsel`).
 > - The recursion rule (see [Recursive functions](#recursive-functions)) applies only to
->   direct calls of the function's own entry. A function that calls itself through a
->   function pointer is compared as if the call went to another function, which gets the
->   same result for the same arguments, a rule that is not sound for a call of the function
->   itself: such a function can be PROVEN equal to one that differs at depth (through its
->   stack addresses, say).
-> - BOUNDED counts loop iterations in both versions, and the recovered C chooses its own:
->   C with an extra loop of its own, or one that takes more trips than the original's,
->   leaves out of the proof inputs on which the original stays well within K, and a
->   difference there can be BOUNDED. And "each loop runs at most K iterations" overstates
->   the claim for nested loops: the bound counts each instruction's runs over the whole
->   call, so a 2-by-2 nest is already outside K = 2.
+>   direct calls of the function's own entry. A call of its own entry through a pointer the
+>   prover can work out (a constant, or one read from a constant table) is refused, but one
+>   through a pointer passed in or loaded from writable memory is compared as if the call
+>   went to another function, which gets the same result for the same arguments, a rule
+>   that is not sound for a call of the function itself: such a function can be PROVEN
+>   equal to one that differs at depth (through its stack addresses, say).
 > - On Apple arm64, a call to a variadic function whose stack-passed arguments the recovered
 >   C drops is PROVEN with the label that callees read no stack argument where
 >   the original leaves its last argument register unset. The label's text names other

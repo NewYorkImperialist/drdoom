@@ -1993,8 +1993,9 @@ def create_server(store: Store | None = None) -> MCPServer:
 
         Done after any of these (callers then see `name` and `prototype`):
         - PROVEN: equal on every input, under drdoom's stated assumptions. Writes <name>.c and <name>.smt2.
-        - BOUNDED: proven only for inputs on which every loop runs at most K iterations (`bound`); nothing is
-          proven beyond K. Writes a certificate.
+        - BOUNDED: proven only for inputs on which no instruction of the original runs more than K+1 times
+          (`bound` is K; each loop at most K iterations, nested loops counted together); nothing is proven
+          beyond K. Writes a certificate.
         - PROVEN_ASSUMING / BOUNDED_ASSUMING (shown as e.g. "PROVEN (assumes return type int)"): proven only if
           callers and callees use values as the types in `assumes` say. If the original really returns a
           wider value, declare it and resubmit.

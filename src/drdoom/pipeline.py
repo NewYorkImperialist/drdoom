@@ -480,7 +480,8 @@ def counterexample_feedback(pair: verify.Pair, res: equiv.Result, rr: verify.Rep
 def fuzz_feedback(pair: verify.Pair, fz: verify.FuzzReport, prover: equiv.Result) -> str:
     sc = fz.scenario
     if prover.verdict == equiv.BOUNDED:
-        why = f"the proof covers only inputs on which each loop runs at most {prover.bound} iterations"
+        why = (f"the proof covers only inputs on which no instruction of the original runs more than "
+               f"{prover.bound + 1} times")
         if fz.max_visits is not None:
             why += (f", and these inputs go past the bound (an instruction ran {fz.max_visits[0]} times in the "
                     f"original, {fz.max_visits[1]} in your C)")
@@ -1389,7 +1390,8 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
             rep.verdict = PROVER_BUG
             if res.verdict == equiv.BOUNDED:
                 rep.detail = (f"the prover said BOUNDED (K={res.bound}) but random testing found a difference "
-                              f"inside the loop bound (no instruction ran more than {max(fz.max_visits)} times; "
+                              f"inside the loop bound (no instruction of the original ran more than "
+                              f"{fz.max_visits[0]} times; "
                               f"the proof covers up to {res.bound + 1}): " + "; ".join(fz.failure))
             else:
                 rep.detail = ("the prover said PROVEN but random testing found a difference: "
