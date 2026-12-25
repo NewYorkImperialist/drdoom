@@ -205,7 +205,10 @@ def generate(ex: Example, images: dict[str, binfmt.Image], out_root: Path, work:
             ".lemmas.smt2": "unsat for every block", ".link.smt2": "the lemma instances tying this query to "
             "the original (checked by spike/recheck, not by a solver)",
             ".assumptions.smt2": "sat: the assumptions alone allow some input",
-            ".feasible.smt2": "unsat for every block", ".pairs.smt2": "unsat for every block"}
+            ".feasible.smt2": "unsat for every block", ".pairs.smt2": "unsat for every block",
+            ".recursion.smt2": "unsat for every block",
+            ".o": "the compiled C (assumption A16: spike/recheck recomputes the header's \"; A16\" lines from it)",
+            ".own.elf": "the C linked with its sections moved (assumption A16, as for the .o)"}
     if rep.verdict in pipeline.CERTIFIED:
         written = {".smt2": rep.certificate, **rep.certificate_extra}
         for suffix in pipeline.CERT_SUFFIXES:
@@ -213,7 +216,11 @@ def generate(ex: Example, images: dict[str, binfmt.Image], out_root: Path, work:
                 src = Path(written[suffix])
                 (d / f"{stem}{suffix}").write_text(_unlocal(src.read_text(), local))
                 files[f"{stem}{suffix}"] = what[suffix]
-        extra = set(rep.certificate_extra) - set(pipeline.CERT_SUFFIXES)
+        for suffix in pipeline.BUILD_SUFFIXES:     # binary, copied as they are (the A16 lines hold their sha256)
+            if suffix in written:
+                (d / f"{stem}{suffix}").write_bytes(Path(written[suffix]).read_bytes())
+                files[f"{stem}{suffix}"] = what[suffix]
+        extra = set(rep.certificate_extra) - set(pipeline.CERT_SUFFIXES) - set(pipeline.BUILD_SUFFIXES)
         if extra:
             raise SystemExit(f"{ex.directory}: certificate files this script doesn't know: {sorted(extra)}")
     else:

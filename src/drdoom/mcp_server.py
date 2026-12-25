@@ -172,8 +172,11 @@ REJECTED, BUILD_ERROR = "REJECTED", "BUILD_ERROR"   # report.json verdicts of at
 _VERDICT_OF_KIND = {"build error": BUILD_ERROR, "lint": REJECTED}
 REPORT_VERDICTS = (*pipeline.VERDICTS, REJECTED, BUILD_ERROR)
 # A result's certificate files: <stem><suffix>. The recursion side conditions are listed in case CERT_SUFFIXES
-# does not name them.
-CERT_FILES = tuple(dict.fromkeys((*pipeline.CERT_SUFFIXES, ".recursion.smt2")))
+# does not name them; the build files a placed certificate gets copied next to it (pipeline.BUILD_SUFFIXES,
+# certificate format 3) are a stem's files too, so they are moved, deleted and counted against free_stem with it.
+# (A restored record keeps only CERT_SUFFIXES in certificate_extra: the build files stay on disk, where a
+# re-checker finds them by name.)
+CERT_FILES = tuple(dict.fromkeys((*pipeline.CERT_SUFFIXES, ".recursion.smt2", *pipeline.BUILD_SUFFIXES)))
 
 INSTRUCTIONS = """\
 drdoom recovers C from a stripped binary and checks it: for each function you write C, drdoom recompiles \
