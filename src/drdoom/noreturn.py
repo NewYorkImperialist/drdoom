@@ -51,7 +51,7 @@ from typing import Iterable
 import lief
 import pypcode
 
-from drdoom import binfmt
+from drdoom import binfmt, decode_check
 from drdoom.arch import Arch
 from drdoom.scribe import shown_name
 
@@ -292,6 +292,7 @@ class _Decoder:
         self.code = sorted((s.addr, s.addr + len(s.data), s.data) for s in image.segments
                            if s.executable and s.data)
         self._cache: dict[int, _Insn | None] = {}
+        self.checked = decode_check.Checked(image.arch)      # every decoded instruction, for LLVM to confirm
 
     def segment(self, addr: int) -> tuple[int, int, bytes] | None:
         for lo, hi, data in self.code:
@@ -320,6 +321,7 @@ class _Decoder:
         length = ops[0].inputs[0].size
         if length <= 0 or addr + length > hi:
             return None
+        self.checked.note(addr, length, lo, data)
         body = [op for op in ops[1:] if op.opcode != OP.IMARK]
         trap = debug = ""
         # Traps lift as an indirect jump to a user-op result (ud2, brk, udf) or a jump to themselves (hlt).
@@ -371,6 +373,7 @@ class _Walk:
     callees: set = field(default_factory=set)          # every callee key met (direct or resolved)
     targets: set[int] = field(default_factory=set)     # direct branch targets inside the region
     insns: int = 0
+    decoded: set[int] = field(default_factory=set)     # the instructions the walk read
 
 
 def _val(state: dict, vn):
@@ -436,6 +439,7 @@ class Analysis:
         self._regions: dict[int, _Region] = {}
         self._prepass: dict[int, _Walk] = {}
         self._final: dict[int, _Walk] = {}
+        self._prefilled = False               # every function's code checked by LLVM at the first decision
 
     # ---- regions: where code starts and how far it may be examined
     def _region(self, t: int) -> _Region | None:
@@ -559,6 +563,7 @@ class Analysis:
             if insn is None:
                 w.blockers.append(f"cannot decode the instruction at {addr:#x}")
                 continue
+            w.decoded.add(addr)
             if insn.trap:
                 w.ends.append(PathEnd("trap", addr, insn.trap))
                 continue
@@ -638,6 +643,15 @@ class Analysis:
         """Decide `start` and every code address it can reach through calls and jumps (not yet decided)."""
         if self._region(start) is None:
             return
+        if not self._prefilled:
+            self._prefilled = True
+            ranges = []
+            for lo, hi, _ in self._funcs:
+                try:
+                    ranges.append((lo, self.image.read(lo, hi - lo)))
+                except Exception:  # noqa: BLE001 - bytes the image can't give: checked when a walk decodes them
+                    pass
+            self.dec.checked.prefill(ranges)
         self._pending = [start]
         new: list[int] = []
         while self._pending:
@@ -646,8 +660,16 @@ class Analysis:
                 continue
             self._prepass[t] = self._walk(t, set(), prepass=True)
             new.append(t)
+        # Code LLVM decodes otherwise than SLEIGH (a doubled 0x66 that hides a ret inside a mov's immediate,
+        # decode-check-review.md F2) may return: the prepass reads all a later walk can (and more).
+        misread = {}
+        for t in new:
+            probs = self.dec.checked.problems(self._prepass[t].decoded)
+            if probs:
+                misread[t] = f"{decode_check.REASON}: {probs[0]}"
         # Greatest fixed point: everything new is assumed to never return until a walk finds a way out.
-        never = {k for k, d in self.decisions.items() if d.never_returns and isinstance(k, int)} | set(new)
+        never = {k for k, d in self.decisions.items() if d.never_returns and isinstance(k, int)} | \
+            (set(new) - set(misread))
         changed = True
         while changed:
             changed = False
@@ -693,6 +715,8 @@ class Analysis:
             else:
                 # A return instruction is the plainest reason; otherwise the first thing found.
                 blockers = sorted(w.blockers, key=lambda b: not b.startswith("return instruction"))
+                if t in misread:
+                    blockers.insert(0, misread[t])
                 self.decisions[t] = Decision(t, reg.name, False, "code", f"{reg.label} may return: "
                                              f"{blockers[0]}", (), tuple(blockers), w.insns)
 
