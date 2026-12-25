@@ -97,7 +97,7 @@ class Budget:
 # A refuter for function entries: small enough that a big target costs seconds, not minutes (zlib's compress2,
 # crc32_z, adler32_z and deflateReset all end undecided here). Its answer can only refuse.
 REFUTER = Budget(loop_bound=1, max_steps=20_000, max_paths=32, path_work=20_000_000, rlimit=20_000_000,
-                 wall_s=30.0, cuts_ok=True)
+                 wall_s=120.0, cuts_ok=True)
 # A proof for code that is not a function entry: a cold part is short; past this the tail call is refused.
 FULL = Budget(loop_bound=4, max_steps=20_000, max_paths=256, path_work=200_000_000, rlimit=200_000_000,
               wall_s=120.0, cuts_ok=False)

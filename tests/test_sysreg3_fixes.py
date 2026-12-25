@@ -665,7 +665,7 @@ def test_named_tail_target_too_long_for_the_refuter_rests_on_a17():
     names t, and the certificate lists it."""
     tbody = " xor %eax, %eax\\n" + " add %rdi, %rax\\n" * 4100 + " add %r11, %rax\\n ret\\n"
     r = _e2e("x86_64-elf", tbody, " lea 1(%rsi), %r11\\n", REC2, S(8, [8, 8]))
-    # The step limit, or on a loaded machine the 30 s backstop first: either way not conclusive.
+    # The step limit, or on a loaded machine the 120 s backstop first: either way not conclusive.
     assert r.verdict == PROVEN and len(r.tail_assumed) == 1 and "not conclusive" in r.tail_assumed[0], (
         r.verdict, r.tail_assumed)
     assert any("(t)" in t and "A17" in t for t in r.relaxed), r.relaxed

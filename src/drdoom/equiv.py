@@ -193,7 +193,7 @@ Assumptions (part of the trusted base, recorded in every certificate):
       the callee-saved registers, the stack pointer and the return address (and, on x86-64, the direction
       flag), never on what the jumper left in other registers, in the flags or in its dead stack frame.
       drdoom/borrow_ni.py first runs the target twice, with a small budget (its loop bound 1, 20000 steps, 32
-      paths, 20M z3 units, a 30 s backstop), from entry states that agree on all that and differ in everything
+      paths, 20M z3 units, a 120 s backstop), from entry states that agree on all that and differ in everything
       else: a tail call whose two runs can differ is refused; one where that check ends with no answer, or
       leaves out paths past its bound, frame bytes no run wrote or where an indirect jump lands in its own code,
       rests on this assumption. A jump to other code in the binary is proven by that check, with nothing left
