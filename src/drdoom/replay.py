@@ -122,6 +122,11 @@ class FrameView:
 
 STACK_RUN_SLOTS = 128           # most undeclared stack-argument slots read at a call (symex.MAX_STACK_RUN)
 STACK_RUN_GAP = 3               # most empty slots in a row in the run (as symex.STACK_RUN_GAP)
+# How execute reads undeclared stack arguments (its stack_layout): SLOTS, the Signature's 8-byte slots after
+# the registers (System V, AAPCS64); PACKED, Apple arm64, which packs named stack arguments at their natural
+# size (variadic ones in 8-byte slots), so no Signature slot says where the undeclared bytes start: the run is
+# read from the stack pointer, byte by byte (8-byte slots group the bytes only); NOT_READ: not read at all.
+SLOTS, PACKED, NOT_READ = "slots", "packed", ""
 
 
 @dataclass(frozen=True)
@@ -133,6 +138,7 @@ class StackArgs:
                                 # run, and the slots execute's stack_need names (the other version's run)
     last: str                   # where the last argument register's value comes from (ENTRY, SET...)
     full: bool                  # the signature makes the callee take stack arguments (symex stack_full)
+    packed: bool = False        # read from the stack pointer (stack_layout PACKED): slot i is bytes 8i..8i+7
 
 
 @dataclass
@@ -286,6 +292,10 @@ class FloatLayout:
     # testing compares at least what the C passes (review E1).
     call_sites: dict[int, tuple[Signature, ...]] = field(default_factory=dict)
     call_names: dict[int, str] = field(default_factory=dict)
+    # The C passes something on the stack at some call (abi_facts: a part with a stack offset, in the
+    # original's ABI). On Apple arm64 its build may then lay those out the Linux way (build.Unsupported), and
+    # each such call is in `blind`.
+    stack_passed: bool = False
 
 
 # A float argument of a call that the function never set (FloatLayout.callee_args, execute).
@@ -470,11 +480,12 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             readonly: list[tuple[int, int]] = (), count_visits: bool = False,
             floats: FloatLayout | None = None, side: str = "original",
             never_returns: Callable[[int], bool] | None = None, max_calls: int | None = None,
-            refused: Callable[[int, bool], str | None] | None = None, stack_slots: bool = True,
+            refused: Callable[[int, bool], str | None] | None = None, stack_layout: str = SLOTS,
             stack_need: dict[int, tuple[int, ...]] | None = None) -> Run:
     """Run one function on a scenario.
 
-    stack_slots: stack arguments go in 8-byte slots (not Apple arm64, which packs them): Run.stack_args is read.
+    stack_layout: how Run.stack_args is read (SLOTS, PACKED, NOT_READ). PACKED only when the rewrite passes
+    nothing on the stack itself (verify.Pair): its build may lay its own stack arguments out another way.
     stack_need: {call index: slots} the other version stored for that call (stack_need_of the original's Run):
     this run's StackArgs.mem holds those slots too, wherever they lie, so each is compared (_stack_arg_diffs).
 
@@ -921,7 +932,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         pointer), where the callee loads this function's own incoming stack arguments, read for `need`. A run
         that reaches STACK_RUN_SLOTS slots makes the run inconclusive, as the prover refuses one."""
         nregs = len(arch.arg_regs)
-        first = max(0, len(sig.arg_bytes) - nregs) if sig is not None else 0
+        packed = stack_layout == PACKED
+        first = max(0, len(sig.arg_bytes) - nregs) if sig is not None and not packed else 0
         end = min(first + STACK_RUN_SLOTS, max(first, (sp0 - at) // 8))
 
         def word_mask(slot: int) -> tuple[int, int]:
@@ -960,7 +972,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 mem[slot] = word_mask(slot)[0]
         fixed = sig is not None and not sig.variadic
         full_sig = sig is not None and (len(sig.arg_bytes) > nregs if fixed else len(sig.arg_bytes) >= nregs)
-        return StackArgs(stored, mem, origin(arch.arg_regs[-1], last)[0], full_sig)
+        return StackArgs(stored, mem, origin(arch.arg_regs[-1], last)[0], full_sig, packed)
 
     def junk_of(table: dict, kk: int) -> int:
         v = table.get(side, {}).get(kk)
@@ -1103,7 +1115,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         run.seen.append(dict(own))
         nstack = max(0, len(sig.arg_bytes) - len(arch.arg_regs)) if sig is not None else 0
         args_at = sp_now + (8 if arch.call_pushes_return else 0)
-        if stack_slots and (sig is None or sig.variadic or not sig.trusted) and sp_now <= sp0:
+        if stack_layout != NOT_READ and (sig is None or sig.variadic or not sig.trusted) and sp_now <= sp0:
             run.stack_args[kk] = stack_args(mu_, sig, args_at, full[len(arch.arg_regs) - 1],
                                             (stack_need or {}).get(kk, ()))
         frame_writes(mu_, kk, sig, full, args_at, nstack)
@@ -2105,7 +2117,8 @@ def _stack_arg_diffs(arch: Arch, sig: Signature, a: Run, b: Run, left_out: list 
                 continue
             if full:
                 got = "not read" if vb is None else f"{vb:#x}"
-                out.append(f"call {kk} stack argument {slot} (undeclared): original {va:#x}, recovered {got}")
+                what = f"stack bytes {8 * slot}-{8 * slot + 7}" if sa.packed else f"stack argument {slot}"
+                out.append(f"call {kk} {what} (undeclared): original {va:#x}, recovered {got}")
             elif left_out is not None:
                 left_out.append(SKIP_STACK)
             break

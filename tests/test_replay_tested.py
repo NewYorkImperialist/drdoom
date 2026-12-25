@@ -396,7 +396,7 @@ G10 = ("__attribute__((noinline)) int g(int a, int b, int c, int d, int e, int f
        " { return a + b + c + d + e + f + g + h + j * 100 + k; }\n")
 G8_C = "int g(int, int, int, int, int, int, int, int);\nint f(int x) { return g(0, 0, 0, 0, 0, 0, 0, 0); }\n"
 TAIL_C = {"x86_64-elf": "int g(int, int, int, int, int, int);\nint f(int x) { return g(0, 0, 0, 0, 0, 0); }\n",
-          "aarch64-elf": G8_C}
+          "aarch64-elf": G8_C, "aarch64-macho": G8_C}
 UNDECIDED_ANY = {**UNDECIDED, "aarch64-macho": UNDECIDED["aarch64-elf"]}
 
 
@@ -406,3 +406,46 @@ def test_t4_a_rewrite_that_tail_calls_is_compared(target):
     res, rep = fuzz(target, orig, TAIL_C[target], Signature(4, [4]), ("g",))
     assert res.verdict == equiv.UNSUPPORTED, (res.verdict, res.reason)
     assert not rep.ok and any("(undeclared)" in d for d in rep.failure), rep.to_dict()
+
+
+# ------------------------------------------------------------------------------------------- Apple arm64
+# Apple arm64 packs named stack arguments at their natural size and passes every variadic argument on the stack,
+# so random testing reads the run from the stack pointer byte by byte (replay.PACKED), and only when the C passes
+# nothing on the stack: otherwise its build lays those out the Linux way (build.Unsupported) and the same bytes
+# mean different arguments (test_apple_abi E2C), and each such call makes the verdict UNKNOWN instead.
+G10_ORIG = G10 + ("int f(int x) { __asm__ volatile(\"urecpe v2.4s, v3.4s\" ::: \"v2\");"
+                  " return g(0, 0, 0, 0, 0, 0, 0, 0, x, x + 1); }\n")
+G10_C = ("int g(int, int, int, int, int, int, int, int, int, int);\n"
+         "int f(int x) { return g(0, 0, 0, 0, 0, 0, 0, 0, x, x + 1); }\n")
+
+
+def test_t4_apple_packed_stack_arguments_only_the_original_passes_are_compared():
+    # j and k share the first 8 bytes above sp (4 bytes each); x7 is set (h = 0), so they are compared outright.
+    res, rep = fuzz("aarch64-macho", G10_ORIG, G8_C, Signature(4, [4]), ("g",))
+    assert res.verdict == equiv.UNSUPPORTED, (res.verdict, res.reason)
+    assert not rep.ok and any("stack bytes 0-7 (undeclared)" in d for d in rep.failure), rep.to_dict()
+
+
+def test_t4_apple_stack_arguments_the_linux_build_lays_out_differently_are_not_read():
+    # E2C: the same C, built the Linux way (j and k in two 8-byte slots): no false counterexample.
+    from drdoom import build, contract, verify
+    img = original(G10_ORIG, "aarch64-macho")
+    with pytest.raises(build.Unsupported) as ei:
+        build.recompile(G10_C, "f", img.arch, {"g": img.symbols["g"]}, base=build.recompile_base(img),
+                        abi=contract.APPLE_ARM64)
+    a_addr, a_code = img.function_bytes("f")
+    pair = verify.Pair(img, a_addr, a_code, ei.value.rec, Signature(4, [4]), {}, "f")
+    assert pair.stack_layout == replay.NOT_READ
+    rep = pair.fuzz(60)
+    assert rep.ok, rep.to_dict()
+
+
+def test_t4_apple_variadic_arguments_the_c_drops_are_read():
+    # Apple passes all eight variadic arguments on the stack and leaves x1-x7 unset; the C declares v with one
+    # fixed argument and passes nothing on the stack, so the bytes are read (PACKED). The original leaves x7
+    # unset: left out with the "stack" label, as the prover does.
+    orig = V + ("long f(long a) { __asm__ volatile(\"urecpe v2.4s, v3.4s\" ::: \"v2\");"
+                " return v(8, a, a, a, a, a, a, a + 1, a + 2) - 1; }\n")
+    res, rep = fuzz("aarch64-macho", orig, "long v(int n);\nlong f(long a) { return v(8) - 1; }\n",
+                    Signature(8, [8]), ("v",), callee_sigs=V_SIG)
+    assert "stack" in rep.skipped or not rep.ok, rep.to_dict()

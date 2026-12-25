@@ -186,10 +186,11 @@ def float_layout(facts, arch: Arch, pinned: dict[str, int], reasons=()) -> repla
                 regs[r] = max(regs.get(r, 0), min(p.width, 16))
     if not d.has_float and any(r.startswith("Ghidra's analysis") for r in reasons):
         blind.append("Ghidra's prototype of the original has floating-point values the C doesn't")
+    stack_passed = any(p.stack_offset is not None for c in facts.calls for a in c.args for p in a.parts)
     return replay.FloatLayout(tuple(ret), tuple(args),
                               {a: tuple(sorted(r.items())) for a, r in callee_args.items()},
                               "; ".join(dict.fromkeys(blind)), {a: tuple(v) for a, v in sites.items()},
-                              {a: n for n, a in pinned.items() if a in sites})
+                              {a: n for n, a in pinned.items() if a in sites}, stack_passed)
 
 
 # A recursive version gets far fewer steps: random arguments recurse for as long as they are let, and each call
@@ -540,9 +541,7 @@ class Pair:
         targets = self.callees | set(callees)
         kw = dict(protect=self.code_ranges, fixed=self.fixed, readonly=self.readonly, count_visits=count_visits,
                   floats=self.floats, never_returns=self.ends.stops_at if self.ends else None,
-                  refused=self.target_refusal,
-                  # Apple arm64 packs stack arguments (float_layout says random testing doesn't read them).
-                  stack_slots=contract.abi_of(self.original) != contract.APPLE_ARM64)
+                  refused=self.target_refusal, stack_layout=self.stack_layout)
         if any(self.recursive):
             kw.update(max_insns=RECURSIVE_STEPS, max_calls=RECURSIVE_CALLS)
         ra = replay.execute(self.arch, self.segments, self.entry, sc, callees, targets, **kw)
@@ -652,6 +651,18 @@ class Pair:
             if why:
                 return f"{side}: {why}"
         return ""
+
+    @property
+    def stack_layout(self) -> str:
+        """How random testing reads undeclared stack arguments (replay.execute's stack_layout). Apple arm64 packs
+        them, so from the stack pointer byte by byte (PACKED), and only when the C passes nothing on the stack
+        itself: otherwise the build may lay the C's own stack arguments out the Linux way (build.Unsupported),
+        and the same bytes would mean different arguments (a false counterexample, test_apple_abi E2C). Each
+        such call is then in float_layout's `blind`, so there is no TESTED without the comparison."""
+        if contract.abi_of(self.original) != contract.APPLE_ARM64:
+            return replay.SLOTS
+        passes = self.floats.stack_passed if self.floats is not None else bool(build.apple_abi_problem(self.rec.ir))
+        return replay.NOT_READ if passes else replay.PACKED
 
     @property
     def float_blind(self) -> str:
