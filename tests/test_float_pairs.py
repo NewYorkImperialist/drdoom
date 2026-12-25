@@ -29,6 +29,8 @@ from tests import realrun
 from tests import test_float_sleigh_fixes as tf
 from tests.helpers import TARGETS, original
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 RLIMIT = 100_000_000
 X86, ARM = "x86_64-elf", "aarch64-macho"
 NI = "__attribute__((noinline)) "

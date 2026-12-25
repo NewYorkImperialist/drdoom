@@ -25,6 +25,8 @@ from drdoom.equiv import BOUNDED, COUNTEREXAMPLE, PROVEN, UNSUPPORTED
 from drdoom.symex import Signature as S
 from tests.helpers import _pair, original, prove, prove_and_replay
 
+pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
+
 H = "#include <stdint.h>\n#include <stddef.h>\n"
 ELF = ["x86_64-elf", "aarch64-elf"]
 OK = (PROVEN, BOUNDED)
