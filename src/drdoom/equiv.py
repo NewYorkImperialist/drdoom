@@ -1587,7 +1587,8 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     that return twice, callees that break the calling convention): such a call makes the verdict UNSUPPORTED.
     tail_rax: tail-call target -> whether it may return the RAX its jumper left (x86-64, verify.Pair: asked
     after call_refusal for that target); RAX at such a tail call is then compared as the return value.
-    tail_assumed: tail-call target -> the certificate line saying why the proof assumes A17 of it, or None
+    tail_assumed: tail-call target -> the certificate lines saying why the proof assumes A17 of it (and of the
+      targets its own tail calls reach), or None
     (verify.Pair: asked after call_refusal for that target). A PROVEN or BOUNDED result whose paths reach such
     a target states A17, lists the lines (Result.tail_assumed, the certificate header) and is labelled.
 
@@ -2057,12 +2058,17 @@ def _relaxations(assume: list[z3.BoolRef], twins: list[tuple[list[z3.BoolRef], l
 
 
 def _tail_assumed(paths: list[PathResult], tail_assumed) -> list[str]:
-    """The A17 lines (check's tail_assumed) of the constant tail-call targets some path reaches."""
+    """The A17 lines (check's tail_assumed: a target's lines, those of the targets reached through its own tail
+    calls included) of the constant tail-call targets some path reaches."""
     if tail_assumed is None:
         return []
     targets = sorted({p.events[-1].target.as_long() for p in paths
                       if p.kind == "tailcall" and p.events and z3.is_bv_value(p.events[-1].target)})
-    return [line for t in targets if (line := tail_assumed(t))]
+    lines: list[str] = []
+    for t in targets:
+        got = tail_assumed(t) or []
+        lines += [got] if isinstance(got, str) else list(got)
+    return list(dict.fromkeys(lines))
 
 
 def tail_entry_label(tails: list[str]) -> str:

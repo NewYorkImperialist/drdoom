@@ -260,8 +260,9 @@ class Pair:
         self._targets: dict[tuple[int, bool], str | None] = {}
         self._names: dict[int, list[str]] | None = None
         self._rax_kept: set[int] = set()            # tail-call targets that may return their jumper's RAX
-        self._a17: dict[int, str] = {}              # tail-call targets accepted under A17: the certificate line
-        self._borrow_busy: set[int] = set()
+        self._a17: dict[int, list[str]] = {}        # tail-call targets accepted under A17: certificate lines
+        self._borrow_frames: list = []              # the tail-target checks under way: (address, state)
+        self._borrow_uncached = False               # the last _borrow_refusal answer rests on a check under way
 
     def call_refusal(self, addr: int, tail: bool = False) -> str | None:
         """Why the prover can't model a direct call to `addr` in the original binary, or None (equiv.check's
@@ -281,9 +282,14 @@ class Pair:
         key = (addr, tail)
         if key not in self._refusals:
             why = self._entry_refusal(addr)
+            self._borrow_uncached = False
             if why is None and tail:
                 why = self._borrow_refusal(addr)
+            if self._borrow_uncached:
+                return why              # depends on a tail-target check still under way (_borrow_refusal)
             self._refusals[key] = why
+        elif tail and self._refusals[key] is None and self._borrow_frames and addr in self._a17:
+            self._borrow_frames[-1][1]["lines"].extend(self._a17[addr])    # what an enclosing check rests on
         return self._refusals[key]
 
     def target_refusal(self, addr: int, jump: bool) -> str | None:
@@ -434,48 +440,89 @@ class Pair:
                borrow_ni.code_hash(code, parts))
         hit = _BORROW_CACHE.get(key)
         if hit is None:
-            if addr in self._borrow_busy:
-                return None         # a cycle of tail calls: each link is checked on its own
-            self._borrow_busy.add(addr)
+            busy = [a for a, _ in self._borrow_frames]
+            if addr in busy:
+                # A cycle of tail calls: the jump back is taken as a call to a C function here, and the check
+                # of `addr` itself decides. Every check started since then depends on that answer, so none of
+                # them is kept (reviewer F3: one cached as accepted would outlive a refused `addr`).
+                for _, fr in self._borrow_frames[busy.index(addr) + 1:]:
+                    fr["cond"] = True
+                self._borrow_uncached = True
+                return None
+            frame = {"lines": [], "cond": False}
+            self._borrow_frames.append((addr, frame))
             try:
-                hit = self._borrow_check(addr, code, parts, sig, nargs, csig, limits, kept_ok)
+                out, kept = self._borrow_check(addr, code, parts, sig, nargs, csig, limits, kept_ok)
             finally:
-                self._borrow_busy.discard(addr)
-            _BORROW_CACHE[key] = hit
-        out, kept = hit
+                self._borrow_frames.pop()
+            # The A17 lines this answer rests on: the target's own (a function entry the refuter could not
+            # settle) and those of the targets its own tail calls reach (reviewer F2: a wrapper `jmp T` around
+            # a T taken under A17 is exact itself, but rests on A17 for T).
+            lines = []
+            if out.verdict != borrow_ni.DEPENDS:
+                if entry and not out.exact:
+                    why = out.why or "the check left paths or frame bytes out"
+                    lines.append(f"{shown_name(entry, addr)} at {addr:#x} ({len(code)} bytes, sha256 "
+                                 f"{borrow_ni.code_hash(code, parts)}): the check of its leftovers was not "
+                                 f"conclusive ({why})")
+                via = shown_name(entry, addr) if entry else f"{addr:#x}"
+                lines += [ln if " (reached through " in ln else f"{ln} (reached through a tail call from {via})"
+                          for ln in frame["lines"]]
+            hit = (out, kept, tuple(dict.fromkeys(lines)))
+            self._borrow_uncached = frame["cond"]
+            if not frame["cond"]:
+                _BORROW_CACHE[key] = hit
+        out, kept, lines = hit
         if kept:
             self._rax_kept.add(addr)    # compared at the tail call (equiv.check's tail_rax)
         if out.verdict == borrow_ni.DEPENDS:
             return (f"the jump to {addr:#x} is taken for a tail call, but the code there is not a C function of what "
                     f"a call passes: {out.why}; the prover does not compare that")
-        if entry:
-            if not out.exact:
-                why = out.why or "the check left paths or frame bytes out"
-                self._a17[addr] = (f"{shown_name(entry, addr)} at {addr:#x} ({len(code)} bytes, sha256 "
-                                   f"{borrow_ni.code_hash(code, parts)}): the check of its leftovers was not "
-                                   f"conclusive ({why})")
-            return None
-        if out.verdict == borrow_ni.INDEPENDENT:
-            return None
-        return (f"the jump to {addr:#x} is taken for a tail call to code with no symbol, which may be a part of a "
-                "function split by the compiler (GCC's cold parts in a stripped binary) that uses values its "
-                "jumper left in registers, flags or stack no call passes; the check for that could not follow "
-                f"every path ({out.why})")
+        if not entry and out.verdict != borrow_ni.INDEPENDENT:
+            return (f"the jump to {addr:#x} is taken for a tail call to code with no symbol, which may be a part of "
+                    "a function split by the compiler (GCC's cold parts in a stripped binary) that uses values its "
+                    "jumper left in registers, flags or stack no call passes; the check for that could not follow "
+                    f"every path ({out.why})")
+        if lines:
+            self._a17[addr] = list(lines)
+            if self._borrow_frames:
+                self._borrow_frames[-1][1]["lines"].extend(lines)
+        return None
 
     def _borrow_check(self, addr, code, parts, sig, nargs, csig, limits, kept_ok):
         """(borrow_ni.Outcome, whether RAX is to be compared at the tail call): the check, and when the result
         differs only through the jumper's RAX where `kept_ok`, the check again with RAX compared."""
         from drdoom import borrow_ni
+        refused: list[tuple[int, str]] = []
+
+        def call_refusal(a, tail=False):
+            why = self.call_refusal(a, tail)
+            if why is not None:
+                refused.append((a, why))
+            return why
+
+        def check(**more):
+            refused.clear()
+            out = borrow_ni.check(self.arch, code, addr, sig, self.callee_sigs, **kw, **more)
+            if out.verdict == borrow_ni.UNDECIDED and refused:
+                # The target calls or jumps to code the prover refuses (a target of its own that depends on
+                # what it was left, say): no C function, so no A17 for it either.
+                a, why = refused[0]
+                return dataclasses.replace(out, verdict=borrow_ni.DEPENDS, why=f"it goes on to {a:#x}, and {why}")
+            return out
+
         kw = dict(parts=parts, nargs=nargs, variadic=bool(csig and csig.variadic),
                   rodata=list(self.original.rodata), readonly=self.readonly,
                   images=[(s.addr, s.addr + len(s.data)) for s in self.original.segments if s.data],
-                  call_refusal=self.call_refusal, ends=self.ends,
+                  call_refusal=call_refusal, ends=self.ends,
                   apple=getattr(self.original, "fmt", "elf") == "macho", tail_rax=self._rax_kept.__contains__,
                   limits=limits)
-        out = borrow_ni.check(self.arch, code, addr, sig, self.callee_sigs, **kw)
+        out = check()
         differs = str(out.stats.get("differs", ""))
-        if out.verdict == borrow_ni.DEPENDS and kept_ok and differs.startswith("return value"):
-            again = borrow_ni.check(self.arch, code, addr, sig, self.callee_sigs, share_rax=True, **kw)
+        # Only a difference through the jumper's RAX alone (reviewer L1: not one that also involves R11).
+        if (out.verdict == borrow_ni.DEPENDS and kept_ok and differs.startswith("return value")
+                and "(it depends on RAX, which its jumper left there" in out.why):
+            again = check(share_rax=True)
             if again.verdict == borrow_ni.INDEPENDENT or (again.verdict == borrow_ni.UNDECIDED and limits.cuts_ok):
                 return again, True
             return again, False

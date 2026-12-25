@@ -180,3 +180,38 @@ def test_target_returning_rax_after_a_void_callee_is_refused():
         assert out.verdict == borrow_ni.DEPENDS and "callee's result" in out.why, (refute, out)
     out = tail_target(X86_64, code, ret_bytes=4, refute=True)
     assert out.verdict == borrow_ni.INDEPENDENT and not out.exact, out
+
+
+def test_a17_carries_through_a_wrapper():
+    """Reviewer F2: u is a plain wrapper (`jmp t`), exact by itself, but t (a loop) is taken under A17. A proof
+    of f, which jumps to u, rests on A17 for t: it says so, with t's line marked as reached through u."""
+    fmt = "x86_64-elf"
+    src = (asm_fn(fmt, "t", LOOP[fmt]) + asm_fn(fmt, "u", " jmp t\\n")
+           + asm_fn(fmt, "f", JUMP[fmt].replace("{t}", "u")))
+    img = original(src, fmt)
+    rec = "long u(long);\nlong f(long x) { return u(x + 1); }\n"
+    sigs = {img.symbols["u"]: S(8, [8]), img.symbols["t"]: S(8, [8])}
+    res, _, fuzz = prove_and_replay(img, "f", rec, S(8, [8]), sigs, ["u"], fuzz=30)
+    assert not fuzz, fuzz
+    assert res.verdict == equiv.PROVEN, (res.verdict, res.reason)
+    assert len(res.tail_assumed) == 1 and res.tail_assumed[0].startswith("t at 0x"), res.tail_assumed
+    assert res.tail_assumed[0].endswith("(reached through a tail call from u)"), res.tail_assumed
+    assert res.relaxed == [equiv.tail_entry_label(res.tail_assumed)], res.relaxed
+
+
+def test_a_cycle_of_tail_calls_leaves_no_stale_acceptance():
+    """Reviewer F3: t jumps to u, u jumps back to t, and t returns R11 on the other branch. Checking t checks u
+    with the jump back to t taken unchecked; t is refused, and u must not stay accepted for a later jump."""
+    fmt = "x86_64-elf"
+    src = (asm_fn(fmt, "t", " test %edi, %edi\\n jne u\\n mov %r11, %rax\\n ret\\n")
+           + asm_fn(fmt, "u", " xor %edi, %edi\\n jmp t\\n")
+           + asm_fn(fmt, "f", " lea 1(%rdi), %rdi\\n jmp t\\n")
+           + asm_fn(fmt, "g", " lea 1(%rdi), %rdi\\n jmp u\\n"))
+    img = original(src, fmt)
+    sigs = {img.symbols["u"]: S(8, [8]), img.symbols["t"]: S(8, [8])}
+    for name in ("f", "g"):
+        rec = f"long {'t' if name == 'f' else 'u'}(long);\nlong {name}(long x) {{ return " \
+              f"{'t' if name == 'f' else 'u'}(x + 1); }}\n"
+        res, _, _ = prove_and_replay(img, name, rec, S(8, [8]), sigs, ["t" if name == "f" else "u"], fuzz=0)
+        assert res.verdict == equiv.UNSUPPORTED and "not a C function" in res.reason, (name, res.verdict, res.reason)
+        assert name == "f" or "it goes on to" in res.reason, res.reason
