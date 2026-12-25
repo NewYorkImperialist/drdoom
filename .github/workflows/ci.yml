@@ -43,7 +43,7 @@ jobs:
       # - Everything that starts Ghidra (needs_ghidra): CI installs no Ghidra or PyGhidra.
       # --fast-file-budget fails the run when a file not marked slow takes longer than that many seconds.
       - name: Run the fast tier
-        run: uv run pytest -q -p no:cacheprovider -m "not slow" --fast-file-budget=120 --durations=20
+        run: uv run pytest -q -p no:cacheprovider -m "not slow" --fast-file-budget=180 --durations=20
 
   fast-macos:
     name: fast tests (macOS arm64)

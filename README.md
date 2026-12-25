@@ -1280,7 +1280,7 @@ them next to clang in `/usr/lib/llvm-<N>/bin`, where DrDoom looks.
 CI (`.github/workflows/ci.yml` and `slow.yml`) runs on Ubuntu with Ubuntu's clang, lld, LLVM tools, z3 and
 bubblewrap, and without Ghidra, so Mach-O tests (macOS only) and tests that start Ghidra skip there.
 A manual run of `ci.yml` can add the fast tier on macOS. The fast job fails if a test file outside
-the slow tier takes more than 120 seconds (`--fast-file-budget`), so mark a new file slow if it takes
+the slow tier takes more than 180 seconds (`--fast-file-budget`), so mark a new file slow if it takes
 more than about a minute. The nightly run skips itself when nothing was committed that day.
 
 Shards are whole files, balanced by the seconds per file in `tests/durations.json`. A new slow file
