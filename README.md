@@ -357,20 +357,26 @@ certificates. The certificate's header holds the sha256 of the original function
 `recheck.py --code-a`, `--code-b` and `--source` can tie it to the code it is about. In the
 certificate each assumption is a named assertion (`assume_A3_RDI` and so on), and the one
 unnamed assertion is the question. Where the proof places the C's own sections symbolically
-(A16), `recheck.py` rebuilds that assumption from the header's `; A16` lines, and with
-`--object` recomputes those lines from DrDoom's build files.
+(A16), `recheck.py` rebuilds that assumption from the header's `; A16` lines, and recomputes
+those lines from DrDoom's build files: from certificate format 3 DrDoom copies them next to
+the certificate as `<stem>.o` and `<stem>.own.elf` (before that, give them with `--object`).
 
 A pass shows that the solvers give the answers the files claim. It doesn't show that the
 files hold the question DrDoom asked about this code: a set someone edited to add an
-assumption, or to change the question, still passes. Some edits also get past checks meant
-to catch them. The link file's lemma instances (see below) are not checked against the value
-widths their lemmas declare, so a lemma that holds only for 1-bit values can be applied to
-32-bit ones. The loop bound and the use of the recursion rule are written only in comment
-lines, so deleting those lines (and the recursion file) turns BOUNDED into PROVEN, or
-makes a recursive proof look like an ordinary one, without the side conditions it rests
-on. In an output folder, `report.json` can point a function at another function's
-certificate. And `--object` compares the placement lines
-loosely, while the build files it needs stay in DrDoom's temporary build folder.
+assumption, to change the question or to rename its symbols still passes (recheck says so in
+every run). From certificate format 3 the loop bound and the use of the recursion rule are
+stated in the query as well as in header lines, so deleting those lines fails. The paths cut
+at the bound are named by a defined symbol (`drdoom_cut_K<k>`). A BOUNDED claim about the
+original also names the guard it rests on (`drdoom_cutB_K<k_b>` and `drdoom_within_K<K'>`),
+and its `<name>.feasible.smt2` must ask for exactly that pair. A call of the function to itself
+has symbols of its own (`self<k>_ret`, ...). A recursive call whose results the query never
+reads leaves no such symbol, and then only the header line marks the rule. In a format-2 set
+both are comment lines alone: deleting them (and the recursion file) turns BOUNDED into PROVEN
+or makes a recursive proof look like an ordinary one, and recheck says so for such sets. Other
+header lines are still comments that nothing in the query backs: the `; never returns` lines
+(A12, A18), the floating-point lines (A13), the A17 lines and the `; ASSUMES` lines. Deleting
+them from every file of a set passes; in an output folder, `report.json` catches deleted
+`; ASSUMES` lines as long as it is unedited.
 
 Before solving, DrDoom rewrites bit-vector arithmetic into a canonical linear form,
 so two adder trees that compute the same sum in a different order become the same
@@ -385,13 +391,14 @@ sit next to it, and the rewriting is checked rather than taken on trust:
 | `<name>.lemmas.smt2` | One small lemma per rewrite, each in its own `(push)`/`(pop)` block. | `unsat` for every block |
 | `<name>.link.smt2` | An instance of each lemma, its variables bound to terms of the query, from which every assertion of `<name>.smt2` follows from those of `<name>.original.smt2` (see below). | Not a query: `recheck.py` checks it |
 | `<name>.assumptions.smt2` | The certificate's assumptions alone, named as in `<name>.smt2`. | `sat`: the assumptions don't contradict each other, so the `unsat` doesn't come for free |
-| `<name>.feasible.smt2` | Only when unrolling cut paths at the loop bound but no input reaches them (the verdict is then PROVEN, and the header says `; UNROLLED:`): the queries that show it, one block each. | `unsat` for every block |
+| `<name>.feasible.smt2` | The queries a bound rests on, one block each. Written when unrolling cut paths at the loop bound but no input reaches them (the verdict is then PROVEN, and the header says `; UNROLLED:`), and for a BOUNDED claim about the original whose recovered C was cut at its own bound (no input within the bound reaches a cut path of the recovered C). From format 3 it carries the certificate's sha256 lines, and each block asks for exactly the paths the query names: `drdoom_cut_K<k>`, or for the BOUNDED guard the pair `drdoom_cutB_K<k_b>`, `drdoom_within_K<K'>`. | `unsat` for every block |
 | `<name>.recursion.smt2` | Only for a proof that treats recursive calls as calls of the original: the side conditions that makes necessary, and the stripping lemmas they rest on, one block each. It adds premises rather than standing in for the main query, so it is tied to the certificate by its header, code hashes and named assumptions. | `unsat` for every block |
+| `<stem>.o`, `<stem>.own.elf` | From format 3, only for a proof that places the C's own sections symbolically (A16): the compiled C and the C linked with its sections moved, copied from DrDoom's build folder. The header's `; A16` lines hold their sha256, and `recheck.py` recomputes those lines from them. | Not queries: binary build files |
 | `<name>.pairs.smt2` | Only when the whole query ran out of its work budget and was then proven one path pair at a time: the shared assumptions once, then one `(push)`/`(pop)` block per pair of paths (the parts of the query's final `or`, in order). A pair too hard to prove whole is proven one compared part at a time: one block per part, then one block asserting the pair and the negation of its parts' `or` (the parts cover the pair). | `unsat` for every block |
 
 ```bash
 z3 clamp.smt2                         # unsat
-z3 clamp.lemmas.smt2 | sort | uniq -c # "46 unsat", and nothing else
+z3 clamp.lemmas.smt2 | sort | uniq -c # "49 unsat", and nothing else
 uv run python spike/recheck/recheck.py examples/   # every file of every example
 ```
 
@@ -824,10 +831,13 @@ Certificates refer to "the assumptions in drdoom/equiv.py": that file's docstrin
 them, numbered A1-A18, in the prover's own terms (A17 and A18 are listed only when a proof
 uses them). Those that apply to an architecture are the ones a proof for it rests on: arm64
 proofs leave out A5 and the x86-64 parts of the others, and x86-64 proofs the arm64 parts. The
-certificate file names only some of them: each assumption it asserts (`assume_A2_*`,
-`assume_A3_*`, `assume_A5_DF`, `assume_A16_*`), and in its header the uses of A12, A17 and A18
-(one line per callee or target), A13 (floating point), A15 (recursion), A16 (placement) and each
-labelled relaxation (`; ASSUMES` lines). The others hold for every proof.
+certificate file names only some of them. It asserts some as named assertions: `assume_A2_*`,
+`assume_A3_*`, `assume_A5_DF`, `assume_A16_*`, the read-only data (`assume_rodata_*`) and, from
+format 3, the loop bound (`assume_cut_K*`, and a guard's `assume_cutB_K*` and `assume_within_K*`).
+Its header names the uses of A12, A17 and A18 (one line per callee or target), A13 (floating
+point), A15 (recursion), A16 (placement) and each labelled relaxation (`; ASSUMES` lines). The
+others (A1, A4, A6-A11, A14) apply to every proof for its architecture and are not named in
+the file.
 
 The proof is about the recovered C **as compiled by clang with the recorded
 flags**. A different compiler, different flags, or undefined behavior that another

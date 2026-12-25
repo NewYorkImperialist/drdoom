@@ -36,8 +36,9 @@ different calls, different memory outside the function's own stack frame, or dif
 callee-saved registers (see [What "equivalent" means](../README.md#what-equivalent-means)).
 
 `unsat` means no such state exists, so the two versions are equivalent under the assumptions
-listed in `verdict.json` (A1-A15, without A5 on arm64, which is about the x86-64 direction flag;
-the file header points to `drdoom/equiv.py`, where they are defined). In the certificate each
+listed in `verdict.json` (A1-A16, without A5 on arm64, which is about the x86-64 direction flag;
+A17 and A18 are listed only for a proof that uses them; the file header points to
+`drdoom/equiv.py`, where they are defined). In the certificate each
 assumption is a named assertion (`(! ... :named assume_A3_RDI)` and so on), and the one unnamed
 assertion is the question. `<name>.assumptions.smt2` holds the assumptions alone and is `sat`:
 they don't contradict each other, so the `unsat` isn't for free. `sat` means one does exist. The solver can
@@ -45,12 +46,17 @@ print it with `(get-model)`, and `verdict.json` records it with the emulator rep
 confirmed it.
 
 The comment lines at the top of each file also record what the answer is about and what it was
-obtained with: the certificate format (`; drdoom certificate format 2`), the sha256 of the original
+obtained with: the certificate format (`; drdoom certificate format 3`), the sha256 of the original
 and of the recompiled function's bytes and of the recovered C (`<name>.c` after its one-line
 comment), the z3 version and work budget (`; Asked of z3 ...`), the clang that recompiled the C and
 its flags (`; recompiled with: ...`), and the drdoom version and compiler sandbox (`; drdoom ...,
 compiler sandbox: ...`). In the flags, `<clang resource dir>/include` stands for the folder of
 clang's own headers on the machine that built the examples.
+
+The three proofs place the recompiled C's own sections symbolically (assumption A16: the proof
+holds wherever a linker may put them), so each folder also holds the build files the header's
+`; A16` lines come from: `<name>.o`, the compiled C, and `<name>.own.elf`, the C linked with its
+sections moved. `spike/recheck` recomputes those lines from them.
 
 ## The four examples
 
@@ -66,7 +72,7 @@ clang's own headers on the machine that built the examples.
   function's vector result registers ...)", and the certificate header carries the matching
   `; ASSUMES (not checked): ...` lines. DrDoom rewrote the sums into a canonical form before asking
   the solver, so more files sit next to the certificate:
-  - `z3 examples/header_sum/header_sum.lemmas.smt2 | sort | uniq -c` prints `164 unsat` and
+  - `z3 examples/header_sum/header_sum.lemmas.smt2 | sort | uniq -c` prints `167 unsat` and
     nothing else. Each block proves one rewrite step, so you don't have to trust the rewriting.
   - `header_sum.link.smt2` ties the rewritten query to the original: an instance of each lemma,
     from which every assertion of the certificate follows from those of the original. It is not a
@@ -78,7 +84,12 @@ clang's own headers on the machine that built the examples.
 - **str_len.** A strlen-like loop. BOUNDED with K = 8 means: equal on every input on which each
   loop runs at most 8 iterations (no instruction runs more than 9 times), here every string of up
   to 8 characters. Paths that go past the
-  bound are left out of the query, and the file header says so.
+  bound are left out of the query, and the file header says so. The query also names them: the
+  assumption `assume_cut_K8` defines a fresh symbol `drdoom_cut_K8` as those paths' conditions,
+  which adds no fact but puts the bound into the query itself. The claim is about the original's
+  loop, so it also rests on `str_len.feasible.smt2` (`unsat`): no input on which the original
+  stays within the bound takes the recovered C past its own bound. That query asks for the pair
+  `drdoom_cutB_K8` and `drdoom_within_K8`, defined in the main query the same way.
 - **clamp-counterexample.** The same `clamp` with a planted off-by-one (`<=` where the original
   has `<`). z3 says `sat`. The input in `verdict.json` is `value = low = 10`, `high = 0`: the
   original returns `high` (`0`), the recovered C returns `low` (`10`). DrDoom
@@ -86,7 +97,8 @@ clang's own headers on the machine that built the examples.
   In a real run this input goes back to the model for repair.
 
 `clamp` and `str_len` come with the same companion files (the lemmas and the original are
-`unsat`, and fast; the assumptions are `sat`). See [Certificates](../README.md#certificates) for
+`unsat`, and fast; the assumptions are `sat`; for `clamp`, `z3 clamp.lemmas.smt2` prints
+`49 unsat`, for `str_len` `129 unsat`). See [Certificates](../README.md#certificates) for
 what each file is.
 
 ## Rebuilding
