@@ -451,4 +451,11 @@ def test_f4_what_machines_run_differently_is_never_tested(tmp_path, case):
     target, src, rec = F4_E2E[case]
     f = verdict(target, src, rec, tmp_path)
     assert f["verdict"] == pipeline.UNKNOWN, (f["verdict"], f["detail"])
+    if f["fuzz"] is None:
+        # The decode check stops it first (LLVM reads f3 0f 1e c8 as rdsspd where Ghidra reads a NOP): random
+        # testing, which runs the code as Ghidra reads it, never runs, which is as good (no TESTED either).
+        assert case == "rdsspd-x86_64-elf", f["detail"]
+        assert "not tested: random testing runs the code as Ghidra reads it" in f["detail"] \
+            and "rdsspd" in f["detail"], f["detail"]
+        return
     assert f["fuzz"]["system"] and "the emulator is one of them" in f["detail"], f["detail"]
