@@ -387,3 +387,22 @@ def test_r5_a_run_past_the_provers_limit_says_nothing():
     assert run.emulator_limit and "undeclared stack-argument slots" in run.emulator_limit, (run.emulator_limit,
                                                                                               run.error)
     assert replay.inconclusive_reason(run, run) is not None
+
+
+# ------------------------------------------------------------------------------------------- tail calls
+# The rewrite tail-calls g (it passes only register arguments): its callee then loads the function's own incoming
+# stack arguments, which are compared with what the original stored for the call (as the prover does: eb.stack_at).
+G10 = ("__attribute__((noinline)) int g(int a, int b, int c, int d, int e, int f, int g, int h, int j, int k)"
+       " { return a + b + c + d + e + f + g + h + j * 100 + k; }\n")
+G8_C = "int g(int, int, int, int, int, int, int, int);\nint f(int x) { return g(0, 0, 0, 0, 0, 0, 0, 0); }\n"
+TAIL_C = {"x86_64-elf": "int g(int, int, int, int, int, int);\nint f(int x) { return g(0, 0, 0, 0, 0, 0); }\n",
+          "aarch64-elf": G8_C}
+UNDECIDED_ANY = {**UNDECIDED, "aarch64-macho": UNDECIDED["aarch64-elf"]}
+
+
+@pytest.mark.parametrize("target", sorted(TAIL_C))
+def test_t4_a_rewrite_that_tail_calls_is_compared(target):
+    orig = G10 + ("int f(int x) { " + UNDECIDED_ANY[target] + " return g(0, 0, 0, 0, 0, 0, 0, 0, x, x + 1); }\n")
+    res, rep = fuzz(target, orig, TAIL_C[target], Signature(4, [4]), ("g",))
+    assert res.verdict == equiv.UNSUPPORTED, (res.verdict, res.reason)
+    assert not rep.ok and any("(undeclared)" in d for d in rep.failure), rep.to_dict()
