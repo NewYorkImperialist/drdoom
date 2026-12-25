@@ -101,3 +101,39 @@ def test_h1_a_tail_call_against_a_call_is_not_tested(tmp_path):
                  analyze=fake_analyze(img, ["f"], calls={"f": ["g"]}, data={"f": ["one"]}), options=OPTIONS)
     (f,) = [fn for fn in json.loads((out / "report.json").read_text())["functions"] if fn["orig_name"] == "f"]
     assert f["verdict"] != pipeline.TESTED, (f["verdict"], f["detail"])
+
+
+# ------------------------------------------------------------------------------------------- H3
+# 0.0 / 0.0 raises invalid (MXCSR bit 0) on hardware; the original returns x + 1 + that bit (43 for 41 on hardware,
+# 42 in the emulator: scripts/stmxcsr_native.c).
+DIV00 = "xorpd xmm1, xmm1\\ndivsd xmm1, xmm1\\n"
+STMXCSR = X + PMADDWD + DIV00 + ("sub rsp, 8\\nstmxcsr [rsp]\\nmov eax, [rsp]\\nadd rsp, 8\\nand eax, 1\\n"
+                                 "lea eax, [rdi+rax+1]\\nret\\n")
+SSE_FLAG_READS = {"stmxcsr [rsp]": "0fae1c24", "vstmxcsr [rsp]": "c5f8ae1c24", "fxsave [rsp]": "0fae0424",
+                  "fxsave64 [rsp]": "480fae0424", "xsave [rsp]": "0fae2424", "xsave64 [rsp]": "480fae2424",
+                  "xsaveopt [rsp]": "0fae3424", "xsavec [rsp]": "0fc72424"}
+SSE_FLAG_WRITES = {"ldmxcsr [rsp]": "0fae1424", "vldmxcsr [rsp]": "c5f8ae1424", "fxrstor [rsp]": "0fae0c24",
+                   "fnstsw ax": "dfe0", "fnstenv [rsp]": "d93424", "divsd xmm1, xmm1": "f20f5ec9"}
+
+
+def test_h3_reads_of_the_sse_flags_are_recognised():
+    for text, code in SSE_FLAG_READS.items():
+        found = replay.machine_instruction(X86_64, 0x1000, bytes.fromhex(code))
+        assert found and found.endswith(replay.SSE_FLAGS), (text, found)
+    for text, code in SSE_FLAG_WRITES.items():
+        assert replay.machine_instruction(X86_64, 0x1000, bytes.fromhex(code)) is None, text
+    assert replay.SSE_FLAGS in replay.ONE_MACHINE
+
+
+def test_h3_a_read_of_the_sse_flags_stops_every_run():
+    res, rep = fuzz("x86_64-elf", asm_fn("f", STMXCSR), INC, Signature(4, [4]))
+    assert res.verdict == equiv.UNSUPPORTED, (res.verdict, res.reason)
+    assert rep.machine == rep.runs == 60 and not rep.enough, rep.to_dict()
+    assert replay.SSE_FLAGS in rep.machine_detail, rep.machine_detail
+
+
+@pytest.mark.slow
+def test_h3_a_read_of_the_sse_flags_is_not_tested(tmp_path):
+    f = verdict("x86_64-elf", asm_fn("f", STMXCSR), INC, tmp_path)
+    assert f["verdict"] == pipeline.UNKNOWN, (f["verdict"], f["detail"])
+    assert "the emulator is one of them" in f["detail"] and replay.SSE_FLAGS in f["detail"], f["detail"]

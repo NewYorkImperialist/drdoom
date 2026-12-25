@@ -187,8 +187,11 @@ def test_float_argument_to_a_callee_is_compared():
 
 
 def test_x86_mxcsr_starts_at_its_default():
+    # Read from the run's state: a stmxcsr would stop the run (review H3, test_replay_holes2).
+    run = _run_x86("  ret\n", {})
+    assert run.error is None and run.fp_exit[0] == 0x1F80 & 0xFFC0 and run.flags_exit == 0, run
     run = _run_x86("  stmxcsr dword ptr [rsp-8]\n  mov eax, dword ptr [rsp-8]\n  ret\n", {})
-    assert run.error is None and run.regs["RAX"] & 0xFFFFFFFF == 0x1F80, run
+    assert run.machine and replay.SSE_FLAGS in run.machine, run
 
 
 def test_float_registers_get_varied_values():

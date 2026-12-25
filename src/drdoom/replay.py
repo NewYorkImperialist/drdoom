@@ -1794,6 +1794,12 @@ _MACHINE_VALUE = ("machine state the emulator gives its own value for (an id, a 
                   "descriptor), not the hardware's")
 _PRIVILEGED = ("a privileged or system instruction: in a user program it faults or changes the machine for the "
                "code after it, and the emulator runs it as the kernel")
+# Review H3: Unicorn (QEMU 5.0) keeps the exception flags SSE arithmetic raises in its softfloat state and never
+# merges them into MXCSR, so a store of MXCSR (stmxcsr, fxsave, xsave*) after a division by zero gives the
+# default 0x1F80 where hardware gives the flag set. Flags written by ldmxcsr / fxrstor, and the x87 status word,
+# it does keep (exc_flags).
+SSE_FLAGS = ("a read of the SSE exception flags (it stores MXCSR): the emulator never sets them from SSE "
+             "arithmetic, hardware does, so the code reads another value there")
 # x86 instructions by Ghidra's mnemonic (pypcode disassembly). Not here: those that fault in the emulator as on
 # hardware (ud2, int3, hlt, which stops the run unreturned), and the fences, pause and prefetches.
 _X86_MACHINE = {
@@ -1811,9 +1817,11 @@ _X86_MACHINE = {
         "VMCLEAR", "VMFUNC", "VMRUN", "VMLOAD", "VMSAVE", "VMMCALL", "CLGI", "STGI", "SKINIT", "HRESET",
         "PTWRITE", "ENQCMD", "ENQCMDS", "SENDUIPI", "UIRET", "CLUI", "STUI", "TESTUI", "RSM", "LKGS", "ERETU",
         "ERETS", "POPF", "POPFD", "POPFQ", "LFS", "LGS", "LSS", "INCSSPD", "INCSSPQ", "RSTORSSP", "SAVEPREVSSP",
-        "WRSSD", "WRSSQ", "WRUSSD", "WRUSSQ", "SETSSBSY", "CLRSSBSY", "XSAVE", "XSAVE64", "XSAVEC", "XSAVEC64",
-        "XSAVEOPT", "XSAVEOPT64", "XSAVES", "XSAVES64", "XRSTOR", "XRSTOR64", "XRSTORS", "XRSTORS64"),
+        "WRSSD", "WRSSQ", "WRUSSD", "WRUSSQ", "SETSSBSY", "CLRSSBSY", "XSAVES", "XSAVES64", "XRSTOR", "XRSTOR64",
+        "XRSTORS", "XRSTORS64"),
         _PRIVILEGED),
+    **dict.fromkeys(("STMXCSR", "VSTMXCSR", "FXSAVE", "FXSAVE64", "XSAVE", "XSAVE64", "XSAVEC", "XSAVEC64",
+                     "XSAVEOPT", "XSAVEOPT64"), SSE_FLAGS),
 }
 # An operand naming a segment, control or debug register (mov to or from one, push / pop of one). A segment
 # override in a memory operand (`FS:[0x28]`, the stack protector) is not one.
@@ -1831,7 +1839,7 @@ PAC = ("pointer authentication: the emulator runs it with the keys off, as no-op
 PAC_RETURN = ("return-address signing that does not pair up: the emulator runs it with the keys off, as no-ops; "
               "with the keys on (Linux on a PAuth core, Apple arm64e) the check traps or the return goes to a "
               "signed address and faults")
-ONE_MACHINE = frozenset({RESERVED_NOP, MTE, PAC, PAC_RETURN})
+ONE_MACHINE = frozenset({RESERVED_NOP, MTE, PAC, PAC_RETURN, SSE_FLAGS})
 _X86_REGISTER = re.compile(r"[A-Z][A-Z0-9]*")
 _A64_MTE = frozenset({"irg", "gmi", "addg", "subg", "subp", "subps", "stg", "stzg", "st2g", "stz2g", "stgp", "ldg",
                       "ldgm", "stgm", "stzgm"})
