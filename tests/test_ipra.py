@@ -15,13 +15,21 @@ register holds the callee's junk (or, for the result register, the callee's resu
     is labelled "result" when the two versions held different values in that register before the call.
 
 A register both versions set alike before the call needs no label.
+
+At a tail call the "clobber" case is refused instead (review-borrow-f B4, commit 2ea9bda): an argument register
+holding what an earlier call left there is a leftover for the tail-target check (borrow_ni), so a target with no
+known signature that reads it (hp reads RCX / x3 as its 4th parameter) is no C function of what the tail call
+compares. The check can't tell a value kept across g (-fipa-ra: equal, or labelled) from real junk g wrote
+there (review-borrow-f r1b: plain PROVEN, wrong on hardware), so it refuses both. The labelling tests use a
+plain call to hp; the tail-call shape is kept as a refusal test. (In the pipeline a tail target always has a
+signature from the C's call site, and then its declared arguments are compared outright.)
 """
 
 from __future__ import annotations
 
 import pytest
 
-from drdoom.equiv import PROVEN
+from drdoom.equiv import PROVEN, UNSUPPORTED
 from drdoom.symex import Signature as S
 from tests import realrun
 from tests.helpers import _pair, original, prove
@@ -55,6 +63,14 @@ KEEP_ARG = asm(["push %rbx", "lea (%rdi,%rdi,2), %rcx", "call g", "xor %edi, %ed
 REC_ARG = "void g(void); long hp(long, long, long, long);\n" \
           "long f(long a) {{ long x = a * {k}; g(); return hp(0, 0, 0, x); }}\n"
 
+# The same with hp called, not tail-called (`return hp(0, 0, 0, x) + 1;`), so hp is an ordinary call.
+KEEP_ARG_CALL = asm(["push %rbx", "lea (%rdi,%rdi,2), %rcx", "call g", "xor %edi, %edi", "xor %esi, %esi",
+                     "xor %edx, %edx", "call hp", "add $1, %rax", "pop %rbx", "ret"],
+                    ["stp x29, x30, [sp, #-16]!", "mov x29, sp", "add x3, x0, x0, lsl #1", "bl g", "mov x0, #0",
+                     "mov x1, #0", "mov x2, #0", "bl hp", "add x0, x0, #1", "ldp x29, x30, [sp], #16", "ret"])
+REC_ARG_CALL = "void g(void); long hp(long, long, long, long);\n" \
+               "long f(long a) {{ long x = a * {k}; g(); return hp(0, 0, 0, x) + 1; }}\n"
+
 # The same with x kept in the result register across the void g: `long x = a * 3; g(); return hq(x);`.
 KEEP_RET = asm(["push %rbx", "lea (%rdi,%rdi,2), %rax", "call g", "mov %rax, %rdi", "pop %rbx", "jmp hq"],
                ["stp x29, x30, [sp, #-16]!", "mov x29, sp", "add x0, x0, x0, lsl #1", "bl g",
@@ -73,18 +89,31 @@ def realdiff(orig, rec_c, callees):
 
 # ------------------------------------------------------------------ an argument register ("clobber")
 
-def run_arg(target, k):
-    orig = build(target, KEEP_ARG)
+def run_arg(target, k, tail=False):
+    orig = build(target, KEEP_ARG if tail else KEEP_ARG_CALL)
     sigs = {orig.symbols["g"]: S(0, [])}         # hp: pinned, no known signature
-    return orig, prove(orig, "f", REC_ARG.format(k=k), S(8, [8]), sigs, ["g", "hp"])
+    return orig, prove(orig, "f", (REC_ARG if tail else REC_ARG_CALL).format(k=k), S(8, [8]), sigs, ["g", "hp"])
 
 
 @targets
 def test_argument_kept_across_a_call_differs_on_hardware(target):
     """Ground truth: with the real g (which leaves RCX / x3 alone) the a*4 rewrite returns something else."""
-    orig = build(target, KEEP_ARG)
-    assert realdiff(orig, REC_ARG.format(k=4), ["g", "hp"]) is not None
-    assert realdiff(orig, REC_ARG.format(k=3), ["g", "hp"]) is None
+    for keep, rec in ((KEEP_ARG, REC_ARG), (KEEP_ARG_CALL, REC_ARG_CALL)):
+        orig = build(target, keep)
+        assert realdiff(orig, rec.format(k=4), ["g", "hp"]) is not None
+        assert realdiff(orig, rec.format(k=3), ["g", "hp"]) is None
+
+
+@targets
+@pytest.mark.parametrize("k", [3, 4])
+def test_argument_kept_across_a_call_into_a_tail_call_is_refused(target, k):
+    """hp tail-called with no known signature, reading RCX / x3, which holds what call 0 left there: refused
+    (review-borrow-f B4; see the module docstring). Until 2ea9bda k=4 was PROVEN with the "clobber" label and
+    k=3 plain PROVEN (both right here, since the real g leaves the register alone), but the same check passed
+    review-borrow-f's r1b, where g writes the register and the versions differ, as plain PROVEN."""
+    _, r = run_arg(target, k, tail=True)
+    reg = "RCX" if target.startswith("x86_64") else "x3"
+    assert r.verdict == UNSUPPORTED and f"depends on {reg}" in r.reason, (r.verdict, r.reason)
 
 
 @targets
@@ -129,6 +158,23 @@ def test_result_passed_on_by_ordinary_code_needs_no_label(target):
     """Compiled without interprocedural register allocation, and the same in both versions: RAX / x0 before g
     holds the same value in both, so no label."""
     src = "long g(void); long hq(long);\nlong f(long a) { return hq(g() + a); }\n"
+    callees = ("long G;\n__attribute__((noinline)) long g(void) { __asm__ volatile(\"\" ::: \"memory\"); return G; }\n"
+               "__attribute__((noinline)) long hq(long x) { __asm__ volatile(\"\" ::: \"memory\"); return x * 5; }\n")
+    orig = original(callees + src, target)
+    sigs = {orig.symbols["g"]: S(8, []), orig.symbols["hq"]: S(8, [8])}
+    r = prove(orig, "f", src, S(8, [8]), sigs, ["g", "hq"])
+    # hq is tail-called. Since 2ea9bda (review-borrow-f B4) the vector argument registers (and arm64 x8), which
+    # hold what g left there and are not compared at the tail call, are leftovers for the check of hq. hq leaves
+    # them as they are, so they reach f's caller, and only f's declared integer result says that caller does
+    # not read them: the refuter's answer is not exact, and hq is taken under A17, stated. No "result" label.
+    assert r.verdict == PROVEN, (r.verdict, r.reason)
+    assert len(r.relaxed) == 1 and "(hq)" in r.relaxed[0] and "assumption A17" in r.relaxed[0], r.relaxed
+
+
+@targets
+def test_result_passed_on_by_ordinary_code_needs_no_label_at_a_call(target):
+    """The same with hq called, not tail-called (no tail target to check): no label at all."""
+    src = "long g(void); long hq(long);\nlong f(long a) { return hq(g() + a) + 1; }\n"
     callees = ("long G;\n__attribute__((noinline)) long g(void) { __asm__ volatile(\"\" ::: \"memory\"); return G; }\n"
                "__attribute__((noinline)) long hq(long x) { __asm__ volatile(\"\" ::: \"memory\"); return x * 5; }\n")
     orig = original(callees + src, target)
