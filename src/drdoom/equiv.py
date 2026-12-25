@@ -162,8 +162,12 @@ Assumptions (part of the trusted base, recorded in every certificate):
       argument or x8 where it wouldn't be compared, and leave their result in the result register) also holds
       at depth, where the two values may differ; and neither version runs out of stack (the proof says nothing
       about how deep the stack gets). A function that calls itself in one version only has those calls executed
-      instead, up to the loop bound. A call that reaches either version's entry other than as a direct call
-      (through a function pointer, say) is refused.
+      instead, up to the loop bound. A call to either version's entry other than as a direct call is refused:
+      to a known address (a constant function pointer, say), or through a pointer read only from read-only data
+      (a const table of function pointers at a computed index) that can be either entry on some path. Assumed:
+      a call through a pointer not known at proof time (passed in, or loaded from writable memory or through a
+      pointer passed in) reaches neither version's entry; it is compared as an ordinary call (A4), as in
+      mutual recursion.
   A16. The recompiled C's own sections (its code, constants, string literals, jump tables and variables: one
       per output section of its link) may be anywhere a linker can put them, and the claim holds for every such
       placement (drdoom/placement.py; variables own<k>_<section>_shift, the distance from drdoom's address for
@@ -1699,11 +1703,22 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             break                       # the query would be too big for the solver: unroll less
         chosen = (k, ex_a, ex_b, paths_a, paths_b, named)
     k, ex_a, ex_b, paths_a, paths_b, named = chosen
-    if (ex_a.called | ex_b.called) & {a.base, b.base}:
+    # Either version's entry, as a call target: B's own code is placed symbolically (A16), so a pointer to it
+    # that B builds or reads from its own data is entry + own_text_shift.
+    entries_a = [z3.BitVecVal(a.base, 64), z3.BitVecVal(b.base, 64)]
+    entries_b = entries_a + ([z3.BitVecVal(b.base, 64) + placement.vars[placement.text]]
+                             if placement is not None and placement.text is not None else [])
+
+    def calls_an_entry(ex, entries) -> bool:
+        return bool(ex.called & {a.base, b.base}) or ex.may_call(entries)
+
+    if calls_an_entry(ex_a, entries_a) or calls_an_entry(ex_b, entries_b):
         # A call that reaches either version's entry (through a function pointer, a jump table, a register
         # loaded from data) but was not found by _calls_itself's sweep, or reaches the other version's entry:
         # taken for an ordinary callee it would get A4's "same arguments, same result", the rule A15 replaces
-        # because it is unsound for a self-call (loops-redteam R1).
+        # because it is unsound for a self-call (loops-redteam R1). A target that is no constant but is read
+        # from read-only data (a const table of handlers at a computed index) is refused when the solver can
+        # make it either entry (review-sysreg3-rest S1).
         return Result(UNSUPPORTED, "the function calls itself other than by a direct call to its own entry (through "
                       "a pointer, say); the recursion rule (A15) covers direct self-calls only",
                       seconds=time.monotonic() - t0)
@@ -1730,8 +1745,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                 rung_backstop = rung_backstop or ex_b2.backstop
                 break
             rung_backstop = rung_backstop or ex_b2.backstop
-            if not paths_b2 or len(paths_a) * len(paths_b2) > MAX_LOOP_PAIRS or \
-                    (ex_b2.called & {a.base, b.base}):
+            if not paths_b2 or len(paths_a) * len(paths_b2) > MAX_LOOP_PAIRS or calls_an_entry(ex_b2, entries_b):
                 break
             ex_b, paths_b, k_b = ex_b2, paths_b2, kb2
             orig_bound = _original_bound(assume, paths_a, ex_b.cuts, k, timeout_ms) if ex_b.cuts else (k, "", False, None)

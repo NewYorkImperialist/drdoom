@@ -115,6 +115,52 @@ def test_call_through_a_pointer_to_another_function_still_proves():
     assert r.verdict == PROVEN, (r.verdict, r.reason)
 
 
+# ---- review-sysreg3-rest S1: the same self-call through a const table of function pointers at a computed index
+# (`tbl[(n - 1) & 1](n - 1)`, the way an interpreter dispatches). The target is no constant, but read only from
+# read-only data, so the solver is asked whether it can be either version's entry.
+
+_BASE_CASE = bytes([0x48, 0x85, 0xFF, 0x75, 0x04, 0x48, 0x89, 0xE0, 0xC3])  # test rdi; jnz; mov rax, rsp; ret
+_ENTRY, _OTHER = (0x100000).to_bytes(8, "little"), (0x300000).to_bytes(8, "little")
+
+
+def _table_recursion(frame: int, before: str = "", base_case: bytes = _BASE_CASE) -> bytes:
+    return base_case + x86_asm(f"sub rsp, {frame}; {before}lea rdi, [rdi - 1]; mov eax, edi; and eax, 1; "
+                               f"call qword ptr [8*rax + {G}]; add rsp, {frame}; ret")
+
+
+@pytest.mark.parametrize("table", [_ENTRY + _OTHER, _OTHER + _ENTRY, _ENTRY + _ENTRY],
+                         ids=["entry-first", "entry-second", "entry-both"])
+@pytest.mark.parametrize("frames", [(8, 24), (8, 8)], ids=["different-frames", "same-code"])
+def test_self_call_through_a_read_only_table_is_not_proven(frames, table):
+    a, b = (_table_recursion(f) for f in frames)
+    r = check(X86_64, a, b, S(8, [8]), rodata=[(G, table)])
+    assert r.verdict == UNSUPPORTED and "calls itself" in r.reason, (r.verdict, r.reason)
+
+
+def test_self_call_through_a_read_only_table_after_a_call_is_not_proven():
+    """After a call the model reads memory outside the stack from the callee's memory effect, not from the
+    read-only data; the table is still the table."""
+    before = "push rdi; mov r11, 0x300000; call r11; pop rdi; "
+    a, b = (_table_recursion(f, before) for f in (8, 24))
+    r = check(X86_64, a, b, S(8, [8]), rodata=[(G, _ENTRY + _OTHER)])
+    assert r.verdict == UNSUPPORTED and "calls itself" in r.reason, (r.verdict, r.reason)
+
+
+def test_call_through_a_read_only_table_of_other_functions_still_proves():
+    no_sp = bytes([0x48, 0x85, 0xFF, 0x75, 0x04, 0x31, 0xC0, 0x90, 0xC3])     # mov rax, rsp -> xor eax, eax; nop
+    a, b = (_table_recursion(f, base_case=no_sp) for f in (8, 24))
+    r = check(X86_64, a, b, S(8, [8]), rodata=[(G, _OTHER + (0x300040).to_bytes(8, "little"))])
+    assert r.verdict == PROVEN, (r.verdict, r.reason)
+
+
+def test_call_through_a_pointer_passed_in_still_proves_where_read_only_data_holds_the_entry():
+    """`o->cb()` with o an argument: A15 assumes such a pointer reaches neither entry, even where the binary's
+    read-only data holds the entry's address somewhere (a const table of callbacks, say)."""
+    a, b = (x86_asm(f"sub rsp, {f}; call qword ptr [rdi + 8]; add rsp, {f}; ret") for f in (8, 24))
+    r = check(X86_64, a, b, S(8, [8]), rodata=[(G, _ENTRY + _ENTRY)])
+    assert r.verdict == PROVEN, (r.verdict, r.reason)
+
+
 # ---- B and F3 (sysreg2-review B, merge4-redteam F3): arm64 tail calls compare x30 (the address the callee
 # returns to), and a signed x30 may not leave the function by a conditional or indirect jump either.
 

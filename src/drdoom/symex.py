@@ -1164,6 +1164,10 @@ class Executor:
             self.callee_sigs = {**self.callee_sigs, self.self_target: self_sig}
         self.self_calls = 0             # self-calls modelled as call events
         self.called: set[int] = set()   # constant targets of the other calls (equiv: a self-call it missed)
+        # Calls whose target is not a constant but is read from read-only data (a const table of function
+        # pointers at a computed index): (path condition, guard, target) for equiv to ask whether the target can
+        # be either version's entry (may_call; review-sysreg3-rest S1). See _read_only_target.
+        self.pointer_calls: list[tuple[tuple, z3.BoolRef, z3.BitVecRef]] = []
         self.writes_above = False       # a store through the stack pointer at or above its entry value
         self.abi_breaks: list[tuple[list, z3.BoolRef]] = []   # (path condition, "doesn't return as called")
         self.site_sigs = site_sigs or {}
@@ -2048,6 +2052,81 @@ class Executor:
         t = simplify(target)
         return self.self_sig is not None and z3.is_bv_value(t) and t.as_long() == self.p.base
 
+    def _read_only_target(self, t: z3.BitVecRef, limit: int = 20000) -> tuple[z3.BoolRef, z3.BitVecRef] | None:
+        """For a call target `t` that is not a constant: (guard, value) when what `t` evaluates to is made only
+        of constants, the C's own placement shifts (A16) and reads of read-only data at an address whose
+        constant part lies in it (`tbl[i]` with tbl a const table; the index may come from anywhere), else None
+        (a pointer passed in, or loaded from writable memory or through a pointer passed in: A15's assumption).
+        guard: those reads are inside read-only data with known contents (Inputs.facts); value: `t` with each
+        such read taken from initial memory, which holds that data. (After a call the model reads memory
+        outside the stack from the callee's memory effect, which may differ from initial memory there; real
+        read-only data is the same before and after the call, so the value is the real target where the guard
+        holds.) The branch conditions of if-then-elses and the addresses of the reads are kept as they are."""
+        inp = self.inputs
+        ranges = [(a, a + len(d)) for a, d in inp.rodata if d]
+        pl = self.placement
+        shifts = set(pl.ids) if pl is not None else set()
+        mems = {inp.mem0_raw.get_id()} | {m.get_id() for m in inp._call_mems.values()}
+        memo: dict[int, tuple | None] = {}
+
+        def in_ro(a: z3.BitVecRef) -> z3.BoolRef:
+            return z3.Or(*[z3.And(z3.UGE(a, lo), z3.ULT(a, hi)) for lo, hi in ranges])
+
+        def walk(e: z3.ExprRef):
+            k = e.get_id()
+            if k in memo:
+                return memo[k]
+            if len(memo) > limit:
+                raise OverflowError
+            if z3.is_bv_value(e) or z3.is_true(e) or z3.is_false(e):
+                r = (z3.BoolVal(True), e)
+            elif z3.is_const(e):
+                r = (z3.BoolVal(True), e) if k in shifts else None
+            elif z3.is_select(e):
+                arr, a = e.arg(0), e.arg(1)
+                _, off = _split(simplify(a))
+                r = None
+                if arr.get_id() in mems and any(lo <= off < hi for lo, hi in ranges):
+                    r = (in_ro(a), z3.Select(inp.mem0_raw, a))
+            elif z3.is_app_of(e, z3.Z3_OP_ITE):
+                x, y = walk(e.arg(1)), walk(e.arg(2))
+                if x is None and y is None:
+                    r = None
+                else:
+                    gx, vx = x if x is not None else (z3.BoolVal(False), e.arg(1))
+                    gy, vy = y if y is not None else (z3.BoolVal(False), e.arg(2))
+                    r = (z3.If(e.arg(0), gx, gy), z3.If(e.arg(0), vx, vy))
+            elif z3.is_app(e) and e.num_args():
+                parts = [walk(c) for c in e.children()]
+                r = None if any(p is None for p in parts) else \
+                    (z3.And(*[g for g, _ in parts]), e.decl()(*[v for _, v in parts]))
+            else:
+                r = None
+            memo[k] = r
+            return r
+
+        if not ranges and not shifts:
+            return None
+        try:
+            r = walk(t)
+        except OverflowError:
+            # Too big to take apart: asked as it stands (initial memory unconstrained outside read-only data, so
+            # a pointer loaded from anywhere may be refused: never a wrong proof).
+            return z3.BoolVal(True), t
+        return None if r is None else (simplify(r[0]), simplify(r[1]))
+
+    def may_call(self, entries: list[z3.BitVecRef]) -> bool:
+        """Whether a call recorded in pointer_calls may reach one of `entries` (unknown: yes)."""
+        for cond, guard, t in self.pointer_calls:
+            s = self._path_solver()
+            s.push()
+            s.add(*cond, guard, z3.Or(*[t == e for e in entries]))
+            r = self._path_check(s)
+            s.pop()
+            if r != z3.unsat:
+                return True
+        return False
+
     def _inlines(self, target: z3.BitVecRef) -> bool:
         return self.self_mode == "inline" and self._is_self(target)
 
@@ -2148,6 +2227,10 @@ class Executor:
             t = target = z3.BitVecVal(self.self_target, 64)     # both versions: "a call of the original"
         elif z3.is_bv_value(t):
             self.called.add(t.as_long())
+        else:
+            ro = self._read_only_target(t)
+            if ro is not None:
+                self.pointer_calls.append((tuple(st.cond), *ro))
         noreturn = noreturn_tail or self._ends_here(t, jump=False)
         csig = self._callee_sig(t)
         site = site if csig is None else None
