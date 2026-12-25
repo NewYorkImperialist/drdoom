@@ -1,7 +1,8 @@
 name: CI
 
-# The fast tier: every test file not marked slow (pytest -m "not slow"), about 7 minutes on a Mac. The slow prover
-# tests run nightly in shards (slow.yml). See "Running the tests" in the README.
+# The fast tier: every test file not marked slow (pytest -m "not slow"), in three shards of whole files on Linux
+# (one job ran past 30 minutes once the tier passed ~3,000 tests). The slow prover tests run nightly in shards
+# (slow.yml). See "Running the tests" in the README.
 on:
   push:
   pull_request:
@@ -21,15 +22,20 @@ concurrency:
 
 jobs:
   fast:
-    name: fast tests (Linux x86-64)
+    name: fast tests (Linux x86-64, shard ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
 
       - uses: ./.github/actions/setup
 
       - name: Attack the Linux compiler sandbox, each backend on its own
+        if: matrix.shard == 1
         run: |
           for b in bwrap landlock; do
             echo "== $b"
@@ -43,7 +49,7 @@ jobs:
       # - Everything that starts Ghidra (needs_ghidra): CI installs no Ghidra or PyGhidra.
       # --fast-file-budget fails the run when a file not marked slow takes longer than that many seconds.
       - name: Run the fast tier
-        run: uv run pytest -q -p no:cacheprovider -m "not slow" --fast-file-budget=180 --durations=20
+        run: uv run pytest -q -p no:cacheprovider -m "not slow" --shard=${{ matrix.shard }}/3 --fast-file-budget=180 --durations=20
 
   fast-macos:
     name: fast tests (macOS arm64)
