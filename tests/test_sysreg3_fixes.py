@@ -10,10 +10,11 @@ import tempfile
 
 import pytest
 
-from drdoom import equiv
+from drdoom import borrow_ni, equiv
 from drdoom.arch import AARCH64, X86_64
 from drdoom.equiv import COUNTEREXAMPLE, PROVEN, UNSUPPORTED
 from drdoom.symex import Signature as S
+from tests.helpers import tail_target
 from tests.test_holes_f2 import asm as x86_asm
 from tests.test_system_writes import a64_asm
 
@@ -175,6 +176,192 @@ def test_conditional_tail_call_after_authentication_still_proves():
     assert r.verdict == PROVEN, (r.verdict, r.reason)
 
 
+# ---- tail-jump targets (merge4-redteam F5, F2, F6, F7): what a target may not use of its jumper's leftovers.
+# borrow_ni.check runs the target twice from states that agree on everything a tail call compares (FULL: a target
+# with no symbol, which must be proven; REFUTER: a function entry, which only a shown dependence refuses).
+
+def a64_sve(text: str) -> bytes:
+    import re
+    from drdoom import build
+    mc = shutil.which("llvm-mc") or shutil.which("llvm-mc-18") or build.tool("llvm-mc")
+    out = subprocess.run([mc, "-triple=aarch64", "-mattr=+sve", "-show-encoding"], input=text.replace(";", "\n") + "\n",
+                         capture_output=True, text=True, check=True).stdout
+    return b"".join(bytes(int(x, 16) for x in m.group(1).split(","))
+                    for m in re.finditer(r"encoding: \[([^\]]*)\]", out))
+
+
+def _asm(arch, code: str) -> bytes:
+    return x86_asm(code) if arch is X86_64 else a64_asm(code)
+
+
+def depends(out) -> bool:
+    return out.verdict == borrow_ni.DEPENDS
+
+
+def independent(out) -> bool:
+    return out.verdict == borrow_ni.INDEPENDENT
+
+
+@pytest.mark.parametrize("arch,code", [
+    (X86_64, "mov rax, r10; ret"),                  # F5: R10, the static chain, is compared nowhere
+    (AARCH64, "mov x0, x18; ret"),                  # F5: x18 likewise
+    (X86_64, "kmovw eax, k1; ret"),                 # F2: AVX-512 mask registers are call-clobbered
+    (AARCH64, "cntp x0, p0, p0.b; ret"),            # F2: SVE predicates likewise
+], ids=["r10", "x18", "k1", "p0"])
+def test_tail_target_reading_other_leftovers_is_refused(arch, code):
+    """K1 is a leftover the executor doesn't model: reading it before writing it is a dependence. The SVE
+    instruction is one the executor doesn't model, passed P0 before anything wrote it: a dependence too, so even
+    a function entry is refused, not left to A17."""
+    out = tail_target(arch, x86_asm(code) if arch is X86_64 else a64_sve(code))
+    assert depends(out) and ("return value" in out.why or "reads K1" in out.why or "reads p0" in out.why), (code, out)
+    assert depends(tail_target(arch, x86_asm(code) if arch is X86_64 else a64_sve(code), refute=True))
+
+
+def test_tail_target_returning_a_leftover_in_the_second_result_register_is_refused():
+    """F6: a 16-byte result comes back in RAX and RDX (x0 and x1); the second half was not looked at."""
+    out = tail_target(X86_64, x86_asm("xor eax, eax; mov rdx, r11; ret"), ret_bytes=16)
+    assert depends(out) and "second register" in out.why and "R11" in out.why, out
+    assert depends(tail_target(AARCH64, a64_asm("mov x0, xzr; mov x1, x9; ret"), ret_bytes=16))
+    assert independent(tail_target(X86_64, x86_asm("xor eax, eax; mov rdx, rdi; ret"), ret_bytes=16))
+
+
+def test_tail_target_returning_a_leftover_float_is_refused():
+    """F6: a floating-point result in XMM0 / d0, copied from a leftover vector register."""
+    assert depends(tail_target(X86_64, x86_asm("movapd xmm0, xmm9; ret"), ret_bytes=0, float_ret=((0, 8),)))
+    assert depends(tail_target(AARCH64, a64_asm("fmov d0, d17; ret"), ret_bytes=0, float_ret=((0, 8),)))
+    assert independent(tail_target(X86_64, x86_asm("movapd xmm0, xmm1; ret"), ret_bytes=0, float_ret=((0, 8),)))
+
+
+@pytest.mark.parametrize("code", [
+    "push r11; mov rdi, rsp; mov rax, 0x200000; call rax; pop rcx; ret",          # a pointer to the frame
+    "sub rsp, 8; push r11; mov rax, 0x200000; call rax; add rsp, 16; ret",         # an outgoing stack argument
+    "xor edx, edx; mov eax, 1; div r11; mov eax, 5; ret",                         # a divisor (faults on 0)
+], ids=["frame-pointer", "stack-arg", "divisor"])
+def test_tail_target_passing_a_leftover_through_memory_is_refused(code):
+    """F7: a leftover spilled into the target's frame reaches a callee, or decides whether it faults. As a
+    stack argument it is a twin (the target leaves R9 unset, so its callee is taken to have no stack arguments,
+    as equiv takes every callee): the refuter, which counts only what it can show, leaves twins out, so a
+    function entry doing that passes under A17."""
+    assert depends(tail_target(X86_64, x86_asm(code))), code
+    out = tail_target(X86_64, x86_asm(code), refute=True)
+    if "push r11; mov rax" in code:
+        assert independent(out) and not out.exact and "declaration" in out.why, out
+        return
+    assert depends(out), code                       # a named target too
+
+
+@pytest.mark.parametrize("code", [
+    "push rax; mov rdi, rsp; mov rax, 0x200000; call rax; mov rax, [rsp]; pop rcx; ret",   # long x; g(&x)
+    "push rbx; sub rsp, 16; mov rdi, rsp; mov rax, 0x200000; call rax; mov rax, [rsp + 8]; add rsp, 16; "
+    "pop rbx; ret",                                                                 # a slot the callee may write
+], ids=["out-param", "callee-wrote"])
+def test_tail_target_frame_idioms_pass_only_as_function_entries(code):
+    """clang's out-parameter idioms hand a callee frame bytes the target never wrote (stale, or the jumper's RAX
+    pushed for alignment). A function entry passes the refuter (the bytes are left out, so A17 is used); code
+    with no symbol is refused, as the check can't tell them from a leftover handed on."""
+    out = tail_target(X86_64, x86_asm(code), refute=True)
+    assert independent(out) and not out.exact, out
+    assert depends(tail_target(X86_64, x86_asm(code))), code
+
+
+def test_tail_target_frame_idiom_without_a_frame_address():
+    """`push rax` as clang's stack alignment before a call that sees no frame: the slot is where a stack argument
+    would be, left out of the comparison only on the "stack" relaxation (the original leaves R9 unset). A
+    function entry passes the refuter, which compares nothing a declaration leaves out; code with no symbol
+    must be proven with it compared, and is refused."""
+    code = x86_asm("push rax; mov rax, 0x200000; call rax; pop rcx; ret")
+    out = tail_target(X86_64, code, refute=True)
+    assert independent(out) and not out.exact, out
+    out = tail_target(X86_64, code)
+    assert depends(out) and "stack slot 0" in out.why, out
+
+
+def test_tail_target_csel_writes_its_destination():
+    """csel/csinc lift with a branch inside the instruction; the register write after the join is definite."""
+    assert independent(tail_target(AARCH64, a64_asm("cmp x0, #0; csel x9, x0, x1, eq; mov x0, x9; ret"), nargs=2))
+    assert independent(tail_target(AARCH64, a64_asm("cmp x0, #0; csinc x9, x1, x0, eq; mov x0, x9; ret"), nargs=2))
+
+
+def test_tail_target_csel_of_a_leftover_is_refused():
+    """The arm that copies a leftover may be the one taken."""
+    assert depends(tail_target(AARCH64, a64_asm("cmp x0, #0; csel x0, x9, x1, eq; ret"), nargs=2))
+    assert depends(tail_target(AARCH64, a64_asm("cmp x0, #0; csel x0, x1, x9, eq; ret"), nargs=2))
+
+
+A64_FRAME = "sub sp, sp, #32; stp x29, x30, [sp, #16]; add x29, sp, #16"
+A64_LEAVE = "ldp x29, x30, [sp, #16]; add sp, sp, #32; ret"
+
+
+@pytest.mark.parametrize("arch,code", [
+    # sysreg3-review S1: a callee given no frame address leaves the unwritten slot the jumper's dead stack
+    (X86_64, "sub rsp, 24; mov rax, 0x200000; call rax; mov rax, [rsp + 8]; add rsp, 24; ret"),
+    # ... nor one given 0 computed from the stack pointer (not a frame address)
+    (X86_64, "sub rsp, 24; mov rdi, rsp; sub rdi, rsp; mov rax, 0x200000; call rax; mov rax, [rsp + 8]; "
+             "add rsp, 24; ret"),
+    (AARCH64, f"{A64_FRAME}; mov x9, sp; sub x0, x9, x9; {CALL}; ldr x0, [sp, #8]; {A64_LEAVE}"),
+    (AARCH64, f"{A64_FRAME}; mov x0, #0; {CALL}; ldr x0, [sp, #8]; {A64_LEAVE}"),
+    # ... nor a slot below the frame address it was given (an object starts at the address handed over)
+    (X86_64, "sub rsp, 24; lea rdi, [rsp + 16]; mov rax, 0x200000; call rax; mov rax, [rsp]; add rsp, 24; ret"),
+], ids=["x86-no-address", "x86-zero", "a64-zero", "a64-no-address", "x86-below-the-object"])
+def test_tail_target_reading_its_dead_stack_after_a_call_is_refused(arch, code):
+    out = tail_target(arch, _asm(arch, code))
+    assert depends(out) and "dead stack" in out.why, (code, out)
+
+
+def test_tail_target_struct_return_through_x8():
+    """arm64's indirect result register x8 hands the callee a frame address too (A7): the frame it sees has
+    bytes the target never wrote, so only a function entry passes; a leftover stored there is refused."""
+    code = f"sub sp, sp, #32; stp x29, x30, [sp, #16]; mov x8, sp; {CALL}; ldr x0, [sp]; {A64_LEAVE}"
+    assert independent(tail_target(AARCH64, a64_asm(code), nargs=None, refute=True))
+    assert depends(tail_target(AARCH64, a64_asm(code), nargs=0))
+    leak = f"sub sp, sp, #32; stp x29, x30, [sp, #16]; str x9, [sp, #8]; mov x8, sp; {CALL}; mov x0, #0; {A64_LEAVE}"
+    out = tail_target(AARCH64, a64_asm(leak), nargs=None, refute=True)
+    assert depends(out) and "x9" in out.why, out
+
+
+def test_tail_target_conditional_stack_address_is_followed():
+    """sysreg3-review S5: csel of a stack address and a pointer argument may be either; a load through it reads
+    the dead stack on one of them."""
+    for arms in ("x9, x0", "x0, x9"):
+        code = f"sub sp, sp, #16; mov x9, sp; cmp x1, #0; csel x1, {arms}, ne; ldr x0, [x1, #8]; add sp, sp, #16; ret"
+        assert depends(tail_target(AARCH64, a64_asm(code), nargs=2)), arms
+        assert depends(tail_target(AARCH64, a64_asm(code), nargs=2, refute=True)), arms
+    # Written first, the slot read through it is no dead stack either way.
+    ok = ("sub sp, sp, #16; str xzr, [sp, #8]; mov x9, sp; cmp x1, #0; csel x1, x9, x0, ne; ldr x0, [x1, #8]; "
+          "add sp, sp, #16; ret")
+    assert independent(tail_target(AARCH64, a64_asm(ok), nargs=2))
+
+
+@pytest.mark.parametrize("arch,code,kw", [
+    (X86_64, "test edi, edi; cmovz rax, rdi; ret", {}),                         # RAX kept when edi != 0
+    (X86_64, "xor eax, eax; mov rcx, rdi; cmpxchg rcx, r11; mov rax, rcx; ret", {}),  # RCX = R11 when equal
+    (AARCH64, "cmp x0, #0; fcsel d0, d17, d1, ne; ret", {"ret_bytes": 0, "float_ret": ((0, 8),)}),
+], ids=["cmov", "cmpxchg", "fcsel"])
+def test_tail_target_instruction_that_exits_early_keeps_the_leftover(arch, code, kw):
+    """sysreg3-review S3: these lift with a branch to the next instruction partway through; the ops after it
+    may not run."""
+    assert depends(tail_target(arch, _asm(arch, code), **kw)), code
+
+
+def test_tail_target_push_rax_as_a_stack_argument_is_refused():
+    """sysreg3-review M1: the jumper's RAX pushed last before a call that takes stack arguments is passed."""
+    code = bytes([0x50, 0xE8]) + (0x2000 - 0x1006).to_bytes(4, "little") + bytes([0x48, 0x83, 0xC4, 0x08, 0xC3])
+    seven = S(8, [8] * 7, trusted=True)
+    assert depends(tail_target(X86_64, code, callee_sigs={0x2000: seven}, refute=True))
+    assert independent(tail_target(X86_64, code, callee_sigs={0x2000: S(8, [8], trusted=True)}))
+
+
+def test_tail_target_arm64_frame_after_a_frame_seeing_call():
+    """zlib's compress2 on arm64: a z_stream in the frame, given to callees that fill it in, read back after;
+    `add sp, sp, #n` lifts through a temporary holding n. Only a function entry passes (the frame the callee sees
+    has bytes the target never wrote)."""
+    code = ("sub sp, sp, #0xb0; stp x29, x30, [sp, #0xa0]; add x29, sp, #0xa0; mov x0, sp; bl #0x1000; "
+            "ldr x8, [sp, #0x28]; mov x0, x8; ldp x29, x30, [sp, #0xa0]; add sp, sp, #0xb0; ret")
+    out = tail_target(AARCH64, a64_asm(code), refute=True)
+    assert independent(out) and not out.exact, out
+    assert depends(tail_target(AARCH64, a64_asm(code)))
+
+
 # ---- A, C, E (sysreg2-review): the pointer-authentication model's escapes.
 
 VIS = f"sub sp, sp, #16; str x30, [sp]; mov x0, sp; {CALL}"      # a callee that sees the slot
@@ -288,3 +475,266 @@ def test_failing_cmpxchg_to_memory_writes_it_back(code):
     ops = Program(X86_64, x86_asm(code), 0x1000).insn(0x1000).ops
     branch = next(i for i, o in enumerate(ops) if o.opcode == OP.CBRANCH)
     assert any(o.opcode == OP.STORE for o in ops[:branch]), ops
+
+
+# ----------------------- sysreg3-tests note 2: a tail callee that leaves RAX alone (a double or void function)
+
+def test_tail_target_returning_the_jumpers_rax_is_kept_not_refused():
+    """x86-64: a result that is the jumper's RAX differs only through RAX; with RAX compared at the tail call
+    (share_rax, verify.Pair._borrow_check) the target is a function of what is compared."""
+    t = x86_asm("cvtsi2sd xmm0, rdi; ret")
+    out = tail_target(X86_64, t)
+    assert depends(out) and out.stats["differs"] == "return value" and "RAX" in out.why, out
+    assert independent(tail_target(X86_64, t, share_rax=True))
+    assert depends(tail_target(X86_64, x86_asm("mov rax, r11; ret"), share_rax=True))   # R11 is still a use
+
+
+def _tail_rax(code_a: str, code_b: str, sig=S(8, [8])):
+    """f tail-calls t at 0x200000 (t leaves RAX alone); the RAX each version leaves there differs or not."""
+    kept = independent(tail_target(X86_64, x86_asm("cvtsi2sd xmm0, rdi; ret"), share_rax=True, base=G))
+    return check(X86_64, x86_asm(code_a), x86_asm(code_b), sig, {G: sig}, tail_rax=lambda a: a == G and kept)
+
+
+def test_rax_at_a_tail_call_to_such_a_target_is_compared():
+    jmp = "inc rdi; mov r11, 0x200000; jmp r11"
+    assert _tail_rax(f"lea rax, [rdi + 5]; {jmp}", f"lea rax, [rdi + 5]; {jmp}").verdict == PROVEN
+    r = _tail_rax(f"lea rax, [rdi + 5]; {jmp}", f"lea rax, [rdi + 6]; {jmp}")
+    assert r.verdict == COUNTEREXAMPLE and "return value" in r.reason, (r.verdict, r.reason)
+
+
+# ----------------------- sysreg3-rereview N1-N5: more ways a tail target's check lost a leftover or a frame address
+
+@pytest.mark.parametrize("arch,code,kw", [
+    (X86_64, "test edi, edi; cmovz rax, rbx; ret", {}),
+    (X86_64, "test edi, edi; cmovz r11, rbx; mov rax, r11; ret", {}),
+    (X86_64, "xor eax, eax; cmpxchg r11d, ebx; mov rax, r11; ret", {}),        # rereview m2
+    (AARCH64, "cmp x0, #0; csel x0, x9, x19, ne; ret", {}),
+    (AARCH64, "cmp x0, #0; fcsel d0, d17, d8, ne; ret", {"ret_bytes": 0, "float_ret": ((0, 8),)}),
+    (AARCH64, "cmp x0, #0; fcsel s0, s17, s8, ne; ret", {"ret_bytes": 0, "float_ret": ((0, 4),)}),
+], ids=["cmov-rax", "cmov-r11", "cmpxchg", "csel", "fcsel-d", "fcsel-s"])
+def test_maybe_write_of_a_callee_saved_value_keeps_the_leftover(arch, code, kw):
+    """N1: the arm that skips the write of a callee-saved register's entry value still holds the leftover."""
+    assert depends(tail_target(arch, _asm(arch, code), **kw)), code
+    assert depends(tail_target(arch, _asm(arch, code), refute=True, **kw)), code
+
+
+@pytest.mark.parametrize("code,kw", [
+    ("lea rax, [rax + r11]; ret", {}),
+    ("add rax, r11; ret", {}),
+    ("imul rax, r11; ret", {}),
+], ids=["lea", "add", "imul"])
+def test_result_computed_from_the_jumpers_rax_and_another_leftover_is_refused(code, kw):
+    """N2: with RAX compared at the tail call, a result computed from it and another leftover still depends on
+    that leftover."""
+    out = tail_target(X86_64, x86_asm(code), share_rax=True, **kw)
+    assert depends(out) and "R11" in out.why, (code, out)
+
+
+def test_result_computed_from_part_of_the_jumpers_rax_is_kept():
+    """N2: `shr rax, 32` for an int result depends on RAX alone, and RAX is compared whole at the tail call."""
+    assert depends(tail_target(X86_64, x86_asm("shr rax, 32; ret"), ret_bytes=4))
+    assert independent(tail_target(X86_64, x86_asm("shr rax, 32; ret"), ret_bytes=4, share_rax=True))
+
+
+def test_rax_at_a_tail_call_is_compared_whole():
+    """N2: the target may return any part of the RAX it was left (`shr rax, 32` for an int result)."""
+    jmp = "mov r11, 0x200000; jmp r11"
+    r = _tail_rax(f"mov rax, rdi; {jmp}", f"mov eax, edi; {jmp}", S(4, [8]))
+    assert r.verdict == COUNTEREXAMPLE and "return value" in r.reason, (r.verdict, r.reason)
+
+
+A64_TWO = "sub sp, sp, #16; mov x9, sp; add x10, sp, #32; cmp x1, #0; csel x1, {}, ne; ldr x0, [x1, #8]; " \
+          "add sp, sp, #16; ret"
+
+
+@pytest.mark.parametrize("arch,code", [
+    (AARCH64, A64_TWO.format("x9, x10")),
+    (AARCH64, A64_TWO.format("x10, x9")),
+    (X86_64, "sub rsp, 24; lea rax, [rsp + 16]; lea rcx, [rsp + 48]; test esi, esi; cmovz rax, rcx; mov rax, [rax]; "
+             "add rsp, 24; ret"),
+], ids=["a64", "a64-swapped", "x86"])
+def test_conditional_choice_of_two_frame_addresses_is_checked(arch, code):
+    """N3: either of two frame addresses: one is an unwritten slot, the jumper's dead stack."""
+    for refute in (False, True):
+        out = tail_target(arch, _asm(arch, code), nargs=2, refute=refute)
+        assert depends(out) and "dead stack" in out.why, out
+
+
+def test_conditional_choice_of_two_written_frame_slots_passes():
+    ok = ("sub sp, sp, #16; str xzr, [sp, #8]; mov x9, sp; add x10, sp, #32; cmp x1, #0; csel x1, x9, x10, ne; "
+          "ldr x0, [x1, #8]; add sp, sp, #16; ret")
+    assert independent(tail_target(AARCH64, a64_asm(ok), nargs=2))
+
+
+def test_maybe_frame_address_the_check_loses_is_a_use():
+    """N3: a stack address or one aligned down from it: a load through it may read the dead stack."""
+    code = ("sub rsp, 24; mov rcx, rsp; and rcx, -16; lea rax, [rsp + 16]; test esi, esi; cmovz rax, rcx; "
+            "mov rax, [rax]; add rsp, 24; ret")
+    for refute in (False, True):
+        out = tail_target(X86_64, x86_asm(code), nargs=2, refute=refute)
+        assert depends(out) and "dead stack" in out.why, out
+
+
+@pytest.mark.parametrize("arch,code", [
+    (X86_64, "sub rsp, 24; lea rax, [rsp + 16]; mov [rsp], rax; mov rcx, [rsp]; mov rax, [rcx]; add rsp, 24; ret"),
+    (AARCH64, "sub sp, sp, #32; add x9, sp, #24; str x9, [sp]; ldr x10, [sp]; ldr x0, [x10]; add sp, sp, #32; ret"),
+    (X86_64, "push rax; lea rax, [rsp - 16]; push rax; pop rcx; mov rax, [rcx]; pop rcx; ret"),
+], ids=["x86", "a64", "x86-push"])
+def test_frame_address_spilled_and_reloaded_is_still_one(arch, code):
+    """N4: clang -O0 keeps `long *p = &local` in a stack slot; the reload is the same frame address."""
+    for refute in (False, True):
+        out = tail_target(arch, _asm(arch, code), refute=refute)
+        assert depends(out) and "dead stack" in out.why, out
+
+
+def test_frame_address_written_in_part_is_a_use():
+    """N4: `mov ax, ax` leaves RAX the frame address it was (and `mov al, n` one near it)."""
+    for code in ("lea rax, [rsp - 8]; mov ax, ax; mov rax, [rax]; ret",
+                 "sub rsp, 24; lea rax, [rsp + 16]; mov al, 0x10; mov rax, [rax]; add rsp, 24; ret"):
+        out = tail_target(X86_64, x86_asm(code))
+        assert depends(out) and "dead stack" in out.why, (code, out)
+
+
+def test_frame_address_spilled_and_reloaded_after_a_write_passes():
+    ok = "sub rsp, 24; mov qword ptr [rsp + 16], 0; lea rax, [rsp + 16]; mov [rsp], rax; mov rcx, [rsp]; " \
+         "mov rax, [rcx]; add rsp, 24; ret"
+    out = tail_target(X86_64, x86_asm(ok))
+    assert independent(out) and out.exact, out
+
+
+def _xcall(pre: str, post: str, callee: S | None = None, refute: bool = False):
+    """`pre; call 0x3000; post` at 0x1000 as a tail target (callee: the signature at 0x3000)."""
+    a = x86_asm(pre)
+    at = 0x1000 + len(a)
+    code = a + bytes([0xE8]) + (0x3000 - (at + 5)).to_bytes(4, "little", signed=True) + x86_asm(post)
+    return tail_target(X86_64, code, callee_sigs={0x3000: callee} if callee else {}, refute=refute)
+
+
+@pytest.mark.parametrize("store", ["mov [rip + 0x2000], rax", "mov qword ptr [0x404000], rax",
+                                   "mov rcx, 0x404000; mov [rcx], rax"], ids=["rip", "absolute", "pointer"])
+def test_frame_address_stored_at_a_constant_address_shows_the_frame(store):
+    """N5: a frame address stored outside the frame before a call: the executor refuses it (review R3), so a target
+    with no symbol is not proven; one that stores nothing is."""
+    callee = S(8, [8], trusted=True)
+    out = _xcall(f"sub rsp, 24; mov [rsp + 8], r11; lea rax, [rsp + 8]; {store}", "add rsp, 24; ret", callee)
+    assert out.verdict == borrow_ni.UNDECIDED and "stack frame" in out.why, out
+    assert independent(_xcall("sub rsp, 24; mov [rsp + 8], r11; lea rax, [rsp + 8]", "add rsp, 24; ret", callee))
+
+
+# ----------------------- sysreg3-rereview3 H1-H5: refuse what the tail target check can't follow or tell apart
+
+def _e2e(fmt: str, tbody: str, fbody: str, rec: str, sig):
+    """f (fbody, then a jump to t) against the recovered C `rec`; t is the named tail target tbody."""
+    from tests.helpers import original, prove
+    if fmt.startswith("aarch64"):
+        u = "_" if fmt == "aarch64-macho" else ""
+        ty = (lambda n: "") if u else (lambda n: f".type {n}, %function\\n")
+        sz = (lambda n: "") if u else (lambda n: f".size {n}, .-{n}\\n")
+        src = (f'__asm__(".globl {u}t\\n{ty("t")}.p2align 2\\n{u}t:\\n{tbody}{sz("t")}");\n'
+               f'__asm__(".globl {u}f\\n{ty("f")}.p2align 2\\n{u}f:\\n{fbody} b {u}t\\n{sz("f")}");\n')
+    else:
+        src = (f'__asm__(".globl t\\n.type t, @function\\nt:\\n{tbody}.size t, .-t\\n");\n'
+               f'__asm__(".globl f\\n.type f, @function\\nf:\\n{fbody} jmp t\\n.size f, .-f\\n");\n')
+    orig = original(src, fmt)
+    return prove(orig, "f", rec, sig, {orig.symbols["t"]: sig}, ["t"])
+
+
+REC2 = "long t(long, long);\nlong f(long a, long b) { return t(a, b); }\n"
+H1_TABLE = (" and $1, %edi\\n lea .Ltab(%rip), %rax\\n movslq (%rax,%rdi,4), %rcx\\n add %rax, %rcx\\n jmp *%rcx\\n"
+            ".Lc0:\\n mov %r11, %rax\\n ret\\n.Lc1:\\n mov %r11, %rax\\n ret\\n"
+            ".section .rodata\\n.p2align 2\\n.Ltab:\\n .long .Lc0-.Ltab\\n .long .Lc1-.Ltab\\n.text\\n")
+
+
+@pytest.mark.parametrize("fmt,tbody,fbody", [
+    ("x86_64-elf", " sub $40, %rsp\\n and $3, %edi\\n mov %rsi, (%rsp,%rdi,8)\\n mov %r11, %rax\\n add $40, %rsp\\n"
+                   " ret\\n", " lea 1(%rsi), %r11\\n"),
+    ("aarch64-macho", " sub sp, sp, #32\\n and x0, x0, #3\\n str x1, [sp, x0, lsl #3]\\n mov x0, x9\\n"
+                      " add sp, sp, #32\\n ret\\n", " add x9, x1, #1\\n"),
+    ("x86_64-elf", H1_TABLE, " lea 1(%rsi), %r11\\n"),
+], ids=["x86-indexed-store", "a64-indexed-store", "jump-table"])
+def test_named_tail_target_returning_a_leftover_is_refused(fmt, tbody, fbody):
+    """H1: past an indexed frame store or a jump table, a named target went unchecked (and returned a leftover).
+    The refuter runs the real code: it shows the dependence."""
+    r = _e2e(fmt, tbody, fbody, REC2, S(8, [8, 8]))
+    assert r.verdict == UNSUPPORTED and "not a C function" in r.reason, (r.verdict, r.reason)
+
+
+def test_named_tail_target_too_long_for_the_refuter_rests_on_a17():
+    """H1's 4100-instruction body: more steps than the refuter takes (as the prover itself takes for a function),
+    so the named target is trusted under A17 though it returns R11. The proof says so: A17 is stated, the label
+    names t, and the certificate lists it."""
+    tbody = " xor %eax, %eax\\n" + " add %rdi, %rax\\n" * 4100 + " add %r11, %rax\\n ret\\n"
+    r = _e2e("x86_64-elf", tbody, " lea 1(%rsi), %r11\\n", REC2, S(8, [8, 8]))
+    # The step limit, or on a loaded machine the 30 s backstop first: either way not conclusive.
+    assert r.verdict == PROVEN and len(r.tail_assumed) == 1 and "not conclusive" in r.tail_assumed[0], (
+        r.verdict, r.tail_assumed)
+    assert any("(t)" in t and "A17" in t for t in r.relaxed), r.relaxed
+    assert any(a.startswith("A17.") for a in r.assumptions)
+
+
+@pytest.mark.parametrize("arch,code", [
+    (X86_64, "sub rsp, 24; lea rax, [rsp + 16]; mov [rsp], rax; mov [rsp], al; mov rcx, [rsp]; mov rax, [rcx]; "
+             "add rsp, 24; ret"),
+    (X86_64, "sub rsp, 24; lea rax, [rsp + 16]; mov [rsp], eax; shr rax, 32; mov [rsp + 4], eax; mov rcx, [rsp]; "
+             "mov rax, [rcx]; add rsp, 24; ret"),
+    (X86_64, "sub rsp, 40; lea rax, [rsp + 32]; mov [rsp], rax; mov ecx, [rsp]; mov [rsp + 16], ecx; "
+             "mov ecx, [rsp + 4]; mov [rsp + 20], ecx; mov rcx, [rsp + 16]; mov rax, [rcx]; add rsp, 40; ret"),
+    (X86_64, "sub rsp, 40; lea rax, [rsp + 32]; mov [rsp], rax; mov qword ptr [rsp + 8], 0; movups xmm0, [rsp]; "
+             "movups [rsp + 16], xmm0; mov rcx, [rsp + 16]; mov rax, [rcx]; add rsp, 40; ret"),
+    (AARCH64, "sub sp, sp, #48; add x9, sp, #40; stp x9, xzr, [sp]; ldr q0, [sp]; str q0, [sp, #16]; "
+              "ldr x10, [sp, #16]; ldr x0, [x10]; add sp, sp, #48; ret"),
+    (AARCH64, "sub sp, sp, #80; add x9, sp, #72; stp x9, xzr, [sp]; stp xzr, xzr, [sp, #16]; ldp q0, q1, [sp]; "
+              "stp q0, q1, [sp, #32]; ldr x10, [sp, #32]; ldr x0, [x10]; add sp, sp, #80; ret"),
+], ids=["byte-over", "halves", "half-copies", "movups", "ldr-q", "ldp-q"])
+def test_frame_address_kept_in_pieces_or_copied_as_a_vector_is_followed(arch, code):
+    """H2: a frame address stored in parts, partly overwritten or copied 16 bytes at a time (a struct copy):
+    what is loaded back may be the frame address."""
+    for refute in (False, True):
+        assert not independent(tail_target(arch, _asm(arch, code), refute=refute)), code
+
+
+def test_frame_address_in_a_slot_a_callee_is_given_is_maybe_one_after():
+    """H3: `long buf; long *p = &buf; g(&p); return *p;`: g may leave p as it was, so p may still be &buf (an
+    unwritten slot, the jumper's dead stack)."""
+    assert not independent(_xcall("sub rsp, 40; lea rax, [rsp]; mov [rsp + 24], rax; lea rdi, [rsp + 24]",
+                                  "mov rcx, [rsp + 24]; mov rax, [rcx]; add rsp, 40; ret"))
+    code = (f"sub sp, sp, #48; stp x29, x30, [sp, #32]; mov x9, sp; str x9, [sp, #16]; add x0, sp, #16; {CALL}; "
+            "ldr x10, [sp, #16]; ldr x0, [x10, #8]; ldp x29, x30, [sp, #32]; add sp, sp, #48; ret")
+    assert not independent(tail_target(AARCH64, a64_asm(code), nargs=0))
+
+
+@pytest.mark.parametrize("arch,code", [
+    (X86_64, "sub rsp, 24; lea rcx, [rsp + 16]; movq xmm0, rcx; movq [rsp], xmm0; mov rcx, [rsp]; mov rax, [rcx]; "
+             "add rsp, 24; ret"),
+    (X86_64, "lea rcx, [rsp - 8]; movq xmm0, rcx; punpcklqdq xmm0, xmm0; pextrq rax, xmm0, 1; mov rax, [rax]; ret"),
+    (X86_64, "sub rsp, 40; lea rcx, [rsp + 32]; movq xmm0, rcx; punpcklqdq xmm0, xmm0; movdqa [rsp], xmm0; "
+             "mov rax, [rsp + 8]; mov rax, [rax]; add rsp, 40; ret"),
+    (AARCH64, "sub x9, sp, #8; ins v0.d[1], x9; ext v1.16b, v0.16b, v0.16b, #8; fmov x10, d1; ldr x0, [x10]; ret"),
+    (AARCH64, "sub sp, sp, #32; add x9, sp, #24; dup v0.2d, x9; str q0, [sp]; ldr x10, [sp, #8]; ldr x0, [x10]; "
+              "add sp, sp, #32; ret"),
+], ids=["movq-spill", "pextrq", "struct-init", "ins-ext", "dup-str-q"])
+def test_frame_address_moved_through_vector_lanes_is_followed(arch, code):
+    """H4: a frame address in a lane of a vector register (clang's `struct node n = { &x, &x }`): a read of
+    another part of the register, or a lane shuffle, gives it back."""
+    for refute in (False, True):
+        assert not independent(tail_target(arch, _asm(arch, code), refute=refute)), code
+
+
+@pytest.mark.parametrize("arch,code", [
+    (X86_64, "mov [rsp + 8], r11; mov rax, [rsp + 8]; ret"),
+    (AARCH64, "str x9, [sp]; ldr x0, [sp]; ret"),
+], ids=["x86", "a64"])
+def test_leftover_stored_in_its_own_stack_arguments_is_a_use(arch, code):
+    """H5: a target with stack arguments may write them, but a leftover laundered through one is still used."""
+    assert depends(tail_target(arch, _asm(arch, code)))
+    assert independent(tail_target(X86_64, x86_asm("mov rax, [rsp + 8]; ret")))     # its argument
+
+
+@pytest.mark.parametrize("arch,code", [
+    (X86_64, "lea rax, [rsp - 8]; mov [rsp + 8], rax; mov rcx, [rsp + 8]; mov rax, [rcx]; ret"),
+    (AARCH64, "sub x9, sp, #8; str x9, [sp]; ldr x10, [sp]; ldr x0, [x10]; ret"),
+], ids=["x86", "a64"])
+def test_frame_address_kept_in_its_own_stack_arguments_is_followed(arch, code):
+    """H2/H5: the stack-argument slots are memory like any other."""
+    out = tail_target(arch, _asm(arch, code))
+    assert depends(out) and "dead stack" in out.why, out

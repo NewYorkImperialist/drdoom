@@ -136,13 +136,9 @@ def test_clang_variadic_extern_call_proves(sig, body, rec):
     orig = original(VARIADIC_DEF + body, X86)
     callees = {orig.symbols["logv"]: sig} if sig is not None else {}
     r = prove(orig, "f", VARIADIC_DECL + rec, S(8, [8]), callees, ["logv"])
-    if "logv(a, a, 2)" in body:                    # the tail-call case
-        # The tail jump's target is walked (verify.Pair._borrow_refusal, merged after this test was written):
-        # clang's va_start prologue copies all of EAX (`mov r10d, eax; test r10b, r10b`), and borrowed_state
-        # follows RAX's leftover bytes through that copy, so the jump is refused. Sound (a refusal), if
-        # over-cautious; the AL comparison at a tail call is covered by the asm tests above.
-        assert r.verdict == equiv.UNSUPPORTED and "taken for a tail call" in r.reason, (r.verdict, r.reason)
-        return
+    # The tail-call case: logv is checked as a tail-jump target (verify.Pair._borrow_refusal). clang's va_start
+    # prologue copies all of EAX (`mov r10d, eax; test r10b, r10b`), but only AL decides anything, and the tail
+    # call compares AL: the two-run check finds no dependence (the old walk over its instructions refused it).
     assert r.verdict == PROVEN, (r.verdict, r.reason)
     assert not any("AL" in x or "variadic" in x for x in r.relaxed), r.relaxed
 

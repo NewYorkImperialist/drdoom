@@ -3,10 +3,12 @@
 GCC moves a function's unlikely code to `f.cold` and jumps there with live values in registers no call
 passes. verify.Pair.call_refusal refuses a target named `*.cold`; in a stripped binary there is no name, and
 Ghidra makes the cold part one more FUN_xxxx, so the prover took the jump for an ABI tail call and compared
-only what a call passes. Now every tail jump's target is walked (symex.borrowed_state): code that uses what
-its jumper left in a register no call passes (RAX, R11, x9-x17, an argument register past its signature),
-in the flags, below the stack pointer (the red zone), or that hands the jumper's RAX back as the result, is
-refused; a target with no symbol whose paths can't all be followed is refused too.
+only what a call passes. Now every tail jump's target in the binary is checked (verify.Pair._borrow_refusal,
+drdoom/borrow_ni.py: the target run twice, from states that agree on everything a tail call compares): code
+whose outcome depends on what its jumper left in a register no call passes (RAX, R11, x9-x17, an argument
+register past its signature), in the flags or below the stack pointer (the red zone), is refused. A target
+with no symbol must be shown not to depend on any of it, so one the check can't finish (a loop) is refused
+too.
 
 The originals are GCC -O2-style output written as assembly (no GCC here), built with clang's integrated
 assembler and stripped with llvm-strip. Each wrong pair (must not be proven) comes with correct twins (a
@@ -17,8 +19,8 @@ from __future__ import annotations
 
 import pytest
 
-from drdoom import binfmt, build, contract, equiv, verify
-from drdoom.symex import Program, Signature as S, borrowed_state
+from drdoom import binfmt, borrow_ni, build, contract, equiv, verify
+from drdoom.symex import Signature as S
 from tests.helpers import original
 
 REPORT = "int gv;\n__attribute__((noinline)) int report(int v) { gv = v; return v; }\n"
@@ -92,7 +94,7 @@ def test_cold_part_passing_on_a_parents_value_is_refused(target, callee_sig):
         # No signature: every argument register is compared, so w1 already tells the versions apart.
         assert r.verdict != equiv.PROVEN, (r.verdict, r.reason)
         return
-    refused(r, "passes", "RAX" if target.startswith("x86") else "x1")
+    refused(r, "argument", "RAX" if target.startswith("x86") else "x1")
 
 
 # The cold part returns the parent's result untouched: f's caller gets 3x, the recovered C's tail call hands
@@ -101,7 +103,7 @@ RETURN_PARENTS = _x86(" add dword ptr [rip+gv], 1\\n ret\\n", " lea eax, [rdi+rd
 
 
 def test_cold_part_returning_the_parents_rax_is_refused():
-    refused(prove_stripped(RETURN_PARENTS, "x86_64-elf", REC, "f_cold"), "returns", "RAX")
+    refused(prove_stripped(RETURN_PARENTS, "x86_64-elf", REC, "f_cold"), "return value", "RAX")
 
 
 def test_named_tail_callee_returning_the_jumpers_rax_is_refused():
@@ -111,7 +113,8 @@ def test_named_tail_callee_returning_the_jumpers_rax_is_refused():
     a, code = img.function_bytes("f")
     rec = build.recompile(REC.replace("f_cold", "g"), "f", img.arch, {"g": img.symbols["g"]},
                           base=build.recompile_base(img))
-    refused(verify.Pair(img, a, code, rec, S(4, [4]), {img.symbols["g"]: S(4, [4])}, "f").prove(), "returns")
+    refused(verify.Pair(img, a, code, rec, S(4, [4]), {img.symbols["g"]: S(4, [4])}, "f").prove(), "return value",
+            "RAX")
 
 
 # The cold part branches on the flags the parent's compare left.
@@ -126,7 +129,8 @@ REC_FLAGS = "extern int f_cold(int x);\nint f(int x) { if ((unsigned)x <= 10) re
 
 @pytest.mark.parametrize("target", BOTH)
 def test_cold_part_branching_on_the_parents_flags_is_refused(target):
-    refused(prove_stripped(FLAGS[target], target, REC_FLAGS, "f_cold"), "branches on")
+    refused(prove_stripped(FLAGS[target], target, REC_FLAGS, "f_cold"), "return value",
+            "ZF" if target.startswith("x86") else "ZR")
 
 
 # A frameless parent keeps y in its red zone (x86-64 SysV: 128 bytes below the stack pointer) for the cold part.
@@ -135,7 +139,7 @@ RED_ZONE = _x86(" mov edi, dword ptr [rsp-4]\\n jmp report\\n",
 
 
 def test_cold_part_reading_the_parents_red_zone_is_refused():
-    refused(prove_stripped(RED_ZONE, "x86_64-elf", REC, "f_cold"), "red zone")
+    refused(prove_stripped(RED_ZONE, "x86_64-elf", REC, "f_cold"), "dead stack")
 
 
 # The cold part jumps back into its parent, which reads what it computed before the jump.
@@ -145,7 +149,7 @@ REC_BACK = "extern int f_cold(int x);\nint f(int x) { if (x < 0) return f_cold(x
 
 
 def test_cold_part_jumping_back_into_its_parent_is_refused():
-    refused(prove_stripped(BACK, "x86_64-elf", REC_BACK, "f_cold"), "returns", "RAX")
+    refused(prove_stripped(BACK, "x86_64-elf", REC_BACK, "f_cold"), "return value", "RAX")
 
 
 # x9 on arm64: no argument; the cold part returns a value computed from it.
@@ -156,12 +160,20 @@ def test_arm64_cold_part_returning_from_x9_is_refused():
     refused(prove_stripped(X9, "aarch64-elf", REC, "f_cold"), "x9")
 
 
-def test_target_whose_paths_cant_be_followed_is_refused_without_a_symbol():
-    """An indirect jump through a computed address (not a PLT slot) the walk can't follow, in code with no
-    symbol: refused; the same code with a name is not."""
+def test_target_with_a_computed_jump_is_followed_without_a_symbol():
+    """An indirect jump through a computed address (not a PLT slot), in code with no symbol: the check runs the
+    real code, which resolves the jump, and the code reads only EDI (the old walk could not follow it)."""
     src = _x86(" lea rcx, [rip+3f]\\n jmp rcx\\n3:\\n mov eax, edi\\n ret\\n", " test edi, edi\\n js f.cold\\n"
                " lea eax, [rdi+rdi*2]\\n ret\\n")
-    refused(prove_stripped(src, "x86_64-elf", REC, "f_cold"), "could not follow")
+    proven(prove_stripped(src, "x86_64-elf", REC, "f_cold"))
+
+
+def test_target_the_check_cannot_finish_is_refused_without_a_symbol():
+    """A loop in code with no symbol: the check leaves out paths past its loop bound, so it proves nothing, and
+    the tail call is refused."""
+    src = _x86(" mov eax, edi\\n1:\\n add eax, edi\\n dec edi\\n jnz 1b\\n ret\\n", " test edi, edi\\n js f.cold\\n"
+               " lea eax, [rdi+rdi*2]\\n ret\\n")
+    refused(prove_stripped(src, "x86_64-elf", REC, "f_cold"), "could not follow", "loop bound")
 
 
 # ------------------------------------------------------------------ correct twins: real functions still prove
@@ -186,8 +198,18 @@ BUSY = ("extern int report(int);\nint gv;\n__attribute__((noinline)) int report(
 
 
 @pytest.mark.parametrize("target", BOTH)
-def test_twin_tail_call_to_a_busy_function_is_proven(target):
-    proven(prove_stripped(BUSY, target, "int h(int);\nint f(int x) { return h(x + 3); }\n", "h"))
+def test_twin_tail_call_to_a_busy_function(target):
+    """A false refusal: in the stripped binary h has no symbol and loops, so the check can't prove it and the tail
+    call is refused (a bounded check would accept it). With its symbol h is a function entry: the check only
+    refutes, and finds nothing, so the proof rests on A17."""
+    refused(prove_stripped(BUSY, target, "int h(int);\nint f(int x) { return h(x + 3); }\n", "h"), "could not follow")
+    img = original(BUSY, target)
+    rec = build.recompile("int h(int);\nint f(int x) { return h(x + 3); }\n", "f", img.arch, {"h": img.symbols["h"]},
+                          base=build.recompile_base(img), abi=contract.abi_of(img))
+    a, code = img.function_bytes("f")
+    r = verify.Pair(img, a, code, rec, S(4, [4]), {img.symbols["h"]: S(4, [4])}, "f").prove()
+    proven(r)
+    assert len(r.tail_assumed) == 1 and r.tail_assumed[0].startswith("h at "), r.tail_assumed
 
 
 VOID = ("__attribute__((noinline)) void h(int v) { __asm__ volatile(\"\" : : \"r\"(v) : \"memory\"); }\n"
@@ -209,9 +231,14 @@ def test_twin_plain_call_to_a_real_function_is_proven(target):
     proven(prove_stripped(CALL, target, "int h(int);\nint f(int x) { return h(x * 3) * 5; }\n", "h"))
 
 
-def test_walk_of_a_real_function_finds_nothing():
-    """borrowed_state on the busy callee of every build: no use, every path followed."""
+def test_check_of_a_real_function_finds_no_dependence():
+    """borrow_ni on the busy callee of every build: the refuter finds nothing (it leaves out paths past its
+    loop bound); the full check can't finish the loop."""
     for target in BOTH:
-        img, full, addrs = stripped(BUSY, target, "h")
-        progs = [Program(img.arch, s.data, s.addr) for s in img.segments if s.executable]
-        assert borrowed_state(img.arch, progs, addrs["h"], ret_bytes=4, nargs=1) == ([], None), target
+        img = original(BUSY, target)
+        a, code = img.function_bytes("h")
+        sig = S(4, [4])
+        refute = borrow_ni.check(img.arch, code, a, sig, {}, limits=borrow_ni.REFUTER)
+        assert refute.verdict != borrow_ni.DEPENDS, (target, refute)
+        full = borrow_ni.check(img.arch, code, a, sig, {}, nargs=1, limits=borrow_ni.FULL)
+        assert full.verdict == borrow_ni.UNDECIDED, (target, full)

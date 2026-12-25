@@ -16,7 +16,7 @@ import pytest
 
 from drdoom import equiv
 from drdoom.arch import X86_64
-from drdoom.equiv import COUNTEREXAMPLE, PROVEN, UNSUPPORTED
+from drdoom.equiv import COUNTEREXAMPLE, PROVEN
 from drdoom.symex import Signature as S
 from tests.helpers import original, prove, prove_and_replay
 from tests.test_call_site_signatures import run as run_with_site
@@ -52,13 +52,14 @@ def prove_logv(target: str, orig_body: str, rec_body: str):
 ], ids=["same-c", "rewritten", "second-call-is-a-tail-call"])
 def test_second_call_to_a_variadic_callee_proves_with_the_label(target, orig, rec):
     r = prove_logv(target, orig, rec)
-    if "return logv(2" in orig and target.startswith("aarch64"):
-        # The tail jump's target is walked (verify.Pair._borrow_refusal, merged after this test was written),
-        # and on arm64 that walk loses clang's logv stack pointer at its return: refused. Sound, if
-        # over-cautious (batch2-notes step 5); x86-64 still proves.
-        assert r.verdict == UNSUPPORTED and "taken for a tail call" in r.reason, (r.verdict, r.reason)
-        return
-    assert r.verdict == PROVEN and r.relaxed == [VARARGS], (r.verdict, r.reason, r.relaxed)
+    if "return logv(2" in orig:
+        # The tail jump's target is checked (verify.Pair._borrow_refusal): logv's va_arg loop is past the
+        # refuter's loop bound, so the proof rests on A17 for it, and says so.
+        assert r.verdict == PROVEN and r.relaxed == [VARARGS, equiv.tail_entry_label(r.tail_assumed)], (
+            r.verdict, r.reason, r.relaxed)
+        assert len(r.tail_assumed) == 1 and r.tail_assumed[0].startswith("logv at 0x"), r.tail_assumed
+    else:
+        assert r.verdict == PROVEN and r.relaxed == [VARARGS], (r.verdict, r.reason, r.relaxed)
     assert any("past the 1 named parameter(s) of a variadic callee" in d for d in r.relaxed_detail), r.relaxed_detail
 
 

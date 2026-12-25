@@ -1,0 +1,165 @@
+"""Assumption A17: a tail call to a real function's entry (verify.Pair._borrow_refusal, drdoom/borrow_ni.py).
+
+A target that is a function's entry is trusted to be the C function it looks like, as A4 and A10 trust every
+called function, unless borrow_ni's refuter shows it depends on what its jumper left. A proof that rests on the
+assumption states A17 (Result.assumptions), names the targets in a label (Result.relaxed, so the pipeline says
+"PROVEN (assumes ...)") and lists them in the certificate header with a hash of their bytes. A proof that
+doesn't, because the refuter's own answer was exact, mentions A17 nowhere.
+"""
+
+from __future__ import annotations
+
+import hashlib
+
+import pytest
+
+from drdoom import equiv
+from drdoom.arch import AARCH64, X86_64
+from drdoom.symex import Signature as S
+from tests.helpers import original, prove_and_replay
+
+# t sums 1..n: a loop, which the refuter (loop bound 1) cuts, so it can't be exact. u is straight-line.
+LOOP = {
+    "x86_64-elf": " xor %eax, %eax\\n1:\\n add %rdi, %rax\\n dec %rdi\\n jg 1b\\n ret\\n",
+    "aarch64-elf": " mov x1, x0\\n mov x0, #0\\n1:\\n add x0, x0, x1\\n subs x1, x1, #1\\n b.gt 1b\\n ret\\n",
+    "aarch64-macho": " mov x1, x0\\n mov x0, #0\\n1:\\n add x0, x0, x1\\n subs x1, x1, #1\\n b.gt 1b\\n ret\\n",
+}
+PLUS1 = {"x86_64-elf": " lea 1(%rdi), %rax\\n ret\\n", "aarch64-elf": " add x0, x0, #1\\n ret\\n",
+         "aarch64-macho": " add x0, x0, #1\\n ret\\n"}
+JUMP = {"x86_64-elf": " lea 1(%rdi), %rdi\\n jmp {t}\\n", "aarch64-elf": " add x0, x0, #1\\n b {t}\\n",
+        "aarch64-macho": " add x0, x0, #1\\n b {t}\\n"}
+
+
+def asm_fn(fmt: str, name: str, body: str) -> str:
+    if fmt == "x86_64-elf":
+        return f'__asm__(".globl {name}\\n.type {name}, @function\\n{name}:\\n{body}.size {name}, .-{name}\\n");\n'
+    if fmt == "aarch64-elf":
+        return (f'__asm__(".globl {name}\\n.type {name}, %function\\n.p2align 2\\n{name}:\\n{body}'
+                f'.size {name}, .-{name}\\n");\n')
+    return f'__asm__(".globl _{name}\\n.p2align 2\\n_{name}:\\n{body}");\n'
+
+
+def jumper(fmt: str, target: str) -> tuple[str, str]:
+    t = target if fmt != "aarch64-macho" else "_" + target
+    body = (LOOP if target == "t" else PLUS1)[fmt]
+    src = asm_fn(fmt, target, body) + asm_fn(fmt, "f", JUMP[fmt].replace("{t}", t))
+    rec = f"long {target}(long);\nlong f(long x) {{ return {target}(x + 1); }}\n"
+    return src, rec
+
+
+def proof(fmt: str, target: str):
+    src, rec = jumper(fmt, target)
+    img = original(src, fmt)
+    res, _, fuzz = prove_and_replay(img, "f", rec, S(8, [8]), {img.symbols[target]: S(8, [8])}, [target], fuzz=50)
+    assert not fuzz, fuzz
+    return img, res
+
+
+def test_a17_is_stated_only_when_used():
+    for arch in (X86_64, AARCH64):
+        plain = [t.split(".", 1)[0] for t in equiv._assumption_text(arch)]
+        assert "A17" not in plain and plain[-1] == "A16", plain
+        used = equiv._assumption_text(arch, ("A17",))
+        a17 = used[-1]
+        assert a17.startswith("A17. A jump out of the function to the entry of a function in the binary"), a17
+        assert "Stated only" not in a17 and "drdoom/borrow_ni.py" in a17 and "as A4 and A10 assume" in a17, a17
+        assert ("direction flag" in a17) == (arch is X86_64), a17
+        assert "x86-64" not in a17 or arch is X86_64, a17
+
+
+@pytest.mark.parametrize("fmt", ["x86_64-elf", pytest.param("aarch64-elf", marks=pytest.mark.slow),
+                                 pytest.param("aarch64-macho", marks=pytest.mark.slow)])
+def test_tail_call_to_a_function_with_a_loop_rests_on_a17(fmt):
+    img, r = proof(fmt, "t")
+    assert r.verdict == equiv.PROVEN, (r.verdict, r.reason)
+    assert any(a.startswith("A17.") for a in r.assumptions), [a[:4] for a in r.assumptions]
+    label = equiv.tail_entry_label(r.tail_assumed)
+    assert r.relaxed == [label], r.relaxed
+    assert label == ("the function its tail call jumps to (t) reads only what a call passes it, as a C function does "
+                     "(assumption A17), not what the jumper left in other registers, in the flags or in its dead "
+                     "stack frame"), label
+    addr, code = img.function_bytes("t")
+    assert len(r.tail_assumed) == 1, r.tail_assumed
+    line = r.tail_assumed[0]
+    assert line.startswith(f"t at {addr:#x} ({len(code)} bytes, sha256 {hashlib.sha256(code).hexdigest()}): "), line
+    assert "loop bound" in line, line
+    head = [ln for ln in r.smt2.splitlines() if ln.startswith(";")]
+    assert f"; tail call to a function entry (A17): {line}" in head, head
+    assert any("Each A17 line's target is assumed to read only what a call passes it" in ln for ln in head), head
+
+
+def test_tail_call_to_a_straight_line_function_needs_no_assumption():
+    """The refuter's answer for u is exact (no path cut, nothing left out): a proof, so A17 is not used."""
+    _, r = proof("x86_64-elf", "u")
+    assert r.verdict == equiv.PROVEN, (r.verdict, r.reason)
+    assert not r.tail_assumed and not r.relaxed, (r.tail_assumed, r.relaxed)
+    assert not any(a.startswith("A17.") for a in r.assumptions)
+    assert "A17" not in r.smt2
+
+
+def test_a17_label_names_every_target():
+    lines = ["t at 0x1000 (4 bytes, sha256 00): x", "g at 0x2000 (8 bytes, sha256 11): y"]
+    assert equiv.tail_entry_label(lines).startswith("the functions its tail calls jump to (t, g) read only what a "
+                                                    "call passes them, as a C function does (assumption A17)")
+
+
+@pytest.mark.slow
+def test_pipeline_reports_proven_assuming_a17(tmp_path, monkeypatch):
+    """The pipeline turns the label into PROVEN (assumes ...), with the A17 line in the certificate."""
+    import dataclasses
+    import json
+
+    from rich.console import Console
+
+    from drdoom import pipeline
+    from drdoom.persona import Output
+    from tests.fakes import FakeScribe, answer, fake_analyze, prototype_of
+    monkeypatch.setenv("DRDOOM_HOME", str(tmp_path / "home"))
+    src, rec = jumper("x86_64-elf", "t")
+    img = original(src, "x86_64-elf")
+    out = tmp_path / "out"
+    con = Console(record=True, width=200, color_system=None)
+    scribe = FakeScribe({"f": [answer("f", rec, callees_used=["t"])]})
+    fake = fake_analyze(img, ["f"], calls={"f": ["t"]}, data={})
+
+    def analyze(binary):
+        return {a: dataclasses.replace(d, signature=prototype_of(rec, "f")) for a, d in fake(binary).items()}
+
+    opts = pipeline.Options(timeout_ms=60000, fuzz_proven=50, fuzz_tested=50, max_repairs=0)
+    pipeline.run(img.path, out, scribe, Output("quiet", console=con, err_console=con), analyze=analyze, options=opts)
+    (f,) = [fn for fn in json.loads((out / "report.json").read_text())["functions"] if fn["orig_name"] == "f"]
+    assert f["verdict"] == pipeline.PROVEN_ASSUMING, (f["verdict"], f["detail"])
+    assert any("assumption A17" in a and "(t)" in a for a in f["assumes"]), f["assumes"]
+    certs = [p.read_text() for p in out.rglob("*.smt2")]
+    assert any("; tail call to a function entry (A17): t at " in c for c in certs), [c[:200] for c in certs]
+
+
+# ------------------------------------------------- what the refuter refuses, so A17 never covers it (round 4)
+
+@pytest.mark.parametrize("code", [
+    # F7: the leftover becomes the onward callee's return address; the slot is in writable memory, so the
+    # jump's target is unbounded: the refuter takes it as a tail call and compares the stack it leaves. (Here
+    # no image holds the slot, so it may also alias the window; end to end, the stack is what differs.)
+    "push r11; jmp qword ptr [rip+0x2000]",
+    "jmp r11",                                      # a jump to where the jumper's R11 points
+])
+def test_refuter_compares_what_an_unbounded_jump_out_leaves(code):
+    from drdoom import borrow_ni
+    from tests.helpers import tail_target
+    from tests.test_holes_f2 import asm as x86_asm
+    out = tail_target(X86_64, x86_asm(code), refute=True)
+    assert out.verdict == borrow_ni.DEPENDS and "R11" in out.why, out
+    # Unbounded, it is still refused as code with no symbol, which must be proven with nothing left out.
+    assert tail_target(X86_64, x86_asm(code)).verdict == borrow_ni.UNDECIDED
+
+
+@pytest.mark.parametrize("code,why", [
+    ("mrs x0, nzcv; ret", "reads nzcv"),            # F10: the flags read whole, a register the executor skips
+    ("cntp x0, p0, p0.b; ret", "reads p0"),         # F2: an SVE op the executor doesn't model, passed P0
+])
+def test_refuter_counts_reads_of_unmodelled_leftovers(code, why):
+    from drdoom import borrow_ni
+    from tests.helpers import tail_target
+    from tests.test_sysreg3_fixes import a64_sve
+    out = tail_target(AARCH64, a64_sve(code), refute=True)
+    assert out.verdict == borrow_ni.DEPENDS and why in out.why, out

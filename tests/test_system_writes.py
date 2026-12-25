@@ -3,8 +3,8 @@
 `mov %ax,%fs`, cli, popfq, xsetbv and the like came out as writes of FS, IF, TF, XCR0, which nothing compares, so
 `mov %ax,%fs; lea 1(%rdi),%eax; ret` was PROVEN equal to `return x + 1`, though on hardware it faults or changes
 the machine for everything after it. wbinvd and hlt, and arm64 stg (a tag store) lift to no effect at all. Now
-the executor refuses a write to any register outside symex.writable_registers, borrowed_state counts one as a
-use, and sleigh_fixes refuses instructions Ghidra lifts to no effect that are not no-ops (and MTE, and pointer
+the executor refuses a write to any register outside symex.writable_registers (so does the tail-target check,
+which runs it), and sleigh_fixes refuses instructions Ghidra lifts to no effect that are not no-ops (and MTE, and pointer
 authentication of anything but the return address). The return address's own signing and authentication must
 pair up (symex _PAC_SIGN).
 """
@@ -20,7 +20,9 @@ import pytest
 from drdoom import equiv
 from drdoom.arch import AARCH64, X86_64
 from drdoom.equiv import PROVEN, UNSUPPORTED
-from drdoom.symex import Program, Signature as S, borrowed_state
+from drdoom import borrow_ni
+from drdoom.symex import Program, Signature as S
+from tests.helpers import tail_target
 from tests.test_holes_f2 import asm as x86_asm
 
 PLUS1_X86 = "lea eax, [rdi + 1]; ret"
@@ -173,13 +175,12 @@ def test_arm64_compiler_pointer_authentication_still_proves(name, sign, ret):
     assert r.verdict == PROVEN, (r.verdict, r.reason)
 
 
-def test_tail_jump_target_writing_a_segment_register_is_a_use():
-    """borrowed_state: a cold part that loads FS uses state no C function has."""
-    code = x86_asm("mov fs, di; mov eax, 1; ret")
-    uses, unfollowed = borrowed_state(X86_64, [Program(X86_64, code, 0x1000)], 0x1000, ret_bytes=4, nargs=1)
-    assert any("writes FS" in u for u in uses), (uses, unfollowed)
-    ok = x86_asm("mov eax, 1; ret")
-    assert borrowed_state(X86_64, [Program(X86_64, ok, 0x1000)], 0x1000, ret_bytes=4, nargs=1) == ([], None)
+def test_tail_jump_target_writing_a_segment_register_is_refused():
+    """borrow_ni: a cold part that loads FS does what no C function does; the check runs the executor, which
+    refuses the write, so a target with no symbol is not proven."""
+    out = tail_target(X86_64, x86_asm("mov fs, di; mov eax, 1; ret"), ret_bytes=4)
+    assert out.verdict == borrow_ni.UNDECIDED and "FS" in out.why, out
+    assert tail_target(X86_64, x86_asm("mov eax, 1; ret"), ret_bytes=4).verdict == borrow_ni.INDEPENDENT
 
 
 @pytest.mark.parametrize("keep,restore", [

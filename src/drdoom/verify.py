@@ -213,6 +213,11 @@ RECURSIVE_RETRY_STEPS = 64 * RECURSIVE_STEPS
 RECURSIVE_RETRY_CALLS = 8 * RECURSIVE_CALLS
 
 
+# borrow_ni's answers, per binary, target and what the check depends on (Pair._borrow_refusal): a pipeline
+# makes a new Pair for every attempt at a function.
+_BORROW_CACHE: dict[tuple, tuple] = {}
+
+
 class Pair:
     def __init__(self, original: binfmt.Image, entry: int, code: bytes, rec: build.Recompiled,
                  sig: Signature, callee_sigs: dict[int, Signature], name: str = "",
@@ -254,8 +259,9 @@ class Pair:
         self._refusals: dict[tuple[int, bool], str | None] = {}
         self._targets: dict[tuple[int, bool], str | None] = {}
         self._names: dict[int, list[str]] | None = None
-        self._programs: list | None = None
         self._rax_kept: set[int] = set()            # tail-call targets that may return their jumper's RAX
+        self._a17: dict[int, str] = {}              # tail-call targets accepted under A17: the certificate line
+        self._borrow_busy: set[int] = set()
 
     def call_refusal(self, addr: int, tail: bool = False) -> str | None:
         """Why the prover can't model a direct call to `addr` in the original binary, or None (equiv.check's
@@ -265,11 +271,13 @@ class Pair:
         function past its entry: red team R1), which may read registers, flags and stack its parent left,
         none of them compared; code that breaks the calling convention (F6).
 
-        A tail jump's target is also walked (symex.borrowed_state): code that uses what its jumper left in
-        registers no call passes, in the flags or below the stack pointer, or hands the jumper's RAX back
-        as the result, is no C function, whatever its name. In a stripped binary GCC's cold part has no
-        name to give it away, so there a target with no symbol is refused also when the walk can't follow
-        all its paths."""
+        A tail jump's target in the binary is also checked (_borrow_refusal, drdoom/borrow_ni.py): code whose
+        outcome depends on what its jumper left in registers no call passes, in the flags or below the stack
+        pointer (or that hands the jumper's RAX back as the result) is no C function, whatever its name (but
+        where the declared result has no part in RAX, void or floating point, a target that may return the
+        jumper's RAX is proven with all of RAX compared at the tail call). A real function entry is trusted
+        when the check can't decide (assumption A17); other code, which in a stripped binary may be GCC's cold
+        part with no name to give it away, is refused unless the check shows it depends on none of that."""
         key = (addr, tail)
         if key not in self._refusals:
             why = self._entry_refusal(addr)
@@ -367,32 +375,111 @@ class Pair:
                        f"callee: it {breaks[0]}")
         return why
 
+    def _function_entry(self, addr: int) -> str:
+        """The symbol `addr` is the entry of a real function by ("" if none): a function symbol at exactly that
+        address (an ELF STT_FUNC, a Mach-O symbol at a function start), not a part of one (GCC's f.cold, LLVM's
+        OUTLINED_FUNCTION_*, code inside another function) and not code the convention scan refuses (that and
+        the parts are refused by _entry_refusal before this is asked). Assumption A17 trusts such a target to
+        be the C function it looks like."""
+        names = self._names_at(addr)
+        fn = self.original.function_at(addr) if hasattr(self.original, "function_at") else None
+        if fn is None or not fn.size or fn.name not in names:
+            return ""
+        if any(noreturn.split_parent(n) is not None or "OUTLINED_FUNCTION" in n for n in names):
+            return ""
+        if any(f.addr < addr < f.addr + f.size for f in getattr(self.original, "functions", {}).values()):
+            return ""
+        return fn.name
+
     def _borrow_refusal(self, addr: int) -> str | None:
-        from drdoom.symex import Program, borrowed_state
-        if self._programs is None:
-            self._programs = [Program(self.arch, seg.data, seg.addr)
-                              for seg in getattr(self.original, "segments", ()) if seg.executable]
+        """Why the code at `addr`, reached by a tail call, can't be taken for a C function of what the tail call
+        compares (borrow_ni), or None. A real function entry is accepted unless the two-run check, run with a
+        small budget as a refuter, shows it depends on what the jumper left; when the check can't tell, it is
+        accepted under assumption A17 (recorded in _a17 for the certificate). Any other code in the binary must
+        be shown not to depend on it. Code outside the original's executable segments, and an import's stub,
+        is an external callee, which the prover takes for an ordinary C callee (A10; it asks this only of a
+        constant target, never of a pointer it was given)."""
+        from drdoom import borrow_ni
+        seg = next((s for s in getattr(self.original, "segments", ()) if s.executable
+                    and s.addr <= addr < s.addr + len(s.data)), None)
+        if seg is None:
+            return None
+        if self.ends is not None:
+            try:
+                if self.ends.analysis.import_of(addr):
+                    return None
+            except Exception:  # noqa: BLE001 - no answer: checked as code in the binary
+                pass
+        entry = self._function_entry(addr)
         csig = self.callee_sigs.get(addr)
-        ret = 0 if self.sig is None else 8 if self.sig.sret else min(self.sig.ret_bytes, 8)
+        sig = self.sig or Signature(0, [])
         # A target with no symbol may be no function at all: a signature for it (Ghidra's guess) is no reason
         # to leave the argument registers past it uncompared.
-        nargs = None if csig is None or csig.variadic or self._names.get(addr) else len(csig.arg_bytes)
-        uses, unfollowed = borrowed_state(self.arch, self._programs, addr, variadic=bool(csig and csig.variadic),
-                                          stack_args=self._stack_args(addr), ret_bytes=ret, nargs=nargs)
-        if uses:
-            return (f"the jump to {addr:#x} is taken for a tail call, but the code there is not a C function of "
-                    f"what a call passes (a part of a function split by the compiler, say): it {uses[0]}; the "
-                    "prover does not compare that")
-        # Code outside the original's executable segments is no part of one of its functions: an external
-        # callee (a function pointer the caller passed, say), which the prover takes for an ordinary C callee
-        # (it asks this only of a constant target, never of a pointer it was given).
-        if unfollowed and not self._names.get(addr) and any(p.base <= addr < p.base + len(p.code)
-                                                             for p in self._programs):
-            return (f"the jump to {addr:#x} is taken for a tail call to code with no symbol, which may be a part "
-                    "of a function split by the compiler (GCC's cold parts in a stripped binary) that uses values "
-                    "its jumper left in registers, flags or stack no call passes; the check for that could not "
-                    f"follow every path ({unfollowed})")
-        return None
+        nargs = None if csig is None or csig.variadic or self._names_at(addr) else len(csig.arg_bytes)
+        # A target that hands back its jumper's RAX is no C function, unless the declared result has no part in
+        # RAX (void, a float): then it is the whole-register claim alone that compares RAX, and RAX is compared at
+        # the tail call instead (the double function's tail call in tests/test_sysreg3_holes.py).
+        declared = self.self_sig or self.sig
+        kept_ok = (self.arch.name == "x86_64" and declared is not None and not declared.sret
+                   and declared.ret_bytes == 0 and bool(sig.ret_bytes))
+        if entry:
+            fn = self.original.function_at(addr)
+            code = self.original.read(addr, fn.size)
+            parts = self.ends.cold_parts(addr) if self.ends is not None else ()
+        else:
+            code, parts = seg.data[addr - seg.addr:], ()
+        limits = borrow_ni.REFUTER if entry else borrow_ni.FULL
+        key = (str(getattr(self.original, "path", id(self.original))), addr, entry, limits, nargs,
+               bool(csig and csig.variadic), kept_ok, repr(sig), repr(sorted(self.callee_sigs.items())),
+               borrow_ni.code_hash(code, parts))
+        hit = _BORROW_CACHE.get(key)
+        if hit is None:
+            if addr in self._borrow_busy:
+                return None         # a cycle of tail calls: each link is checked on its own
+            self._borrow_busy.add(addr)
+            try:
+                hit = self._borrow_check(addr, code, parts, sig, nargs, csig, limits, kept_ok)
+            finally:
+                self._borrow_busy.discard(addr)
+            _BORROW_CACHE[key] = hit
+        out, kept = hit
+        if kept:
+            self._rax_kept.add(addr)    # compared at the tail call (equiv.check's tail_rax)
+        if out.verdict == borrow_ni.DEPENDS:
+            return (f"the jump to {addr:#x} is taken for a tail call, but the code there is not a C function of what "
+                    f"a call passes: {out.why}; the prover does not compare that")
+        if entry:
+            if not out.exact:
+                why = out.why or "the check left paths or frame bytes out"
+                self._a17[addr] = (f"{shown_name(entry, addr)} at {addr:#x} ({len(code)} bytes, sha256 "
+                                   f"{borrow_ni.code_hash(code, parts)}): the check of its leftovers was not "
+                                   f"conclusive ({why})")
+            return None
+        if out.verdict == borrow_ni.INDEPENDENT:
+            return None
+        return (f"the jump to {addr:#x} is taken for a tail call to code with no symbol, which may be a part of a "
+                "function split by the compiler (GCC's cold parts in a stripped binary) that uses values its "
+                "jumper left in registers, flags or stack no call passes; the check for that could not follow "
+                f"every path ({out.why})")
+
+    def _borrow_check(self, addr, code, parts, sig, nargs, csig, limits, kept_ok):
+        """(borrow_ni.Outcome, whether RAX is to be compared at the tail call): the check, and when the result
+        differs only through the jumper's RAX where `kept_ok`, the check again with RAX compared."""
+        from drdoom import borrow_ni
+        kw = dict(parts=parts, nargs=nargs, variadic=bool(csig and csig.variadic),
+                  rodata=list(self.original.rodata), readonly=self.readonly,
+                  images=[(s.addr, s.addr + len(s.data)) for s in self.original.segments if s.data],
+                  call_refusal=self.call_refusal, ends=self.ends,
+                  apple=getattr(self.original, "fmt", "elf") == "macho", tail_rax=self._rax_kept.__contains__,
+                  limits=limits)
+        out = borrow_ni.check(self.arch, code, addr, sig, self.callee_sigs, **kw)
+        differs = str(out.stats.get("differs", ""))
+        if out.verdict == borrow_ni.DEPENDS and kept_ok and differs.startswith("return value"):
+            again = borrow_ni.check(self.arch, code, addr, sig, self.callee_sigs, share_rax=True, **kw)
+            if again.verdict == borrow_ni.INDEPENDENT or (again.verdict == borrow_ni.UNDECIDED and limits.cuts_ok):
+                return again, True
+            return again, False
+        return out, False
 
     def prove(self, timeout_ms: int | None = None, loop_bound: int = equiv.DEFAULT_LOOP_BOUND,
               rlimit: int = equiv.MAIN_RLIMIT) -> equiv.Result:
@@ -418,6 +505,7 @@ class Pair:
             placement=placed.placement,
             apple=getattr(self.original, "fmt", "elf") == "macho",
             tail_rax=self._rax_kept.__contains__,
+            tail_assumed=self._a17.get,
         )
 
     # Set by the caller when known (pipeline.check_candidate): the declared return type as C text and the

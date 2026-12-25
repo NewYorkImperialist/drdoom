@@ -93,7 +93,8 @@ Assumptions (part of the trusted base, recorded in every certificate):
       goes for x8 when it holds what an earlier call left there; and through a tail call. Likewise a direct callee's result register
       after the call holds its result (A4) or, if it returns nothing, possibly its value from before the call:
       labelled "result" when a pair of paths uses that result and the versions held different values there.
-      On arm64, x18 is caller-saved too: a temporary any callee may change on Linux, and on Apple the platform
+      A jump out of the function is a tail call to a C function of what a call passes; of a target in the
+      binary, drdoom/borrow_ni.py checks that (A17 for a function's entry). On arm64, x18 is caller-saved too: a temporary any callee may change on Linux, and on Apple the platform
       register, which the kernel may zero at any moment, so code that writes it there is refused (equiv.check's
       `apple`). On x86-64, at a call to a variadic or unprototyped callee the original sets AL to the number of vector
       registers the call uses (a constant from 0 to 8; at a call made in a variadic function it may instead pass
@@ -183,6 +184,20 @@ Assumptions (part of the trusted base, recorded in every certificate):
       original's symbols the C names stay where the original has them. The C's own read-only data is read as placed when the address is computed from
       one of its own addresses; other addresses that happen to land on it read unknown bytes, in both
       versions alike. drdoom's own layout satisfies all this (checked before each proof).
+  A17. (Stated only in a proof that uses it, which is labelled, and whose certificate header lists each
+      target.) A jump out of the function to the entry of a function in the binary (a function symbol at
+      exactly that address; not a part split off a function, such as GCC's f.cold or LLVM's
+      OUTLINED_FUNCTION_*, nor code inside another function, nor code the convention scan refuses) reaches a C
+      function, which, as A4 and A10 assume of every callee, depends only on what a call passes it and the tail
+      call compares: the argument registers its signature declares, memory outside the jumper's stack window,
+      the callee-saved registers, the stack pointer and the return address (and, on x86-64, the direction
+      flag), never on what the jumper left in other registers, in the flags or in its dead stack frame.
+      drdoom/borrow_ni.py first runs the target twice, with a small budget (its loop bound 1, 20000 steps, 32
+      paths, 20M z3 units, a 30 s backstop), from entry states that agree on all that and differ in everything
+      else: a tail call whose two runs can differ is refused; one where that check ends with no answer, or
+      leaves out paths past its bound, frame bytes no run wrote or where an indirect jump lands in its own code,
+      rests on this assumption. A jump to other code in the binary is proven by that check, with nothing left
+      out and within a larger budget, or refused.
 Relaxations (only with a label: Result.relaxed names them, the certificate header lists each place):
   "entry": at a call whose callee has no signature, an argument register the original never writes, past
       the function's own declared parameters, is the caller's junk and is not compared (trusts the declared
@@ -354,6 +369,9 @@ class Result:
     relaxed_detail: list[str] = field(default_factory=list)
     # Why each callee a path ended at never returns (assumption A12; noreturn.Analysis.why).
     noreturn_facts: list[str] = field(default_factory=list)
+    # The tail-call targets the proof takes for C functions by assumption A17 (check's tail_assumed), one line
+    # each, as the certificate header gives them.
+    tail_assumed: list[str] = field(default_factory=list)
     # A proof that used the recursive-call rule (A15): the side queries and the stripping lemmas it rests on, one
     # block each, every (check-sat) unsat (recursion_certificate).
     recursion_smt2: str | None = None
@@ -1221,7 +1239,7 @@ class Differ:
             out.extend(self._float_return_parts(pa, pb))
         if pa.kind == "tailcall" and self.tail_rax is not None and self.sig.ret_bytes and pa.events and \
                 z3.is_bv_value(pa.events[-1].target) and self.tail_rax(pa.events[-1].target.as_long()):
-            # The tail callee may return the RAX its jumper left (symex.borrowed_state's `kept`): that RAX is
+            # The tail callee may return the RAX its jumper left (verify.Pair._borrow_check): that RAX is
             # then the result, so it is compared here (sysreg3-tests' x86 float control), all of it: the callee
             # may compute its result from any part (sysreg3-rereview N2).
             r, n = self.arch.ret_reg, 8
@@ -1555,7 +1573,8 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
           readonly: list[tuple[int, int]] | None = None, rlimit: int = MAIN_RLIMIT,
           site_sigs: dict[int, Signature] | None = None, call_refusal=None,
           images: list[tuple[int, int]] | None = None, ends=None,
-          self_sig: Signature | None = None, placement=None, apple: bool = False, tail_rax=None) -> Result:
+          self_sig: Signature | None = None, placement=None, apple: bool = False, tail_rax=None,
+          tail_assumed=None) -> Result:
     """PROVEN, BOUNDED (loops: proven for inputs within the loop bound), COUNTEREXAMPLE, UNKNOWN,
     UNSUPPORTED, or LOOP (only with loop_bound=0).
 
@@ -1568,6 +1587,9 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     that return twice, callees that break the calling convention): such a call makes the verdict UNSUPPORTED.
     tail_rax: tail-call target -> whether it may return the RAX its jumper left (x86-64, verify.Pair: asked
     after call_refusal for that target); RAX at such a tail call is then compared as the return value.
+    tail_assumed: tail-call target -> the certificate line saying why the proof assumes A17 of it, or None
+    (verify.Pair: asked after call_refusal for that target). A PROVEN or BOUNDED result whose paths reach such
+    a target states A17, lists the lines (Result.tail_assumed, the certificate header) and is labelled.
 
     ends: noreturn.PathEnds of the original binary: paths end at calls that never return, and the original's
     split-off cold parts (Version.parts) are part of the function. None: every call returns.
@@ -1597,14 +1619,14 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     clear_caches()              # each proof builds its terms in the same order, whatever came before
     try:
         return _check(arch, a, b, sig, callee_sigs, rodata, timeout_ms, loop_bound, readonly, rlimit, site_sigs,
-                      call_refusal, images, ends, self_sig, placement, apple, tail_rax)
+                      call_refusal, images, ends, self_sig, placement, apple, tail_rax, tail_assumed)
     finally:
         clear_caches()
 
 
 def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, rodata, timeout_ms: int | None,
            loop_bound: int, readonly, rlimit: int, site_sigs=None, call_refusal=None, images=None,
-           ends=None, self_sig=None, placement=None, apple=False, tail_rax=None) -> Result:
+           ends=None, self_sig=None, placement=None, apple=False, tail_rax=None, tail_assumed=None) -> Result:
     t0 = time.monotonic()
     if float_refused(sig):
         return Result(UNSUPPORTED, "the prototype has floating-point or vector values the prover does not model "
@@ -1719,6 +1741,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     cuts = ex_a.cuts + ex_b.cuts
     facts = list(dict.fromkeys(line for t in sorted(ex_a.noreturn_targets | ex_b.noreturn_targets)
                                for line in ends.why(t)))
+    tails = _tail_assumed(paths_a + paths_b, tail_assumed)
     if not paths_a or not paths_b:
         return Result(UNKNOWN, f"every path of {'A' if not paths_a else 'B'} runs past the loop bound ({k})",
                       seconds=time.monotonic() - t0)
@@ -1741,7 +1764,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     s.add(*(normalised or query))
     note = k if cuts else None
     smt2 = _certificate(s, arch, a, b, normalised is not None, note, rlimit, facts=facts, names=names, floats=floats,
-                        placement=placement)
+                        placement=placement, tails=tails)
     t1 = time.monotonic()
     res, s = _solve(s, normalised or query, query, floats, rlimit, timeout_ms)
     main_secs = time.monotonic() - t1
@@ -1752,7 +1775,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         s = budget(z3.Solver(), rlimit, timeout_ms)
         s.add(*query)
         smt2 = _certificate(s, arch, a, b, False, note, rlimit, facts=facts, names=names, floats=floats,
-                            placement=placement)
+                            placement=placement, tails=tails)
         used_norm = False
         t1 = time.monotonic()
         res, s = _solve(s, query, query, floats, rlimit, timeout_ms)
@@ -1851,7 +1874,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             o.add(*query)
             ls, inst = _lemma_set(norm)
             original = _certificate(o, arch, a, b, False, note, rlimit, facts=facts, names=names, floats=floats,
-                                    placement=placement)
+                                    placement=placement, tails=tails)
             original = _unrolled(original, k) if unreachable is not None else original
             extra.update(original_smt2=_rebounded(original, *rebound) if rebound else original,
                          lemmas_smt2=lemma_certificate(norm, about, ls),
@@ -1860,9 +1883,12 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             smt2 = _rebounded(smt2, *rebound)
         relaxed, detail, twin_backstop = _relaxations(assume, twins, arch, sig, rlimit, timeout_ms)
         backstop = backstop or twin_backstop
+        if tails:
+            relaxed = relaxed + [tail_entry_label(tails)]
         return Result(verdict, reason, paths=paths, seconds=time.monotonic() - t0, smt2=smt2,
-                      pairs_smt2=pairs_smt2, assumptions=_assumption_text(arch), bound=bound, backstop=backstop,
-                      relaxed=relaxed, relaxed_detail=detail, noreturn_facts=facts,
+                      pairs_smt2=pairs_smt2, assumptions=_assumption_text(arch, ("A17",) if tails else ()),
+                      bound=bound, backstop=backstop, relaxed=relaxed, relaxed_detail=detail, noreturn_facts=facts,
+                      tail_assumed=tails,
                       assumptions_smt2=assumptions_certificate(named, about), **extra)
     if res == z3.unknown:
         if main_backstop:
@@ -2028,6 +2054,26 @@ def _relaxations(assume: list[z3.BoolRef], twins: list[tuple[list[z3.BoolRef], l
                                        reads="reads" if one else "read")
     detail = list(dict.fromkeys(t.detail for _, ts in twins for t in ts if t.key in used))
     return [text[k] for k in used], detail, backstop
+
+
+def _tail_assumed(paths: list[PathResult], tail_assumed) -> list[str]:
+    """The A17 lines (check's tail_assumed) of the constant tail-call targets some path reaches."""
+    if tail_assumed is None:
+        return []
+    targets = sorted({p.events[-1].target.as_long() for p in paths
+                      if p.kind == "tailcall" and p.events and z3.is_bv_value(p.events[-1].target)})
+    return [line for t in targets if (line := tail_assumed(t))]
+
+
+def tail_entry_label(tails: list[str]) -> str:
+    """The label of a proof that rests on A17 (Result.relaxed), naming the targets (the text before " at 0x"
+    in each line)."""
+    who = [ln.split(" at 0x", 1)[0] for ln in tails]
+    one = len(who) == 1
+    return (f"the function{'' if one else 's'} its tail call{'' if one else 's'} jump{'s' if one else ''} to "
+            f"({', '.join(who)}) read{'s' if one else ''} only what a call passes {'it' if one else 'them'}, as a C "
+            "function does (assumption A17), not what the jumper left in other registers, in the flags or in its "
+            "dead stack frame")
 
 
 def _twin_check(s: z3.Solver):
@@ -2286,7 +2332,8 @@ _X86_ONLY_CLAUSES = (", nor, on x86-64, at the return address the call pushed", 
                      ", on x86-64 the direction flag and AL at a callee with no signature or call-site type, and DF at "
                      "its exits", " (x86-64: and DF clear)", "at each self-call DF is clear (x86-64), ",
                      "from 0x1000 and below 2**47 on x86-64; ", "; on x86-64 an R_X86_64_32 field below 4 GiB, an "
-                     "R_X86_64_32S field below 2 GiB, a PC32 or PLT32 field within 2 GiB of itself")
+                     "R_X86_64_32S field below 2 GiB, a PC32 or PLT32 field within 2 GiB of itself",
+                     " (and, on x86-64, the direction flag)")
 # Text in A1, A10, A13, A14 and A16 that applies only to arm64, left out of x86-64 certificates.
 _ARM64_ONLY_CLAUSES = (" (and arm64's saturation flag QC, which saturating NEON integer ops set)", "; FPCR = 0 on arm64, so default-NaN and alternate handling are off", "; the first signalling "
                        "then the first quiet NaN on arm64", "on an Apple M1 (arm64) and ", " / v0-v7", " / v0-v3",
@@ -2302,14 +2349,25 @@ _ARM64_ONLY_CLAUSES = (" (and arm64's saturation flag QC, which saturating NEON 
                        "writes it there is refused (equiv.check's `apple`). ")
 
 
-def _assumption_text(arch: Arch) -> list[str]:
-    """The assumptions in this module's docstring that apply to `arch`, one whole assumption per entry."""
+# Assumptions stated only in a proof that uses them (A17: tail calls to function entries, check's tail_assumed).
+_WHEN_USED = ("A17",)
+
+
+def _assumption_text(arch: Arch, used: tuple[str, ...] = ()) -> list[str]:
+    """The assumptions in this module's docstring that apply to `arch`, one whole assumption per entry; of
+    those in _WHEN_USED, only the ones in `used`."""
     text = __doc__.split("\nAssumptions")[1].split("\nRelaxations")[0].split("\n", 1)[1]
     out = []
     for item in re.split(r"\n(?=\s*A\d+\.)", text):
         item = " ".join(item.split())
         if not item:
             continue
+        number = item.split(".", 1)[0]
+        if number in _WHEN_USED:
+            if number not in used:
+                continue
+            item = item.replace(" (Stated only in a proof that uses it, which is labelled, and whose certificate "
+                                "header lists each target.)", "")
         if arch.name != "x86_64":
             if item.split(" ", 1)[1].startswith("(x86-64)"):
                 continue
@@ -2584,8 +2642,9 @@ def uses_fp(smt2: str) -> bool:
 
 def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: bool,
                  bound: int | None = None, rlimit: int = MAIN_RLIMIT, facts: list[str] = (),
-                 names: list[str] | None = None, floats: bool = False, placement=None) -> str:
-    """The query in s as a certificate. facts: why each callee a path ends at never returns (A12); names: the
+                 names: list[str] | None = None, floats: bool = False, placement=None, tails: list[str] = ()) -> str:
+    """The query in s as a certificate. tails: the tail-call targets taken for C functions (A17), one line
+    each. facts: why each callee a path ends at never returns (A12); names: the
     assumptions' names (s asserts the assumptions first, then the question), see _name_assumptions; floats:
     the code ran floating-point operations (the logic then has FP; so does a query with FP terms, uses_fp)."""
     header = [
@@ -2614,6 +2673,10 @@ def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: b
     header += [f"; never returns (A12): {' '.join(line.split())}" for line in facts]
     if facts:
         header += ["; The code each A12 line was decided from is not hashed: A12 is a stated assumption."]
+    header += [f"; tail call to a function entry (A17): {' '.join(line.split())}" for line in tails]
+    if tails:
+        header += ["; Each A17 line's target is assumed to read only what a call passes it (a stated assumption: the",
+                   "; certificate does not cover the target's code, whose bytes the line hashes)."]
     body = s.to_smt2()
     floats = floats or uses_fp(body)
     if floats:

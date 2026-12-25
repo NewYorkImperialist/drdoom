@@ -3,8 +3,14 @@
 From the merge-4 red team (spike/patches/burn/merge4-redteam.md):
 - F1: arm64 x18 is kept across calls and self-calls, though no ABI preserves it (Apple's kernel zeroes it; on
   Linux it is a temporary any callee may use).
+- F2: a tail-jump target that reads an AVX-512 mask register (or an SVE predicate) its jumper set is accepted:
+  the leftover list (now `borrow_ni.LEFTOVER_REGS`) lacked K0-K7, p0-p15 and the SVE high bytes.
 - F3: `Executor._pac_escape` checks a signed x30 at a plain jump out but not at a conditional one (cbz, tbz,
   b.cond) or one through a register (br).
+- F5: the leftover list lacked R10 and x18, so a target reading what its jumper left there is PROVEN.
+- F6: the tail-target check looked only at the first 8 bytes of the result, and never the float result register.
+- F7: a target that spills a leftover into its own frame and hands a callee a pointer to it, pushes it as an
+  outgoing stack argument, or divides by it.
 From the sysreg-2 review (spike/patches/burn/sysreg2-review.md):
 - A: after a frame-visible call the saved signed slot is no longer tracked as signed.
 - B: arm64 tail calls never compare x30.
@@ -38,9 +44,10 @@ from rich.console import Console
 from drdoom import equiv, pipeline
 from drdoom.arch import AARCH64
 from drdoom.persona import Output
+from drdoom import borrow_ni
 from drdoom.symex import Signature as S
 from tests.fakes import FakeScribe, answer, fake_analyze, prototype_of
-from tests.helpers import _pair, original, prove
+from tests.helpers import _pair, original, prove, tail_target
 
 OPTIONS = pipeline.Options(timeout_ms=60000, fuzz_proven=100, fuzz_tested=100, max_repairs=0)
 A64 = ["aarch64-elf", "aarch64-macho"]
@@ -185,6 +192,97 @@ def test_f1_x18_kept_across_a_self_call_prover():
 def test_f1_x18_written_on_apple(tmp_path):
     src = asm_fns("aarch64-macho", {"f": "mov x18, x0; add x0, x18, #1; ret"})
     assert_safe(outcome(tmp_path, "aarch64-macho", src, "long f(long x) { return x + 1; }\n"))
+
+
+# --------------------------------------------------------------------------- F2, F5: leftovers read by a target
+
+@pytest.mark.slow
+def test_f2_target_reads_a_mask_register_its_jumper_set(tmp_path):
+    src = asm_fns("x86_64-elf", {"t": "kmovw %k1, %eax; ret", "f": "kmovw %edi, %k1; jmp @t"})
+    assert_safe(outcome(tmp_path, "x86_64-elf", src, "int t(int);\nint f(int x) { return t(x); }\n", ["t"]))
+
+
+@pytest.mark.parametrize("code", ["cntp x0, p0, p0.b; ret", "fmov d0, d1; mov z0.d, z1.d; ret"],
+                         ids=["p0", "z-high"])
+def test_f2_sve_state_is_a_leftover_at_a_tail_jump_target(code):
+    out = tail_target(AARCH64, a64_asm(code, "+sve"))
+    assert out.verdict == borrow_ni.DEPENDS, out
+
+
+F5 = {
+    "x86_64-elf": {"t": "mov %r10, %rax; ret", "f": "lea 1(%rdi), %r10; jmp @t"},
+    "aarch64-elf": {"t": "mov x0, x18; ret", "f": "add x18, x0, #1; b @t"},
+    "aarch64-macho": {"t": "mov x0, x18; ret", "f": "add x18, x0, #1; b @t"},
+}
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("target", ALL)
+def test_f5_target_reads_the_static_chain_its_jumper_set(tmp_path, target):
+    src = asm_fns(target, F5[target])
+    assert_safe(outcome(tmp_path, target, src, "long t(long);\nlong f(long x) { return t(x); }\n", ["t"]))
+
+
+# ------------------------------------------------------------------------------- F6: the rest of the result
+
+P = "typedef struct { long a, b; } P;\n"
+F6_PAIR = {
+    "x86_64-elf": {"t": "xor %eax, %eax; mov %r11, %rdx; ret", "f": "lea 1(%rdi), %r11; jmp @t"},
+    "aarch64-elf": {"t": "mov x0, xzr; mov x1, x9; ret", "f": "add x9, x0, #1; b @t"},
+    "aarch64-macho": {"t": "mov x0, xzr; mov x1, x9; ret", "f": "add x9, x0, #1; b @t"},
+}
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("target", ALL)
+def test_f6_target_returns_a_leftover_in_the_second_result_register(tmp_path, target):
+    src = asm_fns(target, F6_PAIR[target])
+    assert_safe(outcome(tmp_path, target, src, P + "P t(long);\nP f(long x) { return t(x); }\n", ["t"]))
+
+
+F6_FLOAT = {
+    "x86_64-elf": {"t": "movapd %xmm9, %xmm0; ret", "f": "cvtsi2sd %rdi, %xmm9; jmp @t"},
+    "aarch64-elf": {"t": "fmov d0, d17; ret", "f": "scvtf d17, x0; b @t"},
+    "aarch64-macho": {"t": "fmov d0, d17; ret", "f": "scvtf d17, x0; b @t"},
+}
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("target", ALL)
+def test_f6_target_returns_a_leftover_as_its_float_result(tmp_path, target):
+    src = asm_fns(target, F6_FLOAT[target])
+    assert_safe(outcome(tmp_path, target, src, "double t(long);\ndouble f(long x) { return t(x); }\n", ["t"]))
+
+
+# ---------------------------------------------------------------------------- F7: a leftover handed on
+
+F7 = {
+    # t spills the r11 its jumper left and hands g a pointer to it; g reads it.
+    "frame-pointer": ("x86_64-elf", {"t": "push %r11; mov %rsp, %rdi; call @g; pop %rcx; ret",
+                                     "f": "lea 1(%rdi), %r11; jmp @t"}),
+    # t passes it as g's seventh argument, on the stack.
+    "stack-argument": ("x86_64-elf", {"t": "sub $8, %rsp; push %r11; call @g7; add $16, %rsp; ret",
+                                      "f": "lea 1(%rdi), %r11; jmp @t"}),
+    # t divides by it: a divide error exactly when it is 0, which the jumper rules out.
+    "divisor": ("x86_64-elf", {"t": "xor %edx, %edx; mov $1, %eax; div %r11; mov $5, %eax; ret",
+                               "f": "lea 1(%rdi), %r11; or $1, %r11; jmp @t"}),
+    "frame-pointer-a64": ("aarch64-elf", {"t": "stp x29, x30, [sp, #-32]!; mov x29, sp; str x9, [sp, #16];"
+                                               " add x0, sp, #16; bl @g; ldp x29, x30, [sp], #32; ret",
+                                          "f": "add x9, x0, #1; b @t"}),
+    "frame-pointer-a64-macho": ("aarch64-macho", {"t": "stp x29, x30, [sp, #-32]!; mov x29, sp; str x9, [sp, #16];"
+                                                       " add x0, sp, #16; bl @g; ldp x29, x30, [sp], #32; ret",
+                                                  "f": "add x9, x0, #1; b @t"}),
+}
+F7_C = ("long g(long *p) { return *p; }\n"
+        "long g7(long a, long b, long c, long d, long e, long f, long s) { return s; }\n")
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("case", F7)
+def test_f7_target_hands_a_leftover_on(tmp_path, case):
+    target, fns = F7[case]
+    src = F7_C + asm_fns(target, fns)
+    assert_safe(outcome(tmp_path, target, src, "long t(long);\nlong f(long x) { return t(x); }\n", ["t"]))
 
 
 # ---------------------------------------------------------------- F3, B: what a tail call hands over in x30
@@ -357,6 +455,49 @@ def test_control_x18_scratch_with_no_call_on_linux(tmp_path):
     """On Linux x18 is an ordinary temporary: code that writes and reads it with no call in between is fine."""
     src = asm_fns("aarch64-elf", {"f": "mov x18, x0; add x0, x18, #1; ret"})
     assert_proven(outcome(tmp_path, "aarch64-elf", src, "long f(long x) { return x + 1; }\n"))
+
+
+TAIL = {"x86_64-elf": "lea 1(%rdi), %rdi; jmp @t", "aarch64-elf": "add x0, x0, #1; b @t",
+        "aarch64-macho": "add x0, x0, #1; b @t"}
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("target", ALL)
+def test_control_tail_jump_to_a_c_function(tmp_path, target):
+    src = "long t(long x) { return x * 5 - 3; }\n" + asm_fns(target, {"f": TAIL[target]})
+    assert_proven(outcome(tmp_path, target, src, "long t(long);\nlong f(long x) { return t(x + 1); }\n", ["t"]))
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("target", ALL)
+def test_control_tail_jump_returning_16_bytes(tmp_path, target):
+    src = P + "P t(long x) { P p = {x * 3, x - 9}; return p; }\n" + asm_fns(target, {"f": TAIL[target]})
+    assert_proven(outcome(tmp_path, target, src, P + "P t(long);\nP f(long x) { return t(x + 1); }\n", ["t"]))
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("target", ALL)
+def test_control_tail_jump_returning_a_float(tmp_path, target):
+    src = "double t(long x) { return (double)x * 0.5; }\n" + asm_fns(target, {"f": TAIL[target]})
+    assert_proven(outcome(tmp_path, target, src, "double t(long);\ndouble f(long x) { return t(x + 1); }\n",
+                          ["t"]))
+
+
+R10 = {
+    "tail-jump": ("long t(long x) { return x * 5 - 3; }\n", "mov %rdi, %r10; lea 1(%rdi), %rdi; jmp @t",
+                  "long t(long);\nlong f(long x) { return t(x + 1); }\n"),
+    "call": ("long t(long x) { return x * 5 - 3; }\n",
+             "push %rbx; mov %rdi, %rbx; mov %rdi, %r10; call @t; add %rbx, %rax; pop %rbx; ret",
+             "long t(long);\nlong f(long x) { return t(x) + x; }\n"),
+}
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("case", R10)
+def test_control_r10_written_and_never_read(tmp_path, case):
+    c, body, rec = R10[case]
+    src = c + asm_fns("x86_64-elf", {"f": body})
+    assert_proven(outcome(tmp_path, "x86_64-elf", src, rec, ["t"]))
 
 
 def test_control_paired_signing_around_a_frame_visible_call():

@@ -1,0 +1,423 @@
+"""Tail-jump targets: does the code a tail call jumps to depend on state the tail call does not compare?
+
+At a jump out of the function (a tail call) equiv compares only what a call passes: the target, the argument
+registers at their declared widths (AL for a variadic callee, the vector argument registers, arm64 x8), every
+memory byte outside the jumper's stack window (with the x86-64 return address and the stack arguments above
+it), the callee-saved registers, the stack pointer, DF (x86-64) and x30 (arm64). It never looks at what the
+target does next. That is sound only if the target reads nothing else: not the registers no call passes
+(`LEFTOVER_REGS`, the bytes of a vector register above its argument part, the argument registers past those a
+signature declares), and not the jumper's dead stack frame below the stack pointer.
+
+`check` asks Z3 exactly that. It runs the target's code twice with equiv's own executor, from entry states that
+agree on everything compared and differ in everything else (the leftover register bytes and every byte of the
+stack window below the entry stack pointer are fresh in the second run), and asks equiv's Differ whether the
+two runs can differ in anything compared at a return: calls and what each callee sees, the exit kind, the
+result at the jumper's declared width, the callee-saved registers, sp, DF, memory outside the window. The
+target's own tail jumps go back through the caller's call_refusal, so a chain of tail calls is checked link
+by link. No second model of the machine: the same lifting, memory and callee model as the main proof (A1-A11).
+
+verify.Pair uses it in two ways (assumption A17 in equiv.py):
+  * a real function entry (`Pair._function_entry`) is trusted to behave like the C function it is, as A4 and
+    A10 trust every called function. `check` runs first with a small budget (REFUTER) as a refuter only:
+    "depends" refuses the tail call; "independent" or "undecided" accepts it, under A17 when undecided.
+  * any other code in the binary (no symbol: GCC's cold parts in a stripped binary) must be proven
+    "independent" within FULL's budget, or the tail call is refused.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import time
+from dataclasses import dataclass
+
+import z3
+
+from drdoom import equiv
+from drdoom.arch import Arch
+from drdoom.symex import (_CALL_CLOBBERED, OP, Inputs, Program, Signature, Unsupported, budget, register_table,
+                          simplify, sp_offset)
+
+# Registers a C function finds holding its caller's leftovers: caller-saved and no argument, and every other
+# register a call clobbers (_CALL_CLOBBERED; the SVE bytes above q0-q31 in leftover_bytes). R10 and x18 too: the
+# static chain is compared at no tail call, and a C function never reads it (merge4-redteam F5). Not arm64 x8:
+# a tail call compares it, or labels it ("x8"); nor the vector argument registers, compared at tail calls.
+# arm64 nzcv is the flags read whole (`mrs x0, nzcv`, sysreg3-rereview4 F10): the executor doesn't model it, so
+# a read of it before a write is a read of the jumper's flags (_LeftoverRead).
+LEFTOVER_REGS = {
+    "x86_64": ("RAX", "R10", "R11", "CF", "PF", "AF", "ZF", "SF", "OF", *(f"ZMM{i}" for i in range(8, 32)),
+               *(n for n in _CALL_CLOBBERED["x86_64"] if not n.startswith("ZMM"))),
+    "aarch64": (*(f"x{i}" for i in range(9, 19)), "NG", "ZR", "CY", "OV", *(f"q{i}" for i in range(16, 32)),
+                *_CALL_CLOBBERED["aarch64"], "nzcv"),
+}
+_LEFT = "which its jumper left there (no call passes it)"
+_DEAD_STACK = "the jumper's dead stack below its entry stack pointer"
+
+
+def leftover_bytes(arch: Arch, regs: dict, variadic: bool, nargs: int | None) -> dict[int, str]:
+    """Register byte -> what it holds at the target's entry, for every byte a tail call does not compare.
+    variadic: AL is the vector-register count (compared). nargs: argument registers past this many are not
+    compared either (None: all are)."""
+    out: dict[int, str] = {}
+    for n in LEFTOVER_REGS[arch.name]:
+        r = regs[n]
+        lo = r.offset + (1 if n == "RAX" and variadic else 0)     # AL: a variadic callee's vector count
+        out.update({b: f"{n}, {_LEFT}" for b in range(lo, r.offset + r.size)})
+    if arch.name == "x86_64":                                    # above the 16 bytes of an XMM argument
+        for i in range(8):
+            r = regs[f"ZMM{i}"]
+            out.update({b: f"YMM{i}, {_LEFT}" for b in range(r.offset + 16, r.offset + r.size)})
+    else:
+        for i in range(8, 16):                                   # q8-q15 keep only their low 64 bits
+            r = regs[f"q{i}"]
+            out.update({b: f"q{i}, {_LEFT}" for b in range(r.offset + 8, r.offset + 16)})
+        for i in range(32):                                      # SVE: the bytes of z0-z31 above q0-q31
+            z, q = regs[f"z{i}"], regs[f"q{i}"]
+            out.update({b: f"z{i}, {_LEFT}" for b in range(z.offset + q.size, z.offset + z.size)})
+    for n in arch.arg_regs[nargs or 0:] if nargs is not None else ():
+        r = regs[n]
+        out.update({b: f"{n}, an argument register past those its signature declares"
+                    for b in range(r.offset, r.offset + r.size)})
+    return out
+
+
+@dataclass(frozen=True)
+class Budget:
+    """Limits of one check. Steps, paths and z3 work decide; the wall clock is a backstop (`backstop` in the
+    outcome's stats when it fired)."""
+    loop_bound: int
+    max_steps: int
+    max_paths: int
+    path_work: int          # z3 units for all branch checks of one run together
+    rlimit: int             # the final query's work budget
+    wall_s: float           # both runs and the query together
+    cuts_ok: bool           # paths cut at the loop bound are left out (a refuter); else undecided
+
+
+# A refuter for function entries: small enough that a big target costs seconds, not minutes (zlib's compress2,
+# crc32_z, adler32_z and deflateReset all end undecided here). Its answer can only refuse.
+REFUTER = Budget(loop_bound=1, max_steps=20_000, max_paths=32, path_work=20_000_000, rlimit=20_000_000,
+                 wall_s=30.0, cuts_ok=True)
+# A proof for code that is not a function entry: a cold part is short; past this the tail call is refused.
+FULL = Budget(loop_bound=4, max_steps=20_000, max_paths=256, path_work=200_000_000, rlimit=200_000_000,
+              wall_s=120.0, cuts_ok=False)
+
+INDEPENDENT, DEPENDS, UNDECIDED = "independent", "depends", "undecided"
+
+
+@dataclass
+class Outcome:
+    verdict: str            # INDEPENDENT, DEPENDS or UNDECIDED
+    why: str = ""           # DEPENDS: what differs and on what; UNDECIDED: why there is no answer
+    stats: dict = dataclasses.field(default_factory=dict)
+    # INDEPENDENT with nothing left out: no path cut, no frame byte or declaration-based comparison skipped (a
+    # refuter's INDEPENDENT may leave those out). Then it is a proof, and needs no assumption.
+    exact: bool = False
+
+
+def code_hash(code: bytes, parts=()) -> str:
+    """sha256 of the target's bytes and its split-off parts' (the cache key, and the certificate's A17 line)."""
+    h = hashlib.sha256(code)
+    for a, d in parts:
+        h.update(a.to_bytes(8, "little") + hashlib.sha256(d).digest())
+    return h.hexdigest()
+
+
+class _SplitInputs:
+    """The second run's inputs: every input of `base` (memory outside the window, callee results, the compared
+    registers) except the leftover register bytes and the stack window's initial contents, which are fresh."""
+
+    def __init__(self, base: Inputs, fresh: set[int]):
+        self._base = base
+        self._fresh = fresh
+        self._mine: dict[int, z3.BitVecRef] = {}
+        self.window = z3.Array("ni_window", z3.BitVecSort(64), z3.BitVecSort(8))
+        a = z3.BitVec("ni_a", 64)
+        self.mem0 = z3.Lambda([a], z3.If(base.in_stack_window(a), z3.Select(self.window, a),
+                                         z3.Select(base.mem0, a)))
+
+    def reg_byte(self, off: int) -> z3.BitVecRef:
+        if off in self._fresh:
+            if off not in self._mine:
+                self._mine[off] = z3.BitVec(f"ni_regbyte_{off:x}", 8)
+            return self._mine[off]
+        return self._base.reg_byte(off)
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+
+class _OutOfBudget(Exception):
+    pass
+
+
+class _LeftoverRead(Exception):
+    """The target reads a leftover register the executor does not model (an AVX-512 mask, say) before writing
+    it: its outcome depends on what its jumper left there."""
+
+
+def _executor(second: bool, deadline: float, path_work: int, left: dict[int, str], code_end: int | None):
+    class _Run(equiv._Executor):
+        """One run of the target. Both runs execute the same original code, so A6 holds of the second run's
+        accesses as of the first's (the executor states A6 only for tag "A"). The budget is enforced here.
+        code_end (a refuter): an indirect jump that can leave the code, through a pointer in writable memory,
+        say (sysreg3-rereview4 F7: `push r11; jmp *gp`), is taken as a tail call to that pointer and compared
+        like one, instead of being refused as an unbounded jump; the targets inside the code are not followed,
+        so it counts as a cut (no exact answer: it can only refuse)."""
+
+        opaque = 0
+
+        def _indirect(self, st, insn, target, tail):
+            if code_end is not None and tail and self._moved is None:
+                t = simplify(self._addr64(target))
+                if not z3.is_bv_value(t):
+                    s = budget(z3.Solver(), 2_000_000, max(1, int((deadline - time.monotonic()) * 1000)))
+                    s.add(*st.cond, *self.assume, z3.Or(z3.ULT(t, self.p.base), z3.UGE(t, code_end)))
+                    if s.check() == z3.sat:
+                        self.opaque += 1
+                        return ("exit", self._leave(st, t))
+            return super()._indirect(st, insn, target, tail)
+
+        def step(self, st, insn, op):
+            if time.monotonic() > deadline:
+                raise _OutOfBudget("the wall-clock backstop fired")
+            try:
+                return super().step(st, insn, op)
+            except Unsupported as e:
+                # An instruction the executor does not model (an SVE op, say) that is passed a leftover its path
+                # has not written: what it does with the jumper's value is unknown, so count it as a read of it
+                # (refusing; an unsupported op on anything else stays undecided).
+                if op.opcode == OP.CALLOTHER:
+                    for vn in op.inputs[1:]:
+                        if self._space(vn) != "register":
+                            continue
+                        for o in range(vn.offset, vn.offset + vn.size):
+                            if o in left and o not in st.regs and not (
+                                    st.lazy_clobber is not None and o in self._lazy_clobbered):
+                                raise _LeftoverRead(f"{left[o].split(',')[0]}, which its jumper left there (no call "
+                                                    f"passes it), with an instruction the prover does not model "
+                                                    f"({e})") from e
+                raise
+
+        def _entry_byte(self, o):
+            if o not in self._entry_readable and o in left:
+                raise _LeftoverRead(f"{left[o].split(',')[0]}, which its jumper left there (no call passes it)")
+            return super()._entry_byte(o)
+
+        def _path_check(self, s):
+            if self.feasible_units >= path_work:
+                raise _OutOfBudget(f"branch checks used up {path_work:,} z3 units")
+            s.set("timeout", max(1, int((deadline - time.monotonic()) * 1000)))
+            return super()._path_check(s)
+
+        if second:
+            def _assume_outside_frame(self, st, addr, n=1):
+                tag, self.tag = self.tag, "A"
+                try:
+                    return super()._assume_outside_frame(st, addr, n)
+                finally:
+                    self.tag = tag
+    return _Run
+
+
+class _Differ(equiv.Differ):
+    """equiv's Differ between the two runs. refuting: a frame byte a callee can see is not counted as different
+    when neither run wrote it (stale bytes of the window) or when it holds the jumper's RAX untouched in both
+    (clang's `push rax` stack adjustment): compiled C reads neither. Only a refuter may leave them out; its
+    answer can only refuse."""
+
+    def __init__(self, inputs: Inputs, second: _SplitInputs, arch: Arch, sig: Signature, tail_rax, refuting: bool):
+        super().__init__(inputs, arch, sig, tail_rax)
+        self._second = second
+        self._refuting = refuting
+        self.dropped: list = []         # the frame-byte parts left out of the last parts() (refuting)
+
+    def parts(self, pa, pb):
+        self.dropped = []
+        return super().parts(pa, pb)
+
+    def _parts(self, pa, pb):
+        out = super()._parts(pa, pb)
+        if pa.kind == pb.kind and pa.kind in ("tailcall", "return"):
+            out.extend(self._exit_stack_parts(pa, pb))
+        return out
+
+    def _exit_stack_parts(self, pa, pb):
+        """The window bytes at and above the stack pointer at an exit: where the next code finds its return
+        address (x86-64) and stack arguments (sysreg3-rereview4 F7: `push r11; jmp *slot`). Both runs exit with
+        the same stack pointer (compared), but these bytes are not memory the Differ compares."""
+        sp = self.arch.sp
+        d = sp_offset(pa.regs[sp], self.inputs.sp0)
+        if d is None or d < -4096:
+            return [("stack pointer at the exit (not a known offset from the entry one)", z3.BoolVal(True))]
+        sp0 = self.inputs.sp0
+        return [(f"stack below the entry stack pointer at the exit (entry sp{x:+d})",
+                 pa.mem.byte(sp0 + x) != pb.mem.byte(sp0 + x)) for x in range(d, 0)
+                if not simplify(pa.mem.byte(sp0 + x)).eq(simplify(pb.mem.byte(sp0 + x)))]
+
+    def _frame_parts(self, k, ea, eb):
+        out = super()._frame_parts(k, ea, eb)
+        if not self._refuting or ea.frame is None or eb.frame is None:
+            return out
+        lo = ea.frame[0]
+        sp0 = self.inputs.sp0
+        stale = {}
+        for x, va, vb in zip(range(lo, 0), ea.frame[1], eb.frame[1]):
+            if va.eq(vb):
+                continue
+            a = simplify(sp0 + x)
+            m = z3.BitVec(f"ni_stale_{-x}", 8)
+            pairs = [(simplify(z3.Select(self.inputs.mem0, a)), m), (simplify(z3.Select(self._second.window, a)), m),
+                     (z3.Select(self._second.mem0, a), m), (simplify(z3.Select(self._second.mem0, a)), m)]
+            pairs = list({p[0].get_id(): p for p in pairs}.values())
+            sa, sb = simplify(z3.substitute(va, *pairs)), simplify(z3.substitute(vb, *pairs))
+            if sa.eq(sb) or self._rax_untouched(va, vb):
+                stale[x] = True
+        if not stale:
+            return out
+        names = {f"stack frame byte at entry sp{x:+d}" for x in stale}
+        keep = [(k_, c) for k_, c in out if not any(k_.endswith(n) for n in names)]
+        self.dropped += [(k_, c) for k_, c in out if any(k_.endswith(n) for n in names)]
+        return keep
+
+    def _rax_untouched(self, va, vb) -> bool:
+        if self.arch.name != "x86_64":
+            return False
+        r = self.inputs.regs["RAX"]
+        va, vb = simplify(va), simplify(vb)
+        for i in range(r.size):
+            if va.eq(simplify(self.inputs.reg_byte(r.offset + i))):
+                return vb.eq(simplify(self._second.reg_byte(r.offset + i)))
+        return False
+
+
+def check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict, *, parts=(),
+          nargs: int | None = None, variadic: bool = False, rodata=(), readonly=None, images=None,
+          call_refusal=None, ends=None, apple: bool = False, tail_rax=None, share_rax: bool = False,
+          limits: Budget = FULL, program: Program | None = None) -> Outcome:
+    """Whether the code at `base` (`code`, with its split-off `parts`), entered by a tail call, behaves as a
+    function of what the tail call compares. sig: the JUMPER's signature (what equiv compares at its return);
+    nargs, variadic: as leftover_bytes. share_rax: RAX is compared at the tail call too (equiv.check's
+    tail_rax): all of it is shared. tail_rax: the same question about the target's own tail calls."""
+    t0 = time.monotonic()
+    deadline = t0 + limits.wall_s
+    stats: dict = {}
+    inputs = Inputs(arch, list(rodata), readonly=readonly, images=images)
+    regs = register_table(arch)
+    left = leftover_bytes(arch, regs, variadic, nargs)
+    fresh = set(left)
+    if share_rax:
+        r = regs["RAX"]
+        fresh -= set(range(r.offset, r.offset + r.size))
+    second = _SplitInputs(inputs, fresh)
+    assume = equiv.assumptions(arch, inputs, images)
+    prog_a = program or Program(arch, code, base, parts)
+    prog_b = Program(arch, code, base, parts)
+    two = sig.ret_bytes > 8 and not sig.sret
+    kw = dict(callee_sigs=callee_sigs, assume=assume, loop_bound=limits.loop_bound, max_steps=limits.max_steps,
+              max_paths=limits.max_paths, ret_two_regs=two, call_refusal=call_refusal, ends=ends, apple=apple)
+    try:
+        end = base + len(code) if limits.cuts_ok else None
+        ex_a = _executor(False, deadline, limits.path_work, left, end)(prog_a, inputs, "A", **kw)
+        paths_a = ex_a.run()
+        ex_b = _executor(True, deadline, limits.path_work, left, end)(prog_b, second, "B", **kw)
+        paths_b = ex_b.run()
+    except _LeftoverRead as e:
+        stats["secs"] = round(time.monotonic() - t0, 2)
+        return Outcome(DEPENDS, f"it reads {e}", stats)
+    except _OutOfBudget as e:
+        stats["secs"] = round(time.monotonic() - t0, 2)
+        stats["backstop"] = "wall" in str(e)
+        return Outcome(UNDECIDED, f"the check ran out of its budget ({e})", stats)
+    except equiv.LoopFound as e:
+        return Outcome(UNDECIDED, f"a loop the check does not follow ({e})", stats)
+    except Unsupported as e:
+        stats["secs"] = round(time.monotonic() - t0, 2)
+        return Outcome(UNDECIDED, str(e), stats)
+    stats["paths"] = (len(paths_a), len(paths_b))
+    stats["cuts"] = (len(ex_a.cuts), len(ex_b.cuts))
+    if (ex_a.cuts or ex_b.cuts) and not limits.cuts_ok:
+        stats["secs"] = round(time.monotonic() - t0, 2)
+        return Outcome(UNDECIDED, f"a path runs past the check's loop bound (K={limits.loop_bound})", stats)
+    refuting = limits.cuts_ok
+    differ = _Differ(inputs, second, arch, sig, tail_rax, refuting)
+    # Per path pair: (conditions, the parts compared, what only a proof compares: the twins, the frame bytes a
+    # refuter leaves out). Proving compares both; refuting the first only, then both for an exact answer.
+    pairs: list[tuple] = []
+    for pa in paths_a:
+        for pb in paths_b:
+            parts_ = differ.parts(pa, pb)
+            extra = differ.dropped + [(t.detail, t.cond) for t in differ.twins]
+            pairs.append((pa, pb, parts_, extra))
+
+    def ask(strict: bool):
+        disj = [z3.And(*pa.cond, *pb.cond, z3.Or(*[c for _, c in ps + (ex if strict else [])]))
+                for pa, pb, ps, ex in pairs if ps or (strict and ex)]
+        s = budget(z3.Solver(), limits.rlimit, max(1, int((deadline - time.monotonic()) * 1000)))
+        s.add(*assume, z3.Or(*disj) if disj else z3.BoolVal(False))
+        return s.check(), s
+
+    # The parts every proof compares first, for the message; a proof (not refuting) then asks with the twins.
+    r, s = ask(False)
+    if r == z3.unsat and not refuting:
+        r, s = ask(True)
+    stats["secs"] = round(time.monotonic() - t0, 2)
+    stats["result"] = str(r)
+    if r == z3.unsat:
+        cut = bool(ex_a.cuts or ex_b.cuts or ex_a.opaque or ex_b.opaque)
+        loose = refuting and any(ex for *_, ex in pairs)
+        if loose and not cut:
+            r2, _ = ask(True)           # what the refuter left out: an exact answer needs no assumption
+            stats["strict"] = str(r2)
+            loose = r2 != z3.unsat
+            stats["secs"] = round(time.monotonic() - t0, 2)
+        if refuting and (cut or loose):
+            left = (["paths past its loop bound"] if ex_a.cuts or ex_b.cuts else []) + \
+                (["where an indirect jump lands in its own code"] if ex_a.opaque or ex_b.opaque else []) + \
+                (["frame bytes it never wrote and what a declaration says callees don't read"] if loose else [])
+            return Outcome(INDEPENDENT, f"it left out {' and '.join(left)}", stats, exact=False)
+        return Outcome(INDEPENDENT, "", stats, exact=True)
+    if r != z3.sat:
+        stats["backstop"] = s.reason_unknown() in ("timeout", "canceled")
+        return Outcome(UNDECIDED, f"the solver could not decide it ({s.reason_unknown()})", stats)
+    m = s.model()
+    # Report a part every proof compares before a twin (FULL counts both), and name the uncompared inputs in
+    # the part, or else in the conditions of run B's path (a branch on the jumper's flags).
+    for strict in ([False, True] if not refuting else [False]):
+        for pa, pb, ps, ex in pairs:
+            if not z3.is_true(m.eval(z3.And(*pa.cond, *pb.cond), model_completion=True)):
+                continue
+            for what, c in (ex if strict else ps):
+                if z3.is_true(m.eval(c, model_completion=True)):
+                    stats["differs"] = what
+                    who = _culprits(c, left) or _culprits(z3.And(*pb.cond), left) or \
+                        "state the tail call does not compare"
+                    return Outcome(DEPENDS, f"its {what.removeprefix(equiv.LAYOUT)} can differ between two runs that "
+                                   f"agree on everything a tail call compares (it depends on {who})", stats)
+    return Outcome(DEPENDS, "two runs that agree on everything a tail call compares can differ", stats)
+
+
+def _culprits(c: z3.ExprRef, left: dict[int, str]) -> str:
+    """The uncompared inputs `c` mentions, for the message ("" if none)."""
+    names: set[str] = set()
+    seen: set[int] = set()
+    todo = [c]
+    while todo and len(seen) < 200_000:
+        e = todo.pop()
+        if e.get_id() in seen:
+            continue
+        seen.add(e.get_id())
+        if z3.is_const(e) and e.decl().kind() == z3.Z3_OP_UNINTERPRETED:
+            n = e.decl().name()
+            if n.startswith("ni_regbyte_"):
+                names.add(left.get(int(n[len("ni_regbyte_"):], 16), n).split(",")[0])
+            elif n == "ni_window":
+                names.add(_DEAD_STACK)
+        if z3.is_app(e):
+            todo.extend(e.children())
+        elif z3.is_quantifier(e):
+            todo.append(e.body())
+    regs = sorted(n for n in names if n != _DEAD_STACK)
+    out = ([f"{', '.join(regs)}, which its jumper left there (no call passes {'it' if len(regs) == 1 else 'them'})"]
+           if regs else []) + ([_DEAD_STACK] if _DEAD_STACK in names else [])
+    return " and ".join(out)

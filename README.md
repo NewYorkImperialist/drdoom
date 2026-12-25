@@ -660,14 +660,26 @@ A proof is only as good as what it rests on. DrDoom assumes:
   callee reads ..." (`clobber` in `drdoom/equiv.py`).
   A jump the original makes out of the function is taken for a tail call, so its
   target must be a function: one named as a part of a function (GCC's `f.cold`), or
-  code there that uses what the jump left in registers no call passes (x86-64 RAX,
-  R11; arm64 x9-x17; argument registers past a prototype for code with no symbol), in
-  the flags or below the stack pointer, or that returns the jumper's RAX untouched,
-  is not proven. In a stripped binary, where a cold part has no name, a target with
-  no symbol is also not proven when that check can't follow all its paths (an
-  indirect jump through a jump table, say).
+  code inside another function, is refused. Of code in the binary DrDoom also checks
+  that what it does doesn't depend on what the jump left in registers no call passes
+  (x86-64 RAX, R10, R11, the AVX-512 mask registers; arm64 x9-x18, the SVE predicates;
+  vector registers no call passes; argument registers past a prototype for code with no
+  symbol), in the flags or below the stack pointer. The check runs the target's code
+  twice, symbolically, with the prover's own machine model, from two starting states
+  that agree on everything compared at a tail call and differ in everything else, and
+  asks whether the two runs can end differently (`drdoom/borrow_ni.py`). Where the
+  declared result has no part in RAX (void, floating point), a target that may return
+  the jumper's RAX exactly as it was left is proven with all of RAX compared at the
+  tail call. A target with no symbol (which in a stripped binary may be GCC's cold part)
+  must pass the check, or the tail call is refused; the check gives up on targets with
+  loops or more than 20000 steps, so tail calls to big unnamed code are refused. A real
+  function entry (a function symbol at exactly that address) is checked with a small
+  budget only: if the check shows a dependence the tail call is refused, and if it can't
+  tell, the function is assumed to behave like a C function, as every called function
+  already is (assumption A17). Such a proof is labelled, and its certificate lists each
+  target with a hash of its bytes.
   Every jump to a constant address in the binary is checked this way, whatever the
-  target's name. The same check refuses a target that uses or changes a callee-saved
+  target's name. A target is also refused if it uses or changes a callee-saved
   register other than to save and restore it, writes its caller's frame outside the
   stack arguments, returns with the stack pointer moved, or writes system state.
 - Where no prototype says how many stack arguments a call has (no prototype, a
@@ -802,9 +814,9 @@ and instructions that machines run differently (pointer authentication, memory t
 `rdsspd`) rule out TESTED (see [How it works](#how-it-works)).
 
 Certificates refer to "the assumptions in drdoom/equiv.py": that file's docstring lists
-them, numbered A1-A16, in the prover's own terms. A certificate lists those that apply to its
-architecture: an arm64 certificate leaves out A5 and the x86-64 parts of the others, and an
-x86-64 certificate the arm64 parts.
+them, numbered A1-A17, in the prover's own terms (A17 is listed only when a proof uses
+it). A certificate lists those that apply to its architecture: an arm64 certificate
+leaves out A5 and the x86-64 parts of the others, and an x86-64 certificate the arm64 parts.
 
 The proof is about the recovered C **as compiled by clang with the recorded
 flags**. A different compiler, different flags, or undefined behavior that another
