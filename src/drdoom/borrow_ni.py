@@ -54,10 +54,11 @@ _LEFT = "which its jumper left there (no call passes it)"
 _DEAD_STACK = "the jumper's dead stack below its entry stack pointer"
 
 
-def leftover_bytes(arch: Arch, regs: dict, variadic: bool, nargs: int | None) -> dict[int, str]:
+def leftover_bytes(arch: Arch, regs: dict, variadic: bool, nargs: int | None, junk: tuple = ()) -> dict[int, str]:
     """Register byte -> what it holds at the target's entry, for every byte a tail call does not compare.
     variadic: AL is the vector-register count (compared). nargs: argument registers past this many are not
-    compared either (None: all are)."""
+    compared either (None: all are). junk: argument registers (integer, vector, x8) holding what an earlier call
+    of the jumper left there, which the tail call may leave uncompared (symex._tailcall)."""
     out: dict[int, str] = {}
     for n in LEFTOVER_REGS[arch.name]:
         r = regs[n]
@@ -78,6 +79,10 @@ def leftover_bytes(arch: Arch, regs: dict, variadic: bool, nargs: int | None) ->
         r = regs[n]
         out.update({b: f"{n}, an argument register past those its signature declares"
                     for b in range(r.offset, r.offset + r.size)})
+    for n in junk:
+        r = regs[n]
+        out.update({b: f"{n}, which holds what an earlier call of its jumper left there (not compared at the tail "
+                    "call)" for b in range(r.offset, r.offset + r.size)})
     return out
 
 
@@ -353,17 +358,17 @@ class _Differ(equiv.Differ):
 def check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict, *, parts=(),
           nargs: int | None = None, variadic: bool = False, rodata=(), readonly=None, images=None,
           call_refusal=None, ends=None, apple: bool = False, tail_rax=None, share_rax: bool = False,
-          limits: Budget = FULL, program: Program | None = None) -> Outcome:
+          limits: Budget = FULL, program: Program | None = None, junk: tuple = ()) -> Outcome:
     """Whether the code at `base` (`code`, with its split-off `parts`), entered by a tail call, behaves as a
     function of what the tail call compares. sig: the JUMPER's signature (what equiv compares at its return);
-    nargs, variadic: as leftover_bytes. share_rax: RAX is compared at the tail call too (equiv.check's
+    nargs, variadic, junk: as leftover_bytes. share_rax: RAX is compared at the tail call too (equiv.check's
     tail_rax): all of it is shared. tail_rax: the same question about the target's own tail calls."""
     t0 = time.monotonic()
     deadline = t0 + limits.wall_s
     stats: dict = {}
     inputs = Inputs(arch, list(rodata), readonly=readonly, images=images)
     regs = register_table(arch)
-    left = leftover_bytes(arch, regs, variadic, nargs)
+    left = leftover_bytes(arch, regs, variadic, nargs, junk)
     fresh = set(left)
     if share_rax:
         r = regs["RAX"]

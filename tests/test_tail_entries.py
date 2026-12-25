@@ -280,3 +280,19 @@ def test_macho_local_label_inside_a_function_is_no_function_entry():
     assert "inner" in img.functions and p._function_entry(inner) == "", p._function_entry(inner)
     assert p._function_entry(img.symbols["h"]) == "h"
     assert p._function_entry(img.symbols["s"]) == "s"
+
+
+def test_argument_register_holding_a_callees_junk_is_a_leftover_at_a_tail_call():
+    """review-borrow-f B4: g leaves a stack address in RSI and f then jumps to T, which returns RSI. equiv
+    leaves RSI uncompared at the tail call (an earlier call's junk, A10), but the target check shared it
+    between its two runs, so T came out exact and this was plain PROVEN although the two versions' frames
+    (and so the returned addresses) differ. Such registers are now leftovers for the target check."""
+    from tests.helpers import _pair
+    fmt = "x86_64-elf"
+    src = (asm_fn(fmt, "g", " lea -16(%rsp), %rsi\\n ret\\n") + asm_fn(fmt, "T", " mov %rsi, %rax\\n ret\\n")
+           + asm_fn(fmt, "f", " sub $8, %rsp\\n call g\\n add $8, %rsp\\n jmp T\\n"))
+    img = original(src, fmt)
+    rec = "void g(void);\nlong T(void);\nlong f(void) { volatile long pad[8]; pad[0] = 0; g(); return T(); }\n"
+    p = _pair(img, "f", rec, S(8, []), {img.symbols["g"]: S(0, [])}, ["g", "T"])     # T: no signature
+    res = p.prove()
+    assert not (res.verdict == equiv.PROVEN and not res.relaxed), (res.verdict, res.relaxed, res.reason)

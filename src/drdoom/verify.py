@@ -264,7 +264,7 @@ class Pair:
         self._borrow_frames: list = []              # the tail-target checks under way: (address, state)
         self._borrow_uncached = False               # the last _borrow_refusal answer rests on a check under way
 
-    def call_refusal(self, addr: int, tail: bool = False) -> str | None:
+    def call_refusal(self, addr: int, tail: bool = False, junk: tuple = ()) -> str | None:
         """Why the prover can't model a direct call to `addr` in the original binary, or None (equiv.check's
         call_refusal; also asked about every jump out of the function, which it takes for a tail call: then
         `tail`): a function that returns twice, named by a symbol at that address (setjmp: main review 5,
@@ -278,13 +278,15 @@ class Pair:
         where the declared result has no part in RAX, void or floating point, a target that may return the
         jumper's RAX is proven with all of RAX compared at the tail call). A real function entry is trusted
         when the check can't decide (assumption A17); other code, which in a stripped binary may be GCC's cold
-        part with no name to give it away, is refused unless the check shows it depends on none of that."""
-        key = (addr, tail)
+        part with no name to give it away, is refused unless the check shows it depends on none of that.
+        junk: at a tail call, argument registers holding what an earlier call left there (symex._tailcall), which
+        the tail call may leave uncompared: leftovers too in that check (review-borrow-f B4)."""
+        key = (addr, tail, tuple(junk))
         if key not in self._refusals:
             why = self._entry_refusal(addr)
             self._borrow_uncached = False
             if why is None and tail:
-                why = self._borrow_refusal(addr)
+                why = self._borrow_refusal(addr, tuple(junk))
             if self._borrow_uncached:
                 return why              # depends on a tail-target check still under way (_borrow_refusal)
             self._refusals[key] = why
@@ -400,7 +402,7 @@ class Pair:
             return ""           # Mach-O: a local label (not in LC_FUNCTION_STARTS, not external): review-borrow-f B3
         return fn.name
 
-    def _borrow_refusal(self, addr: int) -> str | None:
+    def _borrow_refusal(self, addr: int, junk: tuple = ()) -> str | None:
         """Why the code at `addr`, reached by a tail call, can't be taken for a C function of what the tail call
         compares (borrow_ni), or None. A real function entry is accepted unless the two-run check, run with a
         small budget as a refuter, shows it depends on what the jumper left; when the check can't tell, it is
@@ -440,7 +442,7 @@ class Pair:
         limits = borrow_ni.REFUTER if entry else borrow_ni.FULL
         key = (str(getattr(self.original, "path", id(self.original))), addr, entry, limits, nargs,
                bool(csig and csig.variadic), kept_ok, repr(sig), repr(sorted(self.callee_sigs.items())),
-               borrow_ni.code_hash(code, parts))
+               borrow_ni.code_hash(code, parts), junk)
         hit = _BORROW_CACHE.get(key)
         if hit is None:
             busy = [a for a, _ in self._borrow_frames]
@@ -455,7 +457,7 @@ class Pair:
             frame = {"lines": [], "cond": False}
             self._borrow_frames.append((addr, frame))
             try:
-                out, kept = self._borrow_check(addr, code, parts, sig, nargs, csig, limits, kept_ok)
+                out, kept = self._borrow_check(addr, code, parts, sig, nargs, csig, limits, kept_ok, junk)
             finally:
                 self._borrow_frames.pop()
             # The A17 lines this answer rests on: the target's own (a function entry the refuter could not
@@ -492,14 +494,14 @@ class Pair:
                 self._borrow_frames[-1][1]["lines"].extend(lines)
         return None
 
-    def _borrow_check(self, addr, code, parts, sig, nargs, csig, limits, kept_ok):
+    def _borrow_check(self, addr, code, parts, sig, nargs, csig, limits, kept_ok, junk=()):
         """(borrow_ni.Outcome, whether RAX is to be compared at the tail call): the check, and when the result
         differs only through the jumper's RAX where `kept_ok`, the check again with RAX compared."""
         from drdoom import borrow_ni
         refused: list[tuple[int, str]] = []
 
-        def call_refusal(a, tail=False):
-            why = self.call_refusal(a, tail)
+        def call_refusal(a, tail=False, junk=()):
+            why = self.call_refusal(a, tail, junk)
             if why is not None:
                 refused.append((a, why))
             return why
@@ -514,7 +516,7 @@ class Pair:
                 return dataclasses.replace(out, verdict=borrow_ni.DEPENDS, why=f"it goes on to {a:#x}, and {why}")
             return out
 
-        kw = dict(parts=parts, nargs=nargs, variadic=bool(csig and csig.variadic),
+        kw = dict(parts=parts, nargs=nargs, variadic=bool(csig and csig.variadic), junk=junk,
                   rodata=list(self.original.rodata), readonly=self.readonly,
                   images=[(s.addr, s.addr + len(s.data)) for s in self.original.segments if s.data],
                   call_refusal=call_refusal, ends=self.ends,

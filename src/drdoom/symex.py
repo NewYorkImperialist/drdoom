@@ -2419,7 +2419,7 @@ class Executor:
         return tuple((i, 8) for i in range(len(self.arch.vector_ret_regs)))
 
     def _check_call(self, st: State, t: z3.BitVecRef, k: int, args: list[z3.BitVecRef],
-                    tail: bool = False, site: Signature | None = None) -> None:
+                    tail: bool = False, site: Signature | None = None, junk: tuple = ()) -> None:
         """Refuse calls the prover can't compare soundly (shared by calls, indirect calls and tail calls).
 
         - A direct call that call_refusal refuses (setjmp-like, or a callee breaking the convention).
@@ -2430,7 +2430,8 @@ class Executor:
         - A pointer into this function's own frame stored to memory outside the frame (e.g. a global): the
           callee would reach the frame without being passed a pointer to it (review R3)."""
         if self.call_refusal is not None and z3.is_bv_value(t):
-            why = self.call_refusal(t.as_long(), tail) if tail else self.call_refusal(t.as_long())
+            why = (self.call_refusal(t.as_long(), tail, junk) if junk else self.call_refusal(t.as_long(), tail)) \
+                if tail else self.call_refusal(t.as_long())
             if why:
                 raise Unsupported(f"call {k} to {t.as_long():#x}: {why}")
         callee = self.callee_sigs.get(t.as_long()) if z3.is_bv_value(t) else None
@@ -2827,17 +2828,28 @@ class Executor:
             raise Unsupported("a tail call inside a recursive call that is being unrolled")
         args = self._call_args(st, target)
         t = simplify(target)
-        self._check_call(st, t, len(st.events), args, tail=True)
         csig = self._callee_sig(t)
         origin, clobbered_by, var_origin = self._reg_origins(st, csig)
         x8, x8_declared, x8_origin, x8_by = self._sret_ptr(st, csig)
+        vec = self._vector_args(st, csig)
+        # Argument registers holding what an earlier call left there, which equiv's Differ may leave uncompared
+        # at this tail call (_skip's CLOBBER: A10, unlabelled where the versions' values before that call agree):
+        # the target check takes them for leftovers too (review-borrow-f B4).
+        # Integer: a callee with no signature (past a variadic callee's named parameters _skip leaves them out
+        # only with the "varargs" label). Vector: a register no signature declares a float argument in, unless
+        # the callee is variadic on x86-64 (each XMM i is then compared where AL > i) (_float_arg_parts).
+        fdecl = {i for i, _ in csig.float_args} if csig is not None else set()
+        junk = tuple([n for n, o in zip(self.arch.arg_regs, origin or ()) if o in (CLOBBER, CLOBBER2)]
+                     + [n for i, (n, o) in enumerate(zip(self.arch.vector_arg_regs, vec.get("vorigin", ())))
+                        if o == CLOBBER and i not in fdecl and not vec.get("fvariadic")]
+                     + (["x8"] if x8_origin == CLOBBER and "x8" in self.regs else []))
+        self._check_call(st, t, len(st.events), args, tail=True, junk=junk)
         raw = tuple(self.reg(st, n) for n in self.arch.arg_regs)
         al = z3.ZeroExt(56, self.reg(st, "AL")) if self.arch.name == "x86_64" else None
         st.events.append(CallEvent(t, args, st.mem, tail=True, reg_origin=origin, clobbered_by=clobbered_by,
                                    var_origin=var_origin,
                                    sret_ptr=x8, sret_declared=x8_declared, sret_origin=x8_origin, sret_by=x8_by,
-                                   sig=csig, raw=raw, al=al, fops=self._flag_segments(st),
-                                   **self._vector_args(st, csig)))
+                                   sig=csig, raw=raw, al=al, fops=self._flag_segments(st), **vec))
         return self._exit(st, "tailcall", None)
 
 
