@@ -1336,9 +1336,10 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         branches += facts.branches
         if refused is None:
             continue
+        # Every call site: whether a transfer out of the code is a call or a jump decides more than the refusal
+        # (Run.jumped's A17 label, tail_junk), so `called` must see each call (red team cert-3 T1, T4).
         for a, t in facts.calls:
-            if t is None or (refused(t, True) is None) != (refused(t, False) is None):
-                mu.hook_add(uc.UC_HOOK_CODE, on_call, begin=a, end=a)
+            mu.hook_add(uc.UC_HOOK_CODE, on_call, begin=a, end=a)
 
     if pac_at:                                  # only code that signs can branch to a signed value
         for a, reg in branches:
