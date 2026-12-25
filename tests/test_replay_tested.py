@@ -282,3 +282,28 @@ def test_r1_a_signed_copy_behind_an_undecided_instruction_is_not_tested(tmp_path
     f = verdict("aarch64-elf", asm_fn("f", body), INC, tmp_path)
     assert f["verdict"] == pipeline.UNKNOWN, (f["verdict"], f["detail"])
 
+
+# ------------------------------------------------------------------------------------------- R2
+# The x87 tag word: a register left full outlives the function (the ABI wants the x87 stack empty at calls and
+# returns; the caller's next push overflows into it). fp_state compared only the stack top, and Unicorn starts
+# every tag full (0x5555), which is what MMX leaves. Runs now start with every tag empty (0xffff) and compare
+# which registers are full.
+R2 = {
+    "fld1-fincstp": X + "fld1\\nfincstp\\nlea eax, [rdi+1]\\nret\\n",
+    "mmx-no-emms": X + PMADDWD + "movd mm0, edi\\nmovd eax, mm0\\nadd eax, 1\\nret\\n",
+}
+R2_EMPTY = {"mmx-emms": X + PMADDWD + "movd mm0, edi\\nmovd eax, mm0\\nemms\\nadd eax, 1\\nret\\n"}
+
+
+@pytest.mark.parametrize("case", sorted(R2))
+def test_r2_x87_registers_left_full_are_compared(case):
+    res, rep = fuzz("x86_64-elf", asm_fn("f", R2[case]), INC, Signature(4, [4]))
+    assert res.verdict == equiv.UNSUPPORTED, (res.verdict, res.reason)
+    assert not rep.ok and any("x87 registers in use" in d for d in rep.failure), rep.to_dict()
+
+
+@pytest.mark.parametrize("case", sorted(R2_EMPTY))
+def test_r2_x87_registers_emptied_again_are_no_difference(case):
+    res, rep = fuzz("x86_64-elf", asm_fn("f", R2_EMPTY[case]), INC, Signature(4, [4]))
+    assert rep.ok and rep.enough, rep.to_dict()
+

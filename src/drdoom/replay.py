@@ -183,8 +183,8 @@ class Run:
     df_exit: int | None = None
     # x86: the float control state that outlives the function (fp_state: MXCSR's and the x87 control word's control
     # bits, the x87 stack top) at each call and at the exit. The prover refuses code that changes it (red team T2).
-    fp_calls: dict[int, tuple[int, int, int]] = field(default_factory=dict)
-    fp_exit: tuple[int, int, int] | None = None
+    fp_calls: dict[int, tuple[int, int, int, int]] = field(default_factory=dict)
+    fp_exit: tuple[int, int, int, int] | None = None
     # Of each call no trusted signature describes (none, a variadic one, one its own proof doesn't bound): the
     # stack slots past the declared ones, as the prover's A11 takes them (StackArgs; red team T4).
     stack_args: dict[int, "StackArgs"] = field(default_factory=dict)
@@ -304,15 +304,18 @@ MXCSR_DEFAULT = 0x1F80
 FPCW_DEFAULT = 0x037F           # x87 control word at a function's entry (SysV ABI: extended precision, all masked)
 _MXCSR_CONTROL = 0xFFC0         # MXCSR without its exception flags (bits 0-5)
 _FPCW_CONTROL = 0x1F3F          # the x87 control word's masks, precision and rounding control
-_FP_STATE = ("MXCSR", "x87 control word", "x87 stack top")
+_FP_STATE = ("MXCSR", "x87 control word", "x87 stack top", "x87 registers in use")
+FPTAG_EMPTY = 0xFFFF            # x87 tag word at a function's entry: every register empty (Unicorn starts them full)
 
 
-def fp_state(mu) -> tuple[int, int, int]:
-    """x86: (MXCSR control bits, x87 control word, x87 stack top): what a caller or callee sees of the float
-    control state. Not the exception flags (the prover's A8 doesn't model them), nor the tag word (Unicorn's is
-    not the hardware's): a value left on the x87 stack moves the top."""
+def fp_state(mu) -> tuple[int, int, int, int]:
+    """x86: (MXCSR control bits, x87 control word, x87 stack top, the physical x87 registers not empty, one bit
+    each): what a caller or callee sees of the float control state. The ABI wants the x87 stack empty at calls
+    and returns: a register left full (a value left on the stack, MMX without emms) makes the caller's next push
+    overflow (red team 2 R2). Not the exception flags (exc_flags)."""
+    tag = mu.reg_read(X86.UC_X86_REG_FPTAG)
     return (mu.reg_read(X86.UC_X86_REG_MXCSR) & _MXCSR_CONTROL, mu.reg_read(X86.UC_X86_REG_FPCW) & _FPCW_CONTROL,
-            (mu.reg_read(X86.UC_X86_REG_FPSW) >> 11) & 7)
+            (mu.reg_read(X86.UC_X86_REG_FPSW) >> 11) & 7, sum(1 << i for i in range(8) if (tag >> 2 * i) & 3 != 3))
 
 
 def _reg_ids(arch: Arch) -> dict[str, int]:
@@ -1265,6 +1268,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     if x86:
         mu.reg_write(X86.UC_X86_REG_MXCSR, MXCSR_DEFAULT)
         mu.reg_write(X86.UC_X86_REG_FPCW, FPCW_DEFAULT)
+        mu.reg_write(X86.UC_X86_REG_FPTAG, FPTAG_EMPTY)
     flags = _A64_FLAGS if arch.name == "aarch64" else _X86_FLAGS
     fl = sum(((sc.regs.get(n, 0) & 1) << bit) for n, bit in flags.items())
     mu.reg_write(A64.UC_ARM64_REG_NZCV if arch.name == "aarch64" else X86.UC_X86_REG_EFLAGS, fl | (0 if arch.name == "aarch64" else 2))
