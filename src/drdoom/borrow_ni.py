@@ -56,13 +56,16 @@ _LEFT = "which its jumper left there (no call passes it)"
 _DEAD_STACK = "the jumper's dead stack below its entry stack pointer"
 
 
-def leftover_bytes(arch: Arch, regs: dict, variadic: bool, nargs: int | None, junk: tuple = ()) -> dict[int, str]:
+def leftover_bytes(arch: Arch, regs: dict, variadic: bool, nargs: int | None, junk: tuple = (),
+                   narrow: tuple = ()) -> dict[int, str]:
     """Register byte -> what it holds at the target's entry, for every byte a tail call does not compare.
     variadic: AL is the vector-register count (compared). nargs: argument registers past this many are not
     compared either (None: all are). junk: argument registers (integer, vector, x8) holding what an earlier call
     of the jumper left there, which the tail call may leave uncompared (symex._tail_junk); at a jump to code that
     never returns also the registers equiv compares only at an ordinary tail call (symex.noreturn_jump_leftovers:
-    the callee-saved registers, arm64 d8-d15 and x30)."""
+    the callee-saved registers, arm64 d8-d15 and x30). narrow: (argument register, n) for each argument register
+    the tail call compares only in its low n bytes (a declared argument narrower than the register, or none
+    declared there), whose other bytes are leftovers too (verify.Pair._narrow_args, red team cert-3 T2)."""
     out: dict[int, str] = {}
     for n in LEFTOVER_REGS[arch.name]:
         r = regs[n]
@@ -90,6 +93,12 @@ def leftover_bytes(arch: Arch, regs: dict, variadic: bool, nargs: int | None, ju
                 "register or return address)" if n in kept else
                 f"{n}, which holds what an earlier call of its jumper left there (not compared at the tail call)")
         out.update({b: what for b in range(r.offset, r.offset + r.size)})
+    for n, w in narrow:
+        r = regs[n]
+        what = (f"{n} above its low {w} byte(s), which the tail call does not compare (the argument the target's "
+                "signature declares there is narrower)" if w else
+                f"{n}, an argument register past those its signature declares")
+        out.update({b: what for b in range(r.offset + w, r.offset + r.size) if b not in out})
     return out
 
 
@@ -370,10 +379,10 @@ class _Differ(equiv.Differ):
 def check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict, *, parts=(),
           nargs: int | None = None, variadic: bool = False, rodata=(), readonly=None, images=None,
           call_refusal=None, ends=None, apple: bool = False, tail_rax=None, share_rax: bool = False,
-          limits: Budget = FULL, program: Program | None = None, junk: tuple = ()) -> Outcome:
+          limits: Budget = FULL, program: Program | None = None, junk: tuple = (), narrow: tuple = ()) -> Outcome:
     """Whether the code at `base` (`code`, with its split-off `parts`), entered by a tail call, behaves as a
     function of what the tail call compares. sig: the JUMPER's signature (what equiv compares at its return);
-    nargs, variadic, junk: as leftover_bytes. share_rax: RAX is compared at the tail call too (equiv.check's
+    nargs, variadic, junk, narrow: as leftover_bytes. share_rax: RAX is compared at the tail call too (equiv.check's
     tail_rax): all of it is shared. tail_rax: the same question about the target's own tail calls.
 
     Both runs read the code as SLEIGH does. Every instruction they lifted, whatever the answer (a run that stopped
@@ -385,7 +394,8 @@ def check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict,
     prog_b = Program(arch, code, base, parts)
     out = _check(arch, code, base, sig, callee_sigs, parts=parts, nargs=nargs, variadic=variadic, rodata=rodata,
                  readonly=readonly, images=images, call_refusal=call_refusal, ends=ends, apple=apple,
-                 tail_rax=tail_rax, share_rax=share_rax, limits=limits, prog_a=prog_a, prog_b=prog_b, junk=junk)
+                 tail_rax=tail_rax, share_rax=share_rax, limits=limits, prog_a=prog_a, prog_b=prog_b, junk=junk,
+                 narrow=narrow)
     misread = sorted({p.addr: p for ps in decode_check.check_programs([prog_a, prog_b]) for p in ps}.values(),
                      key=lambda p: p.addr)
     if misread:
@@ -395,13 +405,13 @@ def check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict,
 
 def _check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict, *, parts, nargs, variadic,
            rodata, readonly, images, call_refusal, ends, apple, tail_rax, share_rax, limits: Budget,
-           prog_a: Program, prog_b: Program, junk: tuple) -> Outcome:
+           prog_a: Program, prog_b: Program, junk: tuple, narrow: tuple = ()) -> Outcome:
     t0 = time.monotonic()
     deadline = t0 + limits.wall_s
     stats: dict = {}
     inputs = Inputs(arch, list(rodata), readonly=readonly, images=images)
     regs = register_table(arch)
-    left = leftover_bytes(arch, regs, variadic, nargs, junk)
+    left = leftover_bytes(arch, regs, variadic, nargs, junk, narrow)
     fresh = set(left)
     if share_rax:
         r = regs["RAX"]

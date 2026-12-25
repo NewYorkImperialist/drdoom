@@ -440,3 +440,58 @@ def test_random_testing_compares_or_labels_x8_at_calls():
     p = _pair(img, "f", X8_REC, S(8, [8]), {g: S(0, [8], sret=True)}, ["g", "buf"])
     rep = p.fuzz(30)
     assert not rep.ok and any("struct-return pointer (x8)" in d for d in rep.failure), rep.to_dict()
+
+
+@pytest.mark.parametrize("fmt", ["x86_64-elf", "aarch64-elf"])
+def test_bits_above_a_declared_argument_are_leftovers_in_the_target_check(fmt):
+    """Red team cert-3 T2: equiv compares a declared double argument in its low 8 bytes only, but the target
+    check shared the whole vector register. T (`long T(double)`) returns the upper half, where f puts s: plain
+    PROVEN against `return T(d);`, though on hardware the versions return s and 0. Those bytes are leftovers now;
+    a function entry whose runs differ only through them rests on A17 (a C function reads its declared part)."""
+    from tests.helpers import _pair
+    if fmt == "x86_64-elf":
+        t, f = (" movhlps %xmm0, %xmm0\\n movq %xmm0, %rax\\n ret\\n",
+                " mov %rdi, -8(%rsp)\\n movhps -8(%rsp), %xmm0\\n jmp T\\n")
+    else:
+        t, f = " mov x0, v0.d[1]\\n ret\\n", " mov v0.d[1], x0\\n b T\\n"
+    img = original(asm_fn(fmt, "T", t) + asm_fn(fmt, "f", f), fmt)
+    tsig = S(8, [], has_float=True, float_args=((0, 8),), float_exact=True)
+    fsig = S(8, [8], has_float=True, float_args=((0, 8),), float_exact=True)
+    p = _pair(img, "f", "long T(double);\nlong f(double d, long s) { return T(d); }\n", fsig,
+              {img.symbols["T"]: tsig}, ["T"])
+    res = p.prove()
+    assert res.verdict == equiv.PROVEN and res.relaxed == [equiv.tail_entry_label(res.tail_assumed)], \
+        (res.verdict, res.relaxed, res.reason)
+    assert "above its declared argument" in res.tail_assumed[0], res.tail_assumed
+
+
+def test_argument_register_past_a_declared_count_is_a_leftover_in_the_target_check():
+    """T2's other half (red team cert-3 T5 with T's signature): T, declared with no parameters, hands nr the RSI
+    that g left; equiv compares no argument register past a signature's count at the jump, and the target check
+    shared RSI: plain PROVEN. Now a leftover: the proof rests on A17 and says so."""
+    from tests.helpers import _pair
+    fmt = "x86_64-elf"
+    src = (asm_fn(fmt, "g", " lea -16(%rsp), %rsi\\n ret\\n") + asm_fn(fmt, "nr", " ud2\\n")
+           + asm_fn(fmt, "T", " push %rsi\\n push %rsi\\n mov %rsi, %rdi\\n xor %eax, %eax\\n call nr\\n")
+           + asm_fn(fmt, "f", " sub $40, %rsp\\n call g\\n add $40, %rsp\\n jmp T\\n"))
+    img = original(src, fmt)
+    p = _pair(img, "f", "void g(void);\nvoid T(void);\nvoid f(void) { g(); T(); }\n", S(0, []),
+              {img.symbols["g"]: S(0, []), img.symbols["T"]: S(0, [])}, ["g", "T"])
+    res = p.prove()
+    assert res.verdict == equiv.PROVEN and res.relaxed == [equiv.tail_entry_label(res.tail_assumed)], \
+        (res.verdict, res.relaxed, res.reason)
+
+
+def test_compiled_c_passing_on_a_narrow_argument_is_still_accepted():
+    """The other side of T2: compiled C passes a narrow argument on as the register it is in, to a callee of its
+    own that the target check (no signature for it) compares whole. Not refused: accepted under A17."""
+    from tests.helpers import _pair
+    fmt = "x86_64-elf"
+    src = (asm_fn(fmt, "sink", " ret\\n") + "long sink(int);\nlong T(int x) { return sink(x) + 1; }\n"
+           + asm_fn(fmt, "f", " lea 1(%rdi), %edi\\n jmp T\\n"))
+    img = original(src, fmt)
+    p = _pair(img, "f", "long T(int);\nlong f(int x) { return T(x + 1); }\n", S(8, [4]),
+              {img.symbols["T"]: S(8, [4])}, ["T"])
+    res = p.prove()
+    assert res.verdict == equiv.PROVEN, (res.verdict, res.reason)
+    assert res.relaxed in ([], [equiv.tail_entry_label(res.tail_assumed)]), res.relaxed

@@ -464,9 +464,10 @@ class Pair:
         else:
             code, parts = seg.data[addr - seg.addr:], ()
         limits = borrow_ni.REFUTER if entry else borrow_ni.FULL
+        narrow = self._narrow_args(csig, nargs)
         key = (str(getattr(self.original, "path", id(self.original))), addr, entry, limits, nargs,
                bool(csig and csig.variadic), kept_ok, repr(sig), repr(sorted(self.callee_sigs.items())),
-               borrow_ni.code_hash(code, parts), junk)
+               borrow_ni.code_hash(code, parts), junk, narrow)
         hit = _BORROW_CACHE.get(key)
         if hit is None:
             busy = [a for a, _ in self._borrow_frames]
@@ -488,7 +489,8 @@ class Pair:
             else:
                 self._borrow_frames.append((addr, frame))
                 try:
-                    out, kept = self._borrow_check(addr, code, parts, sig, nargs, csig, limits, kept_ok, junk)
+                    out, kept = self._borrow_check(addr, code, parts, sig, nargs, csig, limits, kept_ok, junk,
+                                                   narrow)
                 finally:
                     self._borrow_frames.pop()
             # The A17 lines this answer rests on: the target's own (a function entry the refuter could not
@@ -530,9 +532,49 @@ class Pair:
                 self._borrow_frames[-1][1]["lines"].extend(lines)
         return None
 
-    def _borrow_check(self, addr, code, parts, sig, nargs, csig, limits, kept_ok, junk=()):
+    def _narrow_args(self, csig: Signature | None, nargs: int | None) -> tuple:
+        """(argument register, n) for each argument register a tail call to a target with signature `csig`
+        compares only in its low n bytes (equiv: args_by_signature takes an integer argument at its declared
+        width, _float_arg_parts a declared float or double in its low 4 or 8 bytes, and a signature that is not
+        variadic leaves the registers past its count out), but those `nargs` already makes leftovers: what the
+        target check takes for leftovers in its first try (_borrow_check; red team cert-3 T2: shared whole, a
+        target reading the upper half of a declared double came out exact)."""
+        if csig is None:
+            return ()
+        out = []
+        for i, n in enumerate(self.arch.arg_regs):
+            if i < len(csig.arg_bytes):
+                if csig.arg_bytes[i] < 8:
+                    out.append((n, csig.arg_bytes[i]))
+            elif nargs is None and not csig.variadic:
+                out.append((n, 0))
+        if not (csig.variadic and self.arch.name == "x86_64"):     # there each XMM i is compared whole if AL > i
+            out += [(self.arch.vector_arg_regs[i], w) for i, w in csig.float_args
+                    if i < len(self.arch.vector_arg_regs) and w < 16]
+        return tuple(out)
+
+    def _borrow_check(self, addr, code, parts, sig, nargs, csig, limits, kept_ok, junk=(), narrow=()):
         """(borrow_ni.Outcome, whether RAX is to be compared at the tail call): the check, and when the result
-        differs only through the jumper's RAX where `kept_ok`, the check again with RAX compared."""
+        differs only through the jumper's RAX where `kept_ok`, the check again with RAX compared.
+
+        narrow (_narrow_args): register bytes above what the tail call compares of an argument, leftovers in the
+        check. A function entry that depends on them, but not on anything else left over, is accepted under A17
+        rather than refused: compiled C passes a narrow argument on to a callee of its own as the register it
+        is in, and that callee (with no signature here) is compared whole, though as a C function it reads only
+        the declared part (A4). Other code must not depend on them."""
+        from drdoom import borrow_ni
+        out, kept = self._borrow_check1(addr, code, parts, sig, nargs, csig, limits, kept_ok, junk, narrow)
+        if narrow and limits.cuts_ok and out.verdict == borrow_ni.DEPENDS and \
+                not out.why.startswith(decode_check.REASON):
+            wide, kept = self._borrow_check1(addr, code, parts, sig, nargs, csig, limits, kept_ok, junk, ())
+            if wide.verdict != borrow_ni.DEPENDS:
+                why = ("its outcome may depend on the bits of an argument register above its declared argument: "
+                       + out.why.removeprefix("its ") + ("" if wide.exact else f"; {wide.why}"))
+                return dataclasses.replace(wide, why=why, exact=False), kept
+            return wide, kept
+        return out, kept
+
+    def _borrow_check1(self, addr, code, parts, sig, nargs, csig, limits, kept_ok, junk=(), narrow=()):
         from drdoom import borrow_ni
         refused: list[tuple[int, str]] = []
 
@@ -552,7 +594,7 @@ class Pair:
                 return dataclasses.replace(out, verdict=borrow_ni.DEPENDS, why=f"it goes on to {a:#x}, and {why}")
             return out
 
-        kw = dict(parts=parts, nargs=nargs, variadic=bool(csig and csig.variadic), junk=junk,
+        kw = dict(parts=parts, nargs=nargs, variadic=bool(csig and csig.variadic), junk=junk, narrow=narrow,
                   rodata=list(self.original.rodata), readonly=self.readonly,
                   images=[(s.addr, s.addr + len(s.data)) for s in self.original.segments if s.data],
                   call_refusal=call_refusal, ends=self.ends,

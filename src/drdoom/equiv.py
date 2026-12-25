@@ -193,17 +193,18 @@ Assumptions (part of the trusted base, recorded in every certificate):
       exactly that address; not a part split off a function, such as GCC's f.cold or LLVM's
       OUTLINED_FUNCTION_*, nor code inside another function, nor code the convention scan refuses) reaches a C
       function, which, as A4 and A10 assume of every callee, depends only on what a call passes it and the tail
-      call compares: the argument registers its signature declares, memory outside the jumper's stack window,
-      the callee-saved registers, the stack pointer and the return address (and, on x86-64, the direction
-      flag), never on what the jumper left in other registers, in the flags or in its dead stack frame. (At a
-      jump to code that never returns the callee-saved registers and the return address are not compared, A12,
-      so there the target depends on them no more than on any other leftover.)
+      call compares: the argument registers its signature declares (at the declared widths), memory outside the
+      jumper's stack window, the callee-saved registers, the stack pointer and the return address (and, on
+      x86-64, the direction flag), never on what the jumper left in other registers, in the flags or in its
+      dead stack frame. (At a jump to code that never returns the callee-saved registers and the return address
+      are not compared, A12, so there the target depends on them no more than on any other leftover.)
       drdoom/borrow_ni.py first runs the target twice, with a small budget (its loop bound 1, 20000 steps, 32
       paths, 20M z3 units, a 120 s backstop), from entry states that agree on all that and differ in everything
       else: a tail call whose two runs can differ is refused; one where that check ends with no answer, or
       leaves out paths past its bound, frame bytes no run wrote or where an indirect jump lands in its own code,
-      rests on this assumption. A jump to other code in the binary is proven by that check, with nothing left
-      out and within a larger budget, or refused.
+      rests on this assumption, as does one whose runs differ only through the bits of an argument register
+      above its declared argument. A jump to other code in the binary is proven by that check, with nothing
+      left out and within a larger budget, or refused.
   A18. (Stated only in a proof that uses it, with no label; its certificate header names each function.) An
       imported function whose name is on noreturn.py's list of library functions declared noreturn
       (noreturn.KNOWN: abort, exit, __assert_fail, __stack_chk_fail and others, each with the header
