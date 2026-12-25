@@ -184,6 +184,12 @@ def float_layout(facts, arch: Arch, pinned: dict[str, int], reasons=()) -> repla
                 blind.append(f"{who} passes a floating-point argument in {p.loc}, which is not compared")
             else:
                 regs[r] = max(regs.get(r, 0), min(p.width, 16))
+    if any(r.endswith(abi_facts.APPLE_VARIADIC) for r in reasons):
+        # Arguments the original passes a variadic callee on the stack, which the C may drop (a64calls red team
+        # F1): random testing reads them (Pair.stack_layout PACKED) but, with x1-x7 unset at such a call, leaves
+        # them out under "stack" (counting them as full would sweep in saved registers): no TESTED instead.
+        blind.append("a call to a variadic function may pass arguments on the stack (Apple arm64), which are not "
+                     "compared")
     if not d.has_float and any(r.startswith("Ghidra's analysis") for r in reasons):
         blind.append("Ghidra's prototype of the original has floating-point values the C doesn't")
     stack_passed = any(p.stack_offset is not None for c in facts.calls for a in c.args for p in a.parts)

@@ -36,6 +36,10 @@ from drdoom.symex import Signature
 
 FLOAT_KINDS = ("float", "vector", "x87")
 CLAIMED = "__drdoom_claimed"            # the prototype field, declared under this name next to the C
+# The reason for a call to a variadic callee on Apple arm64 (here for the C's own calls, pipeline.make_plan for a
+# callee Ghidra's prototype calls variadic): random testing can't compare those stack arguments either
+# (verify.float_layout).
+APPLE_VARIADIC = "Apple arm64 passes variadic arguments on the stack (not proven yet)"
 APPLE_UNTESTED = ("Apple arm64: facts come from clang's Apple-target IR; Apple's own argument rules (char/short "
                   "extension, packed stack arguments, variadic arguments on the stack) are modelled but not "
                   "tested against real Apple binaries")
@@ -976,7 +980,7 @@ def signature(f: AbiFacts, arch: Arch, abi: str = "", addr: int | None = None) -
         if ok:
             widths += [w for _, w in sorted(stack)]
     if abi == APPLE_ARM64 and f.variadic and f.role != "declaration":
-        reasons.append(f"{who} is variadic: Apple arm64 passes variadic arguments on the stack (not proven yet)")
+        reasons.append(f"{who} is variadic: {APPLE_VARIADIC}")
     ints = [p for p in r.parts if not p.is_float] if r.cls == "int" else []
     ext = {"signext": "sext", "zeroext": "zext"}.get(ints[0].ext, "") if len(ints) == 1 else ""
     sig = Signature(ret_bytes, widths, variadic=f.variadic or f.unprototyped, has_float=f.has_float, ret_ext=ext,

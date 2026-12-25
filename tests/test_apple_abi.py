@@ -3,11 +3,12 @@
 
 from __future__ import annotations
 
+import dataclasses
 import subprocess
 
 import pytest
 
-from drdoom import build, contract, equiv, pipeline
+from drdoom import abi_facts, build, contract, equiv, pipeline
 from drdoom.arch import AARCH64, X86_64
 from drdoom.equiv import COUNTEREXAMPLE, PROVEN
 from drdoom.symex import Signature
@@ -262,3 +263,53 @@ def test_f8_e2c_pipeline_tests_instead_of_proving(tmp_path, monkeypatch):
     assert "the call to g passes stack arguments in a layout random testing doesn't read" in f.detail, f.detail
     assert f.prover["verdict"] == equiv.UNSUPPORTED
     assert build.APPLE_STACK_ARGS in f.detail
+
+
+# a64calls red team F1: a variadic callee's arguments go on the stack on Apple arm64, where the prover's
+# "stack" relaxation takes them for locals when x7 is unset. The C here declares v fixed and drops x.
+E3D = ("#include <stdarg.h>\n__attribute__((noinline)) long v(long n, ...) { va_list ap; va_start(ap, n); "
+       "long s = 0; for (long i = 0; i < n; i++) s = s * 7 + va_arg(ap, long); va_end(ap); return s; }\n"
+       "long f(long n, long x) { return v(1, x) + 1; }\n")
+E3D_REC = "long v(long n);\nlong f(long n, long x) { return v(1) + 1; }\n"
+
+
+# The label text lives in equiv._relaxation_labels, which this branch doesn't edit: the hunk is in
+# spike/patches/burn/apple-stack-equiv.diff for the coordinator to land.
+@pytest.mark.xfail(reason="needs the equiv._relaxation_labels hunk in spike/patches/burn/apple-stack-equiv.diff",
+                   strict=True)
+def test_stack_label_names_apple_variadic_arguments():
+    text = equiv._relaxation_labels(AARCH64, S(8, [8, 8]))["stack"]
+    assert "Apple arm64" in text and "variadic" in text
+
+
+@pytest.mark.parametrize("rec, ghidra, who", [
+    (E3D_REC, "long v(long n, ...)", "the call to v"),                    # Ghidra knows v is variadic
+    ("long v(long n, ...);\nlong f(long n, long x) { return v(1) + 1; }\n", None, None),  # the C does
+])
+def test_apple_variadic_callee_is_refused_and_not_tested(tmp_path, monkeypatch, rec, ghidra, who):
+    """On Apple the plan refuses the call (no PROVEN under "stack"), and random testing, which leaves those
+    stack arguments out under "stack", gives no TESTED."""
+    monkeypatch.setenv("DRDOOM_HOME", str(tmp_path / "home"))
+    from drdoom.persona import Output
+    from rich.console import Console
+    orig = original(E3D, "aarch64-macho")
+    base = fake_analyze(orig, ["v", "f"], calls={"f": ["v"]}, data={})
+
+    def analyze(binary):
+        out = base(binary)
+        a = orig.functions["v"].addr
+        if ghidra:
+            out[a] = dataclasses.replace(out[a], signature=ghidra)
+        return out
+
+    scribe = FakeScribe({"f": [answer("f", rec, callees_used=["v"])]})
+    console = Console(record=True, width=160, color_system=None)
+    out = Output("quiet", console=console, err_console=console)
+    report = pipeline.run(orig.path, tmp_path / "out", scribe, out, functions=["f"], analyze=analyze,
+                          options=pipeline.Options(timeout_ms=30000, fuzz_proven=20, fuzz_tested=60))
+    (f,) = [r for r in report.functions if r.orig_name == "f"]
+    assert f.prover["verdict"] == equiv.UNSUPPORTED, (f.verdict, f.detail, f.prover)
+    assert (f"{who} is variadic: {abi_facts.APPLE_VARIADIC}" if who else build.APPLE_STACK_ARGS) in f.detail, f.detail
+    # Random testing doesn't compare the stack argument the C drops: not TESTED either.
+    assert f.verdict == pipeline.UNKNOWN, (f.verdict, f.detail)
+    assert "a call to a variadic function may pass arguments on the stack (Apple arm64)" in f.detail, f.detail

@@ -861,6 +861,14 @@ def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[st
     for addr in sorted(set(known) | set(sites)):
         m = abi_facts.merge(([known[addr]] if addr in known else []) + sites.get(addr, []))
         trusted = addr in known and known[addr].trusted
+        if abi == contract.APPLE_ARM64 and addr in known and known[addr].variadic:
+            # Apple arm64 passes variadic arguments on the stack, where the prover takes a store above the stack
+            # pointer for one only when the last argument register is set ("stack"); abi_facts refuses the C's
+            # own variadic calls, and a known prototype (Ghidra's) that says variadic is refused here, whatever
+            # the C declares (a64calls red team F1). Comparing that stack area instead would also compare the
+            # frame record and the registers saved there (false counterexamples).
+            reasons.append(f"the call to {abi_facts.shown_callee(names.get(addr), addr)} is variadic: "
+                           f"{abi_facts.APPLE_VARIADIC}")
         # The ABI's widening of char/short (contract.arg_bytes) holds for stack slots as for registers (M1).
         typed = [contract.arg_bytes(w, abi) for w in m.arg_bytes]
         # The result: the bytes the ABI makes the callee define (Apple arm64 extends char/short to 4).
