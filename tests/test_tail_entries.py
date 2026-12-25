@@ -409,3 +409,34 @@ def test_random_testing_states_a17_for_a_tail_target_it_rests_on():
     assert len(rep.tail_assumed) == 1 and rep.tail_assumed[0].startswith("t at 0x"), rep.tail_assumed
     assert rep.assumes[-1] == equiv.tail_entry_label(rep.tail_assumed), rep.assumes
     assert rep.to_dict()["assumes"] == rep.assumes
+
+
+X8_SRC = r'''long buf[3];
+__asm__(".globl g\n.type g, %function\n.p2align 2\ng:\n str x0, [x8]\n str x0, [x8, #8]\n str x0, [x8, #16]\n ret\n"
+        ".size g, .-g\n");
+__asm__(".globl f\n.type f, %function\n.p2align 2\nf:\n stp x29, x30, [sp, #-16]!\n mov x29, sp\n"
+        " mov x9, #10\n udiv x10, x0, x9\n mov x9, #7\n udiv x10, x10, x9\n mov x9, #13\n udiv x11, x0, x9\n"
+        " msub x12, x11, x9, x0\n add x0, x10, x12\n adrp x8, buf\n add x8, x8, :lo12:buf\n bl g\n"
+        " adrp x9, buf\n ldr x0, [x9, :lo12:buf]\n ldp x29, x30, [sp], #16\n ret\n.size f, .-f\n");
+'''
+X8_REC = ("long g(long);\nextern long buf[3];\n"
+          "long f(long x) { unsigned long u = x; g((long)(u / 10 / 7 + u % 13)); return buf[0]; }\n")
+
+
+def test_random_testing_compares_or_labels_x8_at_calls():
+    """Red team cert-3 T3: the prover compares arm64 x8 at every call (outright where the callee is declared to
+    return a struct through it, else under the label "x8"); random testing never looked at it. g returns a
+    struct through x8 = &buf; the C declares g as returning a long, so clang's build calls g with whatever x8
+    held (it crashes on hardware), and every run agreed: TESTED with no label. Now the verdict carries the "x8"
+    label, and with g declared as returning a struct the runs differ."""
+    from drdoom import replay
+    from tests.helpers import _pair
+    img = original(X8_SRC, "aarch64-elf")
+    g = img.symbols["g"]
+    p = _pair(img, "f", X8_REC, S(8, [8]), {g: S(8, [8])}, ["g", "buf"])
+    rep = p.fuzz(30)
+    assert rep.ok and replay.SKIP_X8 in rep.skipped, rep.to_dict()
+    assert equiv._relaxation_labels(p.arch, p.sig)["x8"] in rep.assumes, rep.assumes
+    p = _pair(img, "f", X8_REC, S(8, [8]), {g: S(0, [8], sret=True)}, ["g", "buf"])
+    rep = p.fuzz(30)
+    assert not rep.ok and any("struct-return pointer (x8)" in d for d in rep.failure), rep.to_dict()

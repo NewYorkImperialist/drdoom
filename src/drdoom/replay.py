@@ -188,6 +188,12 @@ class Run:
     # The addresses the run reached by a jump out of the code (a tail call, or a jump to code that never returns),
     # in order: verify.Pair.fuzz labels a verdict that rests on A17 for one of them (red team cert-3 T1).
     jumped: list[int] = field(default_factory=list)
+    # arm64: x8, the struct-return pointer, at each call: {call index: (value, origin, the callee is declared to
+    # return a struct through it, the first call of the run of calls that left it there)}. origin as
+    # symex._sret_ptr's (ENTRY / CLOBBER / SET), or X8_FRAME for a frame address (compared by place in the
+    # frame model). compare() and skips_that_mattered treat it as equiv.Differ._sret_parts does (red team
+    # cert-3 T3: testing never compared it, so a wrongly declared struct-returning callee got TESTED).
+    x8: dict[int, tuple[int, str, bool, int | None]] = field(default_factory=dict)
     # The system instruction the run stopped at (machine_reason, LIMIT_MACHINE), and why.
     machine: str | None = None
     # x86: the direction flag at each call (call index: 0 or 1) and at the exit (None: not read). The ABI requires
@@ -322,6 +328,7 @@ VEC_RESULTS = {"x86_64": 2, "aarch64": 4}
 # FrameView.ptrs keys of a frame address in the arm64 struct-return register (x8) and in the static-chain
 # register (R10 / x18): past every argument index.
 SRET_KEY, CHAIN_KEY = 1000, 1001
+X8_FRAME = "frame"              # Run.x8's origin of a frame address
 
 
 # x86 MXCSR at every run's start: all exceptions masked, round to nearest (the float plan's assumption A8;
@@ -806,6 +813,10 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     # What the last call left in the vector argument registers that is not its declared float result, and in
     # arm64 x8: {register number / "x8": value} (symex's CLOBBER origin, for tail_junk).
     vclob: dict = {}
+    # arm64: (what the last call left in x8, the first call of the run of calls since x8 was last set) and x8's
+    # value at entry (Run.x8).
+    x8_left: list = [None]
+    x8_entry: list = [None]
     entry_saved: dict[str, int] = {}            # entry values of callee-saved registers and the link register
     entry_args: dict[str, int] = {}             # entry values of the argument registers
     # What the last call left in each argument register: {register: (value, kind as in Run.origins, call)}.
@@ -928,6 +939,9 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 vclob[n] = mu_.reg_read(rid)
         if not x86:
             vclob["x8"] = mu_.reg_read(ids["x8"])
+            # The run of calls since x8 was last set (symex._chain): this one, or the run it continues.
+            was = run.x8.get(kk)
+            x8_left[0] = (vclob["x8"], was[3] if was is not None and was[1] == CLOBBER else kk)
         if not x86:
             # AAPCS64: a callee keeps only d8-d15, the low halves of q8-q15: the upper halves are junk after the
             # call, different in each version, as the prover's (red team T3).
@@ -1151,6 +1165,15 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             if sig is not None:
                 run.var_fixed[kk] = len(sig.arg_bytes)
         run.events.append((address, args))
+        if not x86:
+            v8 = mu_.reg_read(ids["x8"])
+            chain = x8_left[0]
+            if sp0 - STACK_MAX <= v8 < sp0:
+                run.x8[kk] = (v8, X8_FRAME, bool(sig is not None and sig.sret), None)
+            elif chain is not None and chain[0] == v8:
+                run.x8[kk] = (v8, CLOBBER, bool(sig is not None and sig.sret), chain[1])
+            else:
+                run.x8[kk] = (v8, ENTRY if v8 == x8_entry[0] else SET, bool(sig is not None and sig.sret), None)
         run.seen.append(dict(own))
         nstack = max(0, len(sig.arg_bytes) - len(arch.arg_regs)) if sig is not None else 0
         args_at = sp_now + (8 if arch.call_pushes_return else 0)
@@ -1415,6 +1438,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         entry_saved[n] = mu.reg_read(ids[n])
     for n in arch.arg_regs:
         entry_args[n] = mu.reg_read(ids[n])
+    if not x86:
+        x8_entry[0] = mu.reg_read(ids["x8"])
     start, e = entry, None
     access_restarts = 0
     # After the first access restart, the instructions left to run (counted by a code hook), so restarts never
@@ -2267,6 +2292,7 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
                 diffs += [f"call {kk} {d}" for d in fd]
                 break
         diffs += _stack_arg_diffs(arch, sig, a, b)[:1]
+    diffs += _x8_diffs(a, b)[:1]
     ea, eb = _events_skipped(sig, a, b, _events_by_place(a), _events_by_place(b))
     if _events_unset_like(ea, eb) != ea:
         diffs.append(f"calls: original {[(hex(t), args) for t, args in a.events]}, "
@@ -2341,7 +2367,50 @@ SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_UNSET, SKIP_NAN = "clobber", "ret2", "
 SKIP_VARARGS = "varargs"
 SKIP_STACK = "stack"
 SKIP_FPFLAGS = "fpflags"
-SKIP_ORDER = (SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_VARARGS, SKIP_STACK, SKIP_FPFLAGS, SKIP_UNSET, SKIP_NAN)
+SKIP_X8, SKIP_X8_ENTRY = "x8", "x8 entry"
+SKIP_ORDER = (SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_VARARGS, SKIP_STACK, SKIP_X8, SKIP_X8_ENTRY, SKIP_FPFLAGS,
+              SKIP_UNSET, SKIP_NAN)
+
+
+def _x8_pairs(a: Run, b: Run):
+    """(call index, the original's Run.x8 entry, the rewrite's) for each call both versions make to the same
+    target with x8 recorded and a frame address in neither (the frame model compares that by place)."""
+    for kk in range(min(len(a.events), len(b.events))):
+        xa, xb = a.x8.get(kk), b.x8.get(kk)
+        if xa is None or xb is None or a.events[kk][0] != b.events[kk][0]:
+            continue
+        if X8_FRAME in (xa[1], xb[1]):
+            continue
+        yield kk, xa, xb
+
+
+def _x8_diffs(a: Run, b: Run) -> list[str]:
+    """arm64 x8 at a callee declared to return a struct through it: compared (equiv.Differ._sret_parts)."""
+    return [f"call {kk} struct-return pointer (x8): original {xa[0]:#x}, recovered {xb[0]:#x}"
+            for kk, xa, xb in _x8_pairs(a, b) if (xa[2] or xb[2]) and xa[0] != xb[0]]
+
+
+def _x8_skips(sig: Signature, a: Run, b: Run) -> set[str]:
+    """What leaving x8 out at the other calls rests on, where it decided the comparison (equiv.Differ._sret_parts
+    and _kept): what an earlier call left there ("clobber", where the values the versions held before those calls
+    differ), the value at entry in a function declared to return no struct ("x8 entry"), else "x8"."""
+    out: set[str] = set()
+    for kk, xa, xb in _x8_pairs(a, b):
+        if xa[2] or xb[2]:
+            continue
+        if xa[1] == CLOBBER:
+            first = xa[3]
+            before_a = a.x8.get(first, (None,))[0]
+            if xb[1] == CLOBBER:
+                at = first if xb[3] <= first else xb[3]
+                before_b = b.x8.get(at, (None,))[0]
+            else:
+                before_b = xb[0]
+            if before_a is not None and before_b is not None and before_a != before_b:
+                out.add(SKIP_CLOBBER)
+        elif xa[0] != xb[0]:
+            out.add(SKIP_X8_ENTRY if xa[1] == ENTRY and not sig.sret else SKIP_X8)
+    return out
 
 
 def _skip_reason(sig: Signature, i: int, o: tuple[str, int | None], ob: tuple[str, int | None] | None
@@ -2430,6 +2499,7 @@ def skips_that_mattered(arch: Arch, sig: Signature, a: Run, b: Run, floats: Floa
     left_out: list[str] = []
     _stack_arg_diffs(arch, sig, a, b, left_out)
     out.update(left_out)
+    out |= _x8_skips(sig, a, b)
     # The exception flags, at the exit and at each call both versions make (A13: "fpflags").
     if (a.error is None and not a.noreturn and a.flags_exit != b.flags_exit) or any(
             a.flags_calls.get(kk) != b.flags_calls.get(kk) for kk in range(min(len(a.events), len(b.events)))):
