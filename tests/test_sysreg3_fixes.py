@@ -73,6 +73,31 @@ def test_x18_write_is_refused_on_apple():
     assert r.verdict == UNSUPPORTED and "x18" in r.reason, (r.verdict, r.reason)
 
 
+X18_READ = "mov x9, x18; mov x1, #3; 1: subs x1, x1, #1; b.ne 1b; sub x0, x9, x18; ret"
+
+
+def test_x18_read_is_refused_on_apple():
+    """review-sysreg3-rest S2: reads too. The kernel may zero x18 between the two reads, so the original can return
+    a non-zero value; one input for x18 would make it 0."""
+    r = check(AARCH64, a64_obj(X18_READ), a64_asm("mov x0, #0; ret"), S(8, [8]), apple=True)
+    assert r.verdict == UNSUPPORTED and "x18" in r.reason and "a system register" in r.reason, (r.verdict, r.reason)
+
+
+def test_x18_read_without_a_write_still_proves_on_linux():
+    r = check(AARCH64, a64_obj(X18_READ), a64_asm("mov x0, #0; ret"), S(8, [8]))
+    assert r.verdict == PROVEN, (r.verdict, r.reason)
+
+
+@pytest.mark.parametrize("limits", ["REFUTER", "FULL"])
+def test_tail_target_reading_x18_on_apple_is_refused(limits):
+    """In the tail-target check an x18 read on Apple is a read of what the jumper (or the kernel) left: refused,
+    not undecided (which a function entry would pass under A17)."""
+    from drdoom import borrow_ni
+    out = borrow_ni.check(AARCH64, a64_asm("mov x0, x18; ret"), 0x1000, S(8, [8]), {}, nargs=None, apple=True,
+                          limits=getattr(borrow_ni, limits))
+    assert out.verdict == borrow_ni.DEPENDS and "x18" in out.why, out
+
+
 def test_x18_as_scratch_without_calls_still_proves_on_linux():
     r = check(AARCH64, a64_asm("add x18, x0, #1; mov x0, x18; ret"), a64_asm("add x0, x0, #1; ret"), S(8, [8]))
     assert r.verdict == PROVEN, (r.verdict, r.reason)

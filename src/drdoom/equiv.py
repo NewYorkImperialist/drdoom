@@ -95,7 +95,7 @@ Assumptions (part of the trusted base, recorded in every certificate):
       labelled "result" when a pair of paths uses that result and the versions held different values there.
       A jump out of the function is a tail call to a C function of what a call passes; of a target in the
       binary, drdoom/borrow_ni.py checks that (A17 for a function's entry). On arm64, x18 is caller-saved too: a temporary any callee may change on Linux, and on Apple the platform
-      register, which the kernel may zero at any moment, so code that writes it there is refused (equiv.check's
+      register, which the kernel may zero at any moment, so code that reads or writes it there is refused (equiv.check's
       `apple`). On x86-64, at a call to a variadic or unprototyped callee the original sets AL to the number of vector
       registers the call uses (a constant from 0 to 8; at a call made in a variadic function it may instead pass
       on its own AL untouched), so a callee with no known signature, called with anything else in AL, doesn't
@@ -1606,7 +1606,7 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     them placed elsewhere than drdoom links them is UNSUPPORTED with Result.placed set.
 
     apple: the code runs on Apple arm64 (a Mach-O original), where x18 is the reserved platform register: a
-    write to it is refused (on Linux it is a temporary that every call clobbers).
+    read or write of it is refused (on Linux it is a temporary that every call clobbers).
 
     readonly: [lo, hi) ranges where a store crashes (read-only data and code); default: the rodata ranges.
     rlimit: the final query's work budget in z3 resource units (UNKNOWN when used up). timeout_ms: the
@@ -2366,7 +2366,7 @@ _ARM64_ONLY_CLAUSES = (" (and arm64's saturation flag QC, which saturating NEON 
                        "authentication) is taken for the return it is on a core with it, the core the original was "
                        "built for", "On arm64, x18 is caller-saved too: a temporary any callee may change on Linux, "
                        "and on Apple the platform register, which the kernel may zero at any moment, so code that "
-                       "writes it there is refused (equiv.check's `apple`). ")
+                       "reads or writes it there is refused (equiv.check's `apple`). ")
 
 
 # Assumptions stated only in a proof that uses them (A17: tail calls to function entries, check's tail_assumed).

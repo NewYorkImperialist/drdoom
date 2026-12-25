@@ -35,8 +35,8 @@ import z3
 
 from drdoom import equiv
 from drdoom.arch import Arch
-from drdoom.symex import (_CALL_CLOBBERED, OP, Inputs, Program, Signature, Unsupported, budget, register_table,
-                          simplify, sp_offset)
+from drdoom.symex import (_CALL_CLOBBERED, OP, Inputs, Program, ReservedRead, Signature, Unsupported, budget,
+                          register_table, simplify, sp_offset)
 
 # Registers a C function finds holding its caller's leftovers: caller-saved and no argument, and every other
 # register a call clobbers (_CALL_CLOBBERED; the SVE bytes above q0-q31 in leftover_bytes). R10 and x18 too: the
@@ -183,6 +183,10 @@ def _executor(second: bool, deadline: float, path_work: int, left: dict[int, str
                 raise _OutOfBudget("the wall-clock backstop fired")
             try:
                 return super().step(st, insn, op)
+            except ReservedRead as e:
+                # Apple's x18: what the jumper left there, or whatever the kernel put there since. Either way the
+                # outcome may depend on it, so refused rather than left undecided (and trusted under A17).
+                raise _LeftoverRead(f"x18, which its jumper left there or the kernel zeroed ({e})") from e
             except Unsupported as e:
                 # An instruction the executor does not model (an SVE op, say) that is passed a leftover its path
                 # has not written: what it does with the jumper's value is unknown, so count it as a read of it

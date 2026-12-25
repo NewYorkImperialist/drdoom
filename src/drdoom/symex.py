@@ -43,6 +43,10 @@ class Unsupported(Exception):
     """The function uses something the prover does not model yet (the verdict drops to testing)."""
 
 
+class ReservedRead(Unsupported):
+    """A read of Apple's reserved x18 (Executor._step): borrow_ni counts it as a read of a leftover."""
+
+
 class LoopFound(Exception):
     """The function contains a loop (Phase 0 proves loop-free code only)."""
 
@@ -1146,6 +1150,9 @@ class Executor:
         self._entry_readable = readable_at_entry(self.arch, self.regs)
         self.apple = apple
         self._writable = writable_registers(self.arch, self.regs, apple)
+        # Apple: the register bytes of x18 ([lo, hi)), whose reads are refused too (_step; review S2).
+        self._reserved = [(self.regs[n].offset, self.regs[n].offset + self.regs[n].size)
+                          for n in _APPLE_RESERVED.get(self.arch.name, ()) if n in self.regs] if apple else []
         self._write_ok: set[tuple[int, int]] = set()       # (offset, size) already checked against _writable
         # Bytes a call clobbers besides those Executor._call writes: {offset: (value name, byte index, size)}.
         self._lazy_clobbered: dict[int, tuple[str, int, int]] = {}
@@ -1487,6 +1494,13 @@ class Executor:
         o = op.opcode
         ins = op.inputs
         out = op.output
+        if self._reserved and any(v.space.name == "register" and v.offset < hi and lo < v.offset + v.size
+                                  for v in ins for lo, hi in self._reserved):
+            # Not one value through the run: the kernel may zero it between any two instructions, so an input
+            # shared by both versions would hide a difference ("a system register": pipeline.machine_refusal then
+            # keeps random testing, whose emulator keeps x18, from standing in for the proof).
+            raise ReservedRead("reads x18, the platform register Apple reserves, as good as a system register: the "
+                              "kernel zeroes it at any moment, so it holds no value the code can rely on")
         if r is None:
             r = lambda i: self.read(st, ins[i])  # noqa: E731
 

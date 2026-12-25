@@ -779,9 +779,9 @@ hidden pointer, a frame the two versions lay out differently), that covers:
   one value shared by both versions would hide a difference. Writing any system register
   is refused too: arm64's `msr`, and on x86-64 anything outside the general, vector and
   stack registers and the arithmetic and direction flags (segment registers, `cli`, `popfq`,
-  `xsetbv`, control and debug registers). On Apple arm64, writing x18 is refused as well: it is
-  the platform register, which the kernel zeroes at system calls and preemption (on Linux it is
-  an ordinary temporary, which every call may change);
+  `xsetbv`, control and debug registers). On Apple arm64, reading or writing x18 is refused as
+  well: it is the platform register, which the kernel zeroes at system calls and preemption (on
+  Linux it is an ordinary temporary, which every call may change);
 - instructions Ghidra lifts to no effect that are not no-ops: x86-64 `hlt`, `wbinvd`,
   `invd`, `fwait`, `lar` (it reads the descriptor tables), NOPs with a register operand
   (newer cores run some of them as other instructions, such as `rdsspd`), arm64 memory
