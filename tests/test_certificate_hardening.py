@@ -383,6 +383,62 @@ def test_bounded_feasibility_file_is_rechecked(tmp_path, str_len_orig):
     assert any("the bound rests on" in p for p in results[0].problems), results[0].problems
 
 
+def test_bounded_guard_is_named_and_tied(tmp_path, str_len_orig):
+    """A BOUNDED(K') claim about the original rests on the guard query (equiv._original_bound). From format 3
+    the guard's two parts are named in the query (assume_cutB_K<k_b>, assume_within_K<K'>), recheck ties the
+    header's K' and its "Paths past K=" line to those names, the feasibility block must ask for exactly that
+    pair, and the feasibility file must carry the sha256 lines. Each tamper below must fail; the genuine set
+    passes."""
+    r = _pair(str_len_orig, "str_len", H + STR_LEN, S(8, [8]), {}, []).prove()
+    assert r.verdict == BOUNDED and r.bound == 8, (r.verdict, r.reason)
+    for text in (r.smt2, r.original_smt2, r.feasible_smt2, r.assumptions_smt2):
+        assert ":named assume_cutB_K8" in text and ":named assume_within_K8" in text
+    assert "; Paths past K=8 are left out (the recovered C's past K=8)." in r.smt2
+    genuine = {"f.smt2": r.smt2, **{f"f{s}": t for s, t in equiv.certificate_files(r).items()}}
+
+    def run(**changed):
+        for p in tmp_path.iterdir():
+            p.unlink()
+        for name, text in {**genuine, **changed}.items():
+            (tmp_path / name).write_text(text)
+        return _problems(recheck.check_set(tmp_path / "f.smt2", _opts()))
+
+    assert run() == []
+    # Raising the header's bound (in both the main and the original query, so they still agree): the guard
+    # names K'=8.
+    raised = {n: genuine[n].replace("more than 9 times", "more than 10 times").replace("at most 8 iterations",
+                                                                                       "at most 9 iterations")
+              for n in ("f.smt2", "f.original.smt2")}
+    assert raised["f.smt2"] != genuine["f.smt2"]
+    probs = run(**raised)
+    assert any("the guard's bound for the original is K=8" in p for p in probs), probs
+    # The "Paths past K=" line deleted, or naming other bounds.
+    for line in ("; Paths past K=8 are left out (the recovered C's past K=8).\n",):
+        probs = run(**{n: genuine[n].replace(line, "") for n in ("f.smt2", "f.original.smt2")})
+        assert any("'Paths past K=...' line" in p for p in probs), probs
+        probs = run(**{n: genuine[n].replace(line, line.replace("past K=8)", "past K=9)"))
+                       for n in ("f.smt2", "f.original.smt2")})
+        assert any("'Paths past K=...' line" in p for p in probs), probs
+    # The feasibility block asks for the cut paths of both versions instead of the guard pair.
+    feas = genuine["f.feasible.smt2"]
+    ask = re.search(r"\(assert\s+drdoom_cutB_K8\)\s*\(assert\s+drdoom_within_K8\)", feas)
+    assert ask, "the guard query asks for the pair"
+    probs = run(**{"f.feasible.smt2": feas.replace(ask.group(0), "(assert drdoom_cut_K8)")})
+    assert any("does not ask for exactly the guard" in p for p in probs), probs
+    # Only one half of the pair.
+    probs = run(**{"f.feasible.smt2": feas.replace(ask.group(0), "(assert drdoom_cutB_K8)")})
+    assert any("does not ask for exactly the guard" in p for p in probs), probs
+    # The sha256 lines dropped from the feasibility file (and its format line lowered, which doesn't excuse it).
+    bare = "\n".join(ln for ln in feas.split("\n") if not ln.startswith("; sha256 "))
+    for f in (bare, bare.replace("; drdoom certificate format 3", "; drdoom certificate format 2")):
+        probs = run(**{"f.feasible.smt2": f})
+        assert any("no sha256 lines" in p for p in probs), probs
+    # The header's pointer to the feasibility file deleted: the guard in the query still needs it.
+    probs = run(**{n: genuine[n].replace("; <name>.feasible.smt2 asks for an input on which the original",
+                                         "; (the guard query)") for n in ("f.smt2", "f.original.smt2")})
+    assert any("doesn't say the bound rests on" in p for p in probs), probs
+
+
 # -- 5. drdoom's own lemma re-check counts blocks the way recheck does --------------------------------------
 
 

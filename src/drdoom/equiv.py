@@ -1767,13 +1767,24 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                 return Result(UNSUPPORTED, decode_check.reason(bad, "the recovered C's build"),
                               seconds=time.monotonic() - t0)
     cuts = ex_a.cuts + ex_b.cuts
-    cut_sym = None
+    cut_sym, guard_syms = None, None
     if cuts:
         # The paths cut at the loop bound, named in the query (format 3): a definition of a fresh Bool adds no
         # fact, and puts the bound into the query's terms, so a re-checker reads it there rather than from a
         # header comment and ties the feasibility query to exactly these paths (cert-redteam.md C3).
         cut_sym = z3.Bool(f"drdoom_cut_K{k}")
         named = [*named, (f"assume_cut_K{k}", cut_sym == z3.Or(*[z3.And(*c) for c in cuts]))]
+        if ex_b.cuts and orig_bound is not None and orig_bound[0] is not None and orig_bound[3] is not None:
+            # The guard a BOUNDED(K') claim rests on (_original_bound), named in the query as the cut paths are:
+            # drdoom_cutB_K<k_b>, the recovered C's cut paths, and drdoom_within_K<K'>, the original's complete
+            # paths that enter no instruction more than K'+1 times. Definitions of fresh Bools: no fact added.
+            # The feasibility query below asks for exactly this pair, and a re-checker ties the header's K' and
+            # its "Paths past K=" line to these names (spike/recheck bound_problems).
+            cutb, within = z3.Bool(f"drdoom_cutB_K{k_b}"), z3.Bool(f"drdoom_within_K{orig_bound[0]}")
+            g_cut, g_within = orig_bound[3]
+            named = [*named, (f"assume_cutB_K{k_b}", cutb == g_cut),
+                     (f"assume_within_K{orig_bound[0]}", within == g_within)]
+            guard_syms = [cutb, within]
         assume = [f for _, f in named]
         names = [n for n, _ in named]
     facts = list(dict.fromkeys(line for t in sorted(ex_a.noreturn_targets | ex_b.noreturn_targets)
@@ -1898,7 +1909,8 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                 if guard is not None:
                     extra["feasible_smt2"] = feasible_certificate(
                         [(f"an input on which the original runs no instruction more than {kk + 1} times reaches a "
-                          f"path of the recovered C past its loop bound K={k_b}", [*assume, *guard])], names, about)
+                          f"path of the recovered C past its loop bound K={k_b}", [*assume, *guard_syms])],
+                        names, about, hashes)
                     rebound = (kk, k, k_b)
         if unreachable is not None:
             # PROVEN although paths were cut: the claim rests on no input reaching them. Say so in the header
@@ -2782,7 +2794,9 @@ def _rebounded(smt2: str | None, kk: int, k: int, k_b: int) -> str | None:
             out += [f"; BOUNDED: {bound_text(kk)}.",
                     f"; Paths past K={k} are left out (the recovered C's past K={k_b}).",
                     "; <name>.feasible.smt2 asks for an input on which the original stays within the bound",
-                    f"; (K={kk}) and the recovered C goes past its own (unsat), so unsat here covers those inputs."]
+                    f"; (K={kk}) and the recovered C goes past its own (unsat), so unsat here covers those inputs.",
+                    f"; It asks for drdoom_cutB_K{k_b} and drdoom_within_K{kk}, defined by the assumptions "
+                    f"assume_cutB_K{k_b} and assume_within_K{kk}."]
         elif not ln.startswith("; Paths past that bound are left out"):
             out.append(ln)
     return "\n".join(out)
