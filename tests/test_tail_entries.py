@@ -363,6 +363,8 @@ def test_compiled_c_that_never_returns_and_saves_registers_is_still_accepted(fmt
     res = p.prove()
     assert res.verdict == equiv.PROVEN, (res.verdict, res.reason)
     assert res.relaxed == [equiv.tail_entry_label(res.tail_assumed)], res.relaxed
+    rep = p.fuzz(20)            # random testing rests on A17 for T too, and says so (red team cert-3 T1)
+    assert rep.ok and not rep.refused and rep.assumes == res.relaxed, rep.to_dict()
 
 
 @pytest.mark.parametrize("fmt", ["x86_64-elf", "aarch64-elf"])
@@ -384,3 +386,26 @@ def test_random_testing_refuses_a_tail_target_that_reads_a_callees_junk(fmt):
     rep = p.fuzz(30)
     assert rep.refused and not rep.enough, rep.to_dict()
     assert "depends on" in rep.refused_detail, rep.refused_detail
+
+
+def test_random_testing_states_a17_for_a_tail_target_it_rests_on():
+    """Red team cert-3 T1: when the prover gives no answer the pipeline tests at random, and a run's jump to t is
+    modelled as a call to a C function, exactly as the prover takes t under A17 (its refuter cuts t's loop). t
+    adds the R11 its jumper left after 3 loop trips (f sets R11 = 1, the C leaves its caller's), so on hardware
+    the versions differ, yet every run agrees: TESTED with no label. The report now carries the A17 label (the
+    prover is not run here: f's divisions keep it busy for minutes, and target_refusal runs the target check)."""
+    from tests.helpers import _pair
+    fmt = "x86_64-elf"
+    t = (" xor %eax, %eax\\n mov %rdi, %rcx\\n1:\\n add %rcx, %rax\\n dec %rcx\\n jg 1b\\n"
+         " cmp $3, %rdi\\n jl 2f\\n add %r11, %rax\\n2:\\n ret\\n")
+    f = (" mov %rdi, %rax\\n xor %edx, %edx\\n mov $10, %ecx\\n div %rcx\\n xor %edx, %edx\\n mov $7, %ecx\\n"
+         " div %rcx\\n mov %rax, %r10\\n mov %rdi, %rax\\n xor %edx, %edx\\n mov $13, %ecx\\n div %rcx\\n"
+         " lea (%r10,%rdx), %rdi\\n mov %r10, %rcx\\n mov %rax, %rdx\\n mov $1, %r11d\\n jmp t\\n")
+    img = original(asm_fn(fmt, "t", t) + asm_fn(fmt, "f", f), fmt)
+    rec = "long t(long);\nlong f(long x) { unsigned long u = x; return t((long)(u / 10 / 7 + u % 13)); }\n"
+    p = _pair(img, "f", rec, S(8, [8]), {img.symbols["t"]: S(8, [8])}, ["t"])
+    rep = p.fuzz(60)
+    assert rep.ok and not rep.refused, rep.to_dict()
+    assert len(rep.tail_assumed) == 1 and rep.tail_assumed[0].startswith("t at 0x"), rep.tail_assumed
+    assert rep.assumes[-1] == equiv.tail_entry_label(rep.tail_assumed), rep.assumes
+    assert rep.to_dict()["assumes"] == rep.assumes

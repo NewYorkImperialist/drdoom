@@ -185,6 +185,9 @@ class Run:
     # The first address the run reached that the prover refuses to take for a callee (execute's `refused`), and
     # why: the run modelled it as one all the same.
     refused: str | None = None
+    # The addresses the run reached by a jump out of the code (a tail call, or a jump to code that never returns),
+    # in order: verify.Pair.fuzz labels a verdict that rests on A17 for one of them (red team cert-3 T1).
+    jumped: list[int] = field(default_factory=list)
     # The system instruction the run stopped at (machine_reason, LIMIT_MACHINE), and why.
     machine: str | None = None
     # x86: the direction flag at each call (call index: 0 or 1) and at the exit (None: not read). The ABI requires
@@ -1094,6 +1097,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             return
         if refused is not None and run.refused is None:
             jump = not called(mu_, address)
+            if jump:
+                run.jumped.append(address)
             junk = tail_junk(mu_, address) if jump else ()
             why = refused(address, jump, junk) if junk else refused(address, jump)
             if why:

@@ -77,6 +77,11 @@ class FuzzReport:
     # widths), each needed by at least one run that differed under the full-width comparison and agreed under
     # the declared one. Their labels come first in `assumes`.
     relaxed: list[str] = field(default_factory=list)
+    # The A17 lines (Pair._a17) of the jump targets a conclusive run with no difference reached: the prover takes
+    # each for a C function only under assumption A17, and random testing models it as one (a callee it does
+    # not run) just the same, so the verdict rests on A17 and its label comes last in `assumes` (red team cert-3
+    # T1: TESTED with no label for a target that reads a register its jumper left).
+    tail_assumed: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -110,7 +115,9 @@ class FuzzReport:
             d["skipped"] = list(self.skipped)
         if self.relaxed:
             d["relaxed"] = list(self.relaxed)
-        if self.skipped or self.relaxed:
+        if self.tail_assumed:
+            d["tail_assumed"] = list(self.tail_assumed)
+        if self.skipped or self.relaxed or self.tail_assumed:
             d["assumes"] = list(self.assumes)
         return d
 
@@ -886,6 +893,7 @@ class Pair:
         rep = FuzzReport(float_blind=self.float_blind)
         skipped: set[str] = set()
         relaxed: set[str] = set()
+        tails: list[str] = []
         for i in range(runs):
             sc = replay.random_scenario(self.arch, rng)
             diffs, ra, rb, used = self._run_u3(sc)
@@ -900,6 +908,8 @@ class Pair:
                     if not rep.float_blind:
                         rep.float_blind = self.watched_ret(ra, rb)
                     skipped |= replay.skips_that_mattered(self.arch, self.sig, ra, rb, self.floats)
+                    for a in dict.fromkeys(ra.jumped + rb.jumped):
+                        tails += self._a17.get(a, [])
             else:
                 rep.inconclusive[why[0]] = rep.inconclusive.get(why[0], 0) + 1
                 if why[0] == replay.LIMIT_REFUSED:
@@ -922,7 +932,9 @@ class Pair:
         labels = self.skip_labels()
         rep.skipped = [k for k in replay.SKIP_ORDER if k in skipped]
         rep.relaxed = [k for k in ("ret", "args", "cret") if k in relaxed]
-        rep.assumes = self.relax_labels(rep.relaxed) + [labels[k] for k in rep.skipped]
+        rep.tail_assumed = list(dict.fromkeys(tails))
+        rep.assumes = self.relax_labels(rep.relaxed) + [labels[k] for k in rep.skipped] + \
+            ([equiv.tail_entry_label(rep.tail_assumed)] if rep.tail_assumed else [])
         return rep
 
 
