@@ -9,6 +9,7 @@ from rich.text import Text
 
 from drdoom import __version__
 from drdoom import config as _config
+from drdoom import persona as _persona
 from drdoom import sandbox as _sandbox
 from drdoom import setup as _setup
 from drdoom.persona import Events, Output
@@ -184,6 +185,8 @@ def setup(ctx: click.Context, ghidra_path: Path | None, yes: bool) -> None:
             update = _setup.remember_ghidra(cfg, found, explicit=False)
             _say(out, update.message)
     ok = not _setup.missing(checks)
+    if not ok:
+        out.persona(Events.setup_error)      # hook only: no line approved yet, so nothing prints
     _print_fixes(out, checks)
     out.emit_json({
         "command": "setup", "ok": ok,
@@ -230,9 +233,11 @@ def _make_analyzer(cfg: _config.Config, out: Output):
         raise _Abort(f"no Ghidra install found: run `{_setup.drdoom_command('setup')}` "
                      "(or set GHIDRA_INSTALL_DIR)")
     if not decompile.pyghidra_available():
+        out.persona(Events.setup_error)
         raise _Abort(f"pyghidra is not installed: run `{_setup.sync_command()}`")
     problem = _setup.disk_space_problem(_setup.ghidra_work_folders())
     if problem:
+        out.persona(Events.setup_error)
         raise _Abort(problem)
     return partial(decompile.analyze, ghidra_dir=found.path,
                    project_dir=_config.ghidra_project_root())
@@ -295,7 +300,11 @@ def prove(ctx: click.Context, binary: Path, functions: tuple[str, ...],
         except Exception as e:  # noqa: BLE001 - lief raises many kinds
             out.persona(Events.bad_binary)
             raise _Abort(f"could not read {binary}: {e}") from e
-        doc["sandbox"] = _check_sandbox()
+        try:
+            doc["sandbox"] = _check_sandbox()
+        except _Abort:
+            out.persona(Events.setup_error)
+            raise
         _check_credentials(out)
         scribe = _make_scribe(model, cfg.effort)
         analyze = _make_analyzer(cfg, out)
@@ -328,6 +337,25 @@ def conquer(ctx: click.Context, binary: Path) -> None:
     out.info(NOT_WIRED)
     out.emit_json({"command": "conquer", "status": "not_wired", "binary": str(binary),
                    "messages": out.messages})
+
+
+@main.command(hidden=True)      # an easter egg: kept out of --help
+@click.argument("name", required=False)
+@click.pass_context
+def decree(ctx: click.Context, name: str | None) -> None:
+    """Print one random approved persona line. NAME fills a line's {target} or {name}; without NAME only lines
+    that need neither are drawn. Prints nothing with --quiet; --json carries no line."""
+    out: Output = ctx.obj
+    lines = _persona.all_approved()
+    if name is None:
+        lines = [ln for ln in lines if "{" not in ln]
+    else:
+        lines = [ln.replace("{target}", name).replace("{name}", name) for ln in lines]
+    if out.json:
+        out.emit_json({"command": "decree"})
+    elif out.normal and lines:
+        import random
+        out.console.print(Text(random.choice(lines), style=_persona.PERSONA_STYLE), soft_wrap=True)
 
 
 @main.command("mcp")

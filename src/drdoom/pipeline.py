@@ -1647,6 +1647,7 @@ class Pipeline:
                            getattr(self.scribe, "effort", None), str(self.out_dir))
         self.record = build_record(image.arch, contract.abi_of(image))
         report.build = {**self.record, "loop_bound": self.opt.loop_bound}
+        self.out.plan_rare(self.funcs[e].name for e in order)
         with tempfile.TemporaryDirectory(prefix="drdoom-work-") as work:
             self.work = Path(work)
             for i, entry in enumerate(order, 1):
@@ -1714,6 +1715,7 @@ class Pipeline:
                 if rnd == 0:
                     result = self.scribe.recover(request)
                 else:
+                    self.out.repair_stage(rnd, self.opt.max_repairs)
                     self.out.persona(Events.repair_round, round=rnd)
                     result = self.scribe.repair(request, result, feedback)
             except ScribeRefusal as e:

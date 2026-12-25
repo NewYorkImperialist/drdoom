@@ -85,7 +85,7 @@ def test_banner_renders_art_subtitle_and_version():
     assert "The world's first formally verifying agentic reverse engineer" in text
     assert f"v{__version__}" in text
     panel = banner.banner_panel()
-    assert panel.border_style == "yellow"
+    assert panel.border_style == "green"
     assert panel.padding == (0, 2)
     assert panel.renderable.spans[0].style == "bold bright_green"
 
@@ -143,14 +143,18 @@ def test_prove_loop_bound_flag(tmp_path, prove_options):
 
 
 def test_lines_cover_every_event_and_are_placeholders():
+    # Every line is a placeholder marked TODO-approve, or an approved line marked as such (the approved
+    # wording itself is pinned in tests/test_persona_wire.py).
     assert set(LINES) == set(Events)
     src = Path(persona.__file__).read_text()
     for event, lines in LINES.items():
         assert lines
         for line in lines:
-            assert line.startswith("[placeholder]")
             src_line = next(ln for ln in src.splitlines() if json.dumps(line) in ln)
-            assert src_line.rstrip().endswith("# TODO-approve"), src_line
+            if line.startswith("[placeholder]"):
+                assert src_line.rstrip().endswith("# TODO-approve"), src_line
+            else:
+                assert "# approved" in src_line, src_line
 
 
 def recording_output(mode: str) -> tuple[Output, Console]:
@@ -169,10 +173,11 @@ def test_quiet_suppresses_persona_and_banner():
 
 
 def test_placeholder_persona_lines_are_never_printed():
-    # The lines aren't approved yet: normal output shows none of them.
+    # Events whose lines aren't approved yet: normal output shows none of them.
     out, c = recording_output("normal")
     for event in Events:
-        out.persona(event, round=3, name="f", target="t")
+        if not persona.approved(event):
+            out.persona(event, round=3, name="f", target="t")
     assert c.export_text() == ""
 
 
@@ -186,7 +191,7 @@ def test_approved_persona_lines_print_in_normal_mode_only(monkeypatch):
         out, c = recording_output(mode)
         out.persona(Events.repair_round, round=3)
         assert c.export_text() == ""
-    assert persona.format_line(Events.function_start, name="g") == "[placeholder] starting function g"
+    assert persona.format_line(Events.repair_round, round=2) == "round 2 for {name}"
 
 
 def test_verdict_running_cost_and_summary():

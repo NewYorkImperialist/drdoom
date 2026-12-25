@@ -53,6 +53,7 @@ from pydantic import BaseModel, Field
 
 from drdoom import __version__, binfmt, build, contract, cproto, equiv, gaps, outdir, pipeline, sandbox
 from drdoom import config as _config
+from drdoom import persona as _persona
 from drdoom import scribe as _scribe
 from drdoom import decompile as _decompile
 from drdoom import setup as _setup
@@ -2087,7 +2088,10 @@ def create_server(store: Store | None = None) -> MCPServer:
                 {"binary": str(s.binary), "out_dir": str(s.out_dir), "report": s.rel(path),
                  "summary": s.rel(summary), "counts": counts, "coverage": covered or None,
                  **s.gap_fields(page), "caveat": CAVEAT,
-                 "next": f"{nxt:#x}" if nxt is not None else None, "next_step": nxt_text, **page.fields(s)},
+                 "next": f"{nxt:#x}" if nxt is not None else None, "next_step": nxt_text,
+                 # The plugin's one closing line for a finished run (approved as a mechanism; Claude shows it
+                 # once). Always None for now: no closing line is approved yet (persona.CLOSING_LINES is empty).
+                 "closing_line": _persona.closing_line(counts) if nxt is None else None, **page.fields(s)},
                 f"{head}{nxt_text}\n{CAVEAT}", []))
 
     return server

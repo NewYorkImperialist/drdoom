@@ -1,10 +1,17 @@
 """Output layer: verdict lines, persona lines, summaries, and the JSON mode.
 
-Persona text lives in ``LINES``. Every entry is a neutral placeholder marked
-``# TODO-approve``: the project owner approves each character line personally
-before it ships, so nothing here is final dialogue. Placeholders (lines that
-start with ``[placeholder]``) are never printed, so until a line is approved
-``persona()`` prints nothing for its event.
+Persona text lives in ``LINES``. The project owner approves each character line
+personally before it ships (the record is spike/decisions/PERSONA-APPROVED.md).
+Approved lines are marked ``# approved``; every other entry is a neutral
+placeholder marked ``# TODO-approve``. Placeholders (lines that start with
+``[placeholder]``) are never printed, so until a line is approved ``persona()``
+prints nothing for its event. Approved lines are shown in green.
+
+Rare events (``RARE``) speak for only a few functions per run: ``plan_rare``
+picks them from the run's function list, deterministically.
+
+Doom speaks on setup errors only (missing Java, Ghidra, sandbox, ...), never on
+PROVER_BUG, FAILED, REFUSED or other results where DrDoom was wrong or failed.
 
 Modes:
 - ``normal``: banner, coloured verdict lines, approved persona lines, summary.
@@ -16,8 +23,11 @@ Modes:
 from __future__ import annotations
 
 import enum
+import hashlib
 import json
+import random
 import sys
+from collections.abc import Iterable
 from typing import Any
 
 import click
@@ -37,23 +47,27 @@ class Events(enum.StrEnum):
     repair_round = "repair_round"
     unsupported = "unsupported"
     run_summary = "run_summary"
-    # errors
+    # errors (Doom speaks on setup errors only: SETUP_ERRORS)
     missing_ghidra = "missing_ghidra"
     missing_java = "missing_java"
     missing_credentials = "missing_credentials"
+    setup_error = "setup_error"           # any other setup problem (sandbox, pyghidra, disk space, `drdoom setup`)
     bad_binary = "bad_binary"
     rate_limited = "rate_limited"
     solver_timeout = "solver_timeout"
 
 
-# Placeholders only. Format fields (e.g. {name}) are filled from persona(**fmt);
-# unknown fields are left as-is.
+# Format fields (e.g. {name}) are filled from persona(**fmt); unknown fields are left as-is.
+# Approved lines are copied character for character from spike/decisions/PERSONA-APPROVED.md.
 LINES: dict[Events, list[str]] = {
     Events.run_start: [
-        "[placeholder] run starting on {target}",  # TODO-approve
+        "{target} arrives stripped. Doom will restore its names.",  # approved
+        "Every FUN_ here lives a stolen life. Doom wants the names.",  # approved
+        "Doom will judge {target}, one function at a time.",  # approved
+        "{target} is brought before the throne of Doom.",  # approved
     ],
     Events.function_start: [
-        "[placeholder] starting function {name}",  # TODO-approve
+        "Doom tolerates the name {name}. Briefly.",  # approved (rare: see RARE)
     ],
     Events.proven: [
         "[placeholder] proof complete",  # TODO-approve
@@ -85,6 +99,9 @@ LINES: dict[Events, list[str]] = {
     Events.missing_credentials: [
         "[placeholder] no Claude credentials",  # TODO-approve
     ],
+    Events.setup_error: [
+        "[placeholder] setup problem",  # TODO-approve
+    ],
     Events.bad_binary: [
         "[placeholder] could not read the binary",  # TODO-approve
     ],
@@ -108,6 +125,37 @@ VERDICT_STYLES: dict[str, str] = {
     "PROVER_BUG": "bold white on red",
 }
 
+# Setup errors: the only errors Doom may speak on (once their lines are approved).
+SETUP_ERRORS = frozenset({Events.missing_ghidra, Events.missing_java, Events.missing_credentials,
+                          Events.setup_error})
+
+# Events approved as rare: spoken for only a few functions per run (at most RARE_MAX, and at most one function
+# in RARE_EVERY, so never every function), picked by plan_rare.
+RARE = frozenset({Events.function_start})
+RARE_MAX = 3
+RARE_EVERY = 4
+
+PERSONA_STYLE = "green"                # approved: Doom lines in green (they were italic yellow)
+
+# The on-screen stage label for a repair round (approved). JSON and data files keep "repairs".
+REPAIR_STAGE = "reforge {round}/{total}"
+
+# The plugin's closing line: approved as a mechanism (one line at the end of a run, carried in the drdoom_status
+# result, shown once by Claude), but no line is approved yet, so this stays empty and closing_line() is None.
+CLOSING_LINES: list[str] = []
+
+# Verdict tiles (approved terminal look: a coloured block per function with gaps, legend below in upper-case
+# verdict names). PROVEN green, BOUNDED purple; the other colours follow the `tiles-terminal` preview.
+TILE = "██"
+TILE_STYLES: dict[str, str] = {
+    "PROVEN": "#3fb950",
+    "BOUNDED": "#a371f7",
+    "TESTED": "#e3b341",
+    "COUNTEREXAMPLE": "#f85149",
+}
+TILE_OTHER = "#8b949e"                 # every other verdict
+MAX_TILE_ROWS = 8                      # more functions than fit: one tile stands for several
+
 MODES = ("normal", "quiet", "json")
 PLACEHOLDER = "[placeholder]"          # a line not approved yet: never printed
 
@@ -122,6 +170,62 @@ def format_line(event: Events | str, index: int = 0, **fmt: Any) -> str:
     return lines[index % len(lines)].format_map(_KeepMissing(fmt))
 
 
+def approved(event: Events | str) -> list[str]:
+    """The approved lines of an event (placeholders left out)."""
+    return [ln for ln in LINES[Events(event)] if not ln.startswith(PLACEHOLDER)]
+
+
+def all_approved() -> list[str]:
+    """Every approved line, in LINES order (what `drdoom decree` draws from)."""
+    return [ln for event in Events for ln in approved(event)]
+
+
+def rare_picks(names: Iterable[str], seed: str = "") -> set[str]:
+    """The few functions of a run that get a rare line: at most RARE_MAX, and at most one in RARE_EVERY (none in a
+    run of fewer than RARE_EVERY functions). The same names (and seed) always give the same picks."""
+    unique = sorted(set(names))
+    k = min(RARE_MAX, len(unique) // RARE_EVERY)
+    ranked = sorted(unique, key=lambda n: hashlib.sha256(f"{seed}\0{n}".encode()).digest())
+    return set(ranked[:k])
+
+
+def closing_line(counts: dict[str, int] | None = None) -> str | None:
+    """The plugin's closing line for a finished run, or None. None until a closing line is approved
+    (CLOSING_LINES is empty)."""
+    return CLOSING_LINES[0] if CLOSING_LINES else None
+
+
+def tile_text(counts: dict[str, int], width: int) -> Text:
+    """Verdict tiles: one coloured block per function, a gap between blocks, wrapped to `width` columns, and the
+    legend below (upper-case verdict names with their counts). PROVEN, BOUNDED, TESTED, COUNTEREXAMPLE first."""
+    norm: dict[str, int] = {}
+    for name, n in counts.items():
+        norm[name.upper()] = norm.get(name.upper(), 0) + n
+    order = [k for k in TILE_STYLES if norm.get(k, 0) > 0]
+    order += [k for k, n in norm.items() if k not in order and n > 0]
+    per_row = max(1, (width - 2) // (len(TILE) + 1))
+    total = sum(norm[k] for k in order)
+    each = max(1, -(-total // (per_row * MAX_TILE_ROWS)))    # functions per tile
+    tiles = [k for k in order for _ in range(-(-norm[k] // each))]
+    out = Text()
+    for start in range(0, len(tiles), per_row):
+        out.append("  ")
+        for k in tiles[start:start + per_row]:
+            out.append(TILE, style=TILE_STYLES.get(k, TILE_OTHER))
+            out.append(" ")
+        out.rstrip()
+        out.append("\n")
+    out.append("  ")
+    for i, k in enumerate(order):
+        if i:
+            out.append("   ")
+        out.append("■ ", style=TILE_STYLES.get(k, TILE_OTHER))
+        out.append(f"{k} {norm[k]}")
+    if each > 1:
+        out.append(f"\n  (one tile = up to {each} functions)", style="dim")
+    return out
+
+
 def _money(usd: float) -> str:
     return f"${usd:,.4f}" if usd < 1 else f"${usd:,.2f}"
 
@@ -130,13 +234,15 @@ class Output:
     """All user-facing output of a run goes through one of these."""
 
     def __init__(self, mode: str = "normal", console: Console | None = None,
-                 err_console: Console | None = None) -> None:
+                 err_console: Console | None = None, seed: int | str | None = None) -> None:
         if mode not in MODES:
             raise ValueError(f"unknown output mode {mode!r}")
         self.mode = mode
         self.console = console or Console(highlight=False)
         self.err_console = err_console or Console(stderr=True, highlight=False)
-        self._rotation: dict[Events, int] = {}
+        self.seed = seed
+        self._rng = random.Random(seed)     # which approved line an event shows (seed None: differs per run)
+        self._rare: set[str] = set()         # function names that get a rare line this run (plan_rare)
         # Collected for json mode; the command decides what goes into emit_json.
         self.verdicts: list[dict[str, Any]] = []
         self.messages: list[str] = []
@@ -161,17 +267,26 @@ class Output:
         if self.normal:
             _banner.print_run_header(self.console, target, output_dir, model)
 
+    def plan_rare(self, names: Iterable[str]) -> None:
+        """Pick the few functions of this run that get a rare line (RARE), from the run's function names."""
+        self._rare = rare_picks(names, "" if self.seed is None else str(self.seed))
+
     def persona(self, event: Events | str, **fmt: Any) -> None:
-        """A character line. Shown only in normal mode, and only once the line is approved."""
+        """A character line. Shown only in normal mode, and only once the line is approved. A rare event speaks
+        only for the functions plan_rare picked (`name`)."""
         if not self.normal:
             return
         event = Events(event)
-        i = self._rotation.get(event, 0)
-        self._rotation[event] = i + 1
-        line = format_line(event, i, **fmt)
-        if line.startswith(PLACEHOLDER):
+        lines = approved(event)
+        if not lines or (event in RARE and fmt.get("name") not in self._rare):
             return
-        self.console.print(Text("  " + line, style="italic yellow"))
+        line = lines[0] if len(lines) == 1 else self._rng.choice(lines)
+        self.console.print(Text("  " + line.format_map(_KeepMissing(fmt)), style=PERSONA_STYLE))
+
+    def repair_stage(self, round: int, total: int) -> None:
+        """The on-screen stage label of a repair round ("reforge N/3"); normal mode only."""
+        if self.normal:
+            self.console.print(Text("  " + REPAIR_STAGE.format(round=round, total=total), style="dim"))
 
     def verdict(self, index: int, total: int, orig_name: str, new_name: str,
                 verdict: str, detail: str = "", *, cost_usd: float | None = None) -> None:
@@ -218,13 +333,10 @@ class Output:
         if self.json:
             return data
         self.console.print()
-        line = Text()
-        for name, n in counts.items():
-            if line:
-                line.append("  ")
-            line.append(f"{name.upper()} ", style=VERDICT_STYLES.get(name.upper(), "bold"))
-            line.append(str(n))
-        self.console.print(line)
+        if self.normal and _banner.has_colour(self.console) and any(counts.values()):
+            self.console.print(tile_text(counts, self.console.width))
+        else:
+            self._counts_line(counts)
         extra = []
         if cost_usd is not None:
             extra.append(f"cost {_money(cost_usd)}")
@@ -233,6 +345,16 @@ class Output:
         if extra:
             self.console.print(Text("  ".join(extra), style="dim"))
         return data
+
+    def _counts_line(self, counts: dict[str, int]) -> None:
+        """The plain tally: quiet mode, and where there is no colour for tiles."""
+        line = Text()
+        for name, n in counts.items():
+            if line:
+                line.append("  ")
+            line.append(f"{name.upper()} ", style=VERDICT_STYLES.get(name.upper(), "bold"))
+            line.append(str(n))
+        self.console.print(line)
 
     def emit_json(self, obj: Any) -> None:
         """Print the single JSON document of a json-mode run (no-op otherwise)."""
