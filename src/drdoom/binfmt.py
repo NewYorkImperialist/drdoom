@@ -75,6 +75,10 @@ class Image:
     # the loader's tables (.dynsym, .rela.dyn, .hash, .dynamic, notes, unwind tables, the GOT), whose words
     # include every exported symbol's address as a number. Read from the section headers.
     program_data: tuple[tuple[int, int], ...] = ()
+    # Addresses known to be function entries, where `functions` holds more (Mach-O: every symbol in __text cuts
+    # a function, a local label inside hand-written code too). None: every entry of `functions` is one (ELF,
+    # where a function symbol has STT_FUNC and a size).
+    entries: frozenset[int] | None = None
 
     def holds_plain(self, value: int, width: int) -> bool:
         """Whether the original's read-only program data holds `value` as a plain number: a `width`-byte word
@@ -734,10 +738,41 @@ def _load_macho(path: Path, b: lief.MachO.Binary, arch: Arch) -> Image:
     syms = {(s.name[1:] if s.name.startswith("_") else s.name): s.value
             for s in b.symbols if s.name and s.value}
     pie = bool(b.header.flags & 0x200000)                 # MH_PIE
+    # Function entries (review-borrow-f B3): an external symbol (N_EXT), or a local one in LC_FUNCTION_STARTS
+    # that the code before it does not run into. ld64 lists every symbol in __text in LC_FUNCTION_STARTS, a
+    # local label inside hand-written code too, so that alone tells nothing; a label the previous function falls
+    # through to is no entry. (A label after the previous code's last jump or return still counts.) The other
+    # symbols still cut `funcs` (sizes).
+    text_base = next((s.virtual_address for s in b.segments if s.name == "__TEXT"), 0)
+    starts_cmd = {text_base + off for off in b.function_starts.functions} if b.has_function_starts else set()
+    external = {s.value for s in b.symbols if s.type == lief.MachO.Symbol.TYPE.SECTION and s.raw_type & 0x01}
+    entries = frozenset(a for a in starts if a in external or (a in starts_cmd and not _falls_into(segs, arch, a)))
     return Image(path, arch, segs, rodata, funcs, syms, "macho",
                  fixed=b.header.file_type == lief.MachO.Header.FILE_TYPE.EXECUTE and not pie,
                  moving=_in_code(segs, resolved), relocated=frozenset(resolved),
-                 program_data=_macho_program_data(b))
+                 program_data=_macho_program_data(b), entries=entries)
+
+
+def _falls_into(segs: list[Segment], arch: Arch, addr: int) -> bool:
+    """arm64: whether the instruction before `addr` (past nop padding) can run on into it: anything but a return,
+    an unconditional branch or a trap. Other architectures: False (not checked)."""
+    if arch.name != "aarch64":
+        return False
+    seg = next((s for s in segs if s.addr <= addr - 4 and addr <= s.addr + len(s.data)), None)
+    a = addr - 4
+    while seg is not None and a >= seg.addr:
+        w = int.from_bytes(seg.data[a - seg.addr:a - seg.addr + 4], "little")
+        if w == 0xD503201F:                                 # nop (alignment padding)
+            a -= 4
+            continue
+        return not (w & 0xFFFFFC1F == 0xD65F0000            # ret Xn
+                    or w in (0xD65F0BFF, 0xD65F0FFF)        # retaa, retab
+                    or w & 0xFC000000 == 0x14000000         # b
+                    or w & 0xFFFFFC1F == 0xD61F0000         # br Xn
+                    or w & 0xFEFFF800 == 0xD61F0800         # braa/brab/braaz/brabz
+                    or w & 0xFFE0001F == 0xD4200000         # brk
+                    or w & 0xFFFF0000 == 0)                 # udf
+    return False
 
 
 # Mach-O sections that hold code, the loader's pointers or unwind tables rather than the program's data.

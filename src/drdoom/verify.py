@@ -395,6 +395,9 @@ class Pair:
             return ""
         if any(f.addr < addr < f.addr + f.size for f in getattr(self.original, "functions", {}).values()):
             return ""
+        entries = getattr(self.original, "entries", None)
+        if entries is not None and addr not in entries:
+            return ""           # Mach-O: a local label (not in LC_FUNCTION_STARTS, not external): review-borrow-f B3
         return fn.name
 
     def _borrow_refusal(self, addr: int) -> str | None:

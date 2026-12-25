@@ -258,3 +258,25 @@ def test_a17_is_kept_for_a_tail_target_that_never_returns():
     assert len(res.tail_assumed) == 1 and res.tail_assumed[0].startswith("T at 0x"), res.tail_assumed
     assert res.relaxed == [equiv.tail_entry_label(res.tail_assumed)], res.relaxed
     assert any(a.startswith("A17") for a in res.assumptions), res.assumptions
+
+
+def test_macho_local_label_inside_a_function_is_no_function_entry():
+    """review-borrow-f B3: on Mach-O every symbol in __text cuts a function, so a local label inside
+    hand-written code looked like a function entry (the refuter and A17 instead of the full check). ld64 lists
+    such a label in LC_FUNCTION_STARTS too; an entry is now an external symbol, or a local one the code before
+    it doesn't run into. A static C function still is one."""
+    from drdoom import build, contract, verify
+    src = ('__asm__(".globl _h\\n.p2align 2\\n_h:\\n mov x9, #5\\n cbz x0, 2f\\n add x9, x9, #1\\n2:\\n'
+           '_inner:\\n mov x0, x9\\n ret\\n");\n'
+           '__asm__(".globl _f\\n.p2align 2\\n_f:\\n b _inner\\n");\n'
+           'static long __attribute__((noinline)) s(long x) { return x * 3; }\n'
+           'long (*keep)(long) = s;\n')
+    img = original(src, "aarch64-macho")
+    inner = img.symbols["inner"]
+    rec = build.recompile("long inner(long);\nlong f(long x) { return inner(x); }\n", "f", img.arch,
+                          {"inner": inner}, base=build.recompile_base(img), abi=contract.abi_of(img))
+    f = img.functions["f"]
+    p = verify.Pair(img, f.addr, img.read(f.addr, f.size), rec, S(8, [8]), {inner: S(8, [8])}, "f")
+    assert "inner" in img.functions and p._function_entry(inner) == "", p._function_entry(inner)
+    assert p._function_entry(img.symbols["h"]) == "h"
+    assert p._function_entry(img.symbols["s"]) == "s"
