@@ -941,6 +941,10 @@ class Pair:
         skipped: set[str] = set()
         relaxed: set[str] = set()
         tails: list[str] = []
+        # A C with no float: x86-64 AL at each call with no signature, per call index, over the agreeing runs, and
+        # the first dropped vector argument seen there (replay.dropped_vector_args, review-stack-fix S3).
+        als: dict[int, set[int]] = {}
+        dropped: dict[int, str] = {}
         for i in range(runs):
             sc = replay.random_scenario(self.arch, rng)
             diffs, ra, rb, used = self._run_u3(sc)
@@ -952,8 +956,11 @@ class Pair:
                     relaxed |= used
                     if self.float_aware and not rep.float_blind:
                         rep.float_blind = replay.uncompared_vectors(self.arch, ra, rb)
-                    elif not rep.float_blind:
-                        rep.float_blind = replay.dropped_vector_args(self.arch, ra, rb)
+                    elif not self.float_aware:
+                        for k, al in ra.al_calls.items():
+                            als.setdefault(k, set()).add(al)
+                        for k, why in replay.dropped_vector_args(self.arch, ra, rb):
+                            dropped.setdefault(k, why)
                     if not rep.float_blind:
                         rep.float_blind = self.watched_ret(ra, rb)
                     skipped |= replay.skips_that_mattered(self.arch, self.sig, ra, rb, self.floats)
@@ -978,6 +985,11 @@ class Pair:
                 if ca.max_visits is not None and cb.max_visits is not None:
                     rep.max_visits = (ca.max_visits, cb.max_visits)
                 break
+        if not rep.float_blind:
+            # Only where the original's AL was the same count in every run (a constant, as a compiler sets it for
+            # a variadic call); arm64 has no AL: every such register counts.
+            rep.float_blind = next((why for k, why in sorted(dropped.items())
+                                    if self.arch.name != "x86_64" or len(als.get(k, ())) == 1), "")
         labels = self.skip_labels()
         rep.skipped = [k for k in replay.SKIP_ORDER if k in skipped]
         rep.relaxed = [k for k in ("ret", "args", "cret") if k in relaxed]

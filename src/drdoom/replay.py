@@ -1617,17 +1617,19 @@ def uncompared_vectors(arch: Arch, a: Run, b: Run) -> str:
     return ""
 
 
-def dropped_vector_args(arch: Arch, a: Run, b: Run) -> str:
+def dropped_vector_args(arch: Arch, a: Run, b: Run) -> list[tuple[int, str]]:
     """For a function whose C has no float anywhere (verify.Pair.float_aware is false, so uncompared_vectors is not
-    asked): a call to a callee with no Signature or a variadic one (Run.origins) where the original passes a value
-    in a vector argument register it wrote and the rewrite's value there differs. The prover compares those
-    registers there (equiv.Differ._float_arg_parts, _al_parts); random testing doesn't, so the verdict can't be
-    TESTED (review-stack-fix S3: a double the original passes to a variadic callback, dropped by the C). On x86-64
-    only XMM i below the original's AL when AL is a vector-register count (1 to 8), the registers a variadic
-    callee reads: vectorized integer code leaves scratch in the others. "" when there is none. `a` is the
-    original."""
+    asked): [(call index, why)] for each call to a callee with no Signature or a variadic one (Run.origins) where
+    the original passes a value in a vector argument register it wrote and the rewrite's value there differs.
+    The prover compares those registers there (equiv.Differ._float_arg_parts, _al_parts); random testing doesn't,
+    so the verdict can't be TESTED (review-stack-fix S3: a double the original passes to a variadic callback,
+    dropped by the C). On x86-64 only XMM i below the original's AL when AL is a vector-register count (1 to 8),
+    the registers a variadic callee reads; verify.Pair.fuzz further asks that AL be the same count in every run
+    (a constant, as a compiler sets it), so vectorized integer code's scratch with a value that happens to be
+    small in AL doesn't count. `a` is the original."""
+    out: list[tuple[int, str]] = []
     if not conclusive(a, b):
-        return ""
+        return out
     for k in sorted(a.origins):
         if k >= len(a.events) or k >= len(b.events) or a.events[k][0] != b.events[k][0] or k not in b.origins:
             continue
@@ -1637,10 +1639,12 @@ def dropped_vector_args(arch: Arch, a: Run, b: Run) -> str:
         va, vb = a.vec_args.get(k, {}), b.vec_args.get(k, {})
         for r, (x, was_set) in sorted(va.items()):
             if (al is None or r < al) and was_set and r in vb and vb[r][0] != x:
-                return (f"call {k} (to {a.events[k][0]:#x}): the original passes a value in {_vector_name(arch, r)} "
-                        f"to a callee with no known signature (or a variadic one), and the rewrite's value there "
-                        f"differs (a dropped floating-point argument is not compared)")
-    return ""
+                out.append((k, f"call {k} (to {a.events[k][0]:#x}): the original passes a value in "
+                               f"{_vector_name(arch, r)} to a callee with no known signature (or a variadic one), "
+                               "and the rewrite's value there differs (a dropped floating-point argument is not "
+                               "compared)"))
+                break
+    return out
 
 
 def frame_objects(lo: int, ptrs: dict[int, int], stored: dict[int, int],
