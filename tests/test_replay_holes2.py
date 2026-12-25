@@ -137,3 +137,45 @@ def test_h3_a_read_of_the_sse_flags_is_not_tested(tmp_path):
     f = verdict("x86_64-elf", asm_fn("f", STMXCSR), INC, tmp_path)
     assert f["verdict"] == pipeline.UNKNOWN, (f["verdict"], f["detail"])
     assert "the emulator is one of them" in f["detail"] and replay.SSE_FLAGS in f["detail"], f["detail"]
+
+
+# ------------------------------------------------------------------------------------------- H2
+
+def test_h2_an_sse_operation_only_the_original_runs_is_labelled():
+    """The review's scripts/sseflags.py: the original's dead 0.0 / 0.0 raises invalid; no label before."""
+    res, rep = fuzz("x86_64-elf", asm_fn("f", X + PMADDWD + DIV00 + "lea eax, [rdi+1]\\nret\\n"), INC,
+                    Signature(4, [4]))
+    assert res.verdict == equiv.UNSUPPORTED, (res.verdict, res.reason)
+    assert rep.ok and rep.enough and replay.SKIP_FPFLAGS in rep.skipped, rep.to_dict()
+
+
+def test_h2_an_sse_operation_before_a_call_is_labelled():
+    a = _x86_run("push rbx; xorpd xmm1, xmm1; divsd xmm1, xmm1; mov rax, 0x200000; call rax; pop rbx; ret")
+    b = _x86_run("push rbx; mov rax, 0x200000; call rax; pop rbx; xorpd xmm1, xmm1; divsd xmm1, xmm1; ret")
+    assert a.error is None and b.error is None
+    assert replay.SKIP_FPFLAGS in replay.skips_that_mattered(X86_64, Signature(8, []), a, b)
+
+
+@pytest.mark.parametrize("b_text, labelled", [
+    # The same operation on the same values, though from other registers and memory: the same flags.
+    ("mov rax, 0x3FF0000000000000; movq xmm5, rax; xorpd xmm6, xmm6; divsd xmm5, xmm6; ret", False),
+    ("mov rax, 0x3FF0000000000000; push rax; xorpd xmm3, xmm3; movq xmm2, qword ptr [rsp]; divsd xmm2, xmm3; "
+     "pop rax; ret", False),
+    # The same instruction on other values (1 / 0 against 1 / 1), or another operation: maybe other flags.
+    ("mov rax, 0x3FF0000000000000; movq xmm5, rax; movq xmm6, rax; divsd xmm5, xmm6; ret", True),
+    ("mov rax, 0x3FF0000000000000; push rax; movq xmm2, rax; divsd xmm2, qword ptr [rsp]; pop rax; ret", True),
+    ("mov rax, 0x3FF0000000000000; movq xmm5, rax; xorpd xmm6, xmm6; mulsd xmm5, xmm6; ret", True),
+])
+def test_h2_the_label_follows_the_operations_and_their_values(b_text, labelled):
+    a = _x86_run("mov rax, 0x3FF0000000000000; movq xmm1, rax; xorpd xmm2, xmm2; divsd xmm1, xmm2; ret")
+    b = _x86_run(b_text)
+    assert a.error is None and b.error is None, (a.error, b.error)
+    assert a.fsegs and len(a.fsegs) == 1
+    got = replay.SKIP_FPFLAGS in replay.skips_that_mattered(X86_64, Signature(8, []), a, b)
+    assert got == labelled, (a.fsegs, b.fsegs)
+
+
+def test_h2_x87_and_integer_vector_code_record_no_sse_operation():
+    run = _x86_run("fld1; fld1; faddp st(1), st(0); fstp st(0); pxor xmm0, xmm0; pmaddwd xmm2, xmm3; "
+                   "movsd xmm1, qword ptr [rsp]; andpd xmm1, xmm0; ret")
+    assert run.error is None and run.fsegs == (), run.fsegs

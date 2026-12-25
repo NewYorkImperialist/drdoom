@@ -198,6 +198,12 @@ class Run:
     # The sticky floating-point exception flags (exc_flags) at each call and at the exit (red team 2 R3).
     flags_calls: dict[int, int] = field(default_factory=dict)
     flags_exit: int | None = None
+    # x86: the SSE / AVX floating-point operations that can raise exception flags (_x86_float_insns), one set per
+    # segment of the run (entry to call 0, call 0 to call 1, ..., the last call to the exit), each operation as
+    # (mnemonic, the register values it reads, the bytes it loads): what the flags are a function of under A13,
+    # as the prover's State.fops. Unicorn never puts these flags in MXCSR (review H2), so skips_that_mattered
+    # compares these instead.
+    fsegs: tuple[frozenset, ...] = ()
     # Of each call no trusted signature describes (none, a variadic one, one its own proof doesn't bound): the
     # stack slots past the declared ones, as the prover's A11 takes them (StackArgs; red team T4).
     stack_args: dict[int, "StackArgs"] = field(default_factory=dict)
@@ -1283,6 +1289,41 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             branch_at[a] = reg
             mu.hook_add(uc.UC_HOOK_CODE, on_branch, begin=a, end=a)
 
+    # x86: the SSE / AVX floating-point operations that can raise exception flags (Run.fsegs), each recorded as
+    # it runs with the register values it reads (on_fop) and the bytes it loads (on_fop_load, which runs after
+    # on_read has given them their values: Unicorn calls the read hooks in the order they were added).
+    fop_at: dict[int, tuple[str, tuple]] = {}
+    fsegs: dict[int, list] = {}
+    fop_last: list = [None]                     # (address, record) of the last one that ran
+
+    def on_fop(mu_, address, size, user):
+        mnem, srcs = fop_at[address]
+        # A source the emulator has no register for: a value of its own, never equal to another run's.
+        vals = tuple(object() if src is None else (mu_.reg_read(src[0]) >> src[1]) & src[2] for src in srcs)
+        rec = (mnem, vals, [])
+        fop_last[0] = (address, rec)
+        fsegs.setdefault(k[0], []).append(rec)
+
+    def on_fop_load(mu_, access, address, size, value, user):
+        last = fop_last[0]
+        if last is not None and mu_.reg_read(pc_id) == last[0]:
+            try:
+                last[1][2].append(bytes(mu_.mem_read(address, size)))
+            except uc.UcError:
+                last[1][2].append(object())
+
+    if x86:
+        for lo, hi in code:
+            try:
+                body = bytes(mu.mem_read(lo, hi - lo))
+            except uc.UcError:
+                continue
+            for a, mnem, srcs in _x86_float_insns(lo, body):
+                fop_at[a] = (mnem, srcs)
+                mu.hook_add(uc.UC_HOOK_CODE, on_fop, begin=a, end=a)
+        if fop_at:
+            mu.hook_add(uc.UC_HOOK_MEM_READ, on_fop_load)
+
     # Interrupts: a software interrupt (x86 `int n`, arm64 svc) is a system call (LIMIT_MACHINE); any other
     # exception (a divide trap, an invalid opcode...) ends the run as it did with no hook (UC_ERR_EXCEPTION,
     # raised again after emu_start). x86 syscall / sysenter raise none: the emulator runs them as no-ops.
@@ -1425,6 +1466,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         run.out_of_steps = True
     run.regs = {n: mu.reg_read(ids[n]) for n in set(arch.callee_saved) | {arch.ret_reg, arch.ret_reg2} if n in ids}
     run.flags_exit = exc_flags(arch, mu)
+    run.fsegs = tuple(frozenset((m, v, tuple(ld)) for m, v, ld in fsegs.get(i, ())) for i in range(k[0] + 1)) \
+        if fsegs else ()
     if x86:
         run.df_exit = (mu.reg_read(X86.UC_X86_REG_EFLAGS) >> _X86_FLAGS["DF"]) & 1
         run.fp_exit = fp_state(mu)
@@ -1939,6 +1982,108 @@ def _code_facts(arch_name: str, sleigh: str, addr: int, code: bytes, resync: boo
     return hit
 
 
+# P-code ops that raise floating-point exception flags (floatsem.FLOAT_OPS but negation and absolute value, as
+# symex records them in State.fops), and the x86 instructions Ghidra gives as a CALLOTHER that raise them too
+# (rounding, dot products, half-precision conversions), with or without the VEX prefix.
+_FLAG_PCODE = frozenset({"FLOAT_ADD", "FLOAT_SUB", "FLOAT_MULT", "FLOAT_DIV", "FLOAT_EQUAL", "FLOAT_NOTEQUAL",
+                         "FLOAT_LESS", "FLOAT_LESSEQUAL", "FLOAT_SQRT", "FLOAT_NAN", "FLOAT_INT2FLOAT",
+                         "FLOAT_FLOAT2FLOAT", "FLOAT_TRUNC", "FLOAT_CEIL", "FLOAT_FLOOR", "FLOAT_ROUND"})
+_FLAG_USEROP_INSNS = frozenset({"ROUNDSS", "ROUNDSD", "ROUNDPS", "ROUNDPD", "DPPS", "DPPD", "CVTPS2PH", "CVTPH2PS"})
+_X86_FLOAT_INSNS: dict[tuple[int, bytes], tuple] = {}
+_X86_VALUE_REGS: list[tuple[int, int, int]] = []    # (register offset, size, Unicorn id) of the GPRs and YMMs
+
+
+def _x86_value_reg(off: int, size: int) -> tuple[int, int, int] | None:
+    """(Unicorn id, shift, mask) reading the x86 register bytes [off, off + size) of Ghidra's register space, or
+    None when they are in no general-purpose or vector register Unicorn has."""
+    if not _X86_VALUE_REGS:
+        regs = _pcode_context(_X86_SLEIGH).registers
+        for name in [f"R{n}X" for n in "ABCD"] + ["RSI", "RDI", "RBP", "RSP"] + [f"R{i}" for i in range(8, 16)] \
+                + [f"YMM{i}" for i in range(16)]:
+            rid = _x86_reg_id(name)
+            if rid is not None and name in regs:
+                _X86_VALUE_REGS.append((regs[name].offset, regs[name].size, rid))
+    for lo, n, rid in _X86_VALUE_REGS:
+        if lo <= off and off + size <= lo + n:
+            return rid, 8 * (off - lo), (1 << (8 * size)) - 1
+    return None
+
+
+def _float_sources(ops: list, userop: bool) -> list[tuple[int, int]]:
+    """The register bytes (offset, size) the flag-raising ops of one instruction's P-code (opcode name, output,
+    inputs; varnodes as (space, offset, size)) take their operands from, through the instruction's own copies and
+    temporaries; userop: its CALLOTHERs raise flags too (_FLAG_USEROP_INSNS). A loaded operand is left out
+    (execute records the bytes the instruction loads), and so is everything else an op computes from (a load's
+    address)."""
+    flag = [i for i, (name, _, _) in enumerate(ops) if name in _FLAG_PCODE or (userop and name == "CALLOTHER")]
+    work = [(v, i) for i in flag for v in ops[i][2]]
+    seen, out = set(), []
+    while work:
+        v, i = work.pop(0)
+        if (v, i) in seen:
+            continue
+        seen.add((v, i))
+        space, off, size = v
+        if space not in ("register", "unique") or size <= 0:
+            continue                    # a constant, or a direct memory operand (loaded)
+        j = next((j for j in range(i - 1, -1, -1) if ops[j][1] is not None and ops[j][1][0] == space
+                  and ops[j][1][1] < off + size and off < ops[j][1][1] + ops[j][1][2]), None)
+        if j is None:
+            if space == "register" and (off, size) not in out:
+                out.append((off, size))
+            continue
+        name, (_, wo, wn), ins = ops[j]
+        if name != "LOAD":
+            work += [(w, j) for w in ins]
+        if wo > off:                    # the part of v the writer doesn't cover comes from before it
+            work.append(((space, off, wo - off), j))
+        if wo + wn < off + size:
+            work.append(((space, wo + wn, off + size - wo - wn), j))
+    return out
+
+
+def _x86_float_insns(addr: int, code: bytes) -> tuple[tuple[int, str, tuple], ...]:
+    """The SSE / AVX floating-point instructions in x86 `code` at `addr` that can raise exception flags, decoded
+    one after another from its start as _code_facts does (cached by the bytes): (address, mnemonic, sources),
+    sources being the (Unicorn id, shift, mask) of each register operand (_float_sources; None for one Unicorn
+    has no register for). Not x87 (mnemonics starting with F): Unicorn keeps the x87 status word's flags."""
+    key = (addr, code)
+    hit = _X86_FLOAT_INSNS.get(key)
+    if hit is not None:
+        return hit
+    ctx = _pcode_context(_X86_SLEIGH)
+    out, off = [], 0
+    while off < len(code):
+        try:
+            (ins,) = ctx.disassemble(code, addr + off, offset=off, max_instructions=1).instructions
+            n = ins.length
+        except Exception:  # noqa: BLE001 - undecodable
+            n = 0
+        if n <= 0:
+            off += 1
+            continue
+        a, m = addr + off, ins.mnem.upper()
+        base = m[1:] if m.startswith("V") else m
+        if not m.startswith("F") and ("MM" in ins.body.upper() or base.startswith("CVT") or base in _FLAG_USEROP_INSNS):
+            try:
+                tx = ctx.translate(code[off:off + n], a, max_instructions=1)
+            except Exception:  # noqa: BLE001 - untranslatable: not one
+                tx = None
+            if tx is not None:
+                vn = lambda v: (v.space.name, v.offset, v.size)  # noqa: E731
+                ops = [(op.opcode.name, vn(op.output) if op.output is not None else None, [vn(v) for v in op.inputs])
+                       for op in tx.ops if op.opcode.name != "IMARK"]
+                userop = base in _FLAG_USEROP_INSNS and any(name == "CALLOTHER" for name, _, _ in ops)
+                if userop or any(name in _FLAG_PCODE for name, _, _ in ops):
+                    srcs = tuple(_x86_value_reg(o, sz) for o, sz in _float_sources(ops, userop))
+                    out.append((a, m, srcs))
+        off += n
+    hit = _X86_FLOAT_INSNS[key] = tuple(out)
+    if len(_X86_FLOAT_INSNS) > 1 << 12:
+        _X86_FLOAT_INSNS.clear()
+    return hit
+
+
 def pac_sign(key: str, mod: int, value: int) -> int:
     """A signed return address as execute models it (on_pac): `value` with a tag, a function of the key, the
     modifier and the value, in bits 48-54 (never 0: the result is not the plain address, and not canonical)."""
@@ -2256,10 +2401,24 @@ def skips_that_mattered(arch: Arch, sig: Signature, a: Run, b: Run, floats: Floa
     if (a.error is None and not a.noreturn and a.flags_exit != b.flags_exit) or any(
             a.flags_calls.get(kk) != b.flags_calls.get(kk) for kk in range(min(len(a.events), len(b.events)))):
         out.add(SKIP_FPFLAGS)
+    # x86: the SSE flags, which Unicorn never shows in MXCSR (review H2), by the operations that raise them
+    # (Run.fsegs), as the prover's _flag_parts: the same operations on the same values in every segment up to a
+    # call (or the exit) leave the same flags there; where a segment differs, the flags may too.
+    j = _first_segment_difference(a.fsegs, b.fsegs)
+    if j is not None and (j < min(len(a.events), len(b.events)) or (a.error is None and not a.noreturn)):
+        out.add(SKIP_FPFLAGS)
     for (_, aa), (_, ab) in zip(ea, eb):
         if UNSET in aa and len(aa) == len(ab) and any(x == UNSET and y != UNSET for x, y in zip(aa, ab)):
             out.add(SKIP_UNSET)
     return out
+
+
+def _first_segment_difference(fa: tuple[frozenset, ...], fb: tuple[frozenset, ...]) -> int | None:
+    """The first segment (Run.fsegs) whose float operations differ between two runs, or None."""
+    for j in range(max(len(fa), len(fb))):
+        if (fa[j] if j < len(fa) else frozenset()) != (fb[j] if j < len(fb) else frozenset()):
+            return j
+    return None
 
 
 def _events_by_place(run: Run) -> list:
