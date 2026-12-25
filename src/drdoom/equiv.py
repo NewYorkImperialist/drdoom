@@ -572,10 +572,11 @@ class Differ:
     After parts(pa, pb), `twins` holds the comparisons of that pair left out on the strength of a declaration
     (check() asks whether the proof needs them, and labels it if so)."""
 
-    def __init__(self, inputs: Inputs, arch: Arch, sig: Signature):
+    def __init__(self, inputs: Inputs, arch: Arch, sig: Signature, tail_rax=None):
         self.inputs = inputs
         self.arch = arch
         self.sig = sig
+        self.tail_rax = tail_rax
         self.probe = z3.BitVec("probe_mem", 64)
         self._event_probes: dict[int, z3.BitVecRef] = {}
         self.twins: list[Twin] = []
@@ -1218,6 +1219,13 @@ class Differ:
                 r2, n2 = self.arch.ret_reg2, self.sig.ret_bytes - 8
                 out.append(("return value (second register)", _width(pa.regs[r2], n2) != _width(pb.regs[r2], n2)))
             out.extend(self._float_return_parts(pa, pb))
+        if pa.kind == "tailcall" and self.tail_rax is not None and self.sig.ret_bytes and pa.events and \
+                z3.is_bv_value(pa.events[-1].target) and self.tail_rax(pa.events[-1].target.as_long()):
+            # The tail callee may return the RAX its jumper left (symex.borrowed_state's `kept`): that RAX is
+            # then the result, so it is compared here (sysreg3-tests' x86 float control), all of it: the callee
+            # may compute its result from any part (sysreg3-rereview N2).
+            r, n = self.arch.ret_reg, 8
+            out.append(("return value", _width(pa.regs[r], n) != _width(pb.regs[r], n)))
         link = self.arch.link_reg
         if pa.kind == "tailcall" and link and link in pa.regs and link in pb.regs:
             # arm64: the address the tail callee returns to (x86-64's is in memory, compared below).
@@ -1547,7 +1555,7 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
           readonly: list[tuple[int, int]] | None = None, rlimit: int = MAIN_RLIMIT,
           site_sigs: dict[int, Signature] | None = None, call_refusal=None,
           images: list[tuple[int, int]] | None = None, ends=None,
-          self_sig: Signature | None = None, placement=None, apple: bool = False) -> Result:
+          self_sig: Signature | None = None, placement=None, apple: bool = False, tail_rax=None) -> Result:
     """PROVEN, BOUNDED (loops: proven for inputs within the loop bound), COUNTEREXAMPLE, UNKNOWN,
     UNSUPPORTED, or LOOP (only with loop_bound=0).
 
@@ -1558,6 +1566,8 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
 
     call_refusal: direct call target -> why a call to it can't be modelled, or None (verify.Pair: functions
     that return twice, callees that break the calling convention): such a call makes the verdict UNSUPPORTED.
+    tail_rax: tail-call target -> whether it may return the RAX its jumper left (x86-64, verify.Pair: asked
+    after call_refusal for that target); RAX at such a tail call is then compared as the return value.
 
     ends: noreturn.PathEnds of the original binary: paths end at calls that never return, and the original's
     split-off cold parts (Version.parts) are part of the function. None: every call returns.
@@ -1587,14 +1597,14 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     clear_caches()              # each proof builds its terms in the same order, whatever came before
     try:
         return _check(arch, a, b, sig, callee_sigs, rodata, timeout_ms, loop_bound, readonly, rlimit, site_sigs,
-                      call_refusal, images, ends, self_sig, placement, apple)
+                      call_refusal, images, ends, self_sig, placement, apple, tail_rax)
     finally:
         clear_caches()
 
 
 def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, rodata, timeout_ms: int | None,
            loop_bound: int, readonly, rlimit: int, site_sigs=None, call_refusal=None, images=None,
-           ends=None, self_sig=None, placement=None, apple=False) -> Result:
+           ends=None, self_sig=None, placement=None, apple=False, tail_rax=None) -> Result:
     t0 = time.monotonic()
     if float_refused(sig):
         return Result(UNSUPPORTED, "the prototype has floating-point or vector values the prover does not model "
@@ -1713,7 +1723,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         return Result(UNKNOWN, f"every path of {'A' if not paths_a else 'B'} runs past the loop bound ({k})",
                       seconds=time.monotonic() - t0)
 
-    differ = Differ(inputs, arch, sig)
+    differ = Differ(inputs, arch, sig, tail_rax)
     disjuncts, explain, twins = [], [], []
     for pa in paths_a:
         for pb in paths_b:

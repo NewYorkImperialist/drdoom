@@ -255,6 +255,7 @@ class Pair:
         self._targets: dict[tuple[int, bool], str | None] = {}
         self._names: dict[int, list[str]] | None = None
         self._programs: list | None = None
+        self._rax_kept: set[int] = set()            # tail-call targets that may return their jumper's RAX
 
     def call_refusal(self, addr: int, tail: bool = False) -> str | None:
         """Why the prover can't model a direct call to `addr` in the original binary, or None (equiv.check's
@@ -416,6 +417,7 @@ class Pair:
             self_sig=self.self_sig,
             placement=placed.placement,
             apple=getattr(self.original, "fmt", "elf") == "macho",
+            tail_rax=self._rax_kept.__contains__,
         )
 
     # Set by the caller when known (pipeline.check_candidate): the declared return type as C text and the
