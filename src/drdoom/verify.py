@@ -683,7 +683,8 @@ class Pair:
         the rest."""
         text = equiv._relaxation_labels(self.arch, self.sig)
         return {**{k: text[k] for k in (replay.SKIP_CLOBBER, replay.SKIP_RET2, replay.SKIP_ENTRY,
-                                        replay.SKIP_VARARGS, replay.SKIP_STACK)}, **SKIP_LABELS}
+                                        replay.SKIP_VARARGS, replay.SKIP_STACK, replay.SKIP_FPFLAGS)},
+                **SKIP_LABELS}
 
     def fuzz(self, runs: int = 200, seed: str | None = None) -> FuzzReport:
         rng = random.Random(seed or f"{self.arch.name}:{self.entry:#x}")

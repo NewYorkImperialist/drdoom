@@ -185,6 +185,9 @@ class Run:
     # bits, the x87 stack top) at each call and at the exit. The prover refuses code that changes it (red team T2).
     fp_calls: dict[int, tuple[int, int, int, int]] = field(default_factory=dict)
     fp_exit: tuple[int, int, int, int] | None = None
+    # The sticky floating-point exception flags (exc_flags) at each call and at the exit (red team 2 R3).
+    flags_calls: dict[int, int] = field(default_factory=dict)
+    flags_exit: int | None = None
     # Of each call no trusted signature describes (none, a variadic one, one its own proof doesn't bound): the
     # stack slots past the declared ones, as the prover's A11 takes them (StackArgs; red team T4).
     stack_args: dict[int, "StackArgs"] = field(default_factory=dict)
@@ -305,7 +308,18 @@ FPCW_DEFAULT = 0x037F           # x87 control word at a function's entry (SysV A
 _MXCSR_CONTROL = 0xFFC0         # MXCSR without its exception flags (bits 0-5)
 _FPCW_CONTROL = 0x1F3F          # the x87 control word's masks, precision and rounding control
 _FP_STATE = ("MXCSR", "x87 control word", "x87 stack top", "x87 registers in use")
+_A64_FPSR_FLAGS = 0x9F | 1 << 27  # FPSR's cumulative exception flags and QC
 FPTAG_EMPTY = 0xFFFF            # x87 tag word at a function's entry: every register empty (Unicorn starts them full)
+
+
+def exc_flags(arch: Arch, mu) -> int:
+    """The sticky floating-point exception flags: x86 MXCSR bits 0-5 and the x87 status word's (bits 8-13 here);
+    arm64 FPSR's cumulative flags and QC. Both versions start with none set. The prover doesn't compare them,
+    with the label "fpflags" where the versions ran different operations (A13); random testing labels a verdict
+    where they differ (skips_that_mattered: SKIP_FPFLAGS)."""
+    if arch.name == "x86_64":
+        return (mu.reg_read(X86.UC_X86_REG_MXCSR) & 0x3F) | (mu.reg_read(X86.UC_X86_REG_FPSW) & 0x3F) << 8
+    return mu.reg_read(A64.UC_ARM64_REG_FPSR) & _A64_FPSR_FLAGS
 
 
 def fp_state(mu) -> tuple[int, int, int, int]:
@@ -1059,6 +1073,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 # this argument (UNSET; compare() trusts an original that leaves one unset).
                 args += (UNSET if not meaningful and last is not None and v == last & m else v,)
         kk = k[0]
+        run.flags_calls[kk] = exc_flags(arch, mu_)
         if x86:
             run.df_calls[kk] = (mu_.reg_read(X86.UC_X86_REG_EFLAGS) >> _X86_FLAGS["DF"]) & 1
             run.fp_calls[kk] = fp_state(mu_)
@@ -1269,6 +1284,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         mu.reg_write(X86.UC_X86_REG_MXCSR, MXCSR_DEFAULT)
         mu.reg_write(X86.UC_X86_REG_FPCW, FPCW_DEFAULT)
         mu.reg_write(X86.UC_X86_REG_FPTAG, FPTAG_EMPTY)
+    else:
+        mu.reg_write(A64.UC_ARM64_REG_FPSR, 0)
     flags = _A64_FLAGS if arch.name == "aarch64" else _X86_FLAGS
     fl = sum(((sc.regs.get(n, 0) & 1) << bit) for n, bit in flags.items())
     mu.reg_write(A64.UC_ARM64_REG_NZCV if arch.name == "aarch64" else X86.UC_X86_REG_EFLAGS, fl | (0 if arch.name == "aarch64" else 2))
@@ -1380,6 +1397,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         run.error = f"did not return within {max_insns} instructions (stopped at {pc:#x})"
         run.out_of_steps = True
     run.regs = {n: mu.reg_read(ids[n]) for n in set(arch.callee_saved) | {arch.ret_reg, arch.ret_reg2} if n in ids}
+    run.flags_exit = exc_flags(arch, mu)
     if x86:
         run.df_exit = (mu.reg_read(X86.UC_X86_REG_EFLAGS) >> _X86_FLAGS["DF"]) & 1
         run.fp_exit = fp_state(mu)
@@ -2092,7 +2110,8 @@ SKIPPED = ("not compared",)
 SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_UNSET, SKIP_NAN = "clobber", "ret2", "entry", "unset", "nan"
 SKIP_VARARGS = "varargs"
 SKIP_STACK = "stack"
-SKIP_ORDER = (SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_VARARGS, SKIP_STACK, SKIP_UNSET, SKIP_NAN)
+SKIP_FPFLAGS = "fpflags"
+SKIP_ORDER = (SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_VARARGS, SKIP_STACK, SKIP_FPFLAGS, SKIP_UNSET, SKIP_NAN)
 
 
 def _skip_reason(sig: Signature, i: int, o: tuple[str, int | None], ob: tuple[str, int | None] | None
@@ -2181,6 +2200,10 @@ def skips_that_mattered(arch: Arch, sig: Signature, a: Run, b: Run, floats: Floa
     left_out: list[str] = []
     _stack_arg_diffs(arch, sig, a, b, left_out)
     out.update(left_out)
+    # The exception flags, at the exit and at each call both versions make (A13: "fpflags").
+    if (a.error is None and not a.noreturn and a.flags_exit != b.flags_exit) or any(
+            a.flags_calls.get(kk) != b.flags_calls.get(kk) for kk in range(min(len(a.events), len(b.events)))):
+        out.add(SKIP_FPFLAGS)
     for (_, aa), (_, ab) in zip(ea, eb):
         if UNSET in aa and len(aa) == len(ab) and any(x == UNSET and y != UNSET for x, y in zip(aa, ab)):
             out.add(SKIP_UNSET)

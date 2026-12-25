@@ -307,3 +307,30 @@ def test_r2_x87_registers_emptied_again_are_no_difference(case):
     res, rep = fuzz("x86_64-elf", asm_fn("f", R2_EMPTY[case]), INC, Signature(4, [4]))
     assert rep.ok and rep.enough, rep.to_dict()
 
+
+# ------------------------------------------------------------------------------------------- R3
+# Sticky floating-point exception flags the original sets (by writing them, or by an operation that raises
+# them) and the C doesn't: the prover leaves them uncompared only under the label "fpflags" (A13); random
+# testing dropped both the comparison and the label. Now it reads the flags at each call and at the exit, and
+# a TESTED verdict where they differed carries that label.
+R3 = {
+    "x86_64-elf mxcsr-flag": ("x86_64-elf", X + "push 0x1F81\\nldmxcsr [rsp]\\npop rax\\nlea eax, [rdi+1]\\nret\\n"),
+    "x86_64-elf x87-divide-by-zero": ("x86_64-elf", X + "fldz\\nfld1\\nfdivrp st(1), st(0)\\nfstp st(0)\\n"
+                                                    "lea eax, [rdi+1]\\nret\\n"),
+    "aarch64-elf invalid": ("aarch64-elf", URECPE + "fmov d2, xzr\\nfdiv d2, d2, d2\\nadd w0, w0, #1\\nret\\n"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(R3))
+def test_r3_exception_flags_the_original_sets_are_labelled(case):
+    target, body = R3[case]
+    res, rep = fuzz(target, asm_fn("f", body), INC, Signature(4, [4]))
+    assert res.verdict == equiv.UNSUPPORTED, (res.verdict, res.reason)
+    assert rep.ok and rep.enough and "fpflags" in rep.skipped, rep.to_dict()
+    assert any("floating-point exception flags" in a for a in rep.assumes), rep.assumes
+
+
+def test_r3_no_flags_no_label():
+    res, rep = fuzz("x86_64-elf", asm_fn("f", X + PMADDWD + "lea eax, [rdi+1]\\nret\\n"), INC, Signature(4, [4]))
+    assert rep.ok and rep.enough and "fpflags" not in rep.skipped, rep.to_dict()
+
