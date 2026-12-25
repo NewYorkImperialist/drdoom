@@ -296,3 +296,22 @@ def test_argument_register_holding_a_callees_junk_is_a_leftover_at_a_tail_call()
     p = _pair(img, "f", rec, S(8, []), {img.symbols["g"]: S(0, [])}, ["g", "T"])     # T: no signature
     res = p.prove()
     assert not (res.verdict == equiv.PROVEN and not res.relaxed), (res.verdict, res.relaxed, res.reason)
+
+
+def test_junk_argument_register_is_a_leftover_at_a_jump_that_never_returns():
+    """Red team cert-3 T5: B4's leftovers were passed only at an ordinary tail call. g leaves a stack address in
+    RSI; f then jumps to T, which never returns and hands RSI to nr. equiv leaves RSI uncompared at that jump
+    (an earlier call's junk, A10), and the target check shared it, so this was plain PROVEN although the two
+    versions' frames (and so the address nr gets) differ (on hardware: base-80 against base-48)."""
+    from tests.helpers import _pair
+    fmt = "x86_64-elf"
+    src = (asm_fn(fmt, "g", " lea -16(%rsp), %rsi\\n ret\\n") + asm_fn(fmt, "nr", " ud2\\n")
+           + asm_fn(fmt, "T", " push %rsi\\n push %rsi\\n mov %rsi, %rdi\\n xor %eax, %eax\\n call nr\\n")
+           + asm_fn(fmt, "f", " sub $40, %rsp\\n call g\\n add $40, %rsp\\n jmp T\\n"))
+    img = original(src, fmt)
+    p = _pair(img, "f", "void g(void);\nvoid T(void);\nvoid f(void) { g(); T(); }\n", S(0, []),
+              {img.symbols["g"]: S(0, [])}, ["g", "T"])     # T: no signature
+    assert p.ends.decision(img.symbols["T"]) is not None        # T never returns
+    res = p.prove()
+    assert not (res.verdict == equiv.PROVEN and not res.relaxed), (res.verdict, res.relaxed, res.reason)
+    assert res.verdict == equiv.UNSUPPORTED and "depends on RSI" in res.reason, (res.verdict, res.reason)

@@ -2265,13 +2265,15 @@ class Executor:
         csig = self._callee_sig(t)
         site = site if csig is None else None
         args = self._call_args(st, target, site)
-        # A jump frees this function's frame, so it is checked as a tail call is.
-        self._check_call(st, t, k, args, tail=noreturn_tail, site=site)
+        origin, clobbered_by, var_origin = self._reg_origins(st, csig or site)
+        x8, x8_declared, x8_origin, x8_by = self._sret_ptr(st, csig or site)
+        vec = self._vector_args(st, csig or site)
+        # A jump frees this function's frame, so it is checked as a tail call is, with the same leftovers.
+        junk = self._tail_junk(csig or site, origin, vec, x8_origin) if noreturn_tail else ()
+        self._check_call(st, t, k, args, tail=noreturn_tail, site=site, junk=junk)
         if myself:
             self._check_self_call(st, args)
             self.self_calls += 1
-        origin, clobbered_by, var_origin = self._reg_origins(st, csig or site)
-        x8, x8_declared, x8_origin, x8_by = self._sret_ptr(st, csig or site)
         if myself:
             x8, x8_origin, x8_by = None, "", None   # not an argument of this function (equiv checks that)
         sp_call = self.reg(st, self.arch.sp)
@@ -2291,7 +2293,6 @@ class Executor:
             # declares some (the pipeline's strict pass widens every untrusted callee to all the registers).
             fixed = csig is not None and not csig.variadic
             stack_full = dsig is not None and (len(dsig.arg_bytes) > nregs if fixed else len(dsig.arg_bytes) >= nregs)
-        vec = self._vector_args(st, csig or site)
         # A self-call reads only its declared arguments (equiv checks that), so it can't reach this frame
         # through another register or a frame slot; _check_self_call refused the arguments that could.
         ptrs = {} if myself else self._frame_pointers(st, k, args, x8)
@@ -2842,6 +2843,21 @@ class Executor:
                         for lo, hi in mine for n in sorted(widths)]
         return out
 
+    def _tail_junk(self, sig: Signature | None, origin, vec: dict, x8_origin: str) -> tuple:
+        """The argument registers holding what an earlier call left there at a jump out of the function to a
+        callee with signature `sig` (`origin`, `vec`, `x8_origin`: the call event's fields), which equiv's Differ
+        may leave uncompared there (_skip's CLOBBER: A10, unlabelled where the versions' values before that call
+        agree): the target check takes them for leftovers too (review-borrow-f B4; at a jump to code that never
+        returns as well, red team cert-3 T5). Integer: a callee with no signature (past a variadic callee's named
+        parameters _skip leaves them out only with the "varargs" label). Vector: a register no signature
+        declares a float argument in, unless the callee is variadic on x86-64 (each XMM i is then compared where
+        AL > i) (_float_arg_parts)."""
+        fdecl = {i for i, _ in sig.float_args} if sig is not None else set()
+        return tuple([n for n, o in zip(self.arch.arg_regs, origin or ()) if o in (CLOBBER, CLOBBER2)]
+                     + [n for i, (n, o) in enumerate(zip(self.arch.vector_arg_regs, vec.get("vorigin", ())))
+                        if o == CLOBBER and i not in fdecl and not vec.get("fvariadic")]
+                     + (["x8"] if x8_origin == CLOBBER and "x8" in self.regs else []))
+
     def _tailcall(self, st: State, target: z3.BitVecRef) -> PathResult:
         if st.returns:
             raise Unsupported("a tail call inside a recursive call that is being unrolled")
@@ -2857,11 +2873,7 @@ class Executor:
         # Integer: a callee with no signature (past a variadic callee's named parameters _skip leaves them out
         # only with the "varargs" label). Vector: a register no signature declares a float argument in, unless
         # the callee is variadic on x86-64 (each XMM i is then compared where AL > i) (_float_arg_parts).
-        fdecl = {i for i, _ in csig.float_args} if csig is not None else set()
-        junk = tuple([n for n, o in zip(self.arch.arg_regs, origin or ()) if o in (CLOBBER, CLOBBER2)]
-                     + [n for i, (n, o) in enumerate(zip(self.arch.vector_arg_regs, vec.get("vorigin", ())))
-                        if o == CLOBBER and i not in fdecl and not vec.get("fvariadic")]
-                     + (["x8"] if x8_origin == CLOBBER and "x8" in self.regs else []))
+        junk = self._tail_junk(csig, origin, vec, x8_origin)
         self._check_call(st, t, len(st.events), args, tail=True, junk=junk)
         raw = tuple(self.reg(st, n) for n in self.arch.arg_regs)
         al = z3.ZeroExt(56, self.reg(st, "AL")) if self.arch.name == "x86_64" else None
