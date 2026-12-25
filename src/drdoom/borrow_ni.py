@@ -255,6 +255,45 @@ class _Differ(equiv.Differ):
                  pa.mem.byte(sp0 + x) != pb.mem.byte(sp0 + x)) for x in range(d, 0)
                 if not simplify(pa.mem.byte(sp0 + x)).eq(simplify(pb.mem.byte(sp0 + x)))]
 
+    def _unstale(self, a, va, vb):
+        """The two runs' bytes at address `a` with the window's initial byte there made one value in both runs
+        (stale bytes of the window: neither run wrote them), and whether they are then equal or hold the
+        jumper's RAX untouched (clang's `push rax`)."""
+        m = z3.BitVec(f"ni_stale_{a}", 8)
+        pairs = [(simplify(z3.Select(self.inputs.mem0, a)), m), (simplify(z3.Select(self._second.window, a)), m),
+                 (z3.Select(self._second.mem0, a), m), (simplify(z3.Select(self._second.mem0, a)), m)]
+        pairs = list({p[0].get_id(): p for p in pairs}.values())
+        sa, sb = simplify(z3.substitute(va, *pairs)), simplify(z3.substitute(vb, *pairs))
+        return sa, sb, sa.eq(sb) or self._rax_untouched(va, vb)
+
+    def _stack_parts(self, k, ea, eb):
+        """Refuting: a stack slot above the stack pointer at a call that the Differ leaves out (Twin "stack":
+        the callee is taken to have no stack arguments) is counted where it holds something other than stale
+        window bytes or the jumper's RAX untouched: compiled C stores there only values it has, so a leftover
+        found there (sysreg3-rereview4 F7: `sub rsp, 8; push r11; call g7`, g7's seventh argument) is one the
+        target hands on."""
+        n = len(self.twins)
+        out = super()._stack_parts(k, ea, eb)
+        if not self._refuting or eb.stack_at is None:
+            return out
+        for t in self.twins[n:]:
+            if t.key != "stack":
+                continue
+            slot = int(t.detail.split("stack slot ", 1)[1].split(" ", 1)[0])
+            diffs = []
+            for i in range(8):
+                aa, ab = simplify(ea.stack_at + 8 * slot + i), simplify(eb.stack_at + 8 * slot + i)
+                va, vb = ea.mem.load(aa, 1), eb.mem.load(ab, 1)
+                if va.eq(vb):
+                    continue
+                sa, sb, stale = self._unstale(aa, va, vb) if aa.eq(ab) else (va, vb, False)
+                if not stale:
+                    diffs.append(sa != sb)
+            if diffs:
+                out.append((f"call {k} stack slot {slot} above the stack pointer (a value handed on there)",
+                            z3.Or(*diffs)))
+        return out
+
     def _frame_parts(self, k, ea, eb):
         out = super()._frame_parts(k, ea, eb)
         if not self._refuting or ea.frame is None or eb.frame is None:
@@ -265,13 +304,7 @@ class _Differ(equiv.Differ):
         for x, va, vb in zip(range(lo, 0), ea.frame[1], eb.frame[1]):
             if va.eq(vb):
                 continue
-            a = simplify(sp0 + x)
-            m = z3.BitVec(f"ni_stale_{-x}", 8)
-            pairs = [(simplify(z3.Select(self.inputs.mem0, a)), m), (simplify(z3.Select(self._second.window, a)), m),
-                     (z3.Select(self._second.mem0, a), m), (simplify(z3.Select(self._second.mem0, a)), m)]
-            pairs = list({p[0].get_id(): p for p in pairs}.values())
-            sa, sb = simplify(z3.substitute(va, *pairs)), simplify(z3.substitute(vb, *pairs))
-            if sa.eq(sb) or self._rax_untouched(va, vb):
+            if self._unstale(simplify(sp0 + x), va, vb)[2]:
                 stale[x] = True
         if not stale:
             return out

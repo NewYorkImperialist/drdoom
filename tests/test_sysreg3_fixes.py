@@ -239,15 +239,11 @@ def test_tail_target_returning_a_leftover_float_is_refused():
 ], ids=["frame-pointer", "stack-arg", "divisor"])
 def test_tail_target_passing_a_leftover_through_memory_is_refused(code):
     """F7: a leftover spilled into the target's frame reaches a callee, or decides whether it faults. As a
-    stack argument it is a twin (the target leaves R9 unset, so its callee is taken to have no stack arguments,
-    as equiv takes every callee): the refuter, which counts only what it can show, leaves twins out, so a
-    function entry doing that passes under A17."""
+    stack argument the slot is a twin (the target leaves R9 unset, so its callee is taken to have no stack
+    arguments); the refuter, which leaves twins out, still counts a stack slot holding a leftover (compiled C
+    stores there only values it has)."""
     assert depends(tail_target(X86_64, x86_asm(code))), code
-    out = tail_target(X86_64, x86_asm(code), refute=True)
-    if "push r11; mov rax" in code:
-        assert independent(out) and not out.exact and "declaration" in out.why, out
-        return
-    assert depends(out), code                       # a named target too
+    assert depends(tail_target(X86_64, x86_asm(code), refute=True)), code      # a named target too
 
 
 @pytest.mark.parametrize("code", [
@@ -267,13 +263,13 @@ def test_tail_target_frame_idioms_pass_only_as_function_entries(code):
 def test_tail_target_frame_idiom_without_a_frame_address():
     """`push rax` as clang's stack alignment before a call that sees no frame: the slot is where a stack argument
     would be, left out of the comparison only on the "stack" relaxation (the original leaves R9 unset). A
-    function entry passes the refuter, which compares nothing a declaration leaves out; code with no symbol
-    must be proven with it compared, and is refused."""
+    function entry passes the refuter, which counts such a slot only when it holds something other than stale
+    bytes or the jumper's RAX untouched; code with no symbol must be proven with it compared, and is refused."""
     code = x86_asm("push rax; mov rax, 0x200000; call rax; pop rcx; ret")
     out = tail_target(X86_64, code, refute=True)
     assert independent(out) and not out.exact, out
     out = tail_target(X86_64, code)
-    assert depends(out) and "stack slot 0" in out.why, out
+    assert depends(out), out        # on the slot, or on an argument register past its one parameter (a twin)
 
 
 def test_tail_target_csel_writes_its_destination():
