@@ -266,6 +266,28 @@ class _Differ(equiv.Differ):
         sa, sb = simplify(z3.substitute(va, *pairs)), simplify(z3.substitute(vb, *pairs))
         return sa, sb, sa.eq(sb) or self._rax_untouched(va, vb)
 
+    def _result_twins(self, pa, pb, out):
+        """equiv's Differ leaves out a void callee's "result" twin when the register held RAX at entry: the
+        caller's junk, which no compiler keeps. Here RAX at entry is the jumper's leftover, the very thing under
+        test (a target that calls a void function and then returns RAX hands back what its jumper left, if the
+        callee leaves RAX alone), so the skip is off. Refuting, such a twin is counted when the callee is
+        declared to return nothing: the pre-call values differ only through a leftover, and compiled C reads no
+        result of a void callee. (After a callee with no signature it stays a twin: `return g(x)` reads g's
+        result; the refuter is then not exact, so a function entry rests on A17.)"""
+        named = self.inputs.named
+        self.inputs.named = {k: v for k, v in named.items() if k != "RAX"}
+        n = len(self.twins)
+        try:
+            super()._result_twins(pa, pb, out)
+        finally:
+            self.inputs.named = named
+        if self._refuting:
+            for t in self.twins[n:]:
+                k = int(t.detail.split(":", 1)[0].removeprefix("call ")) if t.key == "result" else None
+                sig = pa.events[k].sig if k is not None and k < len(pa.events) else None
+                if sig is not None and not sig.ret_bytes and not sig.float_ret and not sig.sret:
+                    out.append((t.detail, t.cond))
+
     def _stack_parts(self, k, ea, eb):
         """Refuting: a stack slot above the stack pointer at a call that the Differ leaves out (Twin "stack":
         the callee is taken to have no stack arguments) is counted where it holds something other than stale

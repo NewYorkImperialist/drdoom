@@ -163,3 +163,20 @@ def test_refuter_counts_reads_of_unmodelled_leftovers(code, why):
     from tests.test_sysreg3_fixes import a64_sve
     out = tail_target(AARCH64, a64_sve(code), refute=True)
     assert out.verdict == borrow_ni.DEPENDS and why in out.why, out
+
+
+def test_target_returning_rax_after_a_void_callee_is_refused():
+    """A target that calls a function declared void and then returns RAX hands back its jumper's RAX when the
+    callee leaves RAX alone. equiv's Differ leaves out that "result" twin when RAX held its entry value (the
+    caller's junk, in a proof of the function itself); in the two-run check RAX at entry is the leftover under
+    test, so it is compared: refused, named or not. After a callee with no signature it is a twin the refuter
+    leaves out (`return g(x)`), so no exact answer: A17."""
+    from drdoom import borrow_ni
+    from tests.helpers import tail_target
+    from tests.test_holes_f2 import asm as x86_asm
+    code = x86_asm("sub rsp, 8; movabs r11, 0x5000; call r11; add rsp, 8; ret")
+    for refute in (False, True):
+        out = tail_target(X86_64, code, ret_bytes=4, callee_sigs={0x5000: S(0, [])}, refute=refute)
+        assert out.verdict == borrow_ni.DEPENDS and "callee's result" in out.why, (refute, out)
+    out = tail_target(X86_64, code, ret_bytes=4, refute=True)
+    assert out.verdict == borrow_ni.INDEPENDENT and not out.exact, out
