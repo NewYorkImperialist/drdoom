@@ -547,7 +547,7 @@ class Pair:
             kw.update(max_insns=RECURSIVE_STEPS, max_calls=RECURSIVE_CALLS)
         ra = replay.execute(self.arch, self.segments, self.entry, sc, callees, targets, **kw)
         rb = replay.execute(self.arch, self.segments, self.rec.base, sc, callees, targets, **kw,
-                            side="recompiled")
+                            side="recompiled", stack_need=replay.stack_need_of(ra))
         # One version returned and the other ran out of steps: often only a speed difference (a
         # vectorized original against a plain loop, a recursion deeper than RECURSIVE_STEPS). Give the slow
         # one far more steps before calling it a difference; one that still doesn't return is reported (it
@@ -560,9 +560,14 @@ class Pair:
                 else dict(kw, max_insns=RETRY_STEPS, max_calls=None)
             if ra.out_of_steps:
                 ra = replay.execute(self.arch, self.segments, self.entry, sc, callees, targets, **budget)
+                need = replay.stack_need_of(ra)    # slots the first run of the original didn't store
+                if any(kk < len(rb.events) and not set(s) <= set(getattr(rb.stack_args.get(kk), "mem", ()))
+                       for kk, s in need.items()):
+                    rb = replay.execute(self.arch, self.segments, self.rec.base, sc, callees, targets, **kw,
+                                        side="recompiled", stack_need=need)
             else:
                 rb = replay.execute(self.arch, self.segments, self.rec.base, sc, callees, targets, **budget,
-                                    side="recompiled")
+                                    side="recompiled", stack_need=replay.stack_need_of(ra))
         if self._too_deep(ra, rb):
             for r in (ra, rb):
                 r.emulator_limit, r.limit_kind = LIMIT_RECURSION, LIMIT_RECURSION

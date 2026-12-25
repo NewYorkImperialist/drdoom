@@ -126,7 +126,8 @@ class StackArgs:
     """The undeclared stack-argument slots at one call (symex.CallEvent.stack_bytes): slot i is the 8 bytes at
     the first stack-argument address + 8 * i, from the first slot the callee's signature does not declare."""
     stored: dict[int, int]      # slot -> mask of the bytes this version stored there since entry (the run)
-    mem: dict[int, int]         # slot -> its 8 bytes as the callee would load them, for every slot read
+    mem: dict[int, int]         # slot -> its 8 bytes as the callee would load them, for every slot read: the
+                                # run, and the slots execute's stack_need names (the other version's run)
     last: str                   # where the last argument register's value comes from (ENTRY, SET...)
     full: bool                  # the signature makes the callee take stack arguments (symex stack_full)
 
@@ -466,10 +467,13 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             readonly: list[tuple[int, int]] = (), count_visits: bool = False,
             floats: FloatLayout | None = None, side: str = "original",
             never_returns: Callable[[int], bool] | None = None, max_calls: int | None = None,
-            refused: Callable[[int, bool], str | None] | None = None, stack_slots: bool = True) -> Run:
+            refused: Callable[[int, bool], str | None] | None = None, stack_slots: bool = True,
+            stack_need: dict[int, tuple[int, ...]] | None = None) -> Run:
     """Run one function on a scenario.
 
     stack_slots: stack arguments go in 8-byte slots (not Apple arm64, which packs them): Run.stack_args is read.
+    stack_need: {call index: slots} the other version stored for that call (stack_need_of the original's Run):
+    this run's StackArgs.mem holds those slots too, wherever they lie, so each is compared (_stack_arg_diffs).
 
     never_returns(address): the callee at address never returns (the prover's answer, noreturn.PathEnds, from
     the original): the run stops at a call to it.
@@ -906,44 +910,46 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             for b in range(lo, sp):
                 cur[b] = k[0]
 
-    def stack_args(mu_, sig, at: int, last: int) -> StackArgs:
-        """StackArgs at a call whose stack arguments start at `at` (below the entry stack pointer); last: the
-        last argument register's value. As symex._stack_run: the run of slots this function stored to from
-        the first undeclared one, up to STACK_RUN_GAP empty slots in a row, ending below the entry stack
-        pointer (nothing above it is an argument)."""
+    def stack_args(mu_, sig, at: int, last: int, need=()) -> StackArgs:
+        """StackArgs at a call whose stack arguments start at `at`; last: the last argument register's value;
+        need: more slots to read (stack_need). As symex._stack_run: the run of slots this function stored to
+        from the first undeclared one, up to STACK_RUN_GAP empty slots in a row, ending below the entry stack
+        pointer (nothing above it is an argument): empty at a tail call (`at` at or above the entry stack
+        pointer), where the callee loads this function's own incoming stack arguments, read for `need`."""
         nregs = len(arch.arg_regs)
         first = max(0, len(sig.arg_bytes) - nregs) if sig is not None else 0
         end = min(first + STACK_RUN_SLOTS, max(first, (sp0 - at) // 8))
-        lo = at + 8 * first
-        try:
-            blob = bytes(mu_.mem_read(lo, 8 * (end - first)))
-        except uc.UcError:
-            blob = None
-        stored, mem, empty, gap = {}, {}, 0, False
-        for slot in range(first, end):
+
+        def word_mask(slot: int) -> tuple[int, int]:
+            lo = at + 8 * slot
+            try:
+                blob = bytes(mu_.mem_read(lo, 8))
+            except uc.UcError:
+                blob = None
             word = mask = 0
             for i in range(8):
-                b = at + 8 * slot + i
-                if cur.get(b) is None:          # never set: what a load gets (on_read seeds it)
+                b = lo + i
+                if cur.get(b) is None or blob is None:      # never set: what a load gets (on_read seeds it)
                     v = sc.mem(b) & 0xFF
-                elif blob is not None:
-                    v = blob[b - lo]
                 else:
-                    try:
-                        v = mu_.mem_read(b, 1)[0]
-                    except uc.UcError:
-                        v = 0
+                    v = blob[i]
                 word |= v << (8 * i)
                 if b in writes:
                     mask |= 0xFF << (8 * i)
-            mem[slot] = word
-            if gap:
-                continue
+            return word, mask
+
+        stored, mem, empty = {}, {}, 0
+        for slot in range(first, end):
+            mem[slot], mask = word_mask(slot)
             if mask:
                 stored[slot], empty = mask, 0
             else:
                 empty += 1
-                gap = empty > STACK_RUN_GAP
+                if empty > STACK_RUN_GAP:
+                    break
+        for slot in need:
+            if slot not in mem:
+                mem[slot] = word_mask(slot)[0]
         fixed = sig is not None and not sig.variadic
         full_sig = sig is not None and (len(sig.arg_bytes) > nregs if fixed else len(sig.arg_bytes) >= nregs)
         return StackArgs(stored, mem, origin(arch.arg_regs[-1], last)[0], full_sig)
@@ -1089,8 +1095,9 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         run.seen.append(dict(own))
         nstack = max(0, len(sig.arg_bytes) - len(arch.arg_regs)) if sig is not None else 0
         args_at = sp_now + (8 if arch.call_pushes_return else 0)
-        if stack_slots and (sig is None or sig.variadic or not sig.trusted) and args_at < sp0:
-            run.stack_args[kk] = stack_args(mu_, sig, args_at, full[len(arch.arg_regs) - 1])
+        if stack_slots and (sig is None or sig.variadic or not sig.trusted) and sp_now <= sp0:
+            run.stack_args[kk] = stack_args(mu_, sig, args_at, full[len(arch.arg_regs) - 1],
+                                            (stack_need or {}).get(kk, ()))
         frame_writes(mu_, kk, sig, full, args_at, nstack)
         if never_returns is not None and never_returns(address):
             run.noreturn = True
@@ -2062,6 +2069,11 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
     return diffs
 
 
+def stack_need_of(run: Run) -> dict[int, tuple[int, ...]]:
+    """execute's stack_need for the other version: the slots this run stored at each call."""
+    return {kk: tuple(sa.stored) for kk, sa in run.stack_args.items() if sa.stored}
+
+
 def _stack_arg_diffs(arch: Arch, sig: Signature, a: Run, b: Run, left_out: list | None = None) -> list[str]:
     """Undeclared stack arguments that differ (equiv.Differ._stack_parts): at each call both versions make to the
     same callee, the slots the original stored (StackArgs.stored), compared at those bytes with what the
@@ -2069,23 +2081,23 @@ def _stack_arg_diffs(arch: Arch, sig: Signature, a: Run, b: Run, left_out: list 
     by its registers alone (the original sets its last argument register, or passes its own last parameter
     there) or by the callee's signature; otherwise likely the original's locals: left out, and appended to
     left_out (skips_that_mattered: SKIP_STACK). Not when both versions' callee saw the frame (compared there).
-    `a` is the original."""
+    A slot the rewrite's run didn't read (no stack_need) is a difference, never agreement. `a` is the original."""
     nregs = len(arch.arg_regs)
     out = []
     for kk in range(min(len(a.events), len(b.events))):
         sa, sb = a.stack_args.get(kk), b.stack_args.get(kk)
-        if sa is None or sb is None or a.events[kk][0] != b.events[kk][0] or (kk in a.frames and kk in b.frames):
+        if sa is None or a.events[kk][0] != b.events[kk][0] or (kk in a.frames and kk in b.frames):
             continue
-        full = sa.full or sb.full or sa.last == SET or \
+        full = sa.full or (sb is not None and sb.full) or sa.last == SET or \
             (sa.last == ENTRY and (sig.variadic or len(sig.arg_bytes) >= nregs))
         for slot, mask in sorted(sa.stored.items()):
-            if slot not in sb.mem:
-                continue
-            va, vb = sa.mem[slot] & mask, sb.mem[slot] & mask
+            va = sa.mem[slot] & mask
+            vb = sb.mem[slot] & mask if sb is not None and slot in sb.mem else None
             if va == vb:
                 continue
             if full:
-                out.append(f"call {kk} stack argument {slot} (undeclared): original {va:#x}, recovered {vb:#x}")
+                got = "not read" if vb is None else f"{vb:#x}"
+                out.append(f"call {kk} stack argument {slot} (undeclared): original {va:#x}, recovered {got}")
             elif left_out is not None:
                 left_out.append(SKIP_STACK)
             break
@@ -2325,7 +2337,8 @@ def run_pair(arch: Arch, sig: Signature, callee_sigs: dict[int, Signature], call
              sc: Scenario, code_ranges: list[tuple[int, int]] = (),
              fixed: list[tuple[int, int]] | None = None) -> list[str]:
     ra = execute(arch, seg_a, entry_a, sc, callee_sigs, callees, protect=code_ranges, fixed=fixed)
-    rb = execute(arch, seg_b, entry_b, sc, callee_sigs, callees, protect=code_ranges, fixed=fixed)
+    rb = execute(arch, seg_b, entry_b, sc, callee_sigs, callees, protect=code_ranges, fixed=fixed,
+                 stack_need=stack_need_of(ra))
     return compare(arch, sig, sc.regs[arch.sp], ra, rb,
                    _final_byte(ra, sc, seg_a, fixed), _final_byte(rb, sc, seg_b, fixed))
 

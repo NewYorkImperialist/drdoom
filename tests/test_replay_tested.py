@@ -334,3 +334,36 @@ def test_r3_no_flags_no_label():
     res, rep = fuzz("x86_64-elf", asm_fn("f", X + PMADDWD + "lea eax, [rdi+1]\\nret\\n"), INC, Signature(4, [4]))
     assert rep.ok and rep.enough and "fpflags" not in rep.skipped, rep.to_dict()
 
+
+# ------------------------------------------------------------------------------------------- R4
+# Stack arguments the original stores where the rewrite's own run can't reach: the C's frame is shallower (its
+# one stack argument, aligned by a push, puts the next slot at its entry stack pointer), or the C tail-calls (its
+# callee loads the function's own incoming stack arguments). The comparison skipped a slot the rewrite's run
+# didn't hold; now the rewrite's memory is read at every slot the original stored, wherever it lies, also at
+# tail calls, and a slot missing from it is never taken for agreement.
+R4 = {   # (original's call, the C's call): the C drops the last variadic value
+    "shallow-frame": ("v(7, a, a, a, a, a, a + 1, a + 2) - 1", "v(7, a, a, a, a, a, a + 1) - 1"),
+    "c-tail-call": ("v(6, a, a, a, a, a, a + 1)", "v(6, a, a, a, a, a)"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(R4))
+def test_r4_stack_arguments_where_the_rewrite_has_none_are_compared(case):
+    orig, rec = R4[case]
+    src = V + "long f(long a) { " + UNDECIDED["x86_64-elf"] + f" return {orig}; }}\n"
+    res, rep = fuzz("x86_64-elf", src, f"long v(int n, ...);\nlong f(long a) {{ return {rec}; }}\n",
+                    Signature(8, [8]), ("v",), callee_sigs=V_SIG)
+    assert res.verdict == equiv.UNSUPPORTED, (res.verdict, res.reason)
+    assert not rep.ok and any("stack argument" in d for d in rep.failure), rep.to_dict()
+
+
+def test_r4_a_slot_missing_from_the_rewrite_is_not_agreement():
+    sa = replay.StackArgs({0: MASK8}, {0: 1}, replay.SET, False)
+    run = lambda st: replay.Run(regs={}, writes={}, events=[(0x10, ())], stack_args=st)  # noqa: E731
+    assert replay._stack_arg_diffs(AARCH64, Signature(8, [8]), run({0: sa}), run({})) != []
+    assert replay._stack_arg_diffs(AARCH64, Signature(8, [8]),
+                                   run({0: sa}), run({0: replay.StackArgs({}, {}, replay.SET, False)})) != []
+
+
+MASK8 = (1 << 64) - 1
+
