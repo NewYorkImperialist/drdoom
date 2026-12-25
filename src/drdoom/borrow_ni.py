@@ -362,7 +362,28 @@ def check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict,
     """Whether the code at `base` (`code`, with its split-off `parts`), entered by a tail call, behaves as a
     function of what the tail call compares. sig: the JUMPER's signature (what equiv compares at its return);
     nargs, variadic, junk: as leftover_bytes. share_rax: RAX is compared at the tail call too (equiv.check's
-    tail_rax): all of it is shared. tail_rax: the same question about the target's own tail calls."""
+    tail_rax): all of it is shared. tail_rax: the same question about the target's own tail calls.
+
+    Both runs read the code as SLEIGH does. Every instruction they lifted, whatever the answer (a run that stopped
+    early included), is cross-checked against LLVM's decoder (decode_check); a problem is DEPENDS, with a `why`
+    that starts with decode_check.REASON: on bytes the CPU runs otherwise the runs may miss a read of the jumper's
+    state (a doubled 0x66 that writes only AX where SLEIGH writes EAX: decode-check-review.md F2)."""
+    from drdoom import decode_check
+    prog_a = program or Program(arch, code, base, parts)
+    prog_b = Program(arch, code, base, parts)
+    out = _check(arch, code, base, sig, callee_sigs, parts=parts, nargs=nargs, variadic=variadic, rodata=rodata,
+                 readonly=readonly, images=images, call_refusal=call_refusal, ends=ends, apple=apple,
+                 tail_rax=tail_rax, share_rax=share_rax, limits=limits, prog_a=prog_a, prog_b=prog_b, junk=junk)
+    misread = sorted({p.addr: p for ps in decode_check.check_programs([prog_a, prog_b]) for p in ps}.values(),
+                     key=lambda p: p.addr)
+    if misread:
+        return Outcome(DEPENDS, decode_check.reason(misread), out.stats)
+    return out
+
+
+def _check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict, *, parts, nargs, variadic,
+           rodata, readonly, images, call_refusal, ends, apple, tail_rax, share_rax, limits: Budget,
+           prog_a: Program, prog_b: Program, junk: tuple) -> Outcome:
     t0 = time.monotonic()
     deadline = t0 + limits.wall_s
     stats: dict = {}
@@ -375,8 +396,6 @@ def check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict,
         fresh -= set(range(r.offset, r.offset + r.size))
     second = _SplitInputs(inputs, fresh)
     assume = equiv.assumptions(arch, inputs, images)
-    prog_a = program or Program(arch, code, base, parts)
-    prog_b = Program(arch, code, base, parts)
     two = sig.ret_bytes > 8 and not sig.sret
     kw = dict(callee_sigs=callee_sigs, assume=assume, loop_bound=limits.loop_bound, max_steps=limits.max_steps,
               max_paths=limits.max_paths, ret_two_regs=two, call_refusal=call_refusal, ends=ends, apple=apple)

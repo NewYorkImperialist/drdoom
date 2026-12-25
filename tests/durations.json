@@ -4,6 +4,7 @@
  "tests/test_binfmt_elf.py": 197,
  "tests/test_budgets.py": 123,
  "tests/test_call_site_signatures.py": 154,
+ "tests/test_decode_check_hook.py": 175,
  "tests/test_float_pairs.py": 160,
  "tests/test_float_sleigh_fixes.py": 188,
  "tests/test_holes_f2.py": 314,

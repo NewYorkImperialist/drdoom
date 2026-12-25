@@ -43,7 +43,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
-from drdoom import abi_facts, binfmt, build, contract, cproto, equiv, noreturn, outdir, placement, replay, retuse, symex, verify
+from drdoom import abi_facts, binfmt, build, contract, cproto, decode_check, equiv, noreturn, outdir, placement, replay, retuse, symex, verify
 from drdoom import decompile as _decompile
 from drdoom import scribe as _scribe
 from drdoom.decompile import DecompiledFunction
@@ -655,6 +655,9 @@ def return_use_lookup(image: binfmt.Image, funcs: dict) -> Callable[[int], retus
 
     lookup.demand = demand                # type: ignore[attr-defined]
     lookup.second = second                # type: ignore[attr-defined]
+    # Why the code of entry's callers can't be read as SLEIGH reads it (decode_check; '' when it can): every
+    # answer above is then "all of it", which check_candidate turns into UNKNOWN rather than a wrong rejection.
+    lookup.unreadable = lambda entry: retuse.unreadable(image.arch, ranges, skip=entry)  # type: ignore[attr-defined]
     lookup.return_label = return_label    # type: ignore[attr-defined]
     lookup.never_returns = never_returns  # type: ignore[attr-defined]
     return lookup
@@ -1251,6 +1254,17 @@ def _reject(rep: FunctionReport, rnd: int, problems: list[str], when: str = "com
     return Check(False, "lint", f"drdoom's checks rejected the result before {when}:\n" + text, lint=problems)
 
 
+def _misread_for_testing(pair: verify.Pair) -> str:
+    """decode_check over all the code random testing runs (both versions, cold parts too; a linear sweep, in
+    one LLVM process): the reason, or ''."""
+    a, b = decode_check.check_many(pair.arch, [([(pair.entry, pair.code), *pair.parts], None),
+                                               ([(pair.rec.base, pair.rec.code)], None)])
+    for who, bad in (("the original", a), ("the recovered C's build", b)):
+        if bad:
+            return decode_check.reason(bad, who)
+    return ""
+
+
 def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: ScribeRequest,
                     result: ScribeResult, code: bytes, callee_sigs: dict[int, Signature],
                     event: Callable[[str], Any] = lambda _e: None, original_prototype: str = "",
@@ -1307,6 +1321,16 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
     plan = make_plan(ctx, facts, pinned, callee_sigs, result.prototype, original_prototype)
     rep.signature = signature_dict(plan.sig)
     rep.abi = abi_facts.summary(facts, plan.reasons)
+    unreadable = getattr(ctx.return_use, "unreadable", None)
+    why = unreadable(rep.entry) if unreadable is not None else ""
+    if why:
+        # The checks below of the return type against the callers' code rest on reading that code; some of it
+        # LLVM decodes otherwise (decode-check-review.md F2: a read of the result hidden in a doubled-0x66
+        # immediate). No repair of the C changes that.
+        rep.rounds.append(Round(rnd, "prove", UNKNOWN, why))
+        rep.verdict, rep.detail = UNKNOWN, f"not proven or tested: the return type can't be checked against " \
+            f"the callers in the original binary ({why})"
+        return Check(True)
     if facts.definition.ret.cls == "none" and ctx.return_use is not None:
         # A `void` function's return register is compared only under U3's first attempt, and a labelled proof
         # may drop it. Reject void when callers in the original read the return register.
@@ -1422,6 +1446,15 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
     if res.verdict == equiv.UNKNOWN:
         event(Events.solver_timeout)
     rep.rounds.append(Round(rnd, "prove", res.verdict, res.reason))
+    # Unicorn runs the encodings SLEIGH misreads the way SLEIGH reads them (the VEX forms of red team F6), so
+    # random testing would only check the same reading; no repair of the C changes the original's bytes. The
+    # code testing runs is checked here whatever the prover refused for (decode-check-review.md F3: fnstcw first).
+    misread = res.reason if res.verdict == equiv.UNSUPPORTED and res.reason.startswith(decode_check.REASON) \
+        else _misread_for_testing(pair)
+    if misread:
+        rep.verdict, rep.detail = UNKNOWN, f"prover {res.verdict} ({res.reason}); not tested: random testing " \
+            f"runs the code as Ghidra reads it" + ("" if misread == res.reason else f" ({misread})")
+        return Check(True)
     phase("fuzz")
     fz = pair.fuzz(ctx.options.fuzz_tested)
     rep.fuzz = fz.to_dict()

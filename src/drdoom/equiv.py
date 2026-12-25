@@ -269,7 +269,7 @@ from dataclasses import dataclass, field
 
 import z3
 
-from drdoom import contract, replayable
+from drdoom import contract, decode_check, replayable
 from drdoom.arch import Arch
 from drdoom.symex import (BACKSTOP_MS, CLOBBER, CLOBBER2, ENTRY, FRESULT, OP, RESULT2, SET, SRET_PTR, STACK_ABOVE,
                           STACK_FLOOR, STATIC_CHAIN, STATIC_CHAIN_REG, Executor, Inputs, LoopFound, PathResult,
@@ -1703,6 +1703,13 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             break                       # the query would be too big for the solver: unroll less
         chosen = (k, ex_a, ex_b, paths_a, paths_b, named)
     k, ex_a, ex_b, paths_a, paths_b, named = chosen
+    # A1 (SLEIGH's semantics) says nothing about bytes the CPU won't run: SLEIGH lifts some encodings the
+    # CPU rejects (VEX with reserved bits, FF /7 as INC, arm64 reserved logical immediates; red team F6, F7).
+    # Every instruction either version's paths lifted is cross-checked against LLVM's decoder, in one call.
+    bad_a, bad_b = decode_check.check_programs([ex_a.p, ex_b.p])
+    for who, bad in (("the original", bad_a), ("the recovered C's build", bad_b)):
+        if bad:
+            return Result(UNSUPPORTED, decode_check.reason(bad, who), seconds=time.monotonic() - t0)
     # Either version's entry, as a call target: B's own code is placed symbolically (A16), so a pointer to it
     # that B builds or reads from its own data is entry + own_text_shift.
     entries_a = [z3.BitVecVal(a.base, 64), z3.BitVecVal(b.base, 64)]
@@ -1753,6 +1760,12 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             # No bound for the original either way: the query at the rung's own bound, smaller, can still find a
             # counterexample (and its UNKNOWN reads the same).
             ex_b, paths_b, k_b, orig_bound = rung
+        if k_b != k:
+            # The recovered C unrolled further lifts code of its own: cross-checked like the first run's.
+            bad = decode_check.check_programs([ex_b.p])[0]
+            if bad:
+                return Result(UNSUPPORTED, decode_check.reason(bad, "the recovered C's build"),
+                              seconds=time.monotonic() - t0)
     cuts = ex_a.cuts + ex_b.cuts
     facts = list(dict.fromkeys(line for t in sorted(ex_a.noreturn_targets | ex_b.noreturn_targets)
                                for line in ends.why(t)))

@@ -3016,7 +3016,7 @@ _RED_ZONE = {"x86_64": 128}
 
 
 def convention_breaks(arch: Arch, code: bytes, base: int, regs: dict | None = None,
-                       stack_args: bool | None = None) -> list[str]:
+                       stack_args: bool | None = None, misread: list | None = None) -> list[str]:
     """What a callee's code does, from its entry up to its first branch, call or return, that a function
     following the C calling convention never does (main review 5, F6; LLVM's machine outliner makes such
     fragments: OUTLINED_FUNCTION_N): loses the entry value of a callee-saved register (changes it while no
@@ -3034,7 +3034,10 @@ def convention_breaks(arch: Arch, code: bytes, base: int, regs: dict | None = No
     it; a store through an sp-derived address whose offset is not known forgets every slot. A load from a slot
     brings the value back, so `pop` into another register moves the entry value there and does not restore the
     register it came from. At a call, slots below sp are forgotten (the callee may write them); at a return,
-    every callee-saved register must hold its own entry value."""
+    every callee-saved register must hold its own entry value.
+
+    misread: if given, gets decode_check's problems with the instructions the scan read (code LLVM decodes
+    otherwise can hide a break: decode-check-review.md F2)."""
     regs = regs or register_table(arch)
     prog = Program(arch, code, base)
     sp = regs[arch.sp]
@@ -3192,4 +3195,7 @@ def convention_breaks(arch: Arch, code: bytes, base: int, regs: dict | None = No
         for kk in [kk for kk in wild if kk[0] == "unique"]:
             wild.discard(kk)
         addr += insn.length
+    if misread is not None:
+        from drdoom import decode_check
+        misread.extend(decode_check.check_programs([prog])[0])
     return out

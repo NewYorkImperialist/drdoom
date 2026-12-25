@@ -21,7 +21,7 @@ import functools
 import random
 from dataclasses import dataclass, field
 
-from drdoom import abi_facts, binfmt, build, contract, equiv, noreturn, placement, replay
+from drdoom import abi_facts, binfmt, build, contract, decode_check, equiv, noreturn, placement, replay
 from drdoom.arch import Arch
 from drdoom.scribe import shown_name
 from drdoom.symex import Signature
@@ -375,9 +375,16 @@ class Pair:
             except Exception:  # noqa: BLE001 - bytes the image can't give: nothing to scan
                 body = b""
             from drdoom.symex import convention_breaks
-            breaks = convention_breaks(self.arch, body, addr, stack_args=self._stack_args(addr)) if body else []
-            if breaks:
-                who = shown_name(fn.name, addr) if fn is not None else f"at {addr:#x}"
+            misread: list = []
+            breaks = convention_breaks(self.arch, body, addr, stack_args=self._stack_args(addr),
+                                       misread=misread) if body else []
+            who = shown_name(fn.name, addr) if fn is not None else f"at {addr:#x}"
+            if misread:
+                # The scan reads the callee's code as SLEIGH does: on bytes LLVM decodes otherwise it may miss
+                # a break (a doubled 0x66 hiding `mov eax, ebx` in an immediate: decode-check-review.md F2).
+                why = (f"the callee {who} may not be the C function the prover assumes, as its code may not be "
+                       f"read as the CPU runs it: {decode_check.reason(misread)}")
+            elif breaks:
                 kind = " (a fragment LLVM's machine outliner made)" if fn is not None and "OUTLINED_FUNCTION" in fn.name else ""
                 why = (f"the callee {who}{kind} breaks the C calling convention the prover assumes of every "
                        f"callee: it {breaks[0]}")
@@ -455,11 +462,18 @@ class Pair:
                 self._borrow_uncached = True
                 return None
             frame = {"lines": [], "cond": False}
-            self._borrow_frames.append((addr, frame))
-            try:
-                out, kept = self._borrow_check(addr, code, parts, sig, nargs, csig, limits, kept_ok, junk)
-            finally:
-                self._borrow_frames.pop()
+            # A function entry is trusted under A17 where the refuter can't decide, which may be before its runs
+            # lift all of it: its whole code (cold parts too) is cross-checked with LLVM's decoder first, in a
+            # linear sweep (borrow_ni.check checks what its runs lifted, which is all a non-entry is accepted on).
+            misread = decode_check.check(self.arch, code, addr, parts=parts) if entry else []
+            if misread:
+                out, kept = borrow_ni.Outcome(borrow_ni.DEPENDS, decode_check.reason(misread)), False
+            else:
+                self._borrow_frames.append((addr, frame))
+                try:
+                    out, kept = self._borrow_check(addr, code, parts, sig, nargs, csig, limits, kept_ok, junk)
+                finally:
+                    self._borrow_frames.pop()
             # The A17 lines this answer rests on: the target's own (a function entry the refuter could not
             # settle) and those of the targets its own tail calls reach (reviewer F2: a wrapper `jmp T` around
             # a T taken under A17 is exact itself, but rests on A17 for T).
@@ -480,6 +494,11 @@ class Pair:
         out, kept, lines = hit
         if kept:
             self._rax_kept.add(addr)    # compared at the tail call (equiv.check's tail_rax)
+        if out.verdict == borrow_ni.DEPENDS and out.why.startswith(decode_check.REASON):
+            # The check reads the code as SLEIGH does: on bytes LLVM decodes otherwise it may miss a use (a doubled
+            # 0x66 that writes only ax where SLEIGH writes eax: decode-check-review.md F2).
+            return (f"the jump to {addr:#x} is taken for a tail call, but the code there may not be read as the CPU "
+                    f"runs it, so what it uses of its jumper's state is not known: {out.why}")
         if out.verdict == borrow_ni.DEPENDS:
             return (f"the jump to {addr:#x} is taken for a tail call, but the code there is not a C function of what "
                     f"a call passes: {out.why}; the prover does not compare that")
