@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from drdoom import abi_facts, binfmt, build, contract, decode_check, equiv, noreturn, placement, replay
 from drdoom.arch import Arch
 from drdoom.scribe import shown_name
-from drdoom.symex import UNKNOWN_DEPTH, Signature, noreturn_jump_leftovers
+from drdoom.symex import UNKNOWN_DEPTH, Signature, apple_stack_args_differ, noreturn_jump_leftovers
 
 
 # Differential testing alone (no proof) gives TESTED only with at least this many conclusive runs; fewer is
@@ -345,7 +345,7 @@ class Pair:
                    if twice else self.call_refusal(addr, False, junk, depth) if nr_call
                    else self.call_refusal(addr, jump, junk))
             csig = self.callee_sigs.get(addr)
-            if not why and csig is not None and len(csig.arg_bytes) > len(self.arch.arg_regs) and \
+            if not why and csig is not None and apple_stack_args_differ(self.arch, csig) and \
                     contract.abi_of(self.original) == contract.APPLE_ARM64:
                 # As the prover refuses it (symex._call_args): testing reads declared stack arguments from 8-byte
                 # slots, where Apple arm64 packs them (red team residuals F3).

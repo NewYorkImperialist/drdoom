@@ -970,6 +970,14 @@ def args_by_signature(arch: Arch, sig: Signature | None, regs, al, load) -> list
     return out
 
 
+def apple_stack_args_differ(arch: Arch, sig: Signature) -> bool:
+    """Whether Apple arm64's layout of `sig`'s stack arguments (each at its natural size and alignment) can differ
+    from the 8-byte slots args_by_signature reads (red team residuals F3): a stack argument other than an 8-byte
+    integer (narrower, wider, or a float or vector anywhere in the signature). All 8-byte integers: the same."""
+    extra = sig.arg_bytes[len(arch.arg_regs):]
+    return bool(extra) and (sig.has_float or any(w != 8 for w in extra))
+
+
 def site_register_count(arch: Arch, sig: Signature) -> int:
     """How many argument registers `sig` declares (all of them for a variadic callee)."""
     return len(arch.arg_regs) if sig.variadic else min(len(sig.arg_bytes), len(arch.arg_regs))
@@ -1938,11 +1946,11 @@ class Executor:
 
     def _call_args(self, st: State, target: z3.BitVecRef, site: Signature | None = None) -> list[z3.BitVecRef]:
         sig = self._callee_sig(simplify(target)) or site
-        if self.apple and self.arch.name == "aarch64" and sig is not None \
-                and len(sig.arg_bytes) > len(self.arch.arg_regs):
+        if self.apple and self.arch.name == "aarch64" and sig is not None and apple_stack_args_differ(self.arch, sig):
             # Apple arm64 packs named stack arguments at their natural size and alignment (an int at [sp], the
             # next at [sp+4]); args_by_signature reads 8-byte slots, which would compare the wrong bytes there
-            # (red team residuals F3). Refused, as build.apple_abi_problem refuses such calls in the C.
+            # (red team residuals F3). Refused, as build.apple_abi_problem refuses such calls in the C. Stack
+            # arguments that are all 8-byte integers sit in 8-byte slots under both layouts, so those stay.
             t = simplify(target)
             who = f"{t.as_long():#x}" if z3.is_bv_value(t) else "a function pointer"
             raise Unsupported(f"a call to {who} whose signature passes arguments on the stack, which Apple arm64 "
