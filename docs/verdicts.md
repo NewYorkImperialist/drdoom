@@ -65,7 +65,13 @@ within the bound. For a strlen-like loop with K = 8, that means every string of
 up to 8 characters. If unrolling makes too many paths (vectorized loops do), K
 is halved and the check retried, and the verdict reports the K that was used.
 A loop with a fixed trip count that always ends within the bound has no cut
-paths, and gets a full PROVEN.
+paths, and gets a full PROVEN. So does a longer one whose trip count the path
+already fixes (a constant, or one the path's earlier branches pin), up to 256
+trips: a path that makes no decision on its inputs between two visits of an
+instruction is followed past the bound instead of cut, which adds steps but no
+paths (zlib's init_block clears tables in loops of 143, 15 and 10 trips). If
+following such loops makes the run too big, or reaches code the prover
+refuses, the bound is run again cutting them, as before.
 
 BOUNDED functions are also fuzzed. A difference on inputs past the bound is a
 real counterexample and goes back to Claude for repair. A difference on inputs

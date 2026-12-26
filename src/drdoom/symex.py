@@ -61,6 +61,11 @@ class ReservedRead(Unsupported):
     """A read of Apple's reserved x18 (Executor._step): borrow_ni counts it as a read of a leftover."""
 
 
+# How many times a path may enter one instruction in a loop whose trip count it already fixes (no symbolic
+# decision between two entries): past the loop bound, up to this many (Executor._goto). The step limit still holds.
+CONCRETE_TRIPS = 257
+
+
 class LoopFound(Exception):
     """The function contains a loop (Phase 0 proves loop-free code only)."""
 
@@ -857,6 +862,11 @@ class State:
     trace: list[int]
     visited: dict[int, int]             # instruction address -> times entered on this path
     cut: bool = False                   # went past the loop bound: this path is left out of the proof
+    # Symbolic decisions so far (forks: both states count the one that split them), and their count at each
+    # instruction's last entry: a loop that makes none between two entries runs a trip count the path already
+    # fixes, and is followed past the loop bound (Executor._goto, CONCRETE_TRIPS).
+    forks: int = 0
+    fork_at: dict = field(default_factory=dict)
     ro_faults: list[tuple[z3.BoolRef, int]] = field(default_factory=list)   # as PathResult
     frame_visible: bool = False         # a callee was given a pointer into the frame (it may have kept it)
     # Ids of terms that may hold an address in this function's frame although they are not computed from
@@ -888,13 +898,14 @@ class State:
     lazy_clobber: int | None = None     # the last call's index: Executor._unset_byte
 
     def fork(self) -> "State":
+        self.forks += 1
         return State(dict(self.regs), dict(self.uniq), self.mem, self.addr, self.idx,
                      list(self.cond), list(self.events), list(self.trace), dict(self.visited),
                      ro_faults=list(self.ro_faults), frame_visible=self.frame_visible, tainted=self.tainted,
                      entry_regs_at=self.entry_regs_at, exact_access=self.exact_access,
                      clobbers=dict(self.clobbers), accesses=list(self.accesses), fops=self.fops,
                      fsegs=self.fsegs, returns=self.returns, pac_saved=self.pac_saved,
-                     lazy_clobber=self.lazy_clobber)
+                     lazy_clobber=self.lazy_clobber, forks=self.forks, fork_at=dict(self.fork_at))
 
 
 @dataclass
@@ -1145,6 +1156,11 @@ class Executor:
     # How far below inputs.sp0 the code is entered (borrow_ni.check of a target reached by a call: its caller's
     # frame lies between). 0 for a function proven on its own.
     entry_depth = 0
+    # Most entries of one instruction a path that fixes its trip count is followed to past the loop bound
+    # (_goto; 0: cut at the bound as any other), and whether a path of this run was (equiv.check runs the bound
+    # again without it when this run ends too big: following such loops never costs a verdict the cut gave).
+    concrete_trips = CONCRETE_TRIPS
+    extended = False
     # Code borrow_ni's check entered by a call `called_depth` bytes below sp0 (None: not entered by a call): a jump
     # from it to code that never returns passes that on (review-call-noreturn N2's finding 4: at depth 0 it was lost).
     called_depth: int | None = None
@@ -1515,12 +1531,19 @@ class Executor:
             self.looped = True
             if not self.loop_bound:
                 raise LoopFound(f"back edge to {addr:#x}")
+            # Past the bound, a path that made no symbolic decision since it last entered `addr` goes on (up to
+            # CONCRETE_TRIPS entries): its trip count is already fixed (a constant, or one its path condition
+            # pins), so following it adds steps, not paths, and covers inputs the cut would leave out (coverage
+            # gap G3: init_block's loops of 143, 15 and 10 trips). Not at the entry: an unrolled self-call.
             if n > self.loop_bound:
-                st.cut = True
-                return
+                if not (addr != self.p.base and n < self.concrete_trips and st.fork_at.get(addr) == st.forks):
+                    st.cut = True
+                    return
+                self.extended = True
         st.addr, st.idx = addr, 0
         st.uniq = {}
         st.visited[addr] = n + 1
+        st.fork_at[addr] = st.forks
         st.trace.append(addr)
 
     # ---- one P-code op

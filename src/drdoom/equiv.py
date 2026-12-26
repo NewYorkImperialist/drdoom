@@ -1694,32 +1694,44 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     chosen, rung_backstop = None, False
     for k in reversed(rungs):
         two = sig.ret_bytes > 8 and not sig.sret
-        ex_a = _Executor(Program(arch, a.code, a.base, a.parts), inputs, "A", callee_sigs, assume=base,
-                         loop_bound=k, ret_two_regs=two, call_refusal=call_refusal, ends=ends,
-                         self_sig=me, self_target=a.base, self_mode=self_mode, apple=apple)
-        ex_b = None
-        try:
+        # Loops whose trip count a path fixes are followed past the bound (symex CONCRETE_TRIPS, coverage gap G3);
+        # if that makes the run end UNSUPPORTED (too big, or code the cut never reached), the bound is run
+        # again cutting them, as before: following them can only add verdicts.
+        for trips in (_Executor.concrete_trips, 0):
+            ex_a = _Executor(Program(arch, a.code, a.base, a.parts), inputs, "A", callee_sigs, assume=base,
+                             loop_bound=k, ret_two_regs=two, call_refusal=call_refusal, ends=ends,
+                             self_sig=me, self_target=a.base, self_mode=self_mode, apple=apple)
+            ex_a.concrete_trips = trips
+            ex_b = None
+            failed = None
             try:
-                paths_a = ex_a.run()
-                reads = original_reads(arch, inputs, paths_a, ex_a.cuts, a.base)
-                if me is not None and self_mode == "call":
-                    reads = reads & _self_a3(arch, me)
-                named = named_assumptions(arch, inputs, images, reads)
-                assume = [f for _, f in named]
-                ex_b = _Executor(Program(arch, b.code, b.base, b.parts), inputs, "B", callee_sigs, assume=assume,
-                                 loop_bound=k, ret_two_regs=two, site_sigs=site_sigs, call_refusal=call_refusal,
-                                 ends=ends, self_sig=me, self_target=a.base, self_mode=self_mode,
-                                 placement=placement, apple=apple)
-                paths_b = ex_b.run()
-            finally:
-                rung_backstop = rung_backstop or ex_a.backstop or (ex_b is not None and ex_b.backstop)
-        except LoopFound as e:
-            return Result(LOOP, str(e), seconds=time.monotonic() - t0)
-        except Unsupported as e:
+                try:
+                    paths_a = ex_a.run()
+                    reads = original_reads(arch, inputs, paths_a, ex_a.cuts, a.base)
+                    if me is not None and self_mode == "call":
+                        reads = reads & _self_a3(arch, me)
+                    named = named_assumptions(arch, inputs, images, reads)
+                    assume = [f for _, f in named]
+                    ex_b = _Executor(Program(arch, b.code, b.base, b.parts), inputs, "B", callee_sigs,
+                                     assume=assume, loop_bound=k, ret_two_regs=two, site_sigs=site_sigs,
+                                     call_refusal=call_refusal, ends=ends, self_sig=me, self_target=a.base,
+                                     self_mode=self_mode, placement=placement, apple=apple)
+                    ex_b.concrete_trips = trips
+                    paths_b = ex_b.run()
+                finally:
+                    rung_backstop = rung_backstop or ex_a.backstop or (ex_b is not None and ex_b.backstop)
+            except LoopFound as e:
+                return Result(LOOP, str(e), seconds=time.monotonic() - t0)
+            except Unsupported as e:
+                if trips and (ex_a.extended or (ex_b is not None and ex_b.extended)):
+                    continue
+                failed = e
+            break
+        if failed is not None:
             looped = ex_a.looped or (ex_b is not None and ex_b.looped)
-            if chosen is not None and looped and ("paths" in str(e) or "step limit" in str(e)):
+            if chosen is not None and looped and ("paths" in str(failed) or "step limit" in str(failed)):
                 break                   # too big: the previous bound is the answer
-            return Result(UNSUPPORTED, str(e), seconds=time.monotonic() - t0, backstop=rung_backstop)
+            return Result(UNSUPPORTED, str(failed), seconds=time.monotonic() - t0, backstop=rung_backstop)
         if not ex_a.cuts and not ex_b.cuts:
             chosen = (k, ex_a, ex_b, paths_a, paths_b, named)
             break                       # nothing reached the bound: every larger K explores these same paths
@@ -1772,6 +1784,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                               loop_bound=kb2, ret_two_regs=sig.ret_bytes > 8 and not sig.sret, site_sigs=site_sigs,
                               call_refusal=call_refusal, ends=ends, self_sig=me, self_target=a.base,
                               self_mode=self_mode, placement=placement, apple=apple)
+            ex_b2.concrete_trips = ex_b.concrete_trips
             try:
                 paths_b2 = ex_b2.run()
             except (Unsupported, LoopFound):

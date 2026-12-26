@@ -223,6 +223,7 @@ def _executor(second: bool, deadline: float, path_work: int, left: dict[int, str
         opaque = 0
         entry_depth = depth or 0
         called_depth = depth
+        concrete_trips = 0          # cut at the loop bound like any loop (symex CONCRETE_TRIPS: main proofs only)
 
         def _indirect(self, st, insn, target, tail):
             if code_end is not None and tail and self._moved is None:
