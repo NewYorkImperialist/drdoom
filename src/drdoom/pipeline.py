@@ -1090,7 +1090,14 @@ def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Rec
             if bigger is not None:
                 relaxed = bigger
                 continue
-            return Proof(r, p, full=r1)   # differs even where the declared types count
+            # Differs even where the declared types count. The counterexample shown is one that replays: when
+            # this pass's doesn't (an artifact of the model) but the strict pass's inputs show a difference
+            # here too, under the declared types, those are shown instead (coverage gap G14).
+            if r.counterexample is None or p.replay_report(r.counterexample).diffs:
+                return Proof(r, p, full=r1)
+            if r1.counterexample is not None and p.replay_report(r1.counterexample).diffs:
+                return Proof(r1, p, full=r1)
+            return Proof(r, p, full=r1)
         return Proof(r, pair(True, True), full=r1)
 
 
