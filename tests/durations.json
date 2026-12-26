@@ -13,6 +13,7 @@
  "tests/test_holes_u3.py": 687,
  "tests/test_indirect_calls.py": 213,
  "tests/test_ipra.py": 154,
+ "tests/test_lint_header.py": 60,
  "tests/test_loops.py": 422,
  "tests/test_main_review5.py": 69,
  "tests/test_mcp_ux.py": 225,

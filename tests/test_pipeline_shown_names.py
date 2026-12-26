@@ -64,6 +64,7 @@ def test_arm64_literal_text_names_a_data_symbol_plainly(monkeypatch):
     monkeypatch.setattr(pipeline.retuse, "placed_constants",
                         lambda arch, base, code, moving=(), split=False, used=False:
                         _placed((set(), {addr}) if base == 0 else ({addr}, set()), split))
+    monkeypatch.setattr(pipeline.retuse, "placed_observations", lambda arch, start, code, moving=(): set())
     probs = pipeline.address_literal_problems(img, 0x1000, b"", "x", SimpleNamespace(base=0, code=b""))
     assert probs and all(clean(p) for p in probs) and f"DAT_{addr:x}" in probs[0]
 

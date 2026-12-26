@@ -982,3 +982,121 @@ def moved_constants(arch: Arch, start: int, code: bytes, moved: bytes, by: int,
     lifter = _Lifter(arch)
     here, there = _code_values(lifter, start, code, used=used), _code_values(lifter, start, moved, used=used)
     return here & there, {v for v in here if (v + by) & FULL in there}
+
+
+# =========================================================================== values where they are seen
+
+def _observed(lifter: _Lifter, start: int, code: bytes) -> tuple[dict[tuple, int], dict[int, int]]:
+    """Values the code at `start` returns, passes to a call and accesses memory at, where a straight-line
+    sweep knows them from constants alone: ({(offset of the instruction, kind, register or index): value},
+    {offset of a call: its target}). kind is "ret" (the return register at a return), "arg" (each integer
+    argument register at a direct call, or a jump out of the code: a tail call) or "mem" (a load's or store's
+    address). Folds like `_code_values` (COPY/extension/ADD/SUB/OR/AND/XOR/shift-left, plus `x ^ x` and
+    `x - x` = 0), but forgets every register where another path may join (a branch target in the code, the
+    instruction after a return or jump) and after a call, so a value is reported only where this code itself
+    just computed it on the way to that use."""
+    end = start + len(code)
+    insns = list(lifter.insns(CodeRange(start, code)))
+    joins = set()
+    for _, _, ops in insns:
+        for op in ops:
+            if op.opcode in (_OP.BRANCH, _OP.CBRANCH) and op.inputs[0].space.name == "ram":
+                joins.add(op.inputs[0].offset)
+    regs = [(r, lifter.ctx.registers[r]) for r in lifter.arch.arg_regs]
+    ret_name = lifter.arch.ret_reg
+    ret = lifter.ctx.registers[ret_name]
+    known: dict[tuple[str, int, int], int] = {}
+
+    def value(sp: str, off: int, size: int) -> int | None:
+        if sp == "const":
+            return off & FULL
+        for (s, o, n), v in known.items():
+            if s == sp and o <= off and off + size <= o + n:
+                return (v >> (8 * (off - o))) & _low(8 * size)
+        return None
+
+    def val(vn) -> int | None:
+        return value(vn.space.name, vn.offset, vn.size)
+
+    seen: dict[tuple, int] = {}
+    targets: dict[int, int] = {}
+    cut = False                                  # the previous instruction did not fall through
+    for addr, _, ops in insns:
+        if cut or addr in joins:
+            known.clear()
+        cut = False
+        for k in [k for k in known if k[0] == "unique"]:
+            del known[k]
+        site = addr - start
+        n_mem = 0
+        for op in ops:
+            if op.opcode in (_OP.LOAD, _OP.STORE):
+                v = val(op.inputs[1])
+                if v is not None:
+                    seen[(site, "mem", n_mem)] = v
+                n_mem += 1
+            tail = (op.opcode == _OP.BRANCH and op.inputs[0].space.name == "ram"
+                    and not start <= op.inputs[0].offset < end)
+            if op.opcode == _OP.CALL or tail:
+                targets[site] = op.inputs[0].offset
+                for name, r in regs:
+                    v = value("register", r.offset, r.size)
+                    if v is not None:
+                        seen[(site, "arg", name)] = v
+            if op.opcode == _OP.RETURN:
+                v = value("register", ret.offset, ret.size)
+                if v is not None:
+                    seen[(site, "ret", ret_name)] = v
+            if op.opcode in (_OP.CALL, _OP.CALLIND):
+                known.clear()                    # what the callee leaves is unknown
+            if op.opcode in (_OP.BRANCH, _OP.BRANCHIND, _OP.RETURN):
+                cut = True
+            out = op.output
+            if out is None or out.space.name not in ("register", "unique"):
+                continue
+            key = (out.space.name, out.offset, out.size)
+            ins = [val(vn) for vn in op.inputs]
+            v = None
+            if _zero_idiom(op) and op.opcode in (_OP.INT_XOR, _OP.INT_SUB):
+                v = 0
+            elif op.opcode in (_OP.COPY, _OP.INT_ZEXT) and ins and ins[0] is not None:
+                v = ins[0]
+            elif op.opcode in _FOLD and len(ins) == 2 and None not in ins:
+                v = _FOLD[op.opcode](*ins)
+            for k in [k for k in known if k[0] == key[0] and k[1] < key[1] + key[2] and key[1] < k[1] + k[2]]:
+                del known[k]
+            if v is not None:
+                known[key] = v & _low(8 * out.size)
+    return seen, targets
+
+
+def _classify(here: tuple[dict, dict], there: tuple[dict, dict], by: int) -> set[tuple[tuple, int, bool]]:
+    """{(where, value, moves)} from two sweeps of one code placed `by` apart (or with the symbols it
+    references `by` apart): where = ("ret",), ("arg", call target in the first, register) or ("mem",);
+    moves = the value is `by` higher in the second (computed relative to the code or those symbols), else
+    the same in both (a number). Values that differ otherwise are left out."""
+    (seen, targets), (seen2, _) = here, there
+    out = set()
+    for key, v in seen.items():
+        w = seen2.get(key)
+        if w is None or w not in (v, (v + by) & FULL):
+            continue
+        site, kind, reg = key
+        where = ("arg", targets.get(site), reg) if kind == "arg" else (kind,)
+        out.add((where, v, w != v))
+    return out
+
+
+def placed_observations(arch: Arch, start: int, code: bytes, moving=()) -> set[tuple[tuple, int, bool]]:
+    """`_classify` of what the code at `start` returns, passes to calls and accesses memory at (`_observed`),
+    lifted where it is and `_SHIFT` higher, as `placed_constants`; `moving` as there."""
+    lifter = _Lifter(arch)
+    return _classify(_observed(lifter, start, code),
+                     _observed(lifter, start + _SHIFT, _moved(code, start, moving)), _SHIFT)
+
+
+def moved_observations(arch: Arch, start: int, code: bytes, moved: bytes, by: int) -> set[tuple[tuple, int, bool]]:
+    """The same for code linked twice at `start`, the second time with the symbols it references `by` higher
+    (`moved_constants`)."""
+    lifter = _Lifter(arch)
+    return _classify(_observed(lifter, start, code), _observed(lifter, start, moved), by)

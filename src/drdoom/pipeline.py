@@ -1271,6 +1271,54 @@ def address_literal_problems(image: binfmt.Image, entry: int, code: bytes, c_sou
             f"<strings>, or call the function by its listed callee name) and index or offset from it.")
     # The same for the words of the C's own read-only data, where the image can move (placement.py).
     problems += placement.own_rodata_problems(image, rec, orig_abs, orig_rel, orig_split, names, starts, seen)
+    if pic and not getattr(image, "fixed", False):
+        problems += _small_address_problems(image, entry, code, rec, moved, names, starts, seen)
+    return problems
+
+
+def _small_address_problems(image, entry, code, rec, moved, names, starts, seen) -> list[str]:
+    """Addresses below 0x1000 written as numbers (red team P2), where the image can move.
+
+    The checks above skip values below 0x1000: as numbers they are everywhere (0, 1, sizes, offsets, NULL).
+    But a Mach-O dylib or ELF shared object is linked at 0, and there 0..0xfff is its own header:
+    `&__dso_handle` (C++ `__cxa_atexit`, Swift `#dsohandle`), `__mh_dylib_header`, `__ehdr_start`, early
+    read-only data; at the link address they equal 0, 0x20, ..., so `return 0;` for `return &__dso_handle;`
+    holds in the proof and is wrong once the loader places the library elsewhere. A small value counts only
+    where the two codes meet, value by value: the original returns it, passes it in an argument register to
+    a call to the same target, or accesses memory at it, computed relative to its own code (it moves with
+    the image), never as a number there; and at that same kind of place the recompiled code has the same
+    value as a plain number, never relative to the original's symbols (retuse.placed_observations: a
+    straight-line sweep that forgets every register at a join and after a call). Ordinary code's small
+    numbers have no such counterpart: the original does not compute a NULL, a size or an offset relative to
+    its own address, and only addresses of an image linked near 0 are small."""
+    arch = image.arch
+    orig = set()
+    for start, part in ((entry, code), *_cold_parts(image, entry)):
+        part_moving = [(a, n) for a, n in getattr(image, "moving", ()) if start <= a < start + len(part)]
+        orig |= retuse.placed_observations(arch, start, part, part_moving)
+    if not any(v < 0x1000 and moves for _, v, moves in orig):
+        return []
+    rec_obs = (retuse.moved_observations(arch, rec.base, rec.code, moved, build.MOVED) if moved is not None
+               else retuse.placed_observations(arch, rec.base, rec.code))
+    problems = []
+    said = {"ret": "returns", "arg": "passes", "mem": "accesses memory at"}
+    for where, v, moves in sorted(rec_obs, key=lambda t: (t[1], repr(t[0]))):
+        if (moves or v >= 0x1000 or v in seen or (where, v, True) in rec_obs
+                or (where, v, True) not in orig or (where, v, False) in orig):
+            continue
+        seen.add(v)
+        i = bisect.bisect_right(starts, v) - 1
+        sym = names[starts[i]] if i >= 0 else ""
+        at = (f"`{sym}`" if sym and starts[i] == v else f"`{sym}` + {v - starts[i]:#x}" if sym else
+              "an address in the original binary (its low addresses hold the header: `__dso_handle`, "
+              "`__ehdr_start`)")
+        how = said[where[0]] + (f" (in {where[2]})" if where[0] == "arg" else "")
+        problems.append(
+            f"the C {how} {v:#x} as a plain number where the original computes {build._printable(at)[:80]} "
+            f"there, relative to its own code. The binary is linked at 0, so the two are equal only where the "
+            f"proof runs it (its link address); loaded elsewhere the original's value moves and the number does "
+            f"not. Name the symbol instead (declare it extern, e.g. `extern char __dso_handle;` and "
+            f"`&__dso_handle`), as the original does.")
     return problems
 
 
