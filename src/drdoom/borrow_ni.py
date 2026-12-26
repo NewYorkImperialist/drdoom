@@ -464,6 +464,17 @@ class _Differ(equiv.Differ):
         return out
 
     def _frame_parts(self, k, ea, eb):
+        if ea.frame is not None and eb.frame is not None and ea.frame[0] == eb.frame[0] and \
+                ea.frame[2] != eb.frame[2]:
+            # equiv.Differ calls the whole frame different when the two versions keep callee-saved registers in
+            # different slots (a register-save layout difference between two programs, which no counterexample
+            # can show). Here both runs run the same code, and the slots are found by content (symex
+            # _visible_frame: bytes of the entry register symbols): the second run's leftover registers are fresh
+            # symbols of their own, so its saved slots are never found and the sets differ for every frame that
+            # saves one, at a call that compares none (compiled C's `push rbx` before handing vdprintf a va_list
+            # into the frame). The sets only name differences; every byte of the frame is still compared below,
+            # and a saved register's bytes are left out only by a refuter, under A17, as for any frame.
+            eb = dataclasses.replace(eb, frame=(eb.frame[0], eb.frame[1], ea.frame[2]))
         out = super()._frame_parts(k, ea, eb)
         if not self._refuting or ea.frame is None or eb.frame is None:
             return out

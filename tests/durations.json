@@ -3,6 +3,7 @@
  "tests/test_apple_abi.py": 217,
  "tests/test_binfmt_elf.py": 197,
  "tests/test_budgets.py": 123,
+ "tests/test_call_noreturn_varargs.py": 106,
  "tests/test_call_site_signatures.py": 154,
  "tests/test_decode_check_hook.py": 175,
  "tests/test_float_pairs.py": 160,
