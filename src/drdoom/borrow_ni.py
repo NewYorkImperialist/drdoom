@@ -437,10 +437,17 @@ class _Differ(equiv.Differ):
         out = super()._stack_parts(k, ea, eb)
         if not self._refuting or eb.stack_at is None:
             return out
-        for t in self.twins[n:]:
-            if t.key != "stack":
-                continue
-            slot = int(t.detail.split("stack slot ", 1)[1].split(" ", 1)[0])
+        # The same for a slot compared outright (the target passes on its own last argument register, by the
+        # signature it is checked with, so the callee may take stack arguments): a slot holding only stale window
+        # bytes or the jumper's RAX untouched (clang's `push rax` that realigns the stack: deflateReset's, coverage
+        # gap G8) is left out, any other value is still counted.
+        undeclared = [(w, c) for w, c in out if w.startswith(f"call {k} stack argument ") and w.endswith(" (undeclared)")]
+        slots = [(w, int(w.split("stack argument ", 1)[1].split(" ", 1)[0]), c) for w, c in undeclared]
+        slots += [(t.detail, int(t.detail.split("stack slot ", 1)[1].split(" ", 1)[0]), None)
+                  for t in self.twins[n:] if t.key == "stack"]
+        out = [(w, c) for w, c in out if not any(w is u for u, _ in undeclared)]
+        for name, slot, whole in slots:
+            compared = whole is not None
             diffs = []
             kinds = []
             reloc = self._relocated(ea.mem.load(simplify(ea.stack_at + 8 * slot), 8),
@@ -458,9 +465,12 @@ class _Differ(equiv.Differ):
                 else:
                     kinds.append(stale)
             if kinds and not diffs:
-                self.reasons[t.detail] = "; ".join(dict.fromkeys(self._reason(k_) for k_ in kinds))
+                if compared:
+                    self.dropped.append((name, whole))
+                self.reasons[name] = "; ".join(dict.fromkeys(self._reason(k_) for k_ in kinds))
             if diffs:
-                out.append((f"call {k} stack slot {slot} above the stack pointer (a value handed on there)",
+                out.append((name if compared else
+                            f"call {k} stack slot {slot} above the stack pointer (a value handed on there)",
                             z3.Or(*diffs)))
         return out
 
