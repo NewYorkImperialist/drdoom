@@ -197,13 +197,18 @@ Assumptions (part of the trusted base, recorded in every certificate):
       jumper's stack window, the callee-saved registers, the stack pointer and the return address (and, on
       x86-64, the direction flag), never on what the jumper left in other registers, in the flags or in its
       dead stack frame. (At a jump to code that never returns the callee-saved registers and the return address
-      are not compared, A12, so there the target depends on them no more than on any other leftover.)
+      are not compared, A12, so there the target depends on them no more than on any other leftover.) The same
+      goes for a call to code in the binary that never returns (A12), whether or not a symbol names it (a
+      compiler calls only function entries): it depends on its caller's callee-saved registers, return address
+      and stack frame no more than on any other leftover.
       drdoom/borrow_ni.py first runs the target twice, with a small budget (its loop bound 1, 20000 steps, 32
       paths, 20M z3 units, a 120 s backstop), from entry states that agree on all that and differ in everything
       else: a tail call whose two runs can differ is refused; one where that check ends with no answer, or
       leaves out paths past its bound, frame bytes no run wrote or where an indirect jump lands in its own code,
       rests on this assumption, as does one whose runs differ only through the bits of an argument register
-      above its declared argument. A jump to other code in the binary is proven by that check, with nothing
+      above its declared argument, or (at a call) only through its caller's frame, which the call compares
+      where a pointer to it or a stack argument is passed, or one whose caller's frame has no known size. A
+      jump to other code in the binary is proven by that check, with nothing
       left out and within a larger budget, or refused.
   A18. (Stated only in a proof that uses it, with no label; its certificate header names each function.) An
       imported function whose name is on noreturn.py's list of library functions declared noreturn
@@ -2149,11 +2154,21 @@ def a17_assumes_line(line: str) -> str:
     return "A17: " + " ".join(line.split())
 
 
+# In an A17 line (verify.Pair._borrow_refusal), after the target's hash: the target is reached by a call to code
+# that never returns, not by a jump (red team residuals F1).
+A17_CALLED = "; reached by a call, never returns"
+
+
 def tail_entry_label(tails: list[str]) -> str:
     """The label of a proof that rests on A17 (Result.relaxed), naming the targets (the text before " at 0x"
     in each line)."""
     who = [ln.split(" at 0x", 1)[0] for ln in tails]
     one = len(who) == 1
+    if any(A17_CALLED in ln for ln in tails):
+        return (f"the function{'' if one else 's'} it reaches by a tail call or by a call that never returns "
+                f"({', '.join(who)}) read{'s' if one else ''} only what a call passes {'it' if one else 'them'}, as "
+                "a C function does (assumption A17), not what its caller left in other registers, in the flags, in "
+                "the callee-saved registers or in its stack frame")
     return (f"the function{'' if one else 's'} its tail call{'' if one else 's'} jump{'s' if one else ''} to "
             f"({', '.join(who)}) read{'s' if one else ''} only what a call passes {'it' if one else 'them'}, as a C "
             "function does (assumption A17), not what the jumper left in other registers, in the flags or in its "

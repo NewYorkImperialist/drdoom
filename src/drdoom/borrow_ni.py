@@ -8,7 +8,9 @@ target does next. That is sound only if the target reads nothing else: not the r
 (`LEFTOVER_REGS`, the bytes of a vector register above its argument part, the argument registers past those a
 signature declares), and not the jumper's dead stack frame below the stack pointer. At a jump to code that never
 returns equiv compares no callee-saved register and no return address (A12), so there those are leftovers too
-(symex.noreturn_jump_leftovers).
+(symex.noreturn_jump_leftovers). The same holds at a CALL to code that never returns, and there the caller's
+frame is still allocated: `check`'s depth enters the code below the caller's entry stack pointer, with that frame
+(and the x86-64 return address) in the stack window, leftovers as well (red team residuals F1).
 
 `check` asks Z3 exactly that. It runs the target's code twice with equiv's own executor, from entry states that
 agree on everything compared and differ in everything else (the leftover register bytes and every byte of the
@@ -54,6 +56,8 @@ LEFTOVER_REGS = {
 }
 _LEFT = "which its jumper left there (no call passes it)"
 _DEAD_STACK = "the jumper's dead stack below its entry stack pointer"
+_CALLER_FRAME = ("its caller's stack frame (with the return address on x86-64), which a call compares only where "
+                 "a pointer to it is passed, or the dead stack below it")
 
 
 def leftover_bytes(arch: Arch, regs: dict, variadic: bool, nargs: int | None, junk: tuple = (),
@@ -177,7 +181,8 @@ class _LeftoverRead(Exception):
     it: its outcome depends on what its jumper left there."""
 
 
-def _executor(second: bool, deadline: float, path_work: int, left: dict[int, str], code_end: int | None):
+def _executor(second: bool, deadline: float, path_work: int, left: dict[int, str], code_end: int | None,
+              depth: int = 0, sp_reg=None):
     class _Run(equiv._Executor):
         """One run of the target. Both runs execute the same original code, so A6 holds of the second run's
         accesses as of the first's (the executor states A6 only for tag "A"). The budget is enforced here.
@@ -187,6 +192,7 @@ def _executor(second: bool, deadline: float, path_work: int, left: dict[int, str
         so it counts as a cut (no exact answer: it can only refuse)."""
 
         opaque = 0
+        entry_depth = depth
 
         def _indirect(self, st, insn, target, tail):
             if code_end is not None and tail and self._moved is None:
@@ -225,6 +231,10 @@ def _executor(second: bool, deadline: float, path_work: int, left: dict[int, str
                 raise
 
         def _entry_byte(self, o):
+            if depth and sp_reg.offset <= o < sp_reg.offset + sp_reg.size:
+                # Entered by a call `depth` bytes below sp0 (check's depth): the stack pointer at entry.
+                i = o - sp_reg.offset
+                return z3.Extract(8 * i + 7, 8 * i, self.inputs.sp0 - depth)
             if o not in self._entry_readable and o in left:
                 raise _LeftoverRead(f"{left[o].split(',')[0]}, which its jumper left there (no call passes it)")
             return super()._entry_byte(o)
@@ -379,11 +389,17 @@ class _Differ(equiv.Differ):
 def check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict, *, parts=(),
           nargs: int | None = None, variadic: bool = False, rodata=(), readonly=None, images=None,
           call_refusal=None, ends=None, apple: bool = False, tail_rax=None, share_rax: bool = False,
-          limits: Budget = FULL, program: Program | None = None, junk: tuple = (), narrow: tuple = ()) -> Outcome:
+          limits: Budget = FULL, program: Program | None = None, junk: tuple = (), narrow: tuple = (),
+          depth: int = 0) -> Outcome:
     """Whether the code at `base` (`code`, with its split-off `parts`), entered by a tail call, behaves as a
     function of what the tail call compares. sig: the JUMPER's signature (what equiv compares at its return);
     nargs, variadic, junk, narrow: as leftover_bytes. share_rax: RAX is compared at the tail call too (equiv.check's
     tail_rax): all of it is shared. tail_rax: the same question about the target's own tail calls.
+
+    depth: the code is entered this many bytes below the caller's entry stack pointer (sp0), as by a call to code
+    that never returns (symex._call; red team residuals F1): the caller's frame between, and on x86-64 the return
+    address the call pushed at the bottom of it, are in the stack window, so leftovers too (fresh in the second
+    run), and memory from sp0 up is the caller's memory, compared at the call. 0: a tail call at sp0.
 
     Both runs read the code as SLEIGH does. Every instruction they lifted, whatever the answer (a run that stopped
     early included), is cross-checked against LLVM's decoder (decode_check); a problem is DEPENDS, with a `why`
@@ -395,7 +411,7 @@ def check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict,
     out = _check(arch, code, base, sig, callee_sigs, parts=parts, nargs=nargs, variadic=variadic, rodata=rodata,
                  readonly=readonly, images=images, call_refusal=call_refusal, ends=ends, apple=apple,
                  tail_rax=tail_rax, share_rax=share_rax, limits=limits, prog_a=prog_a, prog_b=prog_b, junk=junk,
-                 narrow=narrow)
+                 narrow=narrow, depth=depth)
     misread = sorted({p.addr: p for ps in decode_check.check_programs([prog_a, prog_b]) for p in ps}.values(),
                      key=lambda p: p.addr)
     if misread:
@@ -405,7 +421,7 @@ def check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict,
 
 def _check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict, *, parts, nargs, variadic,
            rodata, readonly, images, call_refusal, ends, apple, tail_rax, share_rax, limits: Budget,
-           prog_a: Program, prog_b: Program, junk: tuple, narrow: tuple = ()) -> Outcome:
+           prog_a: Program, prog_b: Program, junk: tuple, narrow: tuple = (), depth: int = 0) -> Outcome:
     t0 = time.monotonic()
     deadline = t0 + limits.wall_s
     stats: dict = {}
@@ -423,9 +439,10 @@ def _check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict
               max_paths=limits.max_paths, ret_two_regs=two, call_refusal=call_refusal, ends=ends, apple=apple)
     try:
         end = base + len(code) if limits.cuts_ok else None
-        ex_a = _executor(False, deadline, limits.path_work, left, end)(prog_a, inputs, "A", **kw)
+        spr = regs[arch.sp]
+        ex_a = _executor(False, deadline, limits.path_work, left, end, depth, spr)(prog_a, inputs, "A", **kw)
         paths_a = ex_a.run()
-        ex_b = _executor(True, deadline, limits.path_work, left, end)(prog_b, second, "B", **kw)
+        ex_b = _executor(True, deadline, limits.path_work, left, end, depth, spr)(prog_b, second, "B", **kw)
         paths_b = ex_b.run()
     except _LeftoverRead as e:
         stats["secs"] = round(time.monotonic() - t0, 2)
@@ -496,14 +513,15 @@ def _check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict
             for what, c in (ex if strict else ps):
                 if z3.is_true(m.eval(c, model_completion=True)):
                     stats["differs"] = what
-                    who = _culprits(c, left) or _culprits(z3.And(*pb.cond), left) or \
+                    dead = _CALLER_FRAME if depth else _DEAD_STACK
+                    who = _culprits(c, left, dead) or _culprits(z3.And(*pb.cond), left, dead) or \
                         "state the tail call does not compare"
                     return Outcome(DEPENDS, f"its {what.removeprefix(equiv.LAYOUT)} can differ between two runs that "
                                    f"agree on everything a tail call compares (it depends on {who})", stats)
     return Outcome(DEPENDS, "two runs that agree on everything a tail call compares can differ", stats)
 
 
-def _culprits(c: z3.ExprRef, left: dict[int, str]) -> str:
+def _culprits(c: z3.ExprRef, left: dict[int, str], dead: str = _DEAD_STACK) -> str:
     """The uncompared inputs `c` mentions, for the message ("" if none)."""
     names: set[str] = set()
     seen: set[int] = set()
@@ -518,12 +536,12 @@ def _culprits(c: z3.ExprRef, left: dict[int, str]) -> str:
             if n.startswith("ni_regbyte_"):
                 names.add(left.get(int(n[len("ni_regbyte_"):], 16), n).split(",")[0])
             elif n == "ni_window":
-                names.add(_DEAD_STACK)
+                names.add(dead)
         if z3.is_app(e):
             todo.extend(e.children())
         elif z3.is_quantifier(e):
             todo.append(e.body())
-    regs = sorted(n for n in names if n != _DEAD_STACK)
+    regs = sorted(n for n in names if n != dead)
     out = ([f"{', '.join(regs)}, which its jumper left there (no call passes {'it' if len(regs) == 1 else 'them'})"]
-           if regs else []) + ([_DEAD_STACK] if _DEAD_STACK in names else [])
+           if regs else []) + ([dead] if dead in names else [])
     return " and ".join(out)

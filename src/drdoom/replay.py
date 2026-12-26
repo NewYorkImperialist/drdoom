@@ -186,7 +186,8 @@ class Run:
     # why: the run modelled it as one all the same.
     refused: str | None = None
     # The addresses the run reached by a jump out of the code (a tail call, or a jump to code that never returns),
-    # in order: verify.Pair.fuzz labels a verdict that rests on A17 for one of them (red team cert-3 T1).
+    # or by a call to code that never returns (red team residuals F1), in order: verify.Pair.fuzz labels a verdict
+    # that rests on A17 for one of them (red team cert-3 T1).
     jumped: list[int] = field(default_factory=list)
     # arm64: x8, the struct-return pointer, at each call: {call index: (value, origin, the callee is declared to
     # return a struct through it, the first call of the run of calls that left it there)}. origin as
@@ -514,7 +515,9 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     False) or by a jump out of the code (True), for a C function, or None (verify.Pair.target_refusal). The run
     still models it as a callee, and notes the first such address in Run.refused (refused_reason). At a jump,
     junk (passed only when not empty): the argument registers holding what an earlier call left there, as the
-    prover's symex._tail_junk finds them (red team cert-3 T4).
+    prover's symex._tail_junk finds them (red team cert-3 T4). At a call to code that never_returns says never
+    returns: refused(address, False, junk, depth), depth being how far below the function's entry stack pointer
+    the callee is entered, as the prover checks such a callee (symex._call; red team residuals F1).
 
     side: "original" or "recompiled", the version this is (a counterexample's per-version junk, ret_junk).
 
@@ -1113,10 +1116,16 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             return
         if refused is not None and run.refused is None:
             jump = not called(mu_, address)
-            if jump:
+            # A call to code that never returns: checked as the prover checks it (symex._call), entered below
+            # this function's frame (red team residuals F1).
+            nr_call = not jump and never_returns is not None and never_returns(address)
+            if jump or nr_call:
                 run.jumped.append(address)
-            junk = tail_junk(mu_, address) if jump else ()
-            why = refused(address, jump, junk) if junk else refused(address, jump)
+            junk = tail_junk(mu_, address) if jump or nr_call else ()
+            if nr_call:
+                why = refused(address, False, junk, sp0 - mu_.reg_read(ids[arch.sp]))
+            else:
+                why = refused(address, jump, junk) if junk else refused(address, jump)
             if not why and jump and never_returns is not None and never_returns(address) \
                     and mu_.reg_read(ids[arch.sp]) != sp0:
                 # As the prover refuses it (symex._call): the target would take this function's frame for its

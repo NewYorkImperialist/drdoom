@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from drdoom import abi_facts, binfmt, build, contract, decode_check, equiv, noreturn, placement, replay
 from drdoom.arch import Arch
 from drdoom.scribe import shown_name
-from drdoom.symex import Signature, noreturn_jump_leftovers
+from drdoom.symex import UNKNOWN_DEPTH, Signature, noreturn_jump_leftovers
 
 
 # Differential testing alone (no proof) gives TESTED only with at least this many conclusive runs; fewer is
@@ -271,7 +271,7 @@ class Pair:
         self._borrow_frames: list = []              # the tail-target checks under way: (address, state)
         self._borrow_uncached = False               # the last _borrow_refusal answer rests on a check under way
 
-    def call_refusal(self, addr: int, tail: bool = False, junk: tuple = ()) -> str | None:
+    def call_refusal(self, addr: int, tail: bool = False, junk: tuple = (), depth: int | None = None) -> str | None:
         """Why the prover can't model a direct call to `addr` in the original binary, or None (equiv.check's
         call_refusal; also asked about every jump out of the function, which it takes for a tail call: then
         `tail`): a function that returns twice, named by a symbol at that address (setjmp: main review 5,
@@ -287,21 +287,27 @@ class Pair:
         when the check can't decide (assumption A17); other code, which in a stripped binary may be GCC's cold
         part with no name to give it away, is refused unless the check shows it depends on none of that.
         junk: at a tail call, argument registers holding what an earlier call left there (symex._tailcall), which
-        the tail call may leave uncompared: leftovers too in that check (review-borrow-f B4)."""
-        key = (addr, tail, tuple(junk))
+        the tail call may leave uncompared: leftovers too in that check (review-borrow-f B4).
+
+        depth (not None): a call (or, `tail`, a jump inside a target entered so) to code that never returns
+        (symex._call), entered that many bytes below the caller's entry stack pointer (UNKNOWN_DEPTH: not known).
+        Equiv compares no callee-saved register and no return address there (A12), so code in the binary is
+        checked as a tail jump's target is, with the caller's frame as leftovers too (red team residuals F1)."""
+        key = (addr, tail, tuple(junk), depth)
+        checked = tail or depth is not None
         if key not in self._refusals:
             why = self._entry_refusal(addr)
             self._borrow_uncached = False
-            if why is None and tail:
-                why = self._borrow_refusal(addr, tuple(junk))
+            if why is None and checked:
+                why = self._borrow_refusal(addr, tuple(junk), depth, called=not tail)
             if self._borrow_uncached:
                 return why              # depends on a tail-target check still under way (_borrow_refusal)
             self._refusals[key] = why
-        elif tail and self._refusals[key] is None and self._borrow_frames and addr in self._a17:
+        elif checked and self._refusals[key] is None and self._borrow_frames and addr in self._a17:
             self._borrow_frames[-1][1]["lines"].extend(self._a17[addr])    # what an enclosing check rests on
         return self._refusals[key]
 
-    def target_refusal(self, addr: int, jump: bool, junk: tuple = ()) -> str | None:
+    def target_refusal(self, addr: int, jump: bool, junk: tuple = (), depth: int | None = None) -> str | None:
         """Why random testing can't model the code at `addr`, reached by a call (or, `jump`, by a jump out of
         the function), as a callee, or None: the prover's reasons for refusing it as code that is not a C
         function (call_refusal: a split-off part, code inside a function, one breaking the convention, at a
@@ -317,9 +323,13 @@ class Pair:
 
         junk: at a jump, the argument registers holding what an earlier call left there (replay's tail_junk),
         leftovers in the target check as in the prover's (symex._tail_junk, review-borrow-f B4; red team cert-3
-        T4: without them testing accepted a target the prover refused for reading one)."""
-        junk = tuple(junk) if jump else ()
-        key = (addr, jump, junk)
+        T4: without them testing accepted a target the prover refused for reading one).
+
+        depth: at a call to code that never returns, how far below the function's entry stack pointer the callee
+        is entered (replay: its stack pointer there); the prover checks such a callee as it checks a jump's
+        (call_refusal's depth, red team residuals F1), so testing asks the same."""
+        key = (addr, jump, tuple(junk), depth)
+        junk = tuple(junk) if jump or depth is not None else ()
         if key not in self._targets:
             twice = self._returns_twice(addr) or (self.ends.returns_twice(addr) if self.ends is not None else "")
             d = None if twice or self.ends is None or self.ends.split_part(addr) else self.ends.decision(addr)
@@ -327,8 +337,13 @@ class Pair:
             # the return address as leftovers too (symex._call, red team cert-3 T6), so testing asks the same.
             if jump and d is not None and not d.unwinds and self.ends.function_at(addr):
                 junk = junk + noreturn_jump_leftovers(self.arch)
+            # A call to one (red team residuals F1): the same, entered below the caller's frame.
+            nr_call = not jump and depth is not None and d is not None and not d.unwinds
+            if nr_call:
+                junk = junk + noreturn_jump_leftovers(self.arch)
             why = (f"{shown_name(twice, addr)} returns twice, and random testing models only its first return"
-                   if twice else self.call_refusal(addr, jump, junk))
+                   if twice else self.call_refusal(addr, False, junk, depth) if nr_call
+                   else self.call_refusal(addr, jump, junk))
             d = None if why else d
             if d is not None and d.unwinds:
                 why = (f"{self.ends.describe(addr)} leaves by unwinding the stack through this function; the "
@@ -426,14 +441,21 @@ class Pair:
             return ""           # Mach-O: a local label (not in LC_FUNCTION_STARTS, not external): review-borrow-f B3
         return fn.name
 
-    def _borrow_refusal(self, addr: int, junk: tuple = ()) -> str | None:
+    def _borrow_refusal(self, addr: int, junk: tuple = (), depth: int | None = None,
+                        called: bool = False) -> str | None:
         """Why the code at `addr`, reached by a tail call, can't be taken for a C function of what the tail call
         compares (borrow_ni), or None. A real function entry is accepted unless the two-run check, run with a
         small budget as a refuter, shows it depends on what the jumper left; when the check can't tell, it is
         accepted under assumption A17 (recorded in _a17 for the certificate). Any other code in the binary must
         be shown not to depend on it. Code outside the original's executable segments, and an import's stub,
         is an external callee, which the prover takes for an ordinary C callee (A10; it asks this only of a
-        constant target, never of a pointer it was given)."""
+        constant target, never of a pointer it was given).
+
+        called: reached by a call to code that never returns (call_refusal's depth: how far below the caller's
+        entry stack pointer; red team residuals F1). A call reaches a function's entry in compiled code (a
+        compiler jumps to its split-off parts, never calls them), so code with no symbol is trusted under A17 there
+        too, named FUN_<address>, when the refuter can't decide; a caller's frame of no known size (UNKNOWN_DEPTH)
+        is left out of the check, never exact then."""
         from drdoom import borrow_ni
         seg = next((s for s in getattr(self.original, "segments", ()) if s.executable
                     and s.addr <= addr < s.addr + len(s.data)), None)
@@ -446,6 +468,7 @@ class Pair:
             except Exception:  # noqa: BLE001 - no answer: checked as code in the binary
                 pass
         entry = self._function_entry(addr)
+        trusted = bool(entry) or called         # A17 where the refuter can't decide
         csig = self.callee_sigs.get(addr)
         sig = self.sig or Signature(0, [])
         # A target with no symbol may be no function at all: a signature for it (Ghidra's guess) is no reason
@@ -463,11 +486,11 @@ class Pair:
             parts = self.ends.cold_parts(addr) if self.ends is not None else ()
         else:
             code, parts = seg.data[addr - seg.addr:], ()
-        limits = borrow_ni.REFUTER if entry else borrow_ni.FULL
+        limits = borrow_ni.REFUTER if trusted else borrow_ni.FULL
         narrow = self._narrow_args(csig, nargs)
         key = (str(getattr(self.original, "path", id(self.original))), addr, entry, limits, nargs,
                bool(csig and csig.variadic), kept_ok, repr(sig), repr(sorted(self.callee_sigs.items())),
-               borrow_ni.code_hash(code, parts), junk, narrow)
+               borrow_ni.code_hash(code, parts), junk, narrow, depth, called)
         hit = _BORROW_CACHE.get(key)
         if hit is None:
             busy = [a for a, _ in self._borrow_frames]
@@ -490,7 +513,7 @@ class Pair:
                 self._borrow_frames.append((addr, frame))
                 try:
                     out, kept = self._borrow_check(addr, code, parts, sig, nargs, csig, limits, kept_ok, junk,
-                                                   narrow)
+                                                   narrow, depth or 0)
                 finally:
                     self._borrow_frames.pop()
             # The A17 lines this answer rests on: the target's own (a function entry the refuter could not
@@ -498,13 +521,16 @@ class Pair:
             # a T taken under A17 is exact itself, but rests on A17 for T).
             lines = []
             if out.verdict != borrow_ni.DEPENDS:
-                if entry and not out.exact:
+                if trusted and not out.exact:
                     why = out.why or "the check left paths or frame bytes out"
-                    lines.append(f"{shown_name(entry, addr)} at {addr:#x} ({len(code)} bytes, sha256 "
-                                 f"{borrow_ni.code_hash(code, parts)}): the check of its leftovers was not "
+                    who = shown_name(entry, addr) if entry else f"FUN_{addr:x}"
+                    how = equiv.A17_CALLED if called else ""
+                    lines.append(f"{who} at {addr:#x} ({len(code)} bytes, sha256 "
+                                 f"{borrow_ni.code_hash(code, parts)}{how}): the check of its leftovers was not "
                                  f"conclusive ({why})")
                 via = shown_name(entry, addr) if entry else f"{addr:#x}"
-                lines += [ln if " (reached through " in ln else f"{ln} (reached through a tail call from {via})"
+                lines += [ln if " (reached through " in ln else
+                          f"{ln} (reached through a {'call' if equiv.A17_CALLED in ln else 'tail call'} from {via})"
                           for ln in frame["lines"]]
             hit = (out, kept, tuple(dict.fromkeys(lines)))
             self._borrow_uncached = frame["cond"]
@@ -518,16 +544,22 @@ class Pair:
             # 0x66 that writes only ax where SLEIGH writes eax: decode-check-review.md F2).
             return (f"the jump to {addr:#x} is taken for a tail call, but the code there may not be read as the CPU "
                     f"runs it, so what it uses of its jumper's state is not known: {out.why}")
+        if out.verdict == borrow_ni.DEPENDS and called:
+            return (f"the call to {addr:#x} reaches code that never returns, where the prover compares neither the "
+                    f"callee-saved registers nor the return address, and that code is not a C function of what a "
+                    f"call passes: {out.why}; the prover does not compare that")
         if out.verdict == borrow_ni.DEPENDS:
             return (f"the jump to {addr:#x} is taken for a tail call, but the code there is not a C function of what "
                     f"a call passes: {out.why}; the prover does not compare that")
-        if not entry and out.verdict != borrow_ni.INDEPENDENT:
+        if not trusted and out.verdict != borrow_ni.INDEPENDENT:
             return (f"the jump to {addr:#x} is taken for a tail call to code with no symbol, which may be a part of "
                     "a function split by the compiler (GCC's cold parts in a stripped binary) that uses values its "
                     "jumper left in registers, flags or stack no call passes; the check for that could not follow "
                     f"every path ({out.why})")
         if lines:
-            self._a17[addr] = list(lines)
+            # Added to, not replaced: the two versions' checks of one target (other junk, another depth) may
+            # rest on different lines, and the proof rests on both.
+            self._a17[addr] = list(dict.fromkeys(self._a17.get(addr, []) + list(lines)))
             if self._borrow_frames:
                 self._borrow_frames[-1][1]["lines"].extend(lines)
         return None
@@ -553,7 +585,35 @@ class Pair:
                     if i < len(self.arch.vector_arg_regs) and w < 16]
         return tuple(out)
 
-    def _borrow_check(self, addr, code, parts, sig, nargs, csig, limits, kept_ok, junk=(), narrow=()):
+    def _borrow_check(self, addr, code, parts, sig, nargs, csig, limits, kept_ok, junk=(), narrow=(), depth=0):
+        """_borrow_check2 at `depth` (call_refusal's). A target entered by a call with its caller's frame as
+        leftovers that depends on them, but not with that frame shared (only the return address left over: a
+        C function passed a pointer into the frame, or stack arguments, which the call compares), is accepted
+        under A17 where the refuter decides (a function entry) rather than refused, as _borrow_check2 does for
+        narrow arguments; a frame of unknown size (UNKNOWN_DEPTH) is shared, never exact."""
+        from drdoom import borrow_ni
+        least = self.arch.pointer_bytes if self.arch.call_pushes_return else 0
+        if depth == UNKNOWN_DEPTH:
+            out, kept = self._borrow_check2(addr, code, parts, sig, nargs, csig, limits, kept_ok, junk, narrow, least)
+            if out.verdict == borrow_ni.DEPENDS:
+                return out, kept
+            why = ("its caller's stack frame has no known size at the call (after a dynamic allocation), so what it "
+                   "reads of that frame was not checked" + (f"; {out.why}" if out.why else ""))
+            return dataclasses.replace(out, why=why, exact=False), kept
+        out, kept = self._borrow_check2(addr, code, parts, sig, nargs, csig, limits, kept_ok, junk, narrow, depth)
+        if depth > least and limits.cuts_ok and out.verdict == borrow_ni.DEPENDS and \
+                not out.why.startswith(decode_check.REASON):
+            shared, kept = self._borrow_check2(addr, code, parts, sig, nargs, csig, limits, kept_ok, junk, narrow,
+                                               least)
+            if shared.verdict != borrow_ni.DEPENDS:
+                why = ("its outcome may depend on its caller's stack frame, which the call compares only where a "
+                       "pointer to it or a stack argument is passed: " + out.why.removeprefix("its ")
+                       + ("" if shared.exact else f"; {shared.why}"))
+                return dataclasses.replace(shared, why=why, exact=False), kept
+            return shared, kept
+        return out, kept
+
+    def _borrow_check2(self, addr, code, parts, sig, nargs, csig, limits, kept_ok, junk=(), narrow=(), depth=0):
         """(borrow_ni.Outcome, whether RAX is to be compared at the tail call): the check, and when the result
         differs only through the jumper's RAX where `kept_ok`, the check again with RAX compared.
 
@@ -563,10 +623,10 @@ class Pair:
         is in, and that callee (with no signature here) is compared whole, though as a C function it reads only
         the declared part (A4). Other code must not depend on them."""
         from drdoom import borrow_ni
-        out, kept = self._borrow_check1(addr, code, parts, sig, nargs, csig, limits, kept_ok, junk, narrow)
+        out, kept = self._borrow_check1(addr, code, parts, sig, nargs, csig, limits, kept_ok, junk, narrow, depth)
         if narrow and limits.cuts_ok and out.verdict == borrow_ni.DEPENDS and \
                 not out.why.startswith(decode_check.REASON):
-            wide, kept = self._borrow_check1(addr, code, parts, sig, nargs, csig, limits, kept_ok, junk, ())
+            wide, kept = self._borrow_check1(addr, code, parts, sig, nargs, csig, limits, kept_ok, junk, (), depth)
             if wide.verdict != borrow_ni.DEPENDS:
                 past, above = any(w == 0 for _, w in narrow), any(w > 0 for _, w in narrow)
                 what = ("an argument register past, or the bits of one above, what its signature declares"
@@ -578,12 +638,12 @@ class Pair:
             return wide, kept
         return out, kept
 
-    def _borrow_check1(self, addr, code, parts, sig, nargs, csig, limits, kept_ok, junk=(), narrow=()):
+    def _borrow_check1(self, addr, code, parts, sig, nargs, csig, limits, kept_ok, junk=(), narrow=(), depth=0):
         from drdoom import borrow_ni
         refused: list[tuple[int, str]] = []
 
-        def call_refusal(a, tail=False, junk=()):
-            why = self.call_refusal(a, tail, junk)
+        def call_refusal(a, tail=False, junk=(), depth=None):
+            why = self.call_refusal(a, tail, junk, depth)
             if why is not None:
                 refused.append((a, why))
             return why
@@ -603,7 +663,7 @@ class Pair:
                   images=[(s.addr, s.addr + len(s.data)) for s in self.original.segments if s.data],
                   call_refusal=call_refusal, ends=self.ends,
                   apple=getattr(self.original, "fmt", "elf") == "macho", tail_rax=self._rax_kept.__contains__,
-                  limits=limits)
+                  limits=limits, depth=depth)
         out = check()
         differs = str(out.stats.get("differs", ""))
         # Only a difference through the jumper's RAX alone (reviewer L1: not one that also involves R11).

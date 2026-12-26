@@ -248,7 +248,12 @@ def test_certificate_names_the_library_function_behind_local_code(target):
     sig, orig, _ = CASES["die"]
     res = _pair(_build(orig, target), orig, sig).prove()
     assert res.verdict == equiv.PROVEN, res.reason
-    assert res.noreturn_library == ["exit"] and not res.relaxed
+    assert res.noreturn_library == ["exit"]
+    # die is code in the binary reached by a call that never returns: checked as a jump target is (red team
+    # residuals F1). It keeps its caller's RAX (x86-64 `push rax`) or x29/x30 (arm64) in its frame, where log_msg
+    # could see it, so the check is not exact: A17, labelled, naming die as reached by a call.
+    assert res.relaxed in ([], [equiv.tail_entry_label(res.tail_assumed)]), res.relaxed
+    assert all(ln.startswith("die at 0x") and equiv.A17_CALLED in ln for ln in res.tail_assumed), res.tail_assumed
     assert any(ln.startswith("; never returns (A12): die (") for ln in res.smt2.split("\n")), res.smt2[:2000]
     assert "\n; never returns (A18): exit: exit is imported" in res.smt2
     sig, orig, _ = CASES["returning callee"]

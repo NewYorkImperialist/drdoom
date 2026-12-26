@@ -48,6 +48,11 @@ def noreturn_jump_leftovers(arch: Arch) -> tuple[str, ...]:
             + ((arch.link_reg,) if arch.link_reg else ()))
 
 
+# call_refusal's `depth` at a call to code that never returns whose stack frame has no known size (a dynamic
+# allocation before it): the check of the target can't place its caller's frame (verify.Pair._borrow_refusal).
+UNKNOWN_DEPTH = -1
+
+
 class Unsupported(Exception):
     """The function uses something the prover does not model yet (the verdict drops to testing)."""
 
@@ -1125,6 +1130,10 @@ _RESULT_NAME = re.compile(r"(?:call|self)(\d+)_ret(_hi)?")    # Inputs.call_resu
 
 
 class Executor:
+    # How far below inputs.sp0 the code is entered (borrow_ni.check of a target reached by a call: its caller's
+    # frame lies between). 0 for a function proven on its own.
+    entry_depth = 0
+
     def __init__(self, program: Program, inputs: Inputs, tag: str,
                  callee_sigs: dict[int, Signature] | None = None,
                  max_paths: int = 256, max_steps: int = 20000,
@@ -2278,18 +2287,30 @@ class Executor:
         x8, x8_declared, x8_origin, x8_by = self._sret_ptr(st, csig or site)
         vec = self._vector_args(st, csig or site)
         # A jump frees this function's frame, so it is checked as a tail call is, with the same leftovers.
-        if noreturn_tail and sp_offset(self.reg(st, self.arch.sp), self.inputs.sp0) != 0:
+        off = sp_offset(self.reg(st, self.arch.sp), self.inputs.sp0)
+        if noreturn_tail and off != -self.entry_depth:
             # equiv compares no stack pointer at such an exit (A12), and the target check takes what is at and
             # above it for the caller's memory: a jump with this function's frame still allocated hands the
             # target that frame where its return address and stack arguments belong (review-stack-fix S2).
+            # (entry_depth: code the target check entered by a call, whose own entry is below sp0.)
             raise Unsupported(f"jump to {t.as_long():#x}, which never returns, with this function's stack frame still "
                               "allocated (the stack pointer is not its entry value): the target would read that "
                               "frame as its return address and stack arguments, which are not compared")
+        # A call to code that never returns, in the binary: as at such a jump, equiv compares no callee-saved
+        # register and no return address there (A12), so the target is checked as a jump target is, entered
+        # `depth` bytes below this function's entry stack pointer (its frame, and on x86-64 the return address
+        # the call pushes, are leftovers too: borrow_ni.check's depth). A function's own call is not checked so
+        # (A15). Red team residuals F1.
+        depth = None
+        if noreturn_tail:
+            depth = self.entry_depth or None
+        elif noreturn and z3.is_bv_value(t) and not myself:
+            depth = UNKNOWN_DEPTH if off is None else -off     # (x86-64: the CALL op has pushed already)
         # At a jump to code that never returns equiv compares no callee-saved register and no return address
         # (A12), which the target inherits from its jumper as they are: leftovers too (red team cert-3 T6).
         junk = (self._tail_junk(csig or site, origin, vec, x8_origin) + noreturn_jump_leftovers(self.arch)
-                if noreturn_tail else ())
-        self._check_call(st, t, k, args, tail=noreturn_tail, site=site, junk=junk)
+                if noreturn_tail or depth is not None else ())
+        self._check_call(st, t, k, args, tail=noreturn_tail, site=site, junk=junk, depth=depth)
         if myself:
             self._check_self_call(st, args)
             self.self_calls += 1
@@ -2457,10 +2478,12 @@ class Executor:
         return tuple((i, 8) for i in range(len(self.arch.vector_ret_regs)))
 
     def _check_call(self, st: State, t: z3.BitVecRef, k: int, args: list[z3.BitVecRef],
-                    tail: bool = False, site: Signature | None = None, junk: tuple = ()) -> None:
+                    tail: bool = False, site: Signature | None = None, junk: tuple = (),
+                    depth: int | None = None) -> None:
         """Refuse calls the prover can't compare soundly (shared by calls, indirect calls and tail calls).
 
-        - A direct call that call_refusal refuses (setjmp-like, or a callee breaking the convention).
+        - A direct call that call_refusal refuses (setjmp-like, or a callee breaking the convention; at a call or
+          jump to code that never returns, `depth` not None, code that uses what its caller left: _call).
         - A callee with floating-point or vector values (SOUNDNESS-AUDIT F5).
         - At a tail call, a pointer into this function's own frame in any argument (registers at full
           width, stack slots): the frame is gone once the callee runs. (At other calls, _frame_pointers
@@ -2468,8 +2491,12 @@ class Executor:
         - A pointer into this function's own frame stored to memory outside the frame (e.g. a global): the
           callee would reach the frame without being passed a pointer to it (review R3)."""
         if self.call_refusal is not None and z3.is_bv_value(t):
-            why = (self.call_refusal(t.as_long(), tail, junk) if junk else self.call_refusal(t.as_long(), tail)) \
-                if tail else self.call_refusal(t.as_long())
+            if depth is not None:
+                why = self.call_refusal(t.as_long(), tail, junk, depth)
+            elif tail:
+                why = self.call_refusal(t.as_long(), tail, junk) if junk else self.call_refusal(t.as_long(), tail)
+            else:
+                why = self.call_refusal(t.as_long())
             if why:
                 raise Unsupported(f"call {k} to {t.as_long():#x}: {why}")
         callee = self.callee_sigs.get(t.as_long()) if z3.is_bv_value(t) else None
