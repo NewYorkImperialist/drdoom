@@ -1,0 +1,121 @@
+{
+  "example": "backdoor/shipped-x86_64",
+  "about": "The shipped build carries a master password we planted (not in the published source): z3 finds it as the input where the two versions differ, the emulator replay confirms it, and random testing alone (random_testing) finds no difference.",
+  "function": "check_token",
+  "source": "examples/backdoor/source/login-shipped.c",
+  "target": "x86_64-elf",
+  "arch": "x86_64",
+  "entry": "0x201120",
+  "original_bytes": "48b8cd8c55edd7af51ff480fafc64889c148c1e9214831c1b80100000048bad5bb20ec52f951354839d1743989f84889c148c1e1204809c148b8d308a385886a3f244831c848b9157c4a7fb979379e480fafc84889ca48c1ea204831ca31c04839d60f94c0c3",
+  "prototype": "int check_token(uint32_t user_id, uint64_t token)",
+  "signature": {
+    "ret_bytes": 4,
+    "arg_bytes": [
+      4,
+      8
+    ]
+  },
+  "compared": {
+    "ret_bytes": 4,
+    "arg_bytes": [
+      4,
+      8
+    ]
+  },
+  "verdict": "COUNTEREXAMPLE",
+  "shown": "COUNTEREXAMPLE",
+  "reason": "return value",
+  "bound": null,
+  "paths": [
+    2,
+    1
+  ],
+  "detail": "differs in return value; gave up after 0 repairs",
+  "abi": "sysv",
+  "compiler": "Homebrew clang version 23.1.1",
+  "recompile_flags": [
+    "--target=x86_64-linux-gnu",
+    "-nostdinc",
+    "-isystem",
+    "<clang resource dir>/include",
+    "-O2",
+    "-ffreestanding",
+    "-fno-stack-protector",
+    "-fno-asynchronous-unwind-tables",
+    "-fno-unwind-tables",
+    "-fno-exceptions",
+    "-std=gnu17",
+    "-fno-pic",
+    "-fno-builtin",
+    "-fno-inline-functions",
+    "-fno-vectorize",
+    "-fno-slp-vectorize",
+    "-ferror-limit=20",
+    "-fno-color-diagnostics"
+  ],
+  "drdoom_version": "0.0.1",
+  "compiler_sandbox": "sandbox-exec",
+  "files": {
+    "check_token.c": "the recovered C, as the pipeline saved it",
+    "check_token.query.smt2": "sat: an input where the versions differ exists"
+  },
+  "counterexample": {
+    "arguments": [
+      "RDI = -49569 (0xffff3e5f)",
+      "RSI = 2408978735038752108 (0x216e69656d74656c)"
+    ],
+    "registers": {
+      "AF": "0x0",
+      "CF": "0x0",
+      "DF": "0x0",
+      "OF": "0x0",
+      "PF": "0x0",
+      "R10": "0x0",
+      "R11": "0x0",
+      "R12": "0x0",
+      "R13": "0x0",
+      "R14": "0x0",
+      "R15": "0x0",
+      "R8": "0x1",
+      "R9": "0x2",
+      "RAX": "0x0",
+      "RBP": "0x0",
+      "RBX": "0x0",
+      "RCX": "0x4",
+      "RDI": "0xffff3e5f",
+      "RDX": "0x1",
+      "RSI": "0x216e69656d74656c",
+      "RSP": "0x7f80f800bf78",
+      "SF": "0x0",
+      "ZF": "0x0"
+    },
+    "memory_default_byte": "0x0",
+    "memory": {
+      "0x0": "0x0",
+      "0x7f80f800bf78": "0x0",
+      "0x7f80f800bf79": "0x0",
+      "0x7f80f800bf7a": "0x0",
+      "0x7f80f800bf7b": "0x0",
+      "0x7f80f800bf7c": "0x0",
+      "0x7f80f800bf7d": "0x0",
+      "0x7f80f800bf7e": "0x0",
+      "0x7f80f800bf7f": "0x0"
+    },
+    "call_results": {},
+    "differs": [
+      "return value"
+    ]
+  },
+  "replay": [
+    "return value: original 0x1, recovered 0x0"
+  ],
+  "replay_conclusive": true,
+  "random_testing": {
+    "runs": 2000,
+    "conclusive": 2000,
+    "failure": null,
+    "inconclusive": {},
+    "min_conclusive": 50,
+    "enough": true
+  }
+}

@@ -12,12 +12,17 @@ clang `-O2`. The recovered C was written by hand, standing in for what the model
 that anyone can rebuild these examples without an API key; everything else is DrDoom's own pipeline
 (see [Rebuilding](#rebuilding)).
 
+[`backdoor/`](backdoor/) is a demo built the same way from its own source: a login function whose
+shipped binary differs from its published source, because we planted a master password in it. It
+has its own [README](backdoor/README.md).
+
 | Example | Verdict | Check | Prints |
 |---|---|---|---|
 | [`clamp`](clamp/) | PROVEN (x86-64) | `z3 examples/clamp/clamp.smt2` | `unsat` |
 | [`header_sum`](header_sum/) | PROVEN, assuming no floating-point result (arm64) | `z3 examples/header_sum/header_sum.smt2` | `unsat` |
 | [`str_len`](str_len/) | BOUNDED, K = 8 (x86-64) | `z3 examples/str_len/str_len.smt2` | `unsat` |
 | [`clamp-counterexample`](clamp-counterexample/) | COUNTEREXAMPLE (x86-64) | `z3 examples/clamp-counterexample/clamp.query.smt2` | `sat` |
+| [`backdoor`](backdoor/) | PROVEN for the honest build, COUNTEREXAMPLE (the planted password) for the shipped one (x86-64 and arm64) | `z3 examples/backdoor/honest-x86_64/check_token.smt2`, `z3 examples/backdoor/shipped-x86_64/check_token.query.smt2` | `unsat`, `sat` |
 
 To check every file of every example in one go (each certificate, its companions, and the
 verdicts in `verdict.json` against the certificate headers), with z3 and, if installed, cvc5:
@@ -103,9 +108,10 @@ what each file is.
 
 ## Rebuilding
 
-`uv run python examples/generate.py` rebuilds every folder from `spike/target.c` with DrDoom's
-own pipeline (`pipeline.run`), offline: the stand-ins `spike/run_spike.py --canned` and the tests
-use ([`tests/fakes.py`](../tests/fakes.py)) give it the C in `generate.py` as the model's only
+`uv run python examples/generate.py` rebuilds every folder from `spike/target.c` (the four in
+`backdoor/` from `backdoor/source/`) with DrDoom's own pipeline (`pipeline.run`), offline: the
+stand-ins `spike/run_spike.py --canned` and the tests use ([`tests/fakes.py`](../tests/fakes.py))
+give it the C in `generate.py` (for `backdoor/`, the published source) as the model's only
 answer and the unstripped build's symbols in place of Ghidra. The files are the ones the pipeline
 writes, with clang's resource folder in the flags replaced by `<clang resource dir>/include`. It
 needs clang and ld.lld, and macOS with Xcode's `xcrun` for the arm64 Mach-O example: on Linux the
