@@ -18,6 +18,14 @@ validation), DrDoom gives you mathematically guaranteed semantic equivalence bet
 machine code and the reconstructed source code, under its
 [stated assumptions](#what-a-proof-rests-on-trusted-base-and-assumptions).
 
+LLMs have gotten good at reverse engineering. Give one a stripped function and
+it hands back C with sensible names, real types, and clean control flow, in
+seconds instead of hours. They also hallucinate, and in reverse engineering a
+hallucination doesn't look like one. Recovered code with a flipped comparison,
+an off-by-one, or a dropped side effect reads just as cleanly as correct code.
+The names are plausible, the structure is tidy, and your understanding of the
+binary is now wrong in a way you can't see by reading it.
+
 In plain terms: you give DrDoom a binary with no source code. For each function, Claude reads
 Ghidra's decompiler output and writes readable C with real names. DrDoom compiles that C and asks a
 solver whether any input can make the compiled C and the original machine code behave differently.
@@ -48,17 +56,6 @@ Scripts: [`spike/readme/`](spike/readme/).*
 construction, and here the C came from a hand-written stand-in instead of the Claude API, so no
 model was called and the cost is $0 (the Model line shows the configured default). Waits longer
 than 2.5 seconds are shortened.*
-
-The CLI opens with:
-
-```
-██████╗ ██████╗ ██████╗  ██████╗  ██████╗ ███╗   ███╗
-██╔══██╗██╔══██╗██╔══██╗██╔═══██╗██╔═══██╗████╗ ████║
-██║  ██║██████╔╝██║  ██║██║   ██║██║   ██║██╔████╔██║
-██║  ██║██╔══██╗██║  ██║██║   ██║██║   ██║██║╚██╔╝██║
-██████╔╝██║  ██║██████╔╝╚██████╔╝╚██████╔╝██║ ╚═╝ ██║
-╚═════╝ ╚═╝  ╚═╝╚═════╝  ╚═════╝  ╚═════╝ ╚═╝     ╚═╝
-```
 
 ## A real result
 
@@ -379,8 +376,8 @@ When no compiler sandbox works, DrDoom stops instead of compiling, and the plugi
 Only on machines and binaries you trust, you can compile without a sandbox: `drdoom --no-sandbox
 prove ...`, `drdoom mcp --no-sandbox`, or `DRDOOM_NO_SANDBOX=1` (for the Claude Code plugin, set it in
 the environment you start `claude` from). Then a hostile binary may be able to make the compiler read
-files you own. DrDoom never tells your agent about this switch, and its setup errors point only at the
-Sandbox section above.
+files you own. DrDoom's own messages to your agent (tool descriptions, instructions and errors) never mention
+this switch; its setup errors point only at the Sandbox section above.
 
 ## Documentation
 

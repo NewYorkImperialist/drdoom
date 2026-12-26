@@ -6,14 +6,6 @@ Why DrDoom checks the C it writes, and the lift, recover, recompile, prove, test
 
 ## What DrDoom does
 
-LLMs have gotten good at reverse engineering. Give one a stripped function and
-it hands back C with sensible names, real types, and clean control flow, in
-seconds instead of hours. They also hallucinate, and in reverse engineering a
-hallucination doesn't look like one. Recovered code with a flipped comparison,
-an off-by-one, or a dropped side effect reads just as cleanly as correct code.
-The names are plausible, the structure is tidy, and your understanding of the
-binary is now wrong in a way you can't see by reading it.
-
 DrDoom is an agentic reverse engineer that proves its output. It takes a
 stripped binary and has Claude recover readable, named C for each function. Then
 it recompiles that C and uses an SMT solver to prove, function by function, that
