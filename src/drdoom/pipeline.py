@@ -1008,8 +1008,10 @@ def _relaxable(reason: str) -> set[str] | None:
     return cats or None
 
 
-def _assumptions(plan: Plan, relaxed: set[str], arch) -> tuple[list[str], list[str]]:
-    """(label texts, certificate header lines) for the relaxations a proof used."""
+def _assumptions(plan: Plan, relaxed: set[str], arch,
+                 strict: frozenset = frozenset()) -> tuple[list[str], list[str]]:
+    """(label texts, certificate header lines) for the relaxations a proof used. strict: callees whose arguments
+    the proof compared at full width although "args" is relaxed (prove_u3): not named."""
     labels, lines = [], []
     nregs = len(arch.arg_regs)
 
@@ -1022,13 +1024,13 @@ def _assumptions(plan: Plan, relaxed: set[str], arch) -> tuple[list[str], list[s
         lines.append(f"callers use only {contract.bits_text(plan.sig.ret_bytes, (arch.ret_reg, arch.ret_reg2))}"
                      f"{fl} (return type {plan.ret_type})")
     if "args" in relaxed:
-        who = sorted(name(a) for a in set(plan.narrow) | set(plan.nargs) | set(plan.fnarrow))
+        who = sorted(name(a) for a in (set(plan.narrow) | set(plan.nargs) | set(plan.fnarrow)) - strict)
         labels.append("argument types of " + ", ".join(who))
-        for a in sorted(set(plan.fnarrow)):
+        for a in sorted(set(plan.fnarrow) - strict):
             for i, w in plan.fnarrow[a]:
                 lines.append(f"{name(a)} uses only bits 0..{8 * w - 1} of {arch.vector_arg_regs[i]} (a "
                              f"{'float' if w == 4 else 'double'} argument)")
-        for a in sorted(set(plan.narrow) | set(plan.nargs)):
+        for a in sorted((set(plan.narrow) | set(plan.nargs)) - strict):
             if a in plan.nargs:
                 lines.append(f"{name(a)} reads no argument register past its {plan.nargs[a]} declared "
                              f"({', '.join(arch.arg_regs[plan.nargs[a]:])})")
@@ -1075,6 +1077,11 @@ class Proof:
 SITE_BLIND = "a call through a function pointer passes arguments on the stack, which random testing doesn't compare"
 
 
+# Most callees prove_u3 tries, one at a time, to compare at full width after a proof under their declared
+# argument types (each try is one more proof): past that, the label names them all.
+ARGS_MINIMIZE = 4
+
+
 def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Recompiled, plan: Plan,
              name: str) -> Proof:
     """Policy U3 (spike/RETURN-WIDTH-PLAN.md), at the pipeline level: prove with the whole return register, every
@@ -1085,21 +1092,25 @@ def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Rec
     types. A proof then holds only under them, and says so."""
     opt = ctx.options
 
-    def callees(args: bool, cret: bool) -> dict[int, Signature]:
+    def callees(args: bool, cret: bool, strict: frozenset = frozenset()) -> dict[int, Signature]:
         base = plan.callees if args else plan.strict_callees
+        if args and strict:     # these callees' arguments as the strict pass compares them (coverage gap G9)
+            base = {a: (dataclasses.replace(s, arg_bytes=plan.strict_callees[a].arg_bytes,
+                                            float_args=plan.strict_callees[a].float_args)
+                        if a in strict else s) for a, s in base.items()}
         return {a: (dataclasses.replace(s, ret_junk=not cret) if s.ret_junk == cret else s) for a, s in base.items()}
 
-    def pair(ret: bool, args: bool, cret: bool | None = None) -> verify.Pair:
+    def pair(ret: bool, args: bool, cret: bool | None = None, strict: frozenset = frozenset()) -> verify.Pair:
         p = verify.Pair(ctx.image, rep.entry, code, rec, plan.sig if ret else plan.strict_sig,
-                        callees(args, args if cret is None else cret), name, listed=ctx.listed)
+                        callees(args, args if cret is None else cret, strict), name, listed=ctx.listed)
         p.self_sig = plan.sig       # recursive calls: the declared widths, which equiv checks (A15)
         if plan.site is not None:
             p.site_sig = plan.site
             p.site_blind = SITE_BLIND
         return p
 
-    def attempt(relaxed: set) -> tuple[verify.Pair, equiv.Result]:
-        p = pair("ret" in relaxed, "args" in relaxed, "cret" in relaxed)
+    def attempt(relaxed: set, strict: frozenset = frozenset()) -> tuple[verify.Pair, equiv.Result]:
+        p = pair("ret" in relaxed, "args" in relaxed, "cret" in relaxed, strict)
         return p, p.prove(opt.timeout_ms, opt.loop_bound)
 
     p1 = pair(False, False)
@@ -1137,7 +1148,20 @@ def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Rec
                 p2, r2 = attempt(relaxed - {c})
                 if r2.verdict == r.verdict:
                     relaxed, p, r = relaxed - {c}, p2, r2
-            labels, header = _assumptions(plan, relaxed, ctx.image.arch)
+            # The same for the callees "args" covers, one at a time (at most ARGS_MINIMIZE of them): a callee
+            # whose arguments the proof holds without trusting its declared types is not named in the label
+            # (coverage gap G9: "argument types of adler32, crc32, tr_init" where only one call needed it).
+            strict: frozenset = frozenset()
+            who = sorted(a for a in set(plan.narrow) | set(plan.nargs) | set(plan.fnarrow)
+                         if a in plan.callees and a in plan.strict_callees)
+            if "args" in relaxed and 1 < len(who) <= ARGS_MINIMIZE:
+                for c in who:
+                    if len(strict) == len(who) - 1:
+                        break           # one is needed: the full-width pass with all of them differed
+                    p2, r2 = attempt(relaxed, strict | {c})
+                    if r2.verdict == r.verdict:
+                        strict, p, r = strict | {c}, p2, r2
+            labels, header = _assumptions(plan, relaxed, ctx.image.arch, strict)
             return Proof(r, p, labels, header, r1, set(relaxed))
         if r.verdict == equiv.COUNTEREXAMPLE:
             bigger = grow(r.reason, relaxed)
@@ -1542,6 +1566,14 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
     rep.prover = _prover_dict(res)
     if proof.full is not None:
         rep.prover["full_width"] = {"verdict": proof.full.verdict, "reason": proof.full.reason}
+        kinds = _relaxable(proof.full.reason) if proof.full.verdict == equiv.COUNTEREXAMPLE else None
+        if kinds:
+            # Read alone, "COUNTEREXAMPLE" there looks like a difference the verdict ignores (coverage gap G9): it
+            # is the first pass, which compares more than the declared types define.
+            rep.prover["full_width"]["note"] = (
+                "the first pass, comparing the whole return register and every call argument register at full "
+                "width (more than the declared types define); the parts it found differing: "
+                + " and ".join(sorted({"ret": "the return value", "args": "call arguments"}[k] for k in kinds)))
 
     if res.verdict == equiv.COUNTEREXAMPLE:
         event(Events.counterexample)
