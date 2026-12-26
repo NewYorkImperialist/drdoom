@@ -195,3 +195,20 @@ def test_wide_number_the_original_builds_another_way_is_not_an_address():
     img = _asm_original(".p2align 2\n{f}:\n mov x8, #0x123400000000\n movk x8, #0x4ec5\n add x0, x0, x8\n ret\n",
                         "aarch64-macho")
     assert literal_problems(img, "unsigned long f(unsigned long x) { return x + 0x123400004ec5UL; }\n") == []
+
+
+# ------------------------------------------- the steps need not be adjacent: clang schedules other work between
+MOV_X9_X0 = bytes.fromhex("e90300aa")       # mov   x9, x0
+
+
+def test_steps_with_an_unrelated_instruction_between_them_are_left_out():
+    vals = _fixed(MOVZ_X8 + MOV_X9_X0 + MOVK_X8 + UMULH_X0 + RET, used=True)
+    assert not HALVES & vals and 0xc4ec4ec5 in vals
+
+
+def test_division_in_a_loop_is_not_a_literal_address():
+    """clang -O2 hoists /13's magic number out of the loop and puts `mov x8, x0; mov x0, xzr` between its
+    movz and first movk; the lone movz (0x4ec5, inside the Mach-O image) used to count in full."""
+    img = _asm_original(".p2align 2\n{f}:\n mov x0, #0\n ret\n", "aarch64-macho")
+    c = "unsigned long f(unsigned long x) { unsigned long s = 0; while (x) { s += x % 13; x /= 13; } return s; }\n"
+    assert literal_problems(img, c) == []

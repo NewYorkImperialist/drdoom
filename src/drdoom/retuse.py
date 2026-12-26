@@ -802,10 +802,13 @@ def _code_values(lifter: _Lifter, start: int, code: bytes, split: set[int] | Non
     with something else.
 
     `used`: leave out the steps of building one wider constant in a register, keeping the finished value.
-    A run of two or more adjacent instructions that each write only that register (`_build_step`), from
-    constants and, after the first, that register's own value, ends with the only value of the run any
-    other instruction can read: none of them branches or faults, and each intermediate value is overwritten
-    by the next one in the run before anything else runs. The steps left out are the intermediate values
+    A run of two or more instructions that each write only that register (`_build_step`), from constants
+    and, after the first, that register's own value, ends with the only value of the run any other
+    instruction can read: none of them branches or faults, and each intermediate value is overwritten by the
+    next one in the run before anything else reads it. Instructions in between that neither read nor write
+    the register and do not branch, call or return leave the run open (clang schedules other work between
+    the movz and the movk: `mov x9, #0x4ec5; mov x8, x0; movk x9, ...`). The steps left out are the
+    intermediate values
     and the run's constant operands: `mov x8, #0x4ec5; movk x8, #0xc4ec, lsl #16` counts as 0xc4ec4ec5
     only, not 0x4ec5, the mask or 0xc4ec0000 (red team cert-3: clang's halves of a magic number taken for
     addresses in a Mach-O dylib linked at 0). The finished value counts also with its top byte cleared, the
@@ -844,21 +847,23 @@ def _code_values(lifter: _Lifter, start: int, code: bytes, split: set[int] | Non
                 return d & _low(8 * vn.size)
         return 0
 
-    # `used`: the run of building steps in progress: (register, what its first instruction added, run length,
-    # the register's value after the run so far, what all its instructions added, index of its first one)
-    run: tuple[tuple[str, int, int], set[int], int, int, set[int], int] | None = None
+    # `used`: the runs of building steps in progress, by register: (what its first instruction added, run
+    # length, the register's value after the run so far, what all its instructions added, index of its first)
+    runs: dict[tuple[str, int, int], tuple[set[int], int, int, set[int], int]] = {}
     insns = list(lifter.insns(CodeRange(start, code)))
 
-    def end_run(after: int) -> None:
-        """The run ended before instruction `after`."""
-        if run is not None:
-            reg, first, n, last, every, begin = run
-            if n == 1:
-                vals.update(first)
-            else:
-                vals.update((last, last & _low(56)))   # and as an arm64 address: the top byte is ignored (TBI)
-                if last not in theirs and not _confined(lifter, insns, begin, after, reg):
-                    vals.update(every)
+    def end_run(reg, after: int) -> None:
+        """The run building `reg` ended before instruction `after`."""
+        first, n, last, every, begin = runs.pop(reg)
+        if n == 1:
+            vals.update(first)
+        else:
+            vals.update((last, last & _low(56)))       # and as an arm64 address: the top byte is ignored (TBI)
+            if last not in theirs and not _confined(lifter, insns, begin, after, reg):
+                vals.update(every)
+
+    def overlap(a, b) -> bool:
+        return a[0] == b[0] and a[1] < b[1] + b[2] and b[1] < a[1] + a[2]
 
     for at, (_, _, ops) in enumerate(insns):
         for k in [k for k in known if k[0] == "unique"]:
@@ -913,17 +918,31 @@ def _code_values(lifter: _Lifter, start: int, code: bytes, split: set[int] | Non
                 offs[key] = d & _low(8 * out.size)
         if step is not None and step[0] in known:
             reg, reads = step
-            if run is not None and run[0] == reg and reads:
-                run = (reg, run[1], run[2] + 1, known[reg], run[4] | added, run[5])   # the next step
+            r = runs.get(reg)
+            for other in [o for o in runs if o != reg and overlap(o, reg)]:
+                end_run(other, at)
+            if r is not None and reads:
+                runs[reg] = (r[0], r[1] + 1, known[reg], r[3] | added, r[4])   # the next step
                 continue
-            end_run(at)
-            run = (reg, added, 1, known[reg], set(added), at)
+            if r is not None:
+                end_run(reg, at)
+            runs[reg] = (added, 1, known[reg], set(added), at)
             continue
-        end_run(at)
-        run = None
+        if runs:
+            flow = any(op.opcode in _FLOW for op in ops)
+            touched = [(vn.space.name, vn.offset, vn.size) for op in ops
+                       for vn in (*op.inputs, *([op.output] if op.output is not None else []))
+                       if vn.space.name == "register"]
+            for reg in [r for r in runs if flow or any(overlap(r, t) for t in touched)]:
+                end_run(reg, at)
         vals.update(added)
-    end_run(len(insns))
+    for reg in list(runs):
+        end_run(reg, len(insns))
     return vals
+
+
+# P-code that leaves the straight line: a run of building steps does not continue past it.
+_FLOW = {_OP.BRANCH, _OP.CBRANCH, _OP.BRANCHIND, _OP.CALL, _OP.CALLIND, _OP.RETURN, _OP.CALLOTHER}
 
 
 # Where a value may go without anything recovering its parts: a multiply's operand, a comparison (flags only).
