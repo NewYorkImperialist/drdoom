@@ -102,8 +102,9 @@ The CLI opens with:
 - **Proofs against the machine code.** Equivalence is checked between the original
   binary's instructions and the recompiled output, both lifted through Ghidra's
   SLEIGH semantics. DrDoom never compares two of its own intermediate forms.
-- **A verdict per function.** Every finished function ends as PROVEN, BOUNDED,
-  TESTED, UNKNOWN or COUNTEREXAMPLE (see [Verdicts](#verdicts) for the labelled forms).
+- **A verdict per function.** Every finished function ends with exactly one verdict: PROVEN,
+  BOUNDED, TESTED, UNKNOWN or COUNTEREXAMPLE, or one that says no C was accepted and why (see
+  [Verdicts](#verdicts) for all of them and the labelled forms).
 - **Re-checkable certificates.** Each proof is exported as a standard SMT-LIB
   `.smt2` file. Re-run it with z3 (or another SMT-LIB solver) to confirm the solver's
   answer without DrDoom's own solver run. That the query says "these two behave the same"
@@ -131,7 +132,7 @@ Every finished function has exactly one verdict:
 | **BOUNDED (K=8)** | Proven for every input on which no instruction of the original runs more than K+1 times (each loop at most K iterations, an inner loop's counted over all trips of the outer one; where both versions call themselves, in each recursive call on its own), with a certificate; inputs that run longer are not covered by the proof. Default K = 8. The verdict always states K. |
 | **PROVEN (assumes …)** / **BOUNDED (K=…, assumes …)** | Proven only if each named label holds: most say callers and callees use values as the declared types say (for example the return type's width); some rest on the calling convention and on what the compiler kept in registers, on no argument having been passed on the stack, or on callees reading no floating-point argument that the recovered C doesn't pass. Compared in full, the two can differ in what a label leaves out. Never shown as plain PROVEN. In `report.json` and the plugin's `verdict` field these are PROVEN_ASSUMING and BOUNDED_ASSUMING, with the readable form in `label`. |
 | **TESTED** | No proof. The two versions agreed under differential testing on fuzzed inputs, with at least 50 runs that ran to completion. |
-| **UNKNOWN** | No proof, and either fewer than 50 random runs ran to completion (the rest faulted, ran out of steps, or touched memory the emulator can't model; the detail says which), or the runs agreed but left a floating-point value uncompared ("floating-point values not compared"), or random testing can't stand in for a proof here: some runs reached code the prover refused to take for a C function, which random testing doesn't run, or the code uses machine state, or instructions that machines run differently, the emulator being one of them (see [How it works](#how-it-works)). Not checked. Its C is kept under `attempts/`, not next to the accepted files. |
+| **UNKNOWN** | No proof, and either fewer than 50 random runs ran to completion (the rest faulted, ran out of steps, or touched memory the emulator can't model; the detail says which), or the runs agreed but left a floating-point value uncompared ("floating-point values not compared"), or random testing can't stand in for a proof here: some runs reached code the prover refused to take for a C function, which random testing doesn't run, or the code uses machine state, or instructions that machines run differently, the emulator being one of them (see [How it works](#how-it-works)), or LLVM's disassembler reads an instruction of either version differently from Ghidra (or couldn't run), so random testing would only check Ghidra's reading. Not checked. Its C is kept under `attempts/`, not next to the accepted files. |
 | **COUNTEREXAMPLE** | The two versions behave differently. Comes with a concrete input that shows the difference on both. |
 | **PROVER_BUG** | The prover said PROVEN, or BOUNDED and the input stayed within the bound, but testing found a difference. A DrDoom bug: nothing is recorded as proven. |
 | **REJECTED** | DrDoom's own checks turned the C down, before compiling it or before accepting a result for it (for example a call to a function that isn't in the callee list, a prototype that doesn't match the name, too much C, a number that is an address in the original binary, or C that matches the original only where DrDoom links it), and the repair rounds ran out. Its C is kept under `attempts/`. |
@@ -149,10 +150,12 @@ two versions in at least one completed run, the verdict says what it rests on, w
 the prover has a label for it, e.g. TESTED (no proof; 500/500 random runs completed and agree; assumes callees
 with no known signature read no argument register the original leaves untouched past this function's 1
 declared parameter(s)). The same label is in `report.json` (`label`, `assumes`, and `fuzz.skipped`) and in the
-plugin's result. No label means nothing left out ever differed. Two things are not seen at all: on Apple
-arm64, which packs stack arguments, a call's stack arguments past those its callee's signature declares are
-not compared; and a signed return address that the original stores outside its frame goes unnoticed (only
-the prover refuses it: the emulator runs pointer authentication with the keys off).
+plugin's result. No label means nothing left out ever differed. One thing is not seen at all: a signed
+return address that the original stores outside its frame goes unnoticed (only the prover refuses it: the
+emulator runs pointer authentication with the keys off). On Apple arm64, which packs stack arguments at
+their natural size, random testing reads a call's undeclared stack arguments byte by byte from the stack
+pointer, and only when the recovered C passes no stack arguments itself; otherwise the function can't end
+TESTED.
 
 The plugin also shows these while a function isn't done:
 
@@ -301,7 +304,7 @@ and global accesses are pinned to the original binary's addresses, so a call to
 `parse_header` in the new code goes to the same place as the original call did.
 The compiler flags are recorded, because the proof is about this exact build: `report.json` holds
 DrDoom's version, clang's version line, the exact front-end flags (`cflags`), the loop bound and
-the compiler sandbox, and every `.smt2` certificate starts with a `; recompiled with: ...` line.
+the compiler sandbox, and every `.smt2` certificate's header has a `; recompiled with: ...` line.
 
 **Prove.** DrDoom lifts the recompiled function the same way as the original, and
 symbolically executes both. [Z3](https://github.com/Z3Prover/z3) then checks
@@ -678,12 +681,15 @@ A proof is only as good as what it rests on. DrDoom assumes:
   declared result has no part in RAX (void, floating point), a target that may return
   the jumper's RAX exactly as it was left is proven with all of RAX compared at the
   tail call. A target with no symbol (which in a stripped binary may be GCC's cold part)
-  must pass the check, or the tail call is refused; the check gives up on targets with
-  loops or more than 20000 steps, so tail calls to big unnamed code are refused. A real
-  function entry (a function symbol at exactly that address) is checked with a small
-  budget only: if the check shows a dependence the tail call is refused, and if it can't
-  tell, the function is assumed to behave like a C function, as every called function
-  already is (assumption A17). Such a proof is labelled, and its certificate lists each
+  must pass the check, or the tail call is refused; the check gives up on targets whose
+  loops it can't follow to the end within four iterations, or that take more than 20000
+  steps, so tail calls to big unnamed code are refused. A real function entry (a function
+  symbol at exactly that address) is checked with a small budget only: if the check shows
+  a dependence the tail call is refused, except a dependence only on an argument register
+  past those its prototype declares or on the bits above a declared argument (compiled C
+  passes such a register on whole to a callee of its own); in that case, and if the check
+  can't tell, the function is assumed to behave like a C function, as every called
+  function already is (assumption A17). Such a proof is labelled, and its certificate lists each
   target with a hash of its bytes.
   Every jump to a constant address in the binary is checked this way, whatever the
   target's name. A target is also refused if it uses or changes a callee-saved
@@ -722,8 +728,9 @@ A proof is only as good as what it rests on. DrDoom assumes:
   round to nearest, ties to even, no flush-to-zero or denormals-are-zero, exceptions
   masked (x86-64 MXCSR = 0x1F80; arm64 FPCR = 0). Code that writes the control
   register or reads the exception flags is not proven; a callee that changes the
-  rounding mode (`fesetround`) breaks this assumption unseen. The exception flags
-  are not compared: where the two versions ran different floating-point operations
+  rounding mode (`fesetround`) breaks this assumption unseen. The exception flags (and
+  arm64's saturation flag QC, which saturating integer vector instructions set) are not
+  compared: where the two versions ran different floating-point operations
   before a call or the return, the proof is labelled (assumes callees, and this
   function's callers, don't read the floating-point exception flags). NaN results
   follow each chip's rules as measured on an Apple M1
@@ -762,7 +769,7 @@ A proof is only as good as what it rests on. DrDoom assumes:
   without it, `paciasp` and `autiasp` do nothing, but `retaa` and `retab` are undefined
   instructions, so an original that returns with one of them crashes there, while the proof
   says it returns (`pacibsp; ...; retab` is PROVEN equal to the same code ending in `ret`).
-  Neither assumption is yet among those numbered in `drdoom/equiv.py`.
+  Both are part of A1 in `drdoom/equiv.py`.
 
 Where DrDoom can see that code would break one of these assumptions, it doesn't try a proof: the
 function is "not supported" and falls back to differential testing (TESTED at best). Besides the
@@ -863,14 +870,13 @@ a function proven equal can still be badly named.
 >   bytes or less, Ghidra's prototype doesn't say the result is wider, and no caller in the
 >   binary reads the second register, a difference in the second register goes unseen (see
 >   [What "equivalent" means](#what-equivalent-means)).
-> - Ghidra and the processor can read the same bytes as different instructions, and nothing
->   checks Ghidra's decoding against a second decoder. On x86-64, Ghidra reads `66 66 01 f0`
->   (a doubled operand-size prefix) as a 32-bit add where the processor runs a 16-bit one,
->   takes the 32-bit address of an instruction with an address-size prefix (0x67) as signed
->   where the processor takes it as unsigned, and accepts prefixes in front of a VEX
->   instruction that make the processor trap; on both architectures some invalid encodings
->   that trap on the processor are lifted as ordinary instructions. Code like that can be
->   PROVEN equal to C that behaves differently.
+> - Ghidra and the processor can read the same bytes as different instructions. Every proof
+>   checks Ghidra's decoding against LLVM's disassembler and refuses code the two read
+>   differently, plus prefix patterns where both print the same thing but Ghidra and the
+>   processor differ (a doubled operand-size prefix, the 0x67 address-size prefix, prefixes in
+>   front of a VEX or EVEX instruction); such a function ends UNKNOWN. An encoding that both
+>   Ghidra and LLVM accept as an ordinary instruction but the processor rejects is still lifted
+>   as one, so code like that can be PROVEN equal to C that behaves differently.
 > - The recursion rule (see [Recursive functions](#recursive-functions)) applies only to
 >   direct calls of the function's own entry. A call of its own entry through a pointer the
 >   prover can work out (a constant, or one read from a constant table) is refused, but one
@@ -878,13 +884,11 @@ a function proven equal can still be badly named.
 >   went to another function, which gets the same result for the same arguments, a rule
 >   that is not sound for a call of the function itself: such a function can be PROVEN
 >   equal to one that differs at depth (through its stack addresses, say).
-> - On Apple arm64, a call to a variadic function whose stack-passed arguments the recovered
->   C drops is PROVEN with the label that callees read no stack argument where
->   the original leaves its last argument register unset. The label's text names other
->   cases (a struct passed in memory, an `__int128` or `long double`, a floating-point
->   argument past the vector registers) but not this one, and where Ghidra's prototype
->   says the callee is variadic, the label is wrong whenever the original stored a stack
->   argument.
+> - On Apple arm64, a call to a variadic function passes its variadic arguments on the stack.
+>   Where neither the recovered C nor Ghidra's prototype says the callee is variadic (a call
+>   through a function pointer, say) and the original leaves its last argument register unset,
+>   those arguments are left out with the "stack" label, which names this case; calls known to
+>   be variadic are not proven.
 > - A number in the recovered C can equal the address of something in the original. DrDoom
 >   tells the two apart by linking the C again with the original's symbols moved, and
 >   places the C's own sections symbolically (A16), which three cases still get past, all
@@ -1083,7 +1087,9 @@ uvx --from z3-solver z3 examples/clamp/clamp.smt2                     # unsat: p
 uvx --from z3-solver z3 examples/clamp-counterexample/clamp.query.smt2  # sat: they differ
 ```
 
-`unsat` means no input makes the recovered C and the original machine code behave differently.
+`unsat` means that, under DrDoom's [stated assumptions](#trusted-base-and-assumptions), no input makes
+the recovered C and the original machine code behave differently (that the query says this still rests on
+DrDoom's lifting; see [Certificates](#certificates)).
 [`examples/README.md`](examples/README.md) explains each example and the other files.
 
 ### Prerequisites
