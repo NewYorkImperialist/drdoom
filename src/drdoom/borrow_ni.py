@@ -685,9 +685,24 @@ def _check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict
                     dead = _DEAD_STACK if depth is None else _CALLER_FRAME
                     who = _culprits(c, left, dead) or _culprits(z3.And(*pb.cond), left, dead) or \
                         "state the tail call does not compare"
-                    return Outcome(DEPENDS, f"its {what.removeprefix(equiv.LAYOUT)} can differ between two runs that "
-                                   f"agree on everything a tail call compares (it depends on {who})", stats)
+                    return Outcome(DEPENDS, f"{_differs_text(what)} (it depends on {who})", stats)
     return Outcome(DEPENDS, "two runs that agree on everything a tail call compares can differ", stats)
+
+
+def _differs_text(what: str) -> str:
+    """The DEPENDS message for the part named `what` (equiv.Differ's name for it). Most names are things ("call 0
+    argument 1"): "its <thing> can differ between ...". equiv's layout parts (equiv.LAYOUT) are statements about two
+    versions ("call 1: the callee sees stack frames of different sizes (16 vs 32 bytes)"), which read as one here
+    only turned into a clause about the two runs."""
+    if not what.startswith(equiv.LAYOUT):
+        return f"its {what} can differ between two runs that agree on everything a tail call compares"
+    what = what[len(equiv.LAYOUT):].replace("the two versions", "the two runs").replace("one version only",
+                                                                                         "one run only")
+    k, sep, rest = what.partition(" ")
+    if k == "call" and sep:
+        n, _, rest = rest.partition(" ")
+        what = f"at its call {n.rstrip(':')}, {rest}"
+    return f"{what}, in two runs that agree on everything a tail call compares"
 
 
 def _culprits(c: z3.ExprRef, left: dict[int, str], dead: str = _DEAD_STACK) -> str:

@@ -158,3 +158,18 @@ def test_a_frame_slot_rule_still_holds_in_the_full_budget():
                           limits=borrow_ni.FULL)
     assert out.verdict == borrow_ni.DEPENDS, (out.verdict, out.why)
 
+
+def test_a_layout_difference_between_the_two_runs_reads_as_a_sentence():
+    """The refusal text for equiv's layout parts, which are statements about two versions, not things: it read
+    "its call 0 argument 0 points to entry sp-16 vs sp-24 can differ between two runs ...". T hands nr a pointer to
+    one of two frame slots, chosen by the caller's RBX (a leftover at a call that never returns)."""
+    fmt = "x86_64-elf"
+    body = " sub $24, %rsp\\n lea 8(%rsp), %rdi\\n test %rbx, %rbx\\n jz 1f\\n mov %rsp, %rdi\\n1:\\n call nr\\n"
+    img = original(asm_fn(fmt, "nr", " ud2\\n") + asm_fn(fmt, "T", body)
+                   + asm_fn(fmt, "f", " push %rax\\n call T\\n ud2\\n"), fmt)
+    p = _pair(img, "f", "void T(void);\nint f(void) { T(); return 0; }\n", S(4, []), {}, ["T"])
+    why = p.call_refusal(img.symbols["T"], False, noreturn_jump_leftovers(p.arch), 16)
+    assert why is not None and "points to entry sp" in why, why
+    assert "at its call 0, argument 0 points to entry sp" in why, why
+    assert "can differ between" not in why and "version" not in why.split(": ", 1)[1], why
+
