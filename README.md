@@ -10,41 +10,28 @@
 > binaries (x86-64 ELF and arm64 Mach-O). Nothing is benchmarked yet. The standalone
 > CLI (`drdoom prove`) is still under construction.
 
-<!-- DRAFT (readme-slim-2): the first screen (What is DrDoom? through Install and run) is a placeholder
-until the Rattle/Kong/REA/Shannon keep/cut/add list arrives. Sections from "Supported targets" down
-are final. -->
-
-## What is DrDoom?
-
 Right now, traditional decompilers (like Ghidra or IDA) produce readable approximations, and
 standard LLMs can make those approximations look even cleaner, but both get edge cases wrong,
 drop subtle pointer arithmetic, and misinterpret undefined behavior. By pairing an autonomous
 agent with formal verification (SMT solving over symbolic execution, a form of translation
 validation), DrDoom gives you mathematically guaranteed semantic equivalence between the raw
 machine code and the reconstructed source code, under its
-[stated assumptions](#trusted-base-and-assumptions).
+[stated assumptions](#what-a-proof-rests-on-trusted-base-and-assumptions).
 
 In plain terms: you give DrDoom a binary with no source code. For each function, Claude reads
 Ghidra's decompiler output and writes readable C with real names. DrDoom compiles that C and asks a
 solver whether any input can make the compiled C and the original machine code behave differently.
 If none can, the function is PROVEN and comes with a certificate that anyone can re-check. If one
 can, you get that input, and so does Claude, which fixes the C (at most three repair rounds). Every
-function ends with a [verdict](#verdicts), so you know which parts of the output rest on a proof and
-which don't. Step by step: [How it works](docs/how-it-works.md).
+function ends with a [verdict](#what-the-verdicts-mean), so you know which parts of the output rest
+on a proof and which don't.
 
-Words used here:
-
-- **SMT solver** ([Z3](https://github.com/Z3Prover/z3)): a program that decides whether a set of
-  formulas over bits and numbers can all be true at once, and gives an example when they can.
-- **Symbolic execution**: running code on unknown inputs, so the result is a formula that covers
-  every input instead of one value.
-- **Certificate**: a text file (`.smt2`) holding the exact question the solver answered, so anyone
-  can ask it again with their own solver.
-- **Differential testing**: running both versions on the same random inputs and comparing what they do.
-
-## In action
-
-<!-- demo GIF goes here once the CLI runs end to end -->
+Words used here: an **SMT solver** ([Z3](https://github.com/Z3Prover/z3)) decides whether a set of
+formulas over bits and numbers can all be true at once, and gives an example when they can.
+**Symbolic execution** runs code on unknown inputs, so the result is a formula that covers every
+input. A **certificate** is a text file (`.smt2`) holding the exact question the solver answered, so
+anyone can ask it again. **Differential testing** runs both versions on the same random inputs and
+compares what they do.
 
 The CLI opens with:
 
@@ -57,10 +44,10 @@ The CLI opens with:
 ╚═════╝ ╚═╝  ╚═╝╚═════╝  ╚═════╝  ╚═════╝ ╚═╝     ╚═╝
 ```
 
-## A real example
+## A real result
 
 `clamp` from [`spike/target.c`](spike/target.c), compiled for x86-64 with clang `-O2`, is 13 bytes
-of machine code (`original_bytes` in [`verdict.json`](examples/clamp/verdict.json)):
+of machine code (`original_bytes` in [`examples/clamp/verdict.json`](examples/clamp/verdict.json)):
 
 ```
 mov    eax, edx
@@ -71,7 +58,7 @@ cmovl  eax, esi
 ret
 ```
 
-This C ([`examples/clamp/clamp.c`](examples/clamp/clamp.c)) is proven equal to it on every input:
+DrDoom proved this C ([`examples/clamp/clamp.c`](examples/clamp/clamp.c)) equal to it on every input:
 
 ```c
 int clamp(int value, int low, int high)
@@ -89,14 +76,14 @@ int clamp(int value, int low, int high)
 "detail": "certificate clamp.smt2; 200 of 200 random runs ran to completion and agree"
 ```
 
-Change the first `<` to `<=` and the answer is COUNTEREXAMPLE
-([`examples/clamp-counterexample/`](examples/clamp-counterexample/)): with value = 3, low = 3 and
-high = 0 the original returns 0 and the changed C returns 3, and replaying that input on both in
-the emulator shows the same difference. The C in the examples was written by hand, standing in for
-what the model writes, so anyone can rebuild them without an API key; the verdicts and certificates
-come from DrDoom's own pipeline.
+With `<=` in place of the first `<`, the verdict is COUNTEREXAMPLE
+([`examples/clamp-counterexample/`](examples/clamp-counterexample/)): for value = 3, low = 3 and
+high = 0 the original returns 0 and the changed C returns 3, and replaying that input on both in the
+emulator shows the same difference (`"replay": ["return value: original 0x0, recovered 0x3"]`). The C
+in the examples was written by hand, standing in for what the model writes, so anyone can rebuild
+them without an API key; the verdicts and certificates come from DrDoom's own pipeline.
 
-### Try it in one minute, without Ghidra
+### Check a proof yourself in one minute, without Ghidra
 
 You need [uv](https://docs.astral.sh/uv/getting-started/installation/) and git. On Linux and macOS,
 uv installs with `curl -LsSf https://astral.sh/uv/install.sh | sh` (restart your shell afterwards).
@@ -113,40 +100,43 @@ uvx --from z3-solver z3 examples/clamp/clamp.smt2                     # unsat: p
 uvx --from z3-solver z3 examples/clamp-counterexample/clamp.query.smt2  # sat: they differ
 ```
 
-`unsat` means that, under DrDoom's [stated assumptions](#trusted-base-and-assumptions), no input makes
+`unsat` means that, under DrDoom's [stated assumptions](#what-a-proof-rests-on-trusted-base-and-assumptions), no input makes
 the recovered C and the original machine code behave differently (that the query says this still rests on
 DrDoom's lifting; see [Certificates](docs/certificates.md)).
 [`examples/README.md`](examples/README.md) explains each example and the other files.
 
-## Install and run
+## Get started
 
-There are three ways in: the Claude Code plugin, the MCP server for any other MCP client, and the
-standalone `drdoom prove` command (still under construction). The plugin and the MCP server need no
-API key: your own agent writes the C on your existing plan. Every install command per system, the
-first run in detail and where DrDoom looks for Ghidra: [Install](docs/install.md).
+The Claude Code plugin is the main way in. It needs no API key: your own Claude Code session writes
+the C on your plan. Other MCP clients and the standalone CLI are below.
 
-**Prerequisites.** `drdoom setup` checks all of these and prints the install command for anything
-missing ([full list](docs/install.md#prerequisites)):
+**Prerequisites.** `drdoom setup` checks all of these and prints the install command for your
+system for anything missing (every package name per system: [Install](docs/install.md)):
 
 - **uv** (it fetches Python 3.12 itself)
 - **clang and lld**, and **`llvm-objdump` and `llvm-mc` from LLVM 21 or 23** (macOS:
   `brew install llvm lld`; Debian/Ubuntu: `sudo apt-get install -y clang lld`, and LLVM 21's tools
-  on Ubuntu 24.04). Without those LLVM tools every proof ends UNKNOWN.
+  on Ubuntu 24.04). Without those LLVM tools every proof comes back UNKNOWN.
 - **A compiler sandbox**: built into macOS; on Linux, bubblewrap (or Landlock, Linux 5.13+)
-- **Java (a JDK) 25** (21 for Ghidra 12.1)
+- **Java (a JDK) 21 or newer**, as your Ghidra needs (25 for Ghidra 12.2)
 - **Ghidra**: `drdoom setup` offers to download it
 
-### Claude Code plugin
+### Install the Claude Code plugin
 
-```sh
-claude plugin marketplace add NewYorkImperialist/drdoom
-claude plugin install drdoom@drdoom
-MCP_TIMEOUT=180000 claude    # first start only: it installs DrDoom's Python packages (1-2 minutes)
-```
+1. Install it:
 
-Then ask Claude to decompile a binary, or run `/drdoom:prove <binary>`. If Ghidra or Java is
-missing, the first call stops with a SETUP ERROR that gives the exact command to run. Results go to
-`./drdoom-out/<binary name>/`: the C, the certificates, `report.json` and `SUMMARY.md`.
+   ```sh
+   claude plugin marketplace add NewYorkImperialist/drdoom
+   claude plugin install drdoom@drdoom
+   ```
+
+2. Start Claude Code the first time with a longer start-up timeout: `MCP_TIMEOUT=180000 claude`. The
+   first start installs DrDoom's Python packages (1-2 minutes), and the first analysis of a binary
+   takes about a minute. Later starts are fast.
+3. Ask Claude to decompile a binary, or run `/drdoom:prove <binary>`. If anything is missing, the
+   first call stops with a SETUP ERROR that gives the exact command to fix it.
+
+Results go to `./drdoom-out/<binary name>/`: the C, the certificates, `report.json` and `SUMMARY.md`.
 
 ### Quick start
 
@@ -154,7 +144,7 @@ missing, the first call stops with a SETUP ERROR that gives the exact command to
 loads but is untested; see [Supported targets](#supported-targets)).
 [`spike/target.c`](spike/target.c) holds thirteen small test functions (`clamp`, `abs_diff`, a
 `switch`, three loops, ...). Build it in a clone of this repo (the one from
-[the one-minute check](#try-it-in-one-minute-without-ghidra) will do):
+[the one-minute check](#check-a-proof-yourself-in-one-minute-without-ghidra) will do):
 
 ```sh
 clang -O2 -dynamiclib -o target.dylib spike/target.c   # macOS: an arm64 Mach-O library
@@ -186,7 +176,7 @@ folder; `uvx --from z3-solver z3 clamp.smt2` there prints `unsat`.
 ### Other MCP clients, and the CLI
 
 `drdoom mcp` is a plain stdio MCP server, so it works with any MCP client (Codex, Cursor, Claude Code
-without the plugin) and needs no API key:
+without the plugin):
 
 ```sh
 git clone https://github.com/NewYorkImperialist/drdoom.git
@@ -199,73 +189,62 @@ claude mcp add drdoom -- uv run --project "$PWD" --extra ghidra drdoom mcp   # o
 The standalone `uv run drdoom prove <binary>` is still under construction. It calls the Claude API
 itself, so it needs `ant auth login` (or `ANTHROPIC_API_KEY`) first.
 
-## Verdicts
+## What the verdicts mean
 
-Every finished function has exactly one verdict. In short:
+Every finished function has exactly one verdict:
 
 | Verdict | What it tells you |
 |---|---|
-| **PROVEN** | No input makes the two versions behave differently, under the [trusted base and assumptions](#trusted-base-and-assumptions). Comes with a certificate. |
-| **BOUNDED (K=8)** | The same, but only for inputs on which no instruction runs more than K+1 times (each loop at most K iterations). Longer runs are not covered. The verdict always states K. |
-| **PROVEN (assumes …)**, **BOUNDED (K=…, assumes …)** | Proven only if each named label holds (for example, that callers use the result as its declared type says). Never shown as plain PROVEN. |
-| **TESTED** | No proof. The two versions agreed on random inputs, with at least 50 runs that ran to completion. Weaker evidence than PROVEN. |
-| **UNKNOWN** | No proof and no evidence: for example, fewer than 50 random runs ran to completion, a floating-point value was left uncompared, or random testing can't stand in for a proof for this code. |
-| **COUNTEREXAMPLE** | The two versions behave differently, and you get an input that shows it on both. |
+| **PROVEN** | Equal to the machine code on every input, under the [trusted base](#what-a-proof-rests-on-trusted-base-and-assumptions). Comes with a certificate. |
+| **BOUNDED (K=8)** | Equal on every input on which no instruction of the original runs more than K+1 times (each loop at most K iterations), with a certificate. For a strlen-like loop with K = 8, that is every string of up to 8 characters. The verdict always states K. |
+| **PROVEN (assumes …)**, **BOUNDED (K=…, assumes …)** | Equal wherever each named label holds (most say that callers and callees use values as their declared types say). Never shown as plain PROVEN. |
+| **TESTED** | Agreed with the machine code on random inputs, with at least 50 runs that ran to completion. Not a proof. |
+| **UNKNOWN** | Not checked: fewer than 50 random runs ran to completion, a floating-point value was left uncompared, or random testing can't stand in for a proof on this code. |
+| **COUNTEREXAMPLE** | Differs from the machine code on a concrete input, which comes with it. |
 | **PROVER_BUG** | The prover said proven, but testing found a difference: a DrDoom bug. Nothing is recorded as proven. |
-| **REJECTED**, **BUILD_ERROR** | DrDoom's own checks turned the C down, or clang or the linker couldn't build it, and the repair rounds ran out. |
-| **FAILED**, **REFUSED** | DrDoom hit an internal error or (CLI) the API call failed; or (CLI only) Claude declined to write C. |
+| **REJECTED**, **BUILD_ERROR** | No C accepted: DrDoom's own checks turned it down, or clang or the linker couldn't build it, and the repair rounds ran out. The C is kept under `attempts/`. |
+| **FAILED**, **REFUSED** | No C accepted, for a reason outside the C: DrDoom hit an internal error or (CLI) the API call failed; or (CLI only) Claude declined to write C. |
 
-"Equivalent" means that for every input the two versions return the same value, make the same calls
-(same targets, same arguments, same memory visible to each callee), leave the same callee-saved
-registers and stack pointer, and leave the same memory outside the function's own stack frame;
-crashes count too. Scratch registers, the function's own frame, instruction order and register
-allocation may differ.
+A TESTED verdict can carry a label too, when random testing left out a value that differed between
+the two versions. A function that calls itself directly can be PROVEN for any depth, by an induction
+rule whose side conditions are checked for each proof.
 
-More: every verdict and label in full, the plugin's in-progress statuses, how BOUNDED works and how
-recursive functions are proven in [Verdicts](docs/verdicts.md); every observable, register by
-register, in [What "equivalent" means](docs/equivalence.md); the certificate files and how to
-re-check them in [Certificates](docs/certificates.md).
+"Equal" means that for every input the two versions return the same value, make the same calls (same
+targets, same arguments, same memory visible to each callee), leave the same callee-saved registers
+and stack pointer, and leave the same memory outside the function's own stack frame; crashes count
+too. Scratch registers, the function's own frame, instruction order and register allocation may
+differ.
 
-## Trusted base and assumptions
+Every verdict and label in full: [Verdicts](docs/verdicts.md). Every observable, register by
+register: [What "equivalent" means](docs/equivalence.md). The certificate files and how to re-check
+them: [Certificates](docs/certificates.md).
 
-A proof is only as good as what it rests on. In short, DrDoom assumes:
+## What a proof rests on (trusted base and assumptions)
 
-- Ghidra's instruction semantics are correct, and the processor implements every instruction the
-  original uses.
-- The binary runs at its link address, loaded the way its headers describe.
-- The stack pointer is aligned on entry, and pointers the function is given don't point into its own
-  stack frame.
-- Callees behave as functions of what they can see (their arguments and the memory visible to them),
-  and the original follows the C calling convention at its calls.
-- Memory is always there: a load or store through a bad pointer (NULL, say) doesn't fault, so a
-  version that would crash there on real hardware can still be PROVEN equal to one that doesn't.
-- Floating point runs in its default mode, and no other thread, signal handler or device changes
-  memory while the function runs.
+A PROVEN verdict is only as good as what it takes as given:
 
-Where DrDoom can see that code would break one of its assumptions, it doesn't try a proof: the
-function is "not supported" and falls back to differential testing (TESTED at best). The proof is
-about the recovered C as compiled by clang with the recorded flags. Names, comments and types shown
-next to a verdict are not part of the proof.
+- **Ghidra's instruction semantics** (SLEIGH, through pypcode), and a processor that implements every
+  instruction the original uses
+- **DrDoom's own lifting and symbolic execution**: a re-check confirms the solver's answer, not that
+  the question was the right one
+- **Z3**, for DrDoom's own solver run
+- **The recorded clang and lld build**: the proof is about the C as compiled with those flags, not
+  about the C in general
+- **The loader model**: the binary runs at its link address, loaded the way its headers describe
+- **Assumptions about the code's surroundings** (A1-A18): callers and callees follow the C calling
+  convention, callees' results depend only on what they can see, memory never faults, floating point
+  runs in its default mode, and no other thread changes memory during the call
 
-The full list, every case that is not supported, and how certificates name the assumptions (A1-A18):
-[Trusted base and assumptions](docs/trusted-base.md).
+Claude and Ghidra's decompiler are not trusted: the prover compares the recompiled C with the
+original machine code itself, so whatever they get wrong shows up as a COUNTEREXAMPLE or a failed
+proof. Names, comments and types shown next to a verdict are not part of the proof.
 
-### Limits and known gaps
+One page on what a verdict guarantees and what it doesn't: [Trust](docs/trust.md). Every assumption
+in full, and every case that is not supported: [Trusted base and assumptions](docs/trusted-base.md).
 
-- **Early preview.** The plugin runs end to end on small test binaries; nothing is benchmarked yet.
-- **Loops and recursion.** A function with a loop gets BOUNDED unless the loop always ends within the
-  bound. A proof says nothing about stack depth: a proven recursive version may use more stack per
-  call than the original and overflow earlier.
-- **Not supported, so tested only:** floating-point SIMD code, `long double`, x87 code, half precision,
-  `__float128`, code that changes the rounding mode, and functions that return a struct through a
-  hidden pointer or call one that does.
-- **Known gaps (December 2026).** An internal audit and five independent reviews found more than 30
-  ways the prover could say PROVEN when the two versions differ; each is now fixed or ends as "not
-  supported". Nine are still open, among them crashes on bad pointers (not modelled), the x86-64 AF
-  flag, and instruction encodings the processor rejects but Ghidra and LLVM accept. All nine:
-  [Known gaps](docs/trusted-base.md#known-gaps).
+## Limits
 
-## Supported targets
+### Supported targets
 
 | Architecture | Binary format | Status |
 |---|---|---|
@@ -275,7 +254,41 @@ The full list, every case that is not supported, and how certificates name the a
 
 For a universal (fat) Mach-O, DrDoom reads only the first slice.
 
-There are no confidence ratings here because nothing has been benchmarked yet.
+- **Nothing is benchmarked yet**, so there is no measured time per function. The first Ghidra analysis
+  of a small binary takes 20-60 seconds. Each solver call has a fixed work budget rather than a time
+  limit, so a verdict doesn't depend on how fast the machine is; when a proof runs out of budget,
+  the function goes to random testing and ends TESTED or UNKNOWN.
+- **Tested only, never proven:** code DrDoom can see would break an assumption ("not supported"):
+  floating-point SIMD code, `long double`, x87 code, half precision, `__float128`, code that changes
+  the rounding mode, a struct returned through a hidden pointer, and more
+  ([the list](docs/trusted-base.md#what-is-not-supported)).
+- **Loops** get BOUNDED unless they always end within the bound. No proof says anything about stack
+  depth: a proven recursive version may use more stack per call and overflow earlier.
+- **Bad pointers:** memory is modelled as always there, so a version that would crash on a NULL
+  pointer can be PROVEN equal to one that doesn't.
+- **A hostile binary can try to steer your agent** through its symbol names and strings (see
+  [Security](#security)).
+- **Known gaps.** An internal audit and five independent reviews found more than 30 ways the prover
+  could say PROVEN when the two versions differ; each is now fixed or ends as "not supported". Nine
+  are still open (December 2026): [Known gaps](docs/known-gaps.md). Review keeps finding such bugs,
+  and more are expected.
+
+## Examples
+
+Each example asks one question and ends with the command that checks the answer, with nothing but
+z3 (`uvx --from z3-solver z3 ...`, or `uv run z3 ...` in a checkout). Details:
+[`examples/README.md`](examples/README.md).
+
+| Example | The question | Verdict, word for word | Check |
+|---|---|---|---|
+| [`clamp`](examples/clamp/) (x86-64) | Is this C equal to `clamp`'s machine code? | PROVEN | `z3 examples/clamp/clamp.smt2` prints `unsat` |
+| [`header_sum`](examples/header_sum/) (arm64) | Is a weighted byte sum, computed in another order, equal? | PROVEN (assumes callers read no floating-point value from this function's vector result registers (v0-v3): its declared return type has no floating-point part (wrong if the original returns a float or double, which its callers read in d0)) | `z3 examples/header_sum/header_sum.smt2` prints `unsat` |
+| [`str_len`](examples/str_len/) (x86-64) | Is this strlen-like loop equal, for strings of up to 8 characters? | BOUNDED (K=8) | `z3 examples/str_len/str_len.smt2` prints `unsat` |
+| [`clamp-counterexample`](examples/clamp-counterexample/) (x86-64) | Does `<=` in place of `<` change anything? | COUNTEREXAMPLE | `z3 examples/clamp-counterexample/clamp.query.smt2` prints `sat` |
+
+## Benchmarks
+
+A first pilot with a real model is under way. No results are claimed yet.
 
 ## Security
 
@@ -289,9 +302,9 @@ DrDoom reads untrusted binaries and compiles C written by a language model. In s
   directory, and DrDoom checks the C before compiling it. If no sandbox works, DrDoom refuses to
   compile (see [Sandbox](#sandbox)).
 - Keep your API key out of DrDoom's environment: log in with `ant auth login` instead of exporting
-  it. The plugin needs no key.
-- Your agent can write output only under `./drdoom-out`, and a `report.json` that came with a download can't mark
-  functions as proven (saved progress is signed with a key in `~/.drdoom`).
+  it.
+- Your agent can write output only under `./drdoom-out`, and a `report.json` that came with a
+  download can't mark functions as proven (saved progress is signed with a key in `~/.drdoom`).
 
 Everything in full (how the sandbox is tested, the checks on the C, limits, cost):
 [Security](docs/security.md).
@@ -332,17 +345,18 @@ Sandbox section above.
 
 ## Documentation
 
-| Page | What's in it |
+| Guide | Use it for |
 |---|---|
-| [Install](docs/install.md) | Every prerequisite per system, the plugin's first run, the MCP server for other clients, where DrDoom looks for Ghidra |
-| [How it works](docs/how-it-works.md) | Why DrDoom checks its output, the architecture, and the lift, recover, recompile, prove, test and repair steps |
-| [Verdicts](docs/verdicts.md) | Every verdict and label, the plugin's statuses, how BOUNDED works, recursive functions |
+| [Install](docs/install.md) | Every prerequisite per system, the plugin's first run, other MCP clients, where DrDoom looks for Ghidra |
+| [Verdicts](docs/verdicts.md) | Every verdict and label in full, the plugin's statuses, how BOUNDED works, recursive functions |
+| [Trust](docs/trust.md) | What a PROVEN verdict guarantees and doesn't, what is trusted, how it was tested |
+| [Trusted base and assumptions](docs/trusted-base.md) | Every assumption in full, what is not supported |
+| [Known gaps](docs/known-gaps.md) | The ways PROVEN can still be wrong that are known and open |
 | [What "equivalent" means](docs/equivalence.md) | Every observable compared, register by register |
 | [Certificates](docs/certificates.md) | The certificate files, re-checking them, normalisation and its lemmas |
-| [Trusted base and assumptions](docs/trusted-base.md) | The full list, what is not supported, known gaps |
+| [How it works](docs/how-it-works.md) | Why DrDoom checks its output, the architecture, the steps from lifting to repair |
 | [Security](docs/security.md) | The sandbox in detail, checks on the C, saved progress, limits, cost |
-| [Project](docs/project.md) | Status, roadmap, stack |
-| [Contributing](docs/contributing.md) | The test tiers, CI and shards |
+| [Contributing](CONTRIBUTING.md) | Running the tests, CI and shards, the stack |
 
 ## Related work
 
@@ -353,16 +367,9 @@ Sandbox section above.
 | SymDec, D-LiFT, DecIR and others | Varies | Partly | Academic research prototypes that check single functions. |
 | **DrDoom** | Yes | Yes | SMT proof that the recompiled output matches the original machine code, with exportable certificates. |
 
-## Running the tests
+## Contributing
 
-```sh
-uv sync --extra ghidra        # the test tools come with it; Ghidra tests skip if no Ghidra is found
-uv run pytest -m "not slow"   # fast tier: what CI runs on every push and pull request
-uv run pytest -m slow         # slow tier: what CI runs nightly
-```
-
-Shards, parallel runs, the LLVM tools the tests need and how CI runs them:
-[Contributing](docs/contributing.md).
+How to run the tests, how CI runs them, and what DrDoom is built with: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

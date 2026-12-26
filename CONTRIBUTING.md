@@ -1,8 +1,8 @@
 # Contributing
 
-How to run the test suite, and how CI runs it.
+How to run the test suite, how CI runs it, and what DrDoom is built with.
 
-[Back to the README](../README.md) · [All docs pages](index.md)
+[Back to the README](README.md) · [Docs](docs/index.md)
 
 ## Running the tests
 
@@ -36,3 +36,14 @@ more than about a minute. The nightly run skips itself when nothing was committe
 Shards are whole files, balanced by the seconds per file in `tests/durations.json`. A new slow file
 needs an entry there (`tests/test_tiers.py` checks this). Each nightly shard uploads the seconds it
 measured (`--write-durations`), so the table can be refreshed when the shards drift apart.
+
+## Stack
+
+- **Runtime**: Python 3.12, managed with [uv](https://docs.astral.sh/uv/)
+- **Lifting**: [pypcode](https://github.com/angr/pypcode) (Ghidra SLEIGH / P-code)
+- **Decompiler**: [Ghidra](https://ghidra-sre.org/) via [PyGhidra](https://github.com/NationalSecurityAgency/ghidra/tree/master/Ghidra/Features/PyGhidra)
+- **Solver**: [Z3](https://github.com/Z3Prover/z3)
+- **Emulation**: [Unicorn](https://www.unicorn-engine.org/)
+- **Binary parsing**: [LIEF](https://lief.re/)
+- **Toolchain**: [clang and lld](https://llvm.org/)
+- **LLM**: [Anthropic SDK](https://github.com/anthropics/anthropic-sdk-python) with Claude

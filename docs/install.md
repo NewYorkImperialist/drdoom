@@ -1,10 +1,10 @@
 # Install
 
-Everything about installing DrDoom: each prerequisite per system, the plugin's first run, the MCP server for other clients, the standalone CLI and where DrDoom looks for Ghidra. The one-minute check and the quick start are in the [README](../README.md#try-it-in-one-minute-without-ghidra).
+Everything about installing DrDoom: each prerequisite per system, the plugin's first run, the MCP server for other clients, the standalone CLI and where DrDoom looks for Ghidra. The one-minute check and the quick start are in the [README](../README.md#check-a-proof-yourself-in-one-minute-without-ghidra).
 
 [Back to the README](../README.md) · [All docs pages](index.md)
 
-There are three ways in. The [one-minute check](../README.md#try-it-in-one-minute-without-ghidra) needs only uv and git. The Claude Code plugin and
+There are three ways in. The [one-minute check](../README.md#check-a-proof-yourself-in-one-minute-without-ghidra) needs only uv and git. The Claude Code plugin and
 the MCP server from a checkout need the [prerequisites](#prerequisites) and no API key. Only the
 standalone `drdoom prove` command calls the Claude API itself.
 
@@ -21,8 +21,8 @@ restart of Claude Code (Ghidra is the exception: see step 3 below).
     and you don't need to: DrDoom and `drdoom setup` look in `/opt/homebrew/opt/llvm` and
     `/usr/local/opt/llvm` themselves. Xcode's Apple clang isn't enough on its own: Apple ships no
     `ld.lld`, so you need Homebrew's lld either way. If Homebrew's llvm is missing, DrDoom uses the
-    clang on your PATH (Apple's) and setup accepts it, but these docs assume Homebrew's llvm. Proofs are
-    then refused: Xcode's `llvm-objdump` is Apple LLVM 17 and Xcode has no `llvm-mc` (see the next item).
+    clang on your PATH (Apple's) and setup accepts it, but these docs assume Homebrew's llvm. Every proof
+    then comes back UNKNOWN: Xcode's `llvm-objdump` is Apple LLVM 17 and Xcode has no `llvm-mc` (see the next item).
   - Debian/Ubuntu: `sudo apt-get install -y clang lld`. Fedora: `sudo dnf install -y clang lld`.
 - **`llvm-objdump` and `llvm-mc` from LLVM 21 or 23.** Every proof checks Ghidra's decoding of the
   machine code against LLVM's disassembler. macOS: Homebrew's `llvm` (above) has both; Xcode's LLVM is
@@ -36,7 +36,7 @@ restart of Claude Code (Ghidra is the exception: see step 3 below).
   `sudo apk add bubblewrap`). Without it DrDoom falls back to Landlock (Linux 5.13+), which applies the
   same file rules but lets the compiler see which files exist outside its folder. With neither,
   DrDoom doesn't compile at all (see [Sandbox](../README.md#sandbox)).
-- **Java (a JDK) 25.** Ghidra needs it. `drdoom setup` reads the version from the Ghidra you have and
+- **Java (a JDK) 21 or newer, as your Ghidra needs: 25 for Ghidra 12.2.** Ghidra needs it. `drdoom setup` reads the version from the Ghidra you have and
   asks for that one: Java 25 for Ghidra 12.2 (the latest release in December 2026, and the one setup
   downloads), Java 21 for Ghidra 12.1. macOS `brew install --cask temurin@25`; Debian/Ubuntu
   `sudo apt-get install -y openjdk-25-jdk`; Fedora `sudo dnf install -y java-25-openjdk-devel`.

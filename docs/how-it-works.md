@@ -18,19 +18,9 @@ DrDoom is an agentic reverse engineer that proves its output. It takes a
 stripped binary and has Claude recover readable, named C for each function. Then
 it recompiles that C and uses an SMT solver to prove, function by function, that
 it behaves the same as the original machine code, or to find an input where it
-doesn't. `FUN_00401a30` becomes `parse_http_header`, and it comes with a verdict
-that tells you whether to believe it:
-
-```
-FUN_00401a30  ->  parse_http_header
-  PROVEN          certificate: parse_http_header.smt2
-
-FUN_00402b10  ->  read_chunk_length
-  COUNTEREXAMPLE  input len=0: original returns 0, recovered returns -1
-                  sent back to Claude for repair (round 1 of 3)
-```
-
-*Illustrative output: the CLI is under construction.*
+doesn't. Each function comes with a verdict
+that tells you whether to believe it (a real one:
+[A real result](../README.md#a-real-result)).
 
 A PROVEN function comes with an SMT-LIB certificate that anyone can re-check
 with an off-the-shelf solver, without DrDoom's own solver run (the query itself
@@ -137,10 +127,10 @@ loop:
   │            ▼      ▼       ▼       ▼
   │      ┌───────────────┐  ┌────────────────┐
   │      │    Verdict    │  │ Counterexample │
-  │      │ PROVEN + .smt2│  │   one input,   │
-  │      │   or TESTED   │  │  replayed on   │
-  │      │               │  │ both when the  │
-  │      │               │  │  emulator can  │
+  │      │PROVEN/BOUNDED │  │   one input,   │
+  │      │   + .smt2;    │  │  replayed on   │
+  │      │ else TESTED or│  │ both when the  │
+  │      │    UNKNOWN    │  │  emulator can  │
   │      └───────────────┘  └────────┬───────┘
   │                                  │
   │                                  ▼
@@ -175,11 +165,14 @@ whether any input can make their observable behavior differ (see
 [What "equivalent" means](equivalence.md)). If no such input exists, the
 function is PROVEN and the query is saved as a certificate.
 
-**Test.** If the solver can't decide in time, DrDoom falls back to differential
-testing: it runs the original and recompiled functions in the
+**Test.** DrDoom also runs the original and recompiled functions in the
 [Unicorn](https://www.unicorn-engine.org/) emulator on fuzzed inputs and compares
-their observables. If they always agree and at least 50 runs ran to completion,
-the function is TESTED; with fewer, or when a floating-point value was left
+their observables (differential testing). For a PROVEN or BOUNDED function this is a
+cross-check: a difference the proof covers is a PROVER_BUG, and one past the loop bound a
+counterexample. Where there is no proof (the solver can't decide within its work budget,
+the prover doesn't model the function (UNSUPPORTED), the loop bound is 0 (LOOP), or the
+function is "not supported"), testing is all there is. If the runs always agree and at
+least 50 ran to completion, the function is TESTED; with fewer, or when a floating-point value was left
 uncompared, it is UNKNOWN. Unicorn runs code as the kernel, with no system calls
 and its own CPU's ids, so random testing never stands in for a proof of machine
 state: a function whose original makes a system call, runs a privileged
