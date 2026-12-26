@@ -171,6 +171,12 @@ A proof is only as good as what it rests on. DrDoom assumes:
   can't tell, the function is assumed to behave like a C function, as every called
   function already is (assumption A17). Such a proof is labelled, and its certificate lists each
   target with a hash of its bytes.
+  The same check covers code in the binary that a call reaches and that never returns (an error
+  routine such as `die(fmt, ...)` that hands a `va_list` on to `vfprintf`), run at the stack depth of
+  that call: what the caller left in its own frame and in its saved registers counts as leftover
+  state. A target whose behaviour depends on that state is refused (saving a register, or leaving
+  its saved copy in the frame a callee can see, does not count), and a proof that rests on such a
+  target is labelled (A17) like a tail call's.
   Every jump to a constant address in the binary is checked this way, whatever the
   target's name. A target is also refused if it uses or changes a callee-saved
   register other than to save and restore it, writes its caller's frame outside the
