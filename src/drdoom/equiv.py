@@ -200,14 +200,17 @@ Assumptions (part of the trusted base, recorded in every certificate):
       are not compared, A12, so there the target depends on them no more than on any other leftover.) The same
       goes for a call to code in the binary that never returns (A12), whether or not a symbol names it (a
       compiler calls only function entries): it depends on its caller's callee-saved registers, return address
-      and stack frame no more than on any other leftover.
+      and stack frame no more than on any other leftover, and of its stack above its entry it reads only the
+      stack arguments its signature declares (compared at the call relative to the stack pointer): the two
+      versions call it at different stack pointers, so anything else there is at a different address in each.
       drdoom/borrow_ni.py first runs the target twice, with a small budget (its loop bound 1, 20000 steps, 32
       paths, 20M z3 units, a 120 s backstop), from entry states that agree on all that and differ in everything
       else: a tail call whose two runs can differ is refused; one where that check ends with no answer, or
       leaves out paths past its bound, frame bytes no run wrote or where an indirect jump lands in its own code,
       rests on this assumption, as does one whose runs differ only through the bits of an argument register
-      above its declared argument, or (at a call) only through its caller's frame, which the call compares
-      where a pointer to it or a stack argument is passed, or one whose caller's frame has no known size. A
+      above its declared argument, or (at a call) one whose caller's frame has no known size. At a call the
+      second run's stack above the target's entry is fresh but for the declared stack arguments, so one that
+      reads its caller's frame or above it is refused. A
       jump to other code in the binary is proven by that check, with nothing
       left out and within a larger budget, or refused.
   A18. (Stated only in a proof that uses it, with no label; its certificate header names each function.) An

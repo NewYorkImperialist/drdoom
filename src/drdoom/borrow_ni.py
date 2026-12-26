@@ -10,7 +10,9 @@ signature declares), and not the jumper's dead stack frame below the stack point
 returns equiv compares no callee-saved register and no return address (A12), so there those are leftovers too
 (symex.noreturn_jump_leftovers). The same holds at a CALL to code that never returns, and there the caller's
 frame is still allocated: `check`'s depth enters the code below the caller's entry stack pointer, with that frame
-(and the x86-64 return address) in the stack window, leftovers as well (red team residuals F1).
+(and the x86-64 return address) in the stack window, leftovers as well (red team residuals F1). The two versions
+make that call at different stack pointers, so what the code reads through its stack pointer above its entry,
+past the stack arguments its signature declares, is a leftover too (review-call-noreturn N2).
 
 `check` asks Z3 exactly that. It runs the target's code twice with equiv's own executor, from entry states that
 agree on everything compared and differ in everything else (the leftover register bytes and every byte of the
@@ -57,7 +59,9 @@ LEFTOVER_REGS = {
 _LEFT = "which its jumper left there (no call passes it)"
 _DEAD_STACK = "the jumper's dead stack below its entry stack pointer"
 _CALLER_FRAME = ("its caller's stack frame (with the return address on x86-64), which a call compares only where "
-                 "a pointer to it is passed, or the dead stack below it")
+                 "a pointer to it or a stack argument its signature declares is passed, or the dead stack below it")
+_ABOVE = ("its stack above its entry past the stack arguments its signature declares (its caller's frame and what "
+          "lies above it), which the two versions' calls leave at different addresses")
 
 
 def leftover_bytes(arch: Arch, regs: dict, variadic: bool, nargs: int | None, junk: tuple = (),
@@ -154,16 +158,19 @@ def code_hash(code: bytes, parts=()) -> str:
 
 class _SplitInputs:
     """The second run's inputs: every input of `base` (memory outside the window, callee results, the compared
-    registers) except the leftover register bytes and the stack window's initial contents, which are fresh."""
+    registers) except the leftover register bytes and the stack window's initial contents, which are fresh.
+    shared(a): window bytes that are not fresh (the stack arguments a call compares, check's stack_args). `above`:
+    what a target entered by a call reads through its stack pointer outside the window (_executor's _load)."""
 
-    def __init__(self, base: Inputs, fresh: set[int]):
+    def __init__(self, base: Inputs, fresh: set[int], shared=None):
         self._base = base
         self._fresh = fresh
         self._mine: dict[int, z3.BitVecRef] = {}
         self.window = z3.Array("ni_window", z3.BitVecSort(64), z3.BitVecSort(8))
+        self.above = z3.Array("ni_above", z3.BitVecSort(64), z3.BitVecSort(8))
         a = z3.BitVec("ni_a", 64)
-        self.mem0 = z3.Lambda([a], z3.If(base.in_stack_window(a), z3.Select(self.window, a),
-                                         z3.Select(base.mem0, a)))
+        inside = base.in_stack_window(a) if shared is None else z3.And(base.in_stack_window(a), z3.Not(shared(a)))
+        self.mem0 = z3.Lambda([a], z3.If(inside, z3.Select(self.window, a), z3.Select(base.mem0, a)))
 
     def reg_byte(self, off: int) -> z3.BitVecRef:
         if off in self._fresh:
@@ -186,17 +193,24 @@ class _LeftoverRead(Exception):
 
 
 def _executor(second: bool, deadline: float, path_work: int, left: dict[int, str], code_end: int | None,
-              depth: int = 0, sp_reg=None):
+              depth: int | None = None, sp_reg=None, args_at=None):
     class _Run(equiv._Executor):
         """One run of the target. Both runs execute the same original code, so A6 holds of the second run's
         accesses as of the first's (the executor states A6 only for tag "A"). The budget is enforced here.
         code_end (a refuter): an indirect jump that can leave the code, through a pointer in writable memory,
         say (sysreg3-rereview4 F7: `push r11; jmp *gp`), is taken as a tail call to that pointer and compared
         like one, instead of being refused as an unbounded jump; the targets inside the code are not followed,
-        so it counts as a cut (no exact answer: it can only refuse)."""
+        so it counts as a cut (no exact answer: it can only refuse).
+
+        depth (not None: entered by a call, check's depth): in the second run, what the target reads through its
+        stack pointer outside the stack window (at or above its caller's entry stack pointer, or past the window
+        below) is fresh too, except the declared stack-argument bytes (args_at(offset from the entry stack
+        pointer)): the two versions call the target at different stack pointers, so such a read is at a
+        different address in each, and what is there is not compared at the call (review-call-noreturn N2).
+        Reads through pointers not computed from the stack pointer stay shared (memory equiv compares)."""
 
         opaque = 0
-        entry_depth = depth
+        entry_depth = depth or 0
 
         def _indirect(self, st, insn, target, tail):
             if code_end is not None and tail and self._moved is None:
@@ -248,6 +262,30 @@ def _executor(second: bool, deadline: float, path_work: int, left: dict[int, str
                 raise _OutOfBudget(f"branch checks used up {path_work:,} z3 units")
             s.set("timeout", max(1, int((deadline - time.monotonic()) * 1000)))
             return super()._path_check(s)
+
+        if second and depth is not None:
+            def _load(self, st, addr, n):
+                v = super()._load(st, addr, n)
+                if not self._carries_sp(addr):
+                    return v
+                inp = self.inputs
+                c = sp_offset(addr, inp.sp0)
+                parts = []
+                for i in range(n):
+                    b = z3.Extract(8 * i + 7, 8 * i, v)
+                    a = simplify(addr + i)
+                    if c is not None:
+                        off = c + i
+                        keep = z3.BoolVal(-inp.stack_max <= off < 0) if args_at is None else \
+                            z3.Or(z3.BoolVal(-inp.stack_max <= off < 0), args_at(z3.BitVecVal(off + depth, 64)))
+                    else:
+                        keep = inp.in_stack_window(a)
+                        if args_at is not None:
+                            keep = z3.Or(keep, args_at(a - (inp.sp0 - depth)))
+                    keep = simplify(keep)
+                    parts.append(b if z3.is_true(keep) else z3.Select(inp.above, a) if z3.is_false(keep)
+                                 else z3.If(keep, b, z3.Select(inp.above, a)))
+                return parts[0] if n == 1 else z3.Concat(*reversed(parts))
 
         if second:
             def _assume_outside_frame(self, st, addr, n=1):
@@ -421,7 +459,7 @@ def check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict,
           nargs: int | None = None, variadic: bool = False, rodata=(), readonly=None, images=None,
           call_refusal=None, ends=None, apple: bool = False, tail_rax=None, share_rax: bool = False,
           limits: Budget = FULL, program: Program | None = None, junk: tuple = (), narrow: tuple = (),
-          depth: int = 0) -> Outcome:
+          depth: int | None = None, stack_args: tuple = ()) -> Outcome:
     """Whether the code at `base` (`code`, with its split-off `parts`), entered by a tail call, behaves as a
     function of what the tail call compares. sig: the JUMPER's signature (what equiv compares at its return);
     nargs, variadic, junk, narrow: as leftover_bytes. share_rax: RAX is compared at the tail call too (equiv.check's
@@ -430,8 +468,13 @@ def check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict,
     depth: the code is entered this many bytes below the caller's entry stack pointer (sp0), as by a call to code
     that never returns (symex._call; red team residuals F1): the caller's frame between, and on x86-64 the return
     address the call pushed at the bottom of it, are in the stack window, so leftovers too (fresh in the second
-    run), and memory from sp0 up is the caller's memory, compared at the call. 0: a tail call at sp0. The window
-    is WINDOW bytes below the entry plus `depth`, so the caller's frame is in it at any depth.
+    run), and memory from sp0 up is the caller's memory, compared at the call. None: a tail call at sp0. The
+    window is WINDOW bytes below the entry plus `depth`, so the caller's frame is in it at any depth. The two
+    versions call the target at different depths, so whatever it reads through its own stack pointer above its
+    entry is at a different address in each: fresh in the second run (from sp0 up as well), except the stack
+    arguments `stack_args` declares (the target's signature: each one's width in bytes, in 8-byte slots above the
+    return address), which equiv compares at the call relative to the stack pointer, and both runs see alike
+    (review-call-noreturn N2).
 
     Both runs read the code as SLEIGH does. Every instruction they lifted, whatever the answer (a run that stopped
     early included), is cross-checked against LLVM's decoder (decode_check); a problem is DEPENDS, with a `why`
@@ -443,7 +486,7 @@ def check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict,
     out = _check(arch, code, base, sig, callee_sigs, parts=parts, nargs=nargs, variadic=variadic, rodata=rodata,
                  readonly=readonly, images=images, call_refusal=call_refusal, ends=ends, apple=apple,
                  tail_rax=tail_rax, share_rax=share_rax, limits=limits, prog_a=prog_a, prog_b=prog_b, junk=junk,
-                 narrow=narrow, depth=depth)
+                 narrow=narrow, depth=depth, stack_args=stack_args)
     misread = sorted({p.addr: p for ps in decode_check.check_programs([prog_a, prog_b]) for p in ps}.values(),
                      key=lambda p: p.addr)
     if misread:
@@ -453,7 +496,8 @@ def check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict,
 
 def _check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict, *, parts, nargs, variadic,
            rodata, readonly, images, call_refusal, ends, apple, tail_rax, share_rax, limits: Budget,
-           prog_a: Program, prog_b: Program, junk: tuple, narrow: tuple = (), depth: int = 0) -> Outcome:
+           prog_a: Program, prog_b: Program, junk: tuple, narrow: tuple = (), depth: int | None = None,
+           stack_args: tuple = ()) -> Outcome:
     t0 = time.monotonic()
     deadline = t0 + limits.wall_s
     stats: dict = {}
@@ -461,14 +505,24 @@ def _check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict
     # own frame below its entry, however deep the caller's frame (review-call-noreturn N1: with the default 64
     # KiB window a frame deeper than that put the target's entry, and the caller's frame bytes just above it,
     # below the window, where both runs share memory, so a read of them counted as compared).
-    inputs = Inputs(arch, list(rodata), stack_max=WINDOW + max(depth, 0), readonly=readonly, images=images)
+    inputs = Inputs(arch, list(rodata), stack_max=WINDOW + max(depth or 0, 0), readonly=readonly, images=images)
     regs = register_table(arch)
     left = leftover_bytes(arch, regs, variadic, nargs, junk, narrow)
     fresh = set(left)
     if share_rax:
         r = regs["RAX"]
         fresh -= set(range(r.offset, r.offset + r.size))
-    second = _SplitInputs(inputs, fresh)
+    args_at = None
+    if depth is not None and stack_args:
+        # The declared stack arguments: slot j at ret + 8 * j above the entry stack pointer, its low w bytes (what
+        # symex.args_by_signature compares at the call).
+        ret = arch.pointer_bytes if arch.call_pushes_return else 0
+        slots = [(ret + 8 * j, w) for j, w in enumerate(stack_args)]
+
+        def args_at(rel):
+            return z3.Or(*[z3.And(z3.UGE(rel, o), z3.ULT(rel, o + w)) for o, w in slots])
+    second = _SplitInputs(inputs, fresh, None if args_at is None else
+                          (lambda a: args_at(a - (inputs.sp0 - depth))))
     assume = equiv.assumptions(arch, inputs, images)
     two = sig.ret_bytes > 8 and not sig.sret
     kw = dict(callee_sigs=callee_sigs, assume=assume, loop_bound=limits.loop_bound, max_steps=limits.max_steps,
@@ -478,7 +532,7 @@ def _check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict
         spr = regs[arch.sp]
         ex_a = _executor(False, deadline, limits.path_work, left, end, depth, spr)(prog_a, inputs, "A", **kw)
         paths_a = ex_a.run()
-        ex_b = _executor(True, deadline, limits.path_work, left, end, depth, spr)(prog_b, second, "B", **kw)
+        ex_b = _executor(True, deadline, limits.path_work, left, end, depth, spr, args_at)(prog_b, second, "B", **kw)
         paths_b = ex_b.run()
     except _LeftoverRead as e:
         stats["secs"] = round(time.monotonic() - t0, 2)
@@ -499,7 +553,7 @@ def _check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict
         return Outcome(UNDECIDED, f"a path runs past the check's loop bound (K={limits.loop_bound})", stats)
     refuting = limits.cuts_ok
     saved = tuple(n for n in junk if n in set(noreturn_jump_leftovers(arch)))
-    differ = _Differ(inputs, second, arch, sig, tail_rax, refuting, saved, "caller" if depth else "jumper")
+    differ = _Differ(inputs, second, arch, sig, tail_rax, refuting, saved, "jumper" if depth is None else "caller")
     # Per path pair: (conditions, the parts compared, what only a proof compares: the twins, the frame bytes a
     # refuter leaves out, and what each of those holds). Proving compares both; refuting the first only, then
     # both for an exact answer.
@@ -560,7 +614,7 @@ def _check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict
             for what, c in (ex if strict else ps):
                 if z3.is_true(m.eval(c, model_completion=True)):
                     stats["differs"] = what
-                    dead = _CALLER_FRAME if depth else _DEAD_STACK
+                    dead = _DEAD_STACK if depth is None else _CALLER_FRAME
                     who = _culprits(c, left, dead) or _culprits(z3.And(*pb.cond), left, dead) or \
                         "state the tail call does not compare"
                     return Outcome(DEPENDS, f"its {what.removeprefix(equiv.LAYOUT)} can differ between two runs that "
@@ -584,11 +638,13 @@ def _culprits(c: z3.ExprRef, left: dict[int, str], dead: str = _DEAD_STACK) -> s
                 names.add(left.get(int(n[len("ni_regbyte_"):], 16), n).split(",")[0])
             elif n == "ni_window":
                 names.add(dead)
+            elif n == "ni_above":
+                names.add(_ABOVE)
         if z3.is_app(e):
             todo.extend(e.children())
         elif z3.is_quantifier(e):
             todo.append(e.body())
-    regs = sorted(n for n in names if n != dead)
+    regs = sorted(n for n in names if n not in (dead, _ABOVE))
     out = ([f"{', '.join(regs)}, which its jumper left there (no call passes {'it' if len(regs) == 1 else 'them'})"]
-           if regs else []) + ([dead] if dead in names else [])
+           if regs else []) + ([dead] if dead in names else []) + ([_ABOVE] if _ABOVE in names else [])
     return " and ".join(out)

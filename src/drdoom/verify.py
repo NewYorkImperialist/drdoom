@@ -520,7 +520,7 @@ class Pair:
                 self._borrow_frames.append((addr, frame))
                 try:
                     out, kept = self._borrow_check(addr, code, parts, sig, nargs, csig, limits, kept_ok, junk,
-                                                   narrow, depth or 0)
+                                                   narrow, depth)
                 finally:
                     self._borrow_frames.pop()
             # The A17 lines this answer rests on: the target's own (a function entry the refuter could not
@@ -592,35 +592,30 @@ class Pair:
                     if i < len(self.arch.vector_arg_regs) and w < 16]
         return tuple(out)
 
-    def _borrow_check(self, addr, code, parts, sig, nargs, csig, limits, kept_ok, junk=(), narrow=(), depth=0):
-        """_borrow_check2 at `depth` (call_refusal's). A target entered by a call with its caller's frame as
-        leftovers that depends on them, but not with that frame shared (only the return address left over: a
-        C function passed a pointer into the frame, or stack arguments, which the call compares), is accepted
-        under A17 where the refuter decides (a function entry) rather than refused, as _borrow_check2 does for
-        narrow arguments; a frame of unknown size (UNKNOWN_DEPTH) is shared, never exact."""
+    def _borrow_check(self, addr, code, parts, sig, nargs, csig, limits, kept_ok, junk=(), narrow=(), depth=None):
+        """_borrow_check2 at `depth` (call_refusal's; None: a tail call). A frame of unknown size (UNKNOWN_DEPTH) is
+        checked as if the target were entered just below its caller's entry stack pointer, never exact.
+
+        A target entered by a call that depends on its caller's frame, or on its stack past the stack arguments
+        its signature declares, is refused (review-call-noreturn N2, L1). It used to be checked again with the
+        frame shared and accepted under A17: that covered compiled C given stack arguments its signature here
+        leaves out, but also a target the check had just shown to read frame bytes no call passes, and the two
+        versions call it at different stack pointers, so those bytes are not the same in both. A C function
+        passed a pointer into the frame reads it through that pointer, which the check shares (A6 keeps such a
+        pointer out of the window, and equiv compares the frame where a pointer to it is passed)."""
         from drdoom import borrow_ni
         least = self.arch.pointer_bytes if self.arch.call_pushes_return else 0
         if depth == UNKNOWN_DEPTH:
             out, kept = self._borrow_check2(addr, code, parts, sig, nargs, csig, limits, kept_ok, junk, narrow, least)
             if out.verdict == borrow_ni.DEPENDS:
                 return out, kept
-            why = ("its caller's stack frame has no known size at the call (after a dynamic allocation), so what it "
-                   "reads of that frame was not checked" + (f"; {out.why}" if out.why else ""))
+            why = ("its caller's stack frame has no known size at the call (after a dynamic allocation), so the check "
+                   "took it to be entered just below its caller's entry stack pointer" + (f"; {out.why}" if out.why
+                                                                                           else ""))
             return dataclasses.replace(out, why=why, exact=False), kept
-        out, kept = self._borrow_check2(addr, code, parts, sig, nargs, csig, limits, kept_ok, junk, narrow, depth)
-        if depth > least and limits.cuts_ok and out.verdict == borrow_ni.DEPENDS and \
-                not out.why.startswith(decode_check.REASON):
-            shared, kept = self._borrow_check2(addr, code, parts, sig, nargs, csig, limits, kept_ok, junk, narrow,
-                                               least)
-            if shared.verdict != borrow_ni.DEPENDS:
-                why = ("its outcome may depend on its caller's stack frame, which the call compares only where a "
-                       "pointer to it or a stack argument is passed: " + out.why.removeprefix("its ")
-                       + ("" if shared.exact else f"; {shared.why}"))
-                return dataclasses.replace(shared, why=why, exact=False), kept
-            return shared, kept
-        return out, kept
+        return self._borrow_check2(addr, code, parts, sig, nargs, csig, limits, kept_ok, junk, narrow, depth)
 
-    def _borrow_check2(self, addr, code, parts, sig, nargs, csig, limits, kept_ok, junk=(), narrow=(), depth=0):
+    def _borrow_check2(self, addr, code, parts, sig, nargs, csig, limits, kept_ok, junk=(), narrow=(), depth=None):
         """(borrow_ni.Outcome, whether RAX is to be compared at the tail call): the check, and when the result
         differs only through the jumper's RAX where `kept_ok`, the check again with RAX compared.
 
@@ -645,7 +640,7 @@ class Pair:
             return wide, kept
         return out, kept
 
-    def _borrow_check1(self, addr, code, parts, sig, nargs, csig, limits, kept_ok, junk=(), narrow=(), depth=0):
+    def _borrow_check1(self, addr, code, parts, sig, nargs, csig, limits, kept_ok, junk=(), narrow=(), depth=None):
         from drdoom import borrow_ni
         refused: list[tuple[int, str]] = []
 
@@ -670,7 +665,9 @@ class Pair:
                   images=[(s.addr, s.addr + len(s.data)) for s in self.original.segments if s.data],
                   call_refusal=call_refusal, ends=self.ends,
                   apple=getattr(self.original, "fmt", "elf") == "macho", tail_rax=self._rax_kept.__contains__,
-                  limits=limits, depth=depth)
+                  limits=limits, depth=depth,
+                  # The stack arguments its signature declares: equiv compares them at the call (args_by_signature).
+                  stack_args=tuple(csig.arg_bytes[len(self.arch.arg_regs):]) if csig is not None else ())
         out = check()
         differs = str(out.stats.get("differs", ""))
         # Only a difference through the jumper's RAX alone (reviewer L1: not one that also involves R11).

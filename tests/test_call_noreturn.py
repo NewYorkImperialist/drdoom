@@ -91,20 +91,20 @@ def test_compiled_c_given_a_pointer_into_its_callers_frame_is_accepted_under_a17
     assert any(ln.startswith("T at 0x") and equiv.A17_CALLED in ln for ln in res.tail_assumed), res.tail_assumed
 
 
-def test_noreturn_target_reading_its_callers_frame_is_labelled():
+def test_noreturn_target_reading_its_callers_frame_is_refused():
     """A hand-written target that reads its caller's frame past any stack argument (f's slot 4, after four
-    empty slots, so not one A11 compares): what it reads differs between the versions. Accepted only under A17,
-    with the reason in its certificate line, never plain."""
+    empty slots, so not one A11 compares): what it reads differs between the versions, which call it at different
+    stack pointers. Refused (it was accepted under A17 by a second check with the frame shared: review-call-noreturn
+    L1), in the proof and in random testing."""
     fmt = "x86_64-elf"
     t = " mov 40(%rsp), %rdi\\n call nr\\n"
     f = " sub $40, %rsp\\n movq $7, 32(%rsp)\\n call T\\n ud2\\n"
     img = original(asm_fn(fmt, "nr", TRAP[fmt]) + asm_fn(fmt, "T", t) + asm_fn(fmt, "f", f), fmt)
     p = _pair(img, "f", REC, S(4, []), {img.symbols["nr"]: S(0, [8], trusted=True)}, ["T"])
     res = p.prove()
-    assert res.verdict == equiv.PROVEN and res.relaxed == [equiv.tail_entry_label(res.tail_assumed)], \
-        (res.verdict, res.relaxed, res.reason)
-    assert any(ln.startswith("T at 0x") and "may depend on its caller's stack frame" in ln
-               for ln in res.tail_assumed), res.tail_assumed
+    assert res.verdict == equiv.UNSUPPORTED and "its caller's stack frame" in res.reason, (res.verdict, res.reason)
+    rep = p.fuzz(10, seed=1)
+    assert rep.refused and not rep.enough, (rep.refused, rep.enough)
 
 
 @pytest.mark.parametrize("fmt", ARCHES)

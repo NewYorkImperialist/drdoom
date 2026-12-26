@@ -1544,7 +1544,7 @@ class Executor:
             addr = self._addr64(r(1))
             st.accesses.append((addr, out.size))
             self._assume_outside_frame(st, addr, out.size)
-            self.write(st, out, st.mem.load(addr, out.size))
+            self.write(st, out, self._load(st, addr, out.size))
         elif o == OP.STORE:
             addr = self._addr64(r(1))
             st.accesses.append((addr, ins[2].size))
@@ -1945,9 +1945,11 @@ class Executor:
             raise Unsupported(f"a call to {who} whose signature passes arguments on the stack, which Apple arm64 "
                               "packs at their natural size: the prover does not model that layout")
         base = self.reg(st, self.arch.sp) + (8 if self.arch.call_pushes_return else 0)
+        # Read as the code's own loads are (_load): a target the borrow_ni check entered by a call may hand on its
+        # own stack slots as a callee's stack arguments (review-call-noreturn N2).
         return args_by_signature(self.arch, sig, [self.reg(st, n) for n in self.arch.arg_regs],
                                  lambda: z3.ZeroExt(56, self.reg(st, "AL")),
-                                 lambda i, n: st.mem.load(base + 8 * i, n))
+                                 lambda i, n: self._load(st, base + 8 * i, n))
 
     def _callee_sig(self, t: z3.BitVecRef) -> Signature | None:
         return self.callee_sigs.get(t.as_long()) if z3.is_bv_value(t) else None
@@ -2308,8 +2310,9 @@ class Executor:
         # A call to code that never returns, in the binary: as at such a jump, equiv compares no callee-saved
         # register and no return address there (A12), so the target is checked as a jump target is, entered
         # `depth` bytes below this function's entry stack pointer (its frame, and on x86-64 the return address
-        # the call pushes, are leftovers too: borrow_ni.check's depth). A function's own call is not checked so
-        # (A15). Red team residuals F1.
+        # the call pushes, are leftovers too: borrow_ni.check's depth; so is what the target reads above its entry
+        # past its declared stack arguments, which the other version's call puts at another address:
+        # review-call-noreturn N2). A function's own call is not checked so (A15). Red team residuals F1.
         depth = None
         if noreturn_tail:
             depth = self.entry_depth or None
@@ -2728,6 +2731,11 @@ class Executor:
             hit = (e, _may_carry_sp(e, self.inputs.sp0))   # keep e alive so its id stays unique
             self._carry_cache[key] = hit
         return hit[1]
+
+    def _load(self, st: State, addr: z3.BitVecRef, n: int) -> z3.BitVecRef:
+        """What a load of n bytes at addr reads (borrow_ni's second run of a target entered by a call overrides it:
+        what the target reads through its stack pointer above the stack arguments is not compared at the call)."""
+        return st.mem.load(addr, n)
 
     def _assume_outside_frame(self, st: State, addr: z3.BitVecRef, n: int = 1) -> None:
         """Assumption A6: an address not computed from the entry stack pointer (a pointer argument, a
