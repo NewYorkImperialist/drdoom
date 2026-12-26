@@ -2124,7 +2124,8 @@ class Executor:
         t = simplify(target)
         return self.self_sig is not None and z3.is_bv_value(t) and t.as_long() == self.p.base
 
-    def _read_only_target(self, t: z3.BitVecRef, limit: int = 20000) -> tuple[z3.BoolRef, z3.BitVecRef] | None:
+    def _read_only_target(self, t: z3.BitVecRef, limit: int = 20000,
+                          st: State | None = None) -> tuple[z3.BoolRef, z3.BitVecRef] | None:
         """For a call target `t` that is not a constant: (guard, value) when what `t` evaluates to is made only
         of constants, the C's own placement shifts (A16) and reads of read-only data at an address whose
         constant part lies in it (`tbl[i]` with tbl a const table; the index may come from anywhere), else None
@@ -2133,8 +2134,34 @@ class Executor:
         such read taken from initial memory, which holds that data. (After a call the model reads memory
         outside the stack from the callee's memory effect, which may differ from initial memory there; real
         read-only data is the same before and after the call, so the value is the real target where the guard
-        holds.) The branch conditions of if-then-elses and the addresses of the reads are kept as they are."""
+        holds.) The branch conditions of if-then-elses and the addresses of the reads are kept as they are.
+
+        A byte the memory model reads from one of this function's own stack slots only where a pointer it did not
+        compute from its stack pointer (an argument, a field loaded through one) happens to equal that slot's
+        address (or the address of one of several slots holding the same byte) is a byte loaded from writable
+        memory, the stack: like any pointer loaded from writable memory, the documented assumption takes it not
+        to reach the function itself, so it is not followed (coverage gap G2: the recompiled deflateEnd's
+        `strm->zfree(...)`, whose stack slots hold the return addresses of its calls, was refused as a possible
+        self-call; that version gets no A6 facts, so the alias stays open there). Not when `st` says the pointer
+        may hold a frame address a callee handed back (A7), nor for a value wider than a byte (a selection the
+        code computes, not a memory byte)."""
         inp = self.inputs
+        sp0 = inp.sp0
+
+        def frame_alias(c: z3.ExprRef) -> bool:
+            if z3.is_or(c) and c.num_args():
+                # z3 merges the slots that hold the same byte: each of them an alias
+                return all(frame_alias(d) for d in c.children())
+            if not z3.is_eq(c) or c.num_args() != 2:
+                return False
+            x, y = c.arg(0), c.arg(1)
+            if not (z3.is_bv(x) and z3.is_bv(y)):
+                return False
+            cx, cy = _may_carry_sp(x, sp0), _may_carry_sp(y, sp0)
+            if cx == cy:
+                return False
+            ptr = y if cx else x
+            return not (st is not None and self._may_hold_frame_address(st, ptr))
         ranges = [(a, a + len(d)) for a, d in inp.rodata if d]
         pl = self.placement
         shifts = set(pl.ids) if pl is not None else set()
@@ -2161,7 +2188,8 @@ class Executor:
                 if arr.get_id() in mems and any(lo <= off < hi for lo, hi in ranges):
                     r = (in_ro(a), z3.Select(inp.mem0_raw, a))
             elif z3.is_app_of(e, z3.Z3_OP_ITE):
-                x, y = walk(e.arg(1)), walk(e.arg(2))
+                stack_byte = e.arg(1).size() == 8 and frame_alias(e.arg(0))
+                x, y = (None if stack_byte else walk(e.arg(1))), walk(e.arg(2))
                 if x is None and y is None:
                     r = None
                 else:
@@ -2300,7 +2328,7 @@ class Executor:
         elif z3.is_bv_value(t):
             self.called.add(t.as_long())
         else:
-            ro = self._read_only_target(t)
+            ro = self._read_only_target(t, st=st)
             if ro is not None:
                 self.pointer_calls.append((tuple(st.cond), *ro))
         noreturn = noreturn_tail or self._ends_here(t, jump=False)

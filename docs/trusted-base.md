@@ -275,8 +275,10 @@ hidden pointer, a frame the two versions lay out differently), that covers:
 - a function that calls itself other than by a direct call, through a pointer the prover knows
   (a constant function pointer, or one read from a constant table of them, as an interpreter's
   dispatch does): the recursion rule covers direct self-calls only. A call through a pointer it
-  doesn't know (passed in, or loaded from writable memory) is assumed not to reach the function
-  itself, and is compared as an ordinary call, as in mutual recursion;
+  doesn't know (passed in, or loaded from writable memory, the function's own stack slots
+  included when it reads them through a pointer it didn't compute from its stack pointer) is
+  assumed not to reach the function itself, and is compared as an ordinary call, as in mutual
+  recursion;
 - a call to a function that can return twice (`setjmp`, `sigsetjmp`, `vfork`, `getcontext`):
   its second return, after a `longjmp`, is a path the prover doesn't model;
 - a call or jump to a part of a function rather than a function: GCC's `f.cold` parts (code
