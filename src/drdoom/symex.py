@@ -1053,6 +1053,10 @@ def hit_backstop(s: z3.Solver, seconds: float, backstop_ms: int | None = None) -
 MAX_VISIBLE_FRAME = 4096
 
 
+# Most new subterms Executor._carries_sp walks for one question before answering "too big to tell" (yes).
+CARRY_WALK_LIMIT = 2_000_000
+
+
 def _may_carry_sp(e: z3.ExprRef, sp0: z3.ExprRef, limit: int = 20000) -> bool:
     """Whether the value e may be computed from the entry stack pointer: sp0 occurs in a value position.
 
@@ -2734,12 +2738,37 @@ class Executor:
         return hit[1] is None or bool(hit[1] & st.tainted)
 
     def _carries_sp(self, e: z3.BitVecRef) -> bool:
-        key = e.get_id()
-        hit = self._carry_cache.get(key)
-        if hit is None:
-            hit = (e, _may_carry_sp(e, self.inputs.sp0))   # keep e alive so its id stays unique
-            self._carry_cache[key] = hit
-        return hit[1]
+        """_may_carry_sp(e), exact for terms of any size: every subterm's answer is kept (_carry_cache), so the
+        big values the memory model builds (each load an if-then-else over the stores before it) are walked once
+        across all the questions about them. _may_carry_sp's own size limit (answering yes past 20000 subterms)
+        made fill_window's hash-chain stores look like stored frame pointers (coverage gap G10). Past
+        CARRY_WALK_LIMIT new subterms in one question the answer is still yes (too big to tell)."""
+        cache, sp0 = self._carry_cache, self.inputs.sp0
+        hit = cache.get(e.get_id())
+        if hit is not None:
+            return hit[1]
+        todo, fresh = [(e, False)], 0
+        while todo:
+            x, expanded = todo.pop()
+            xid = x.get_id()
+            if xid in cache:
+                continue
+            if x.eq(sp0):
+                cache[xid] = (x, True)          # keep x alive so its id stays unique
+                continue
+            if z3.is_select(x):
+                cache[xid] = (x, False)         # a read of memory: a leaf (A6)
+                continue
+            kids = (x.arg(1), x.arg(2)) if z3.is_app_of(x, z3.Z3_OP_ITE) else x.children()
+            if expanded:
+                cache[xid] = (x, any(cache[k.get_id()][1] for k in kids))
+                continue
+            fresh += 1
+            if fresh > CARRY_WALK_LIMIT:
+                return True
+            todo.append((x, True))
+            todo.extend((k, False) for k in kids if k.get_id() not in cache)
+        return cache[e.get_id()][1]
 
     def _assume_outside_frame(self, st: State, addr: z3.BitVecRef, n: int = 1) -> None:
         """Assumption A6: an address not computed from the entry stack pointer (a pointer argument, a
