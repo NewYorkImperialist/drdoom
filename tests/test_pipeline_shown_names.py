@@ -47,7 +47,7 @@ def test_literal_address_text_names_the_symbol_plainly(x86, monkeypatch):
     monkeypatch.setattr(pipeline.binfmt, "address_literals", lambda c, img: [(hex(clamp), clamp, 0)])
     # The recompiled code (base 0) uses the address as a constant; the original does not.
     monkeypatch.setattr(pipeline.retuse, "placed_constants",
-                        lambda arch, base, code, moving=(), split=False:
+                        lambda arch, base, code, moving=(), split=False, used=False:
                         _placed(({clamp}, set()) if base == 0 else (set(), set()), split))
     monkeypatch.setattr(x86, "ranges", lambda: [(clamp, clamp + 0x100)])
     rec = SimpleNamespace(base=0, code=b"")
@@ -62,7 +62,7 @@ def test_arm64_literal_text_names_a_data_symbol_plainly(monkeypatch):
     monkeypatch.setattr(pipeline.binfmt, "address_literals", lambda c, image: [])
     # The C names the symbol (pc-relative) where the original has the plain number.
     monkeypatch.setattr(pipeline.retuse, "placed_constants",
-                        lambda arch, base, code, moving=(), split=False:
+                        lambda arch, base, code, moving=(), split=False, used=False:
                         _placed((set(), {addr}) if base == 0 else ({addr}, set()), split))
     probs = pipeline.address_literal_problems(img, 0x1000, b"", "x", SimpleNamespace(base=0, code=b""))
     assert probs and all(clean(p) for p in probs) and f"DAT_{addr:x}" in probs[0]

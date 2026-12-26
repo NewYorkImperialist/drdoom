@@ -794,11 +794,23 @@ _COMPARE = {_OP.INT_EQUAL, _OP.INT_NOTEQUAL, _OP.INT_LESS, _OP.INT_SLESS, _OP.IN
             _OP.INT_CARRY, _OP.INT_SCARRY, _OP.INT_SBORROW}
 
 
-def _code_values(lifter: _Lifter, start: int, code: bytes, split: set[int] | None = None) -> set[int]:
+def _code_values(lifter: _Lifter, start: int, code: bytes, split: set[int] | None = None,
+                 used: bool = False) -> set[int]:
     """Values the code at `start` uses or computes from constants alone (linear sweep): constant operands,
     direct memory addresses, and what COPY/extension/ADD/SUB/OR/AND/XOR/shift-left make of them (arm64
     movz+movk, adrp+add). A register keeps its constant into the following instructions until it is written
     with something else.
+
+    `used`: leave out the steps of building one wider constant in a register, keeping the finished value.
+    A run of two or more adjacent instructions that each write only that register (`_build_step`), from
+    constants and, after the first, that register's own value, ends with the only value of the run any
+    other instruction can read: none of them branches or faults, and each intermediate value is overwritten
+    by the next one in the run before anything else runs. The steps left out are the intermediate values
+    and the run's constant operands: `mov x8, #0x4ec5; movk x8, #0xc4ec, lsl #16` counts as 0xc4ec4ec5
+    only, not 0x4ec5, the mask or 0xc4ec0000 (red team cert-3: clang's halves of a magic number taken for
+    addresses in a Mach-O dylib linked at 0). The finished value counts also with its top byte cleared, the
+    address an arm64 load or store through it reaches (top-byte ignore). A run of one instruction counts in
+    full, as without `used`.
 
     `split`, if given, also receives the numbers the code compares an unknown value with in pieces: for a
     value x + d (x unknown, d built from constant adds and subtracts) compared with a constant c, the number
@@ -823,11 +835,25 @@ def _code_values(lifter: _Lifter, start: int, code: bytes, split: set[int] | Non
                 return d & _low(8 * vn.size)
         return 0
 
+    # `used`: the run of building steps in progress: (register, what its first instruction added, run length,
+    # the register's value after the run so far)
+    run: tuple[tuple[str, int, int], set[int], int, int] | None = None
+
+    def end_run() -> None:
+        if run is not None:
+            _, first, n, last = run
+            if n == 1:
+                vals.update(first)
+            else:
+                vals.update((last, last & _low(56)))   # and as an arm64 address: the top byte is ignored (TBI)
+
     for _, _, ops in lifter.insns(CodeRange(start, code)):
         for k in [k for k in known if k[0] == "unique"]:
             del known[k]
         for k in [k for k in offs if k[0] == "unique"]:
             del offs[k]
+        step = _build_step(ops) if used else None
+        added: set[int] = set()                         # what this instruction adds to vals
         for op in ops:
             ins = []
             for i, vn in enumerate(op.inputs):
@@ -835,10 +861,10 @@ def _code_values(lifter: _Lifter, start: int, code: bytes, split: set[int] | Non
                     ins.append(None)                    # the address space's id, not a value of the code
                     continue
                 if vn.space.name in ("const", "ram"):
-                    vals.add(vn.offset & FULL)
+                    added.add(vn.offset & FULL)
                 ins.append(value(vn))
             if op.output is not None and op.output.space.name == "ram":
-                vals.add(op.output.offset & FULL)       # a direct store (x86 `mov [abs], reg`)
+                added.add(op.output.offset & FULL)      # a direct store (x86 `mov [abs], reg`)
             d = None
             if split is not None and len(ins) == 2:
                 if op.opcode in _COMPARE and (ins[0] is None) != (ins[1] is None):
@@ -869,10 +895,53 @@ def _code_values(lifter: _Lifter, start: int, code: bytes, split: set[int] | Non
             if v is not None:
                 v &= _low(8 * out.size)
                 known[key] = v
-                vals.add(v)
+                added.add(v)
             elif d:
                 offs[key] = d & _low(8 * out.size)
+        if step is not None and step[0] in known:
+            reg, reads = step
+            if run is not None and run[0] == reg and reads:
+                run = (reg, run[1], run[2] + 1, known[reg])     # the next step of the same constant
+                continue
+            end_run()
+            run = (reg, added, 1, known[reg])
+            continue
+        end_run()
+        run = None
+        vals.update(added)
+    end_run()
     return vals
+
+
+_BUILD_OPS = {_OP.COPY, _OP.INT_ZEXT, *_FOLD}
+
+
+def _build_step(ops) -> tuple[tuple[str, int, int], bool] | None:
+    """(register, whether it reads it) when an instruction's P-code only writes that one register (and
+    temporaries) from constants and the register's own value (arm64 movz, movk; `_code_values`'s `used`)."""
+    reg = None
+    for op in ops:
+        out = op.output
+        if op.opcode not in _BUILD_OPS or out is None:
+            return None
+        if out.space.name == "register":
+            if reg is not None and reg != (out.space.name, out.offset, out.size):
+                return None
+            reg = (out.space.name, out.offset, out.size)
+        elif out.space.name != "unique":
+            return None
+    if reg is None:
+        return None
+    reads = False
+    for op in ops:
+        for vn in op.inputs:
+            if vn.space.name == "register":
+                if vn.offset != reg[1] or vn.size > reg[2]:     # another register, or more than this one
+                    return None
+                reads = True
+            elif vn.space.name not in ("const", "unique"):
+                return None
+    return reg, reads
 
 
 def _moved(code: bytes, start: int, fields) -> bytes:
@@ -887,7 +956,7 @@ def _moved(code: bytes, start: int, fields) -> bytes:
     return bytes(buf)
 
 
-def placed_constants(arch: Arch, start: int, code: bytes, moving=(), split: bool = False):
+def placed_constants(arch: Arch, start: int, code: bytes, moving=(), split: bool = False, used: bool = False):
     """(absolute, relative): values the code computes from constants that are the same wherever the code is
     placed (immediates, movz/movk), and those that move with it (PC-relative: lea [rip+..], adr, adrp+add).
     Found by lifting the code at `start` and again at `start` + a large page-aligned shift.
@@ -895,19 +964,21 @@ def placed_constants(arch: Arch, start: int, code: bytes, moving=(), split: bool
     `moving`: [(address, size)] of the absolute address fields in the code that a relocation fills in (a
     symbol's address in `mov eax, offset g`, the loader's text relocations); in the second lift they move
     with the code, so what is computed from them counts as relative too: only numbers stay absolute.
-    `split`: also return a third set, the absolute numbers the code compares with in pieces (_code_values)."""
+    `split`: also return a third set, the absolute numbers the code compares with in pieces (_code_values).
+    `used`: leave out the steps of building a wider constant (_code_values)."""
     lifter = _Lifter(arch)
     s_here, s_there = (set(), set()) if split else (None, None)
-    here = _code_values(lifter, start, code, s_here)
-    there = _code_values(lifter, start + _SHIFT, _moved(code, start, moving), s_there)
+    here = _code_values(lifter, start, code, s_here, used)
+    there = _code_values(lifter, start + _SHIFT, _moved(code, start, moving), s_there, used)
     out = here & there, {v for v in here if (v + _SHIFT) & FULL in there}
     return (*out, s_here & s_there) if split else out
 
 
-def moved_constants(arch: Arch, start: int, code: bytes, moved: bytes, by: int) -> tuple[set[int], set[int]]:
+def moved_constants(arch: Arch, start: int, code: bytes, moved: bytes, by: int,
+                    used: bool = False) -> tuple[set[int], set[int]]:
     """(fixed, moving) for code linked twice at `start`, the second time (`moved`) with the symbols it
     references from elsewhere `by` higher (build.Recompiled.moved): values computed without them, the same in
     both (numbers, and addresses of the code's own objects), and values that move with them."""
     lifter = _Lifter(arch)
-    here, there = _code_values(lifter, start, code), _code_values(lifter, start, moved)
+    here, there = _code_values(lifter, start, code, used=used), _code_values(lifter, start, moved, used=used)
     return here & there, {v for v in here if (v + by) & FULL in there}
