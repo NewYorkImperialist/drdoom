@@ -1271,7 +1271,12 @@ uv run pytest -m "not slow"         # fast tier: what CI runs on every push and 
 uv run pytest -m slow               # slow tier: what CI runs nightly
 uv run pytest -m slow --shard=2/4   # one of the four nightly shards
 uv run pytest                       # everything
+uv run python scripts/test_parallel.py -j 3   # everything, three test files at a time (one process each)
 ```
+
+`scripts/test_parallel.py` runs each test file in its own pytest process, longest files first, a few at a
+time, and stops before swap fills the disk (`--min-disk`); extra arguments such as `-m "not slow"` go to
+every pytest run. Use about one job per 2 GB of memory the machine can spare.
 
 The tests also run LLVM's `llvm-mc`, `llvm-objcopy`, `llvm-readelf` and `llvm-strip`: Homebrew's
 `llvm` has them; on Debian or Ubuntu install `llvm` too (`sudo apt-get install -y llvm`), which puts
