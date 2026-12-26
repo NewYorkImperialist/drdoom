@@ -137,3 +137,61 @@ def test_halves_that_only_build_a_wider_number_are_not_used_values(code, dropped
 ])
 def test_a_half_the_code_can_read_still_counts(code):
     assert 0x4ec5 in _fixed(code, used=True)
+
+
+# ------------------------------------------------- red team N1: steps of a number that goes on into arithmetic
+# The halves are dead, but they were also the only trace of an address hidden as the low part of a wider
+# number: `k = (3 << 32) + A + z` (z always 0, opaque to clang) then `k % (3 << 32)` is A again, through a
+# remainder the constant folding does not follow. So the steps are left out only while the finished number
+# goes into a multiply (a division's magic number), a comparison, a memory address, a call or the return
+# value, or is a number the original has too.
+ORR_X0 = bytes.fromhex("00fd00aa")          # orr   x0, x8, x0, lsl #63
+UMULH_X0 = bytes.fromhex("007cc89b")        # umulh x0, x0, x8
+CMP_X8 = bytes.fromhex("1f0008eb")          # cmp   x0, x8
+STR_X8 = bytes.fromhex("e80300f9")          # str   x8, [sp]
+ADD_X0 = bytes.fromhex("0000088b")          # add   x0, x0, x8
+MOV_X0_X8 = bytes.fromhex("e00308aa")       # mov   x0, x8
+MOVZ_X0 = bytes.fromhex("a0d889d2")         # mov   x0, #0x4ec5
+MOVK_X0 = bytes.fromhex("809db8f2")         # movk  x0, #0xc4ec, lsl #16
+HALVES = {0x4ec5, 0xc4ec0000}
+
+
+@pytest.mark.parametrize("use", [ORR_X0, STR_X8, ADD_X0, MOV_X0_X8], ids=["orr", "store", "add", "copy"])
+def test_steps_count_when_the_number_goes_on_into_arithmetic(use):
+    assert HALVES <= _fixed(MOVZ_X8 + MOVK_X8 + use + RET, used=True)
+
+
+@pytest.mark.parametrize("code", [MOVZ_X8 + MOVK_X8 + UMULH_X0 + RET, MOVZ_X8 + MOVK_X8 + CMP_X8 + RET,
+                                  MOVZ_X8 + MOVK_X8 + LDR_X0 + RET, MOVZ_X0 + MOVK_X0 + RET],
+                         ids=["multiply", "compare", "address", "returned"])
+def test_steps_are_left_out_when_the_number_is_only_multiplied_compared_or_returned(code):
+    vals = _fixed(code, used=True)
+    assert not HALVES & vals and 0xc4ec4ec5 in vals
+
+
+def test_steps_are_left_out_for_a_number_the_original_has():
+    code = MOVZ_X8 + MOVK_X8 + ADD_X0 + RET
+    assert not HALVES & placed_constants(AARCH64, 0x100000, code, used=frozenset({0xc4ec4ec5}))[0]
+
+
+@pytest.mark.parametrize("target", ["aarch64-so", "aarch64-elf", "aarch64-macho"])
+def test_address_as_the_low_part_of_a_wider_number_is_sent_back(target):
+    """Red team N1. In the shared object (linked at 0, loaded anywhere) A = &gv[1] is 0x302cc, the 32-bit
+    prefix of the run building (3 << 32) + A; ac100b1 dropped it and the C was PROVEN. (On Mach-O clang
+    happens to put an instruction inside the run, so the lone first half counted anyway.)"""
+    from tests.test_lint_header import image
+    src = GV + "int f(unsigned long x) { return gv[1]; }\n"
+    img = image(src, target) if target.endswith("-so") else original(src, target)
+    addr = img.symbols["gv"] + 4
+    c = (f"int f(unsigned long x) {{ unsigned long k = {(3 << 32) + addr:#x}UL + ((x * x - x) << 63); "
+         f"return *(int *)(k % 0x300000000UL); }}\n")
+    problems = literal_problems(img, c)
+    assert problems and f"{addr:#x}" in problems[0], problems
+
+
+def test_wide_number_the_original_builds_another_way_is_not_an_address():
+    """The original builds 0x1234_0000_4ec5 high half first, clang low half first: 0x4ec5 (in the Mach-O
+    image) is a step only clang's code has, and the number it builds is the original's own."""
+    img = _asm_original(".p2align 2\n{f}:\n mov x8, #0x123400000000\n movk x8, #0x4ec5\n add x0, x0, x8\n ret\n",
+                        "aarch64-macho")
+    assert literal_problems(img, "unsigned long f(unsigned long x) { return x + 0x123400004ec5UL; }\n") == []

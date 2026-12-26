@@ -795,7 +795,7 @@ _COMPARE = {_OP.INT_EQUAL, _OP.INT_NOTEQUAL, _OP.INT_LESS, _OP.INT_SLESS, _OP.IN
 
 
 def _code_values(lifter: _Lifter, start: int, code: bytes, split: set[int] | None = None,
-                 used: bool = False) -> set[int]:
+                 used: bool | set[int] | frozenset[int] = False) -> set[int]:
     """Values the code at `start` uses or computes from constants alone (linear sweep): constant operands,
     direct memory addresses, and what COPY/extension/ADD/SUB/OR/AND/XOR/shift-left make of them (arm64
     movz+movk, adrp+add). A register keeps its constant into the following instructions until it is written
@@ -810,12 +810,21 @@ def _code_values(lifter: _Lifter, start: int, code: bytes, split: set[int] | Non
     only, not 0x4ec5, the mask or 0xc4ec0000 (red team cert-3: clang's halves of a magic number taken for
     addresses in a Mach-O dylib linked at 0). The finished value counts also with its top byte cleared, the
     address an arm64 load or store through it reaches (top-byte ignore). A run of one instruction counts in
-    full, as without `used`.
+    full, as without `used`. The steps are left out only while the finished value goes nowhere but into a
+    multiply, a comparison, a memory address, a call's argument or the return value (`_confined`): that is
+    how a division's magic number is used, and none of these computes anything from it in this code.
+    Otherwise (copied, added, ORed, shifted, stored) arithmetic this sweep does not follow could recover a
+    step from it (red team N1: an address as the low half of a wider number, ORed with a term that is always
+    0 and taken modulo the rest), so the run counts in full, as without `used`. `used` may also be a set of
+    numbers (the original's own): a run that finishes with one of them leaves its steps out wherever the
+    value goes, as the original has that number too, however it built it.
 
     `split`, if given, also receives the numbers the code compares an unknown value with in pieces: for a
     value x + d (x unknown, d built from constant adds and subtracts) compared with a constant c, the number
     c - d that x itself is compared with (`sub x8, x0, #0x220, lsl #12; cmp x8, #0x168` compares x0 with
     0x220168), and -d (`x - V` in a range check `x - V < n` holds the number V)."""
+    theirs = used if isinstance(used, (set, frozenset)) else frozenset()
+    used = used is True or isinstance(used, (set, frozenset))
     vals: set[int] = set()
     known: dict[tuple[str, int, int], int] = {}
     offs: dict[tuple[str, int, int], int] = {}          # varnode -> d: it holds (an unknown value) + d
@@ -836,18 +845,22 @@ def _code_values(lifter: _Lifter, start: int, code: bytes, split: set[int] | Non
         return 0
 
     # `used`: the run of building steps in progress: (register, what its first instruction added, run length,
-    # the register's value after the run so far)
-    run: tuple[tuple[str, int, int], set[int], int, int] | None = None
+    # the register's value after the run so far, what all its instructions added, index of its first one)
+    run: tuple[tuple[str, int, int], set[int], int, int, set[int], int] | None = None
+    insns = list(lifter.insns(CodeRange(start, code)))
 
-    def end_run() -> None:
+    def end_run(after: int) -> None:
+        """The run ended before instruction `after`."""
         if run is not None:
-            _, first, n, last = run
+            reg, first, n, last, every, begin = run
             if n == 1:
                 vals.update(first)
             else:
                 vals.update((last, last & _low(56)))   # and as an arm64 address: the top byte is ignored (TBI)
+                if last not in theirs and not _confined(lifter, insns, begin, after, reg):
+                    vals.update(every)
 
-    for _, _, ops in lifter.insns(CodeRange(start, code)):
+    for at, (_, _, ops) in enumerate(insns):
         for k in [k for k in known if k[0] == "unique"]:
             del known[k]
         for k in [k for k in offs if k[0] == "unique"]:
@@ -901,16 +914,73 @@ def _code_values(lifter: _Lifter, start: int, code: bytes, split: set[int] | Non
         if step is not None and step[0] in known:
             reg, reads = step
             if run is not None and run[0] == reg and reads:
-                run = (reg, run[1], run[2] + 1, known[reg])     # the next step of the same constant
+                run = (reg, run[1], run[2] + 1, known[reg], run[4] | added, run[5])   # the next step
                 continue
-            end_run()
-            run = (reg, added, 1, known[reg])
+            end_run(at)
+            run = (reg, added, 1, known[reg], set(added), at)
             continue
-        end_run()
+        end_run(at)
         run = None
         vals.update(added)
-    end_run()
+    end_run(len(insns))
     return vals
+
+
+# Where a value may go without anything recovering its parts: a multiply's operand, a comparison (flags only).
+_SINKS = {_OP.INT_MULT, *_COMPARE}
+
+
+def _confined(lifter: _Lifter, insns: list, first: int, after: int, reg: tuple[str, int, int]) -> bool:
+    """Whether the value a run of building steps (`_code_values`, instructions first..after-1) leaves in `reg`
+    is used only as a multiply's operand, in a comparison or as a memory address: every instruction that may
+    read it, from `after` on until one writes all of `reg` (linear sweep, through branches and returns; and
+    from the target of any jump back to before the run up to the run), reads it only into those, also
+    through P-code temporaries. Left in an argument register at a call or in the return register at a
+    return, it also stays as it is: the proof then needs the original to pass or return the same number,
+    and nothing in this code computes with it. A memory address yields what memory holds, not arithmetic on
+    the value (which is itself checked in full); a multiply is how a division's magic number is used (an
+    opaque factor of 1 would hide anything, as any untracked arithmetic does: red team P1). A store of the
+    value is not among these (it may be loaded back and computed with)."""
+    lo, hi = reg[1], reg[1] + reg[2]
+    run_at = insns[first][0]
+    code_lo = insns[0][0]
+
+    def reads(vn) -> bool:
+        return vn.space.name == "register" and vn.offset < hi and lo < vn.offset + vn.size
+
+    def harmless(ops) -> bool:
+        tainted: set[int] = set()                     # temporaries holding something computed from the value
+        for op in ops:
+            hit = [k for k, vn in enumerate(op.inputs)
+                   if reads(vn) or (vn.space.name == "unique" and vn.offset in tainted)]
+            out = op.output
+            if out is not None and out.space.name == "unique":
+                tainted.discard(out.offset)
+            if not hit or op.opcode in _SINKS or (op.opcode in (_OP.LOAD, _OP.STORE) and hit == [1]):
+                continue
+            if out is not None and out.space.name == "unique" and op.opcode not in (_OP.LOAD, _OP.STORE):
+                tainted.add(out.offset)
+                continue
+            return False
+        return True
+
+    back = None
+    for addr, _, ops in insns[after:]:
+        if not harmless(ops):
+            return False
+        for op in ops:
+            if op.opcode in (_OP.BRANCH, _OP.CBRANCH) and op.inputs[0].space.name == "ram" \
+                    and code_lo <= op.inputs[0].offset < run_at:
+                back = op.inputs[0].offset if back is None else min(back, op.inputs[0].offset)
+        if not any(op.opcode == _OP.CBRANCH for op in ops) and any(
+                op.output is not None and op.output.space.name == "register"
+                and op.output.offset <= lo and hi <= op.output.offset + op.output.size for op in ops):
+            break                                     # written whole: the value is gone
+    if back is not None:
+        for addr, _, ops in insns[:first]:
+            if addr >= back and not harmless(ops):
+                return False
+    return True
 
 
 _BUILD_OPS = {_OP.COPY, _OP.INT_ZEXT, *_FOLD}
@@ -956,7 +1026,8 @@ def _moved(code: bytes, start: int, fields) -> bytes:
     return bytes(buf)
 
 
-def placed_constants(arch: Arch, start: int, code: bytes, moving=(), split: bool = False, used: bool = False):
+def placed_constants(arch: Arch, start: int, code: bytes, moving=(), split: bool = False,
+                     used: bool | frozenset[int] = False):
     """(absolute, relative): values the code computes from constants that are the same wherever the code is
     placed (immediates, movz/movk), and those that move with it (PC-relative: lea [rip+..], adr, adrp+add).
     Found by lifting the code at `start` and again at `start` + a large page-aligned shift.
@@ -965,7 +1036,7 @@ def placed_constants(arch: Arch, start: int, code: bytes, moving=(), split: bool
     symbol's address in `mov eax, offset g`, the loader's text relocations); in the second lift they move
     with the code, so what is computed from them counts as relative too: only numbers stay absolute.
     `split`: also return a third set, the absolute numbers the code compares with in pieces (_code_values).
-    `used`: leave out the steps of building a wider constant (_code_values)."""
+    `used`: leave out the steps of building a wider constant (_code_values; True, or the original's numbers)."""
     lifter = _Lifter(arch)
     s_here, s_there = (set(), set()) if split else (None, None)
     here = _code_values(lifter, start, code, s_here, used)
@@ -975,7 +1046,7 @@ def placed_constants(arch: Arch, start: int, code: bytes, moving=(), split: bool
 
 
 def moved_constants(arch: Arch, start: int, code: bytes, moved: bytes, by: int,
-                    used: bool = False) -> tuple[set[int], set[int]]:
+                    used: bool | frozenset[int] = False) -> tuple[set[int], set[int]]:
     """(fixed, moving) for code linked twice at `start`, the second time (`moved`) with the symbols it
     references from elsewhere `by` higher (build.Recompiled.moved): values computed without them, the same in
     both (numbers, and addresses of the code's own objects), and values that move with them."""

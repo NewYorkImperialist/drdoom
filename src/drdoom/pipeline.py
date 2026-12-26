@@ -1198,19 +1198,6 @@ def address_literal_problems(image: binfmt.Image, entry: int, code: bytes, c_sou
     if not hits and not pic and getattr(rec, "own", None) is None:
         return []
     in_image = [(lo, hi) for lo, hi in image.ranges()]
-    if moved is not None:
-        rec_abs, rec_rel = retuse.moved_constants(arch, rec.base, rec.code, moved, build.MOVED)
-        rec_used = retuse.moved_constants(arch, rec.base, rec.code, moved, build.MOVED, used=True)[0]
-    else:
-        rec_abs, rec_rel = retuse.placed_constants(arch, rec.base, rec.code)
-        rec_used = retuse.placed_constants(arch, rec.base, rec.code, used=True)[0]
-    rec_addrs = sorted(c for c in rec_abs if c >= 0x1000 and any(lo <= c < hi for lo, hi in in_image))
-    # What the code computes with no literal of the C near it counts only as values the code uses: not the
-    # steps of building a wider number in one register (arm64 movz/movk halves; retuse._code_values `used`),
-    # which no other instruction reads; the finished number is checked. clang divides by 13 with
-    # 0x4ec4ec4ec4ec4ec5, built from 0x4ec5 up: an address in a dylib linked at 0 (red team cert-3). A
-    # literal the C writes is still matched against every value, steps included, as before.
-    computed = sorted(c for c in rec_used if c >= 0x1000 and any(lo <= c < hi for lo, hi in in_image))
     # The original's absolute operands that the loader relocates (text relocations) move with the image.
     # Read in every part the proof runs as the function: the main part and its split-off cold parts
     # (verify.Pair.parts), so a number that only a cold part computes is not missed.
@@ -1221,6 +1208,23 @@ def address_literal_problems(image: binfmt.Image, entry: int, code: bytes, c_sou
         orig_abs |= a_
         orig_rel |= r_
         orig_split |= s_
+    # What the code computes with no literal of the C near it counts only as values the code uses: not the
+    # steps of building a wider number in one register (arm64 movz/movk halves; retuse._code_values `used`),
+    # which no other instruction reads, as long as the finished number only goes into a multiply, a
+    # comparison, a memory address, a call or the return value, or is one of the original's own numbers;
+    # the finished number is checked. clang divides by 13 with 0x4ec4ec4ec4ec4ec5, built from 0x4ec5 up: an
+    # address in a dylib linked at 0 (red team cert-3). Where the finished number goes on into other
+    # arithmetic, its steps count (red team N1). A literal the C writes is still matched against every
+    # value, steps included, as before.
+    theirs = frozenset(orig_abs - orig_rel)
+    if moved is not None:
+        rec_abs, rec_rel = retuse.moved_constants(arch, rec.base, rec.code, moved, build.MOVED)
+        rec_used = retuse.moved_constants(arch, rec.base, rec.code, moved, build.MOVED, used=theirs)[0]
+    else:
+        rec_abs, rec_rel = retuse.placed_constants(arch, rec.base, rec.code)
+        rec_used = retuse.placed_constants(arch, rec.base, rec.code, used=theirs)[0]
+    rec_addrs = sorted(c for c in rec_abs if c >= 0x1000 and any(lo <= c < hi for lo, hi in in_image))
+    computed = sorted(c for c in rec_used if c >= 0x1000 and any(lo <= c < hi for lo, hi in in_image))
     names = {}
     for n, a in sorted(image.symbols.items(), key=lambda t: t[1]):
         if not _MAPPING_SYMBOL.match(n):
