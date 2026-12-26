@@ -139,6 +139,8 @@ class StackArgs:
     last: str                   # where the last argument register's value comes from (ENTRY, SET...)
     full: bool                  # the signature makes the callee take stack arguments (symex stack_full)
     packed: bool = False        # read from the stack pointer (stack_layout PACKED): slot i is bytes 8i..8i+7
+    typed: bool = True          # the callee has a Signature (False: a call through a function pointer, or to
+                                # code no prototype describes; _stack_arg_diffs)
 
 
 @dataclass
@@ -1011,7 +1013,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 mem[slot] = word_mask(slot)[0]
         fixed = sig is not None and not sig.variadic
         full_sig = sig is not None and (len(sig.arg_bytes) > nregs if fixed else len(sig.arg_bytes) >= nregs)
-        return StackArgs(stored, mem, origin(arch.arg_regs[-1], last)[0], full_sig, packed)
+        return StackArgs(stored, mem, origin(arch.arg_regs[-1], last)[0], full_sig, packed, sig is not None)
 
     def junk_of(table: dict, kk: int) -> int:
         v = table.get(side, {}).get(kk)
@@ -2376,7 +2378,15 @@ def _stack_arg_diffs(arch: Arch, sig: Signature, a: Run, b: Run, left_out: list 
     by its registers alone (the original sets its last argument register, or passes its own last parameter
     there) or by the callee's signature; otherwise likely the original's locals: left out, and appended to
     left_out (skips_that_mattered: SKIP_STACK). Not when both versions' callee saw the frame (compared there).
-    A slot the rewrite's run didn't read (no stack_need) is a difference, never agreement. `a` is the original."""
+    A slot the rewrite's run didn't read (no stack_need) is a difference, never agreement. `a` is the original.
+
+    At a call whose callee has no Signature at all (through a function pointer: random testing knows no type for
+    it), nothing declares a stack argument, and the run of slots the original stored is as likely its own locals
+    as arguments (coverage gap G11: OpenSSL's tls1_process_heartbeat was shown a COUNTEREXAMPLE on "call 0 stack
+    argument 3", a local, at its seven-argument msg_callback call). A COUNTEREXAMPLE never rests on such a slot:
+    one that differs is left out under SKIP_PTR_STACK, whose label a TESTED verdict then carries (and the C's
+    own stack arguments through a pointer make random testing blind anyway: verify.float_layout, review E4).
+    The prover still compares them (A11): it never says PROVEN with them left out."""
     nregs = len(arch.arg_regs)
     out = []
     for kk in range(min(len(a.events), len(b.events))):
@@ -2385,12 +2395,16 @@ def _stack_arg_diffs(arch: Arch, sig: Signature, a: Run, b: Run, left_out: list 
             continue
         full = sa.full or (sb is not None and sb.full) or sa.last == SET or \
             (sa.last == ENTRY and (sig.variadic or len(sig.arg_bytes) >= nregs))
+        untyped = not sa.typed and not sa.full and not (sb is not None and sb.full)
         for slot, mask in sorted(sa.stored.items()):
             va = sa.mem[slot] & mask
             vb = sb.mem[slot] & mask if sb is not None and slot in sb.mem else None
             if va == vb:
                 continue
-            if full:
+            if full and untyped:
+                if left_out is not None:
+                    left_out.append(SKIP_PTR_STACK)
+            elif full:
                 got = "not read" if vb is None else f"{vb:#x}"
                 what = f"stack bytes {8 * slot}-{8 * slot + 7}" if sa.packed else f"stack argument {slot}"
                 out.append(f"call {kk} {what} (undeclared): original {va:#x}, recovered {got}")
@@ -2418,10 +2432,11 @@ SKIPPED = ("not compared",)
 SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_UNSET, SKIP_NAN = "clobber", "ret2", "entry", "unset", "nan"
 SKIP_VARARGS = "varargs"
 SKIP_STACK = "stack"
+SKIP_PTR_STACK = "pointer stack"
 SKIP_FPFLAGS = "fpflags"
 SKIP_X8, SKIP_X8_ENTRY = "x8", "x8 entry"
-SKIP_ORDER = (SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_VARARGS, SKIP_STACK, SKIP_X8, SKIP_X8_ENTRY, SKIP_FPFLAGS,
-              SKIP_UNSET, SKIP_NAN)
+SKIP_ORDER = (SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_VARARGS, SKIP_STACK, SKIP_PTR_STACK, SKIP_X8, SKIP_X8_ENTRY,
+              SKIP_FPFLAGS, SKIP_UNSET, SKIP_NAN)
 
 
 def _x8_pairs(a: Run, b: Run):

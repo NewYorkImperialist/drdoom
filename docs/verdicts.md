@@ -24,8 +24,11 @@ TESTED is weaker evidence than PROVEN, and DrDoom reports it as such; UNKNOWN is
 
 Random testing leaves out what the prover leaves out, and a little more: at a call through a function
 pointer, argument registers that hold only what an earlier call left there or, past the function's declared
-parameters, what they held at entry; a floating-point argument the original never set; and which NaN a
-floating-point result is (any two NaNs count as equal). When a value left out this way differed between the
+parameters, what they held at entry; the stack slots above the stack pointer at a call through a function
+pointer, which no type random testing knows declares as arguments (the prover compares them; random testing
+never reports a difference there, as they may be the original's locals, and a recovered C that passes stack
+arguments through a pointer can't end TESTED); a floating-point argument the original never set; and which
+NaN a floating-point result is (any two NaNs count as equal). When a value left out this way differed between the
 two versions in at least one completed run, the verdict says what it rests on, with the prover's wording where
 the prover has a label for it, e.g. TESTED (no proof; 500/500 random runs completed and agree; assumes callees
 with no known signature read no argument register the original leaves untouched past this function's 1

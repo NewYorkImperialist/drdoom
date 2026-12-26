@@ -39,6 +39,11 @@ SKIP_LABELS = {
                         "testing passed a value there in the recovered C only)"),
     replay.SKIP_NAN: ("callers don't depend on the sign or payload bits of a NaN result (random testing saw "
                       "the two versions return NaNs with different bits)"),
+    replay.SKIP_PTR_STACK: ("callees reached through a function pointer read no stack argument past their "
+                            "argument registers (random testing saw the two versions keep different values in "
+                            "stack slots above the stack pointer at such a call, which no type here declares and "
+                            "may be locals; wrong if the pointer's function takes more arguments than its "
+                            "registers hold: the rest go on the stack and were not compared)"),
 }
 
 
