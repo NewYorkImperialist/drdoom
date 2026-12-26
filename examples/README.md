@@ -33,7 +33,7 @@ Each `.smt2` file is one question to the solver: "is there a starting state (arg
 registers, stack pointer, memory, results of any calls) where the original machine code and
 the recompiled C behave differently?" Behave differently means a different return value,
 different calls, different memory outside the function's own stack frame, or different
-callee-saved registers (see [What "equivalent" means](../README.md#what-equivalent-means)).
+callee-saved registers (see [What "equivalent" means](../docs/equivalence.md)).
 
 `unsat` means no such state exists, so the two versions are equivalent under the assumptions
 listed in `verdict.json` (A1-A16, without A5 on arm64, which is about the x86-64 direction flag;
@@ -98,7 +98,7 @@ sections moved. `spike/recheck` recomputes those lines from them.
 
 `clamp` and `str_len` come with the same companion files (the lemmas and the original are
 `unsat`, and fast; the assumptions are `sat`; for `clamp`, `z3 clamp.lemmas.smt2` prints
-`49 unsat`, for `str_len` `129 unsat`). See [Certificates](../README.md#certificates) for
+`49 unsat`, for `str_len` `129 unsat`). See [Certificates](../docs/certificates.md) for
 what each file is.
 
 ## Rebuilding

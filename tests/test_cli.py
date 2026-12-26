@@ -617,7 +617,7 @@ def test_uv_sync_hints_keep_the_ghidra_extra(monkeypatch):
     assert 'requires-python = ">=3.12,<3.13"' in (CHECKOUT / "pyproject.toml").read_text()
 
 
-@pytest.mark.parametrize("doc", ["README.md", "examples/README.md"])
+@pytest.mark.parametrize("doc", ["README.md", "examples/README.md", "docs/install.md", "docs/contributing.md"])
 def test_docs_never_say_plain_uv_sync(doc):
     # uv sync is exact: without --extra ghidra it uninstalls pyghidra and jpype1.
     text = (CHECKOUT / doc).read_text()

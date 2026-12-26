@@ -1,0 +1,38 @@
+# Contributing
+
+How to run the test suite, and how CI runs it.
+
+[Back to the README](../README.md) · [All docs pages](index.md)
+
+## Running the tests
+
+The tests come in two tiers. Test files marked `slow` (`pytestmark = pytest.mark.slow`, mostly prover
+runs) take most of the time; everything else is the fast tier.
+
+```sh
+uv sync --extra ghidra              # the test tools come with it; Ghidra tests skip if no Ghidra is found
+uv run pytest -m "not slow"         # fast tier: what CI runs on every push and pull request
+uv run pytest -m slow               # slow tier: what CI runs nightly
+uv run pytest -m slow --shard=2/4   # one of the four nightly shards
+uv run pytest                       # everything
+uv run python scripts/test_parallel.py -j 3   # everything, three test files at a time (one process each)
+```
+
+`scripts/test_parallel.py` runs each test file in its own pytest process, longest files first, a few at a
+time, and stops before swap fills the disk (`--min-disk`); extra arguments such as `-m "not slow"` go to
+every pytest run. Use about one job per 2 GB of memory the machine can spare.
+
+The tests also run LLVM's `llvm-mc`, `llvm-objcopy`, `llvm-readelf` and `llvm-strip`: Homebrew's
+`llvm` has them; on Debian or Ubuntu install `llvm` too (`sudo apt-get install -y llvm`), which puts
+them next to clang in `/usr/lib/llvm-<N>/bin`, where DrDoom looks.
+
+CI (`.github/workflows/ci.yml` and `slow.yml`) runs on Ubuntu with Ubuntu's clang, lld, LLVM tools, z3 and
+bubblewrap, and without Ghidra, so Mach-O tests (macOS only) and tests that start Ghidra skip there.
+The fast tier runs as three Linux jobs, one shard each. A manual run of `ci.yml` can add the fast tier
+on macOS. The fast job fails if a test file outside
+the slow tier takes more than 180 seconds (`--fast-file-budget`), so mark a new file slow if it takes
+more than about a minute. The nightly run skips itself when nothing was committed that day.
+
+Shards are whole files, balanced by the seconds per file in `tests/durations.json`. A new slow file
+needs an entry there (`tests/test_tiers.py` checks this). Each nightly shard uploads the seconds it
+measured (`--write-durations`), so the table can be refreshed when the shards drift apart.
