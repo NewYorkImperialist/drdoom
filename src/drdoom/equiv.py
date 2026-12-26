@@ -191,8 +191,11 @@ Assumptions (part of the trusted base, recorded in every certificate):
   A17. (Stated only in a proof that uses it, which is labelled, and whose certificate header lists each
       target.) A jump out of the function to the entry of a function in the binary (a function symbol at
       exactly that address; not a part split off a function, such as GCC's f.cold or LLVM's
-      OUTLINED_FUNCTION_*, nor code inside another function, nor code the convention scan refuses) reaches a C
-      function, which, as A4 and A10 assume of every callee, depends only on what a call passes it and the tail
+      OUTLINED_FUNCTION_*, nor code inside another function, nor code the convention scan refuses; where no
+      symbol says anything about the address, also the entry of a function in Ghidra's function list that lies
+      in no other function's body, whose A17 line and label say that only Ghidra's analysis makes it a
+      function's entry: a part split off a function that Ghidra lists as a function of its own would break
+      this assumption) reaches a C function, which, as A4 and A10 assume of every callee, depends only on what a call passes it and the tail
       call compares: the argument registers its signature declares (at the declared widths), memory outside the
       jumper's stack window, the callee-saved registers, the stack pointer and the return address (and, on
       x86-64, the direction flag), never on what the jumper left in other registers, in the flags or in its
@@ -2163,6 +2166,9 @@ def a17_assumes_line(line: str) -> str:
 # In an A17 line (verify.Pair._borrow_refusal), after the target's hash: the target is reached by a call to code
 # that never returns, not by a jump (red team residuals F1).
 A17_CALLED = "; reached by a call, never returns"
+# In an A17 line, after the target's hash: no symbol names the target; only the session's function list (Ghidra's
+# analysis) makes it a function's entry (verify.Pair._listed_entry). The label says so too (tail_entry_label).
+A17_LISTED = "; no symbol: a function entry by Ghidra's analysis only"
 # The certificate header's A17 lines: a target reached by a tail call, or (A17_CALLED in the line) by a call to
 # code that never returns.
 A17_TAIL_HEADER = "; tail call to a function entry (A17): "
@@ -2185,15 +2191,22 @@ def tail_entry_label(tails: list[str]) -> str:
         at.setdefault((name, rest.split(" ", 1)[0]), name)
     who = list(at.values())
     one = len(who) == 1
+    listed = list(dict.fromkeys(ln.partition(" at 0x")[0] for ln in tails if A17_LISTED in ln))
+    also = ""
+    if listed:
+        lone = len(listed) == 1
+        also = (f"; and {', '.join(listed)} {'is a function entry' if lone else 'are function entries'}, as only "
+                f"Ghidra's analysis says (no symbol names {'it' if lone else 'them'}: a part split off a function "
+                f"would not be one)")
     if any(A17_CALLED in ln for ln in tails):
         return (f"the function{'' if one else 's'} it reaches by a tail call or by a call that never returns "
                 f"({', '.join(who)}) read{'s' if one else ''} only what a call passes {'it' if one else 'them'}, as "
                 "a C function does (assumption A17), not what its caller left in other registers, in the flags, in "
-                "the callee-saved registers or in its stack frame")
+                "the callee-saved registers or in its stack frame" + also)
     return (f"the function{'' if one else 's'} its tail call{'' if one else 's'} jump{'s' if one else ''} to "
             f"({', '.join(who)}) read{'s' if one else ''} only what a call passes {'it' if one else 'them'}, as a C "
             "function does (assumption A17), not what the jumper left in other registers, in the flags or in its "
-            "dead stack frame")
+            "dead stack frame" + also)
 
 
 def _twin_check(s: z3.Solver):

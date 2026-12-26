@@ -23,8 +23,9 @@ target's own tail jumps go back through the caller's call_refusal, so a chain of
 by link. No second model of the machine: the same lifting, memory and callee model as the main proof (A1-A11).
 
 verify.Pair uses it in two ways (assumption A17 in equiv.py):
-  * a real function entry (`Pair._function_entry`) is trusted to behave like the C function it is, as A4 and
-    A10 trust every called function. `check` runs first with a small budget (REFUTER) as a refuter only:
+  * a real function entry (`Pair._function_entry`: a function symbol at exactly that address, or with no symbol
+    there the entry of a function in Ghidra's list that lies in no other function's body, whose A17 line says
+    so) is trusted to behave like the C function it is, as A4 and A10 trust every called function. `check` runs first with a small budget (REFUTER) as a refuter only:
     "depends" refuses the tail call; "independent" or "undecided" accepts it, under A17 when undecided.
   * any other code in the binary (no symbol: GCC's cold parts in a stripped binary) must be proven
     "independent" within FULL's budget, or the tail call is refused.

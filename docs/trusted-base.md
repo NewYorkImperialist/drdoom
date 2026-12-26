@@ -160,17 +160,24 @@ A proof is only as good as what it rests on. DrDoom assumes:
   asks whether the two runs can end differently (`drdoom/borrow_ni.py`). Where the
   declared result has no part in RAX (void, floating point), a target that may return
   the jumper's RAX exactly as it was left is proven with all of RAX compared at the
-  tail call. A target with no symbol (which in a stripped binary may be GCC's cold part)
-  must pass the check, or the tail call is refused; the check gives up on targets whose
+  tail call. A target with no symbol (which in a stripped binary may be GCC's cold part),
+  unless it is a listed function's entry as below, must pass the check, or the tail call is refused; the check gives up on targets whose
   loops it can't follow to the end within four iterations, or that take more than 20000
   steps, so tail calls to big unnamed code are refused. A real function entry (a function
-  symbol at exactly that address) is checked with a small budget only: if the check shows
+  symbol at exactly that address; where no symbol says anything about the address, also the entry
+  of a function in the session's function list, from Ghidra's analysis, that lies in no other
+  function's body) is checked with a small budget only: if the check shows
   a dependence the tail call is refused, except a dependence only on an argument register
-  past those its prototype declares or on the bits above a declared argument (compiled C
+  past those its prototype declares (for a symbol's entry only: Ghidra's prototype of a listed
+  function is a guess) or on the bits above a declared argument (compiled C
   passes such a register on whole to a callee of its own); in that case, and if the check
   can't tell, the function is assumed to behave like a C function, as every called
   function already is (assumption A17). Such a proof is labelled, and its certificate lists each
-  target with a hash of its bytes.
+  target with a hash of its bytes. For an entry only Ghidra's function list shows, the line and the
+  label also say that only Ghidra's analysis makes it a function entry ("FUN_... is a function
+  entry, as only Ghidra's analysis says"): Ghidra can list a stripped binary's cold part as a
+  function of its own, and one that uses what its jumper left past what the small check explores
+  would make that label false.
   The same check covers code in the binary that a call reaches and that never returns (an error
   routine such as `die(fmt, ...)` that hands a `va_list` on to `vfprintf`), run at the stack depth of
   that call: what the caller left in its own frame and in its saved registers counts as leftover

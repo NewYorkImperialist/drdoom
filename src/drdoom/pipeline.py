@@ -536,9 +536,19 @@ class CheckContext:
     # entry -> how many bytes of its return value callers read (retuse); None skips the void check
     return_use: Callable[[int], retuse.ReturnUse] | None = None
     abi: str = ""                     # contract.abi_of(image); "" = work it out from the image
+    # The session's function list (listed_functions): tail-call targets with no symbol that are its entries count
+    # as function entries (verify.Pair's listed, assumption A17)
+    listed: dict[int, tuple[str, tuple]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.abi = self.abi or contract.abi_of(self.image)
+
+
+def listed_functions(funcs: dict) -> dict[int, tuple[str, tuple]]:
+    """entry -> (Ghidra's name, body ranges) for each function of Ghidra's list that is code in the binary (not an
+    import's stub): verify.Pair's `listed`."""
+    return {e: (getattr(f, "name", "") or f"FUN_{e:x}", tuple(tuple(r) for r in (getattr(f, "body", ()) or ())))
+            for e, f in funcs.items() if not getattr(f, "is_external", False)}
 
 
 @dataclass
@@ -1030,7 +1040,7 @@ def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Rec
 
     def pair(ret: bool, args: bool, cret: bool | None = None) -> verify.Pair:
         p = verify.Pair(ctx.image, rep.entry, code, rec, plan.sig if ret else plan.strict_sig,
-                        callees(args, args if cret is None else cret), name)
+                        callees(args, args if cret is None else cret), name, listed=ctx.listed)
         p.self_sig = plan.sig       # recursive calls: the declared widths, which equiv checks (A15)
         return p
 
@@ -1441,7 +1451,8 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
         # layout the prover can't model is one the emulator's comparison can't read either.
         res = equiv.Result(equiv.UNSUPPORTED, unsupported or "; ".join(plan.reasons))
         proof = Proof(res, verify.Pair(ctx.image, rep.entry, code, rec, plan.sig, callee_sigs, result.name,
-                                       verify.float_layout(facts, ctx.image.arch, pinned, plan.reasons)))
+                                       verify.float_layout(facts, ctx.image.arch, pinned, plan.reasons),
+                                       listed=ctx.listed))
         if any(r.startswith(_GHIDRA_FLOATS) for r in plan.reasons):
             # The C has floats where Ghidra's view of the original has an integer result (source-holes review
             # S2): random testing compares the C's float registers, which neither version may touch, so it
@@ -1860,7 +1871,7 @@ class Pipeline:
         if getattr(self, "_ret_use", None) is None:
             self._ret_use = return_use_lookup(self.image, self.funcs)
         ctx = CheckContext(self.image, self.base, self.work, self.opt, self._ret_use,
-                           contract.abi_of(self.image))
+                           contract.abi_of(self.image), listed_functions(self.funcs))
         f = self.funcs.get(rep.entry)
         c = check_candidate(ctx, rep, rnd, request, result, code, callee_sigs, event=self.out.persona,
                             original_prototype=getattr(f, "signature", "") or "")

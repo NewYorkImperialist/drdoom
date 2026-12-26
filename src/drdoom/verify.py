@@ -228,9 +228,15 @@ _BORROW_CACHE: dict[tuple, tuple] = {}
 class Pair:
     def __init__(self, original: binfmt.Image, entry: int, code: bytes, rec: build.Recompiled,
                  sig: Signature, callee_sigs: dict[int, Signature], name: str = "",
-                 floats: replay.FloatLayout | None = None, analysis: noreturn.Analysis | None = None):
+                 floats: replay.FloatLayout | None = None, analysis: noreturn.Analysis | None = None,
+                 listed: dict[int, tuple[str, tuple]] | None = None):
         """analysis: noreturn.py's analysis of `original` (default: one over the image's symbols): where the
         proof and the concrete runs end a path, and which cold parts belong to the function.
+
+        listed: the session's function list (Ghidra's analysis, pipeline.listed_functions): entry -> (name, body
+        ranges). A tail-call target with no symbol that is the entry of one of these, inside no other function's
+        body, counts as a function entry (_function_entry), checked and assumed as a symbol's is (A17), with its
+        A17 line saying that only Ghidra's analysis makes it one (equiv.A17_LISTED).
 
         floats: where the float values are (float_layout); needed for TESTED when `sig` or a callee has one."""
         self.original = original
@@ -242,6 +248,7 @@ class Pair:
         self.sig = sig
         self.callee_sigs = dict(callee_sigs)
         self.callees = set(self.callee_sigs)
+        self.listed = dict(listed or {})
         # The function's own signature as its own callee (equiv.check self_sig; None: `sig`). Not one of
         # `callees`: replay and fuzzing run the real recursion.
         self.self_sig: Signature | None = None
@@ -433,10 +440,13 @@ class Pair:
         """The symbol `addr` is the entry of a real function by ("" if none): a function symbol at exactly that
         address (an ELF STT_FUNC, a Mach-O symbol at a function start), not a part of one (GCC's f.cold, LLVM's
         OUTLINED_FUNCTION_*, code inside another function) and not code the convention scan refuses (that and
-        the parts are refused by _entry_refusal before this is asked). Assumption A17 trusts such a target to
-        be the C function it looks like."""
+        the parts are refused by _entry_refusal before this is asked). Where no symbol says anything about
+        `addr`, the entry of a function in the session's list (_listed_entry). Assumption A17 trusts such a
+        target to be the C function it looks like."""
         names = self._names_at(addr)
         fn = self.original.function_at(addr) if hasattr(self.original, "function_at") else None
+        if fn is None and not names:
+            return self._listed_entry(addr)
         if fn is None or not fn.size or fn.name not in names:
             return ""
         if any(noreturn.split_parent(n) is not None or "OUTLINED_FUNCTION" in n for n in names):
@@ -447,6 +457,41 @@ class Pair:
         if entries is not None and addr not in entries:
             return ""           # Mach-O: a local label (not in LC_FUNCTION_STARTS, not external): review-borrow-f B3
         return fn.name
+
+    def _listed_entry(self, addr: int) -> str:
+        """The name (Ghidra's, FUN_<address> in a stripped binary) of the function in the session's list
+        (`listed`) whose entry is `addr`, where no symbol says anything about `addr` ("" if none): not inside
+        another listed function's body (Ghidra puts a cold part it reaches from its parent in the parent's body),
+        nor inside a function or a split-off part the symbols show, nor (Mach-O) missing from the function starts.
+        Only Ghidra's analysis makes such code a function entry: it may list a part split off a function (GCC's
+        f.cold) as one more FUN_<address>, which is why its A17 line and label say so (equiv.A17_LISTED)."""
+        got = self.listed.get(addr)
+        if got is None:
+            return ""
+        name, body = got
+        if not any(lo <= addr < hi for lo, hi in body):
+            return ""
+        if any(lo <= addr < hi for e, (_, b) in self.listed.items() if e != addr for lo, hi in b):
+            return ""
+        if any(f.addr <= addr < f.addr + max(f.size, 1) for f in getattr(self.original, "functions", {}).values()):
+            return ""
+        if self.ends is not None and self.ends.split_part(addr):
+            return ""
+        entries = getattr(self.original, "entries", None)
+        if entries is not None and addr not in entries:
+            return ""
+        return name or f"FUN_{addr:x}"
+
+    def _listed_size(self, addr: int) -> int:
+        """Bytes of a listed function's code from its entry (_listed_entry): to the end of the last of its body
+        ranges that starts at or after the entry and before the next function's entry (Ghidra splits a body at
+        alignment padding; a range past another function is reached by a jump out, checked as a target itself)."""
+        _, body = self.listed[addr]
+        starts = [e for e in self.listed if e > addr]
+        starts += [f.addr for f in getattr(self.original, "functions", {}).values() if f.addr > addr]
+        nxt = min(starts, default=1 << 64)
+        his = [hi for lo, hi in body if addr <= lo < nxt] + [hi for lo, hi in body if lo <= addr < hi]
+        return max(min(max(his), nxt) - addr, 1)
 
     def _borrow_refusal(self, addr: int, junk: tuple = (), depth: int | None = None,
                         called: bool = False) -> str | None:
@@ -475,6 +520,7 @@ class Pair:
             except Exception:  # noqa: BLE001 - no answer: checked as code in the binary
                 pass
         entry = self._function_entry(addr)
+        listed = bool(entry) and not self._names_at(addr)      # an entry by Ghidra's function list alone
         trusted = bool(entry) or called         # A17 where the refuter can't decide
         csig = self.callee_sigs.get(addr)
         sig = self.sig or Signature(0, [])
@@ -487,7 +533,9 @@ class Pair:
         declared = self.self_sig or self.sig
         kept_ok = (self.arch.name == "x86_64" and declared is not None and not declared.sret
                    and declared.ret_bytes == 0 and bool(sig.ret_bytes))
-        if entry:
+        if listed:
+            code, parts = self.original.read(addr, self._listed_size(addr)), ()
+        elif entry:
             fn = self.original.function_at(addr)
             code = self.original.read(addr, fn.size)
             parts = self.ends.cold_parts(addr) if self.ends is not None else ()
@@ -531,7 +579,7 @@ class Pair:
                 if trusted and not out.exact:
                     why = out.why or "the check left paths or frame bytes out"
                     who = shown_name(entry, addr) if entry else f"FUN_{addr:x}"
-                    how = equiv.A17_CALLED if called else ""
+                    how = (equiv.A17_CALLED if called else "") + (equiv.A17_LISTED if listed else "")
                     lines.append(f"{who} at {addr:#x} ({len(code)} bytes, sha256 "
                                  f"{borrow_ni.code_hash(code, parts)}{how}): the check of its leftovers was not "
                                  f"conclusive ({why})")

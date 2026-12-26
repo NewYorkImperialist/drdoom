@@ -504,7 +504,7 @@ class Session:
         if getattr(self, "_ret_use", None) is None:
             self._ret_use = pipeline.return_use_lookup(self.image, self.funcs)
         ctx = pipeline.CheckContext(self.image, self.base, Path(self.work.name), self.options, self._ret_use,
-                                    contract.abi_of(self.image))
+                                    contract.abi_of(self.image), pipeline.listed_functions(self.funcs))
         now = {"phase": "compile", "since": time.monotonic()}
 
         def phase(p: str) -> None:
