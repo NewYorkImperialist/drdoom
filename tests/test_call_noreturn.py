@@ -68,6 +68,13 @@ def test_compiled_c_that_never_returns_is_still_accepted_at_a_call(fmt):
     if res.relaxed:
         assert any(equiv.A17_CALLED in ln for ln in res.tail_assumed), res.tail_assumed
         assert "it reaches by a tail call or by a call that never returns (T" in res.relaxed[0], res.relaxed
+        # The certificate header says a call reached it, not a tail call.
+        head = [ln for ln in res.smt2.splitlines() if ln.startswith(";")]
+        for ln in res.tail_assumed:
+            assert equiv.a17_header_line(ln) in head, head
+            assert ("; call to a function entry that never returns (A17): " if equiv.A17_CALLED in ln
+                    else "; tail call to a function entry (A17): ") + " ".join(ln.split()) in head, head
+        assert not any(ln.startswith("; tail call to a function entry (A17): T at ") for ln in head), head
     rep = p.fuzz(20)
     assert rep.ok and not rep.refused and rep.assumes == res.relaxed, rep.to_dict()
 
@@ -135,6 +142,13 @@ def test_a17_label_for_a_target_reached_by_a_call():
     h = recheck.Header()
     h.assumes = [equiv.a17_assumes_line(ln) for ln in lines]
     assert recheck.label_problems([label], h) == []
+    # The header's A17 lines: a call-reached target under its own heading, which recheck pairs with its ASSUMES
+    # line as it does a tail call's.
+    head = [equiv.a17_header_line(ln) for ln in lines]
+    assert head[0].startswith("; call to a function entry that never returns (A17): T at "), head
+    assert head[1].startswith("; tail call to a function entry (A17): g at "), head
+    h2 = recheck.parse_header("\n".join(head + ["; ASSUMES (not checked): " + a for a in h.assumes]) + "\n")
+    assert len(h2.a17) == 2 and recheck.a17_problems(h2) == [], (h2.a17, recheck.a17_problems(h2))
 
 
 # f's last instruction is the call to T, which never returns: its return address is the end of f's code.

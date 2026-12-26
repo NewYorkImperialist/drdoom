@@ -1411,7 +1411,7 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
             return re.sub(r"0x[0-9a-f]+", lambda m: shown_callee(plan, int(m.group(0), 16)), text)
         relaxed = [named(a) for a in res.relaxed]
         proof.assumes = proof.assumes + [a for a in relaxed if a not in proof.assumes]
-        # (An A17 line is written as the certificate's own "; tail call to a function entry (A17)" line says it,
+        # (An A17 line is written as the certificate's own A17 header line says it (equiv.a17_header_line),
         # addresses and all: recheck pairs the two.)
         proof.header = proof.header + [f"; ASSUMES (not checked): {ln if ln.startswith('A17: ') else named(ln)}"
                                        for ln in res.relaxed_detail]

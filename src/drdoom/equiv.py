@@ -2152,14 +2152,23 @@ def _tail_assumed(paths: list[PathResult], tail_assumed) -> list[str]:
 
 
 def a17_assumes_line(line: str) -> str:
-    """The ASSUMES line for one A17 line: "A17: " and the text of the header's "; tail call to a function entry
-    (A17):" line (spike/recheck/recheck.py pairs the two)."""
+    """The ASSUMES line for one A17 line: "A17: " and the text of the header's A17 line (a17_header_line;
+    spike/recheck/recheck.py pairs the two)."""
     return "A17: " + " ".join(line.split())
 
 
 # In an A17 line (verify.Pair._borrow_refusal), after the target's hash: the target is reached by a call to code
 # that never returns, not by a jump (red team residuals F1).
 A17_CALLED = "; reached by a call, never returns"
+# The certificate header's A17 lines: a target reached by a tail call, or (A17_CALLED in the line) by a call to
+# code that never returns.
+A17_TAIL_HEADER = "; tail call to a function entry (A17): "
+A17_CALL_HEADER = "; call to a function entry that never returns (A17): "
+
+
+def a17_header_line(line: str) -> str:
+    """The certificate header's line for one A17 line."""
+    return (A17_CALL_HEADER if A17_CALLED in line else A17_TAIL_HEADER) + " ".join(line.split())
 
 
 def tail_entry_label(tails: list[str]) -> str:
@@ -2791,7 +2800,7 @@ def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: b
     if library:
         header += ["; Each A18 line names an imported library function taken to never return by its name alone",
                    "; (assumption A18 in drdoom/equiv.py, the list in drdoom/noreturn.py): its code is not examined."]
-    header += [f"; tail call to a function entry (A17): {' '.join(line.split())}" for line in tails]
+    header += [a17_header_line(line) for line in tails]
     if tails:
         header += ["; Each A17 line's target is assumed to read only what a call passes it (a stated assumption: the",
                    "; certificate does not cover the target's code, whose bytes the line hashes)."]
