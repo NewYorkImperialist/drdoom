@@ -202,7 +202,10 @@ Assumptions (part of the trusted base, recorded in every certificate):
       compiler calls only function entries): it depends on its caller's callee-saved registers, return address
       and stack frame no more than on any other leftover, and of its stack above its entry it reads only the
       stack arguments its signature declares (compared at the call relative to the stack pointer): the two
-      versions call it at different stack pointers, so anything else there is at a different address in each.
+      versions call it at different stack pointers, so anything else there is at a different address in each,
+      and its stack pointer itself differs (it uses addresses in its own frame only as places, never as
+      numbers: the check gives its second run a stack pointer of its own and leaves out, under this
+      assumption, only stack addresses of its own it hands a callee).
       drdoom/borrow_ni.py first runs the target twice, with a small budget (its loop bound 1, 20000 steps, 32
       paths, 20M z3 units, a 120 s backstop), from entry states that agree on all that and differ in everything
       else: a tail call whose two runs can differ is refused; one where that check ends with no answer, or

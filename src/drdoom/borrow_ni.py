@@ -60,8 +60,10 @@ _LEFT = "which its jumper left there (no call passes it)"
 _DEAD_STACK = "the jumper's dead stack below its entry stack pointer"
 _CALLER_FRAME = ("its caller's stack frame (with the return address on x86-64), which a call compares only where "
                  "a pointer to it or a stack argument its signature declares is passed, or the dead stack below it")
-_ABOVE = ("its stack above its entry past the stack arguments its signature declares (its caller's frame and what "
-          "lies above it), which the two versions' calls leave at different addresses")
+_SP = ("its stack pointer, and its stack above its entry past the stack arguments its signature declares (its "
+       "caller's frame and what lies above it), which the two versions' calls leave at different addresses")
+_RELOCATED = ("addresses in its own stack frame that it hands a callee, which differ between the two versions as "
+              "numbers (they call it at different stack pointers)")
 
 
 def leftover_bytes(arch: Arch, regs: dict, variadic: bool, nargs: int | None, junk: tuple = (),
@@ -159,18 +161,30 @@ def code_hash(code: bytes, parts=()) -> str:
 class _SplitInputs:
     """The second run's inputs: every input of `base` (memory outside the window, callee results, the compared
     registers) except the leftover register bytes and the stack window's initial contents, which are fresh.
-    shared(a): window bytes that are not fresh (the stack arguments a call compares, check's stack_args). `above`:
-    what a target entered by a call reads through its stack pointer outside the window (_executor's _load)."""
 
-    def __init__(self, base: Inputs, fresh: set[int], shared=None):
+    called (a target entered by a call, check's depth): the second run has a stack pointer of its own, `sp0`
+    (ni_sp0, as free as A2 lets it be), and its own window below it; both runs' windows are fresh in it, memory
+    elsewhere is shared, and `args(rel)` says which bytes at rel above the entry are declared stack arguments:
+    those hold the first run's bytes at the same place above its own entry (review-call-noreturn N2)."""
+
+    def __init__(self, base: Inputs, fresh: set[int], called: bool = False, depth: int = 0, args=None):
         self._base = base
         self._fresh = fresh
         self._mine: dict[int, z3.BitVecRef] = {}
         self.window = z3.Array("ni_window", z3.BitVecSort(64), z3.BitVecSort(8))
-        self.above = z3.Array("ni_above", z3.BitVecSort(64), z3.BitVecSort(8))
+        self.sp0 = z3.BitVec("ni_sp0", 64) if called else base.sp0
         a = z3.BitVec("ni_a", 64)
-        inside = base.in_stack_window(a) if shared is None else z3.And(base.in_stack_window(a), z3.Not(shared(a)))
-        self.mem0 = z3.Lambda([a], z3.If(inside, z3.Select(self.window, a), z3.Select(base.mem0, a)))
+        inside = self.in_stack_window(a)
+        if called:
+            inside = z3.Or(inside, base.in_stack_window(a))
+        expr = z3.If(inside, z3.Select(self.window, a), z3.Select(base.mem0, a))
+        if called and args is not None:
+            rel = a - (self.sp0 - depth)
+            expr = z3.If(args(rel), z3.Select(base.mem0, base.sp0 - depth + rel), expr)
+        self.mem0 = z3.Lambda([a], expr)
+
+    def in_stack_window(self, a: z3.BitVecRef) -> z3.BoolRef:
+        return z3.And(z3.ULE(self.sp0 - self._base.stack_max, a), z3.ULT(a, self.sp0))
 
     def reg_byte(self, off: int) -> z3.BitVecRef:
         if off in self._fresh:
@@ -193,7 +207,7 @@ class _LeftoverRead(Exception):
 
 
 def _executor(second: bool, deadline: float, path_work: int, left: dict[int, str], code_end: int | None,
-              depth: int | None = None, sp_reg=None, args_at=None):
+              depth: int | None = None, sp_reg=None):
     class _Run(equiv._Executor):
         """One run of the target. Both runs execute the same original code, so A6 holds of the second run's
         accesses as of the first's (the executor states A6 only for tag "A"). The budget is enforced here.
@@ -202,15 +216,12 @@ def _executor(second: bool, deadline: float, path_work: int, left: dict[int, str
         like one, instead of being refused as an unbounded jump; the targets inside the code are not followed,
         so it counts as a cut (no exact answer: it can only refuse).
 
-        depth (not None: entered by a call, check's depth): in the second run, what the target reads through its
-        stack pointer outside the stack window (at or above its caller's entry stack pointer, or past the window
-        below) is fresh too, except the declared stack-argument bytes (args_at(offset from the entry stack
-        pointer)): the two versions call the target at different stack pointers, so such a read is at a
-        different address in each, and what is there is not compared at the call (review-call-noreturn N2).
-        Reads through pointers not computed from the stack pointer stay shared (memory equiv compares)."""
+        depth (not None: entered by a call, check's depth): the run enters `depth` bytes below its inputs' sp0
+        (the second run's own, _SplitInputs)."""
 
         opaque = 0
         entry_depth = depth or 0
+        called_depth = depth
 
         def _indirect(self, st, insn, target, tail):
             if code_end is not None and tail and self._moved is None:
@@ -249,7 +260,7 @@ def _executor(second: bool, deadline: float, path_work: int, left: dict[int, str
                 raise
 
         def _entry_byte(self, o):
-            if depth and sp_reg.offset <= o < sp_reg.offset + sp_reg.size:
+            if depth is not None and sp_reg.offset <= o < sp_reg.offset + sp_reg.size:
                 # Entered by a call `depth` bytes below sp0 (check's depth): the stack pointer at entry.
                 i = o - sp_reg.offset
                 return z3.Extract(8 * i + 7, 8 * i, self.inputs.sp0 - depth)
@@ -262,30 +273,6 @@ def _executor(second: bool, deadline: float, path_work: int, left: dict[int, str
                 raise _OutOfBudget(f"branch checks used up {path_work:,} z3 units")
             s.set("timeout", max(1, int((deadline - time.monotonic()) * 1000)))
             return super()._path_check(s)
-
-        if second and depth is not None:
-            def _load(self, st, addr, n):
-                v = super()._load(st, addr, n)
-                if not self._carries_sp(addr):
-                    return v
-                inp = self.inputs
-                c = sp_offset(addr, inp.sp0)
-                parts = []
-                for i in range(n):
-                    b = z3.Extract(8 * i + 7, 8 * i, v)
-                    a = simplify(addr + i)
-                    if c is not None:
-                        off = c + i
-                        keep = z3.BoolVal(-inp.stack_max <= off < 0) if args_at is None else \
-                            z3.Or(z3.BoolVal(-inp.stack_max <= off < 0), args_at(z3.BitVecVal(off + depth, 64)))
-                    else:
-                        keep = inp.in_stack_window(a)
-                        if args_at is not None:
-                            keep = z3.Or(keep, args_at(a - (inp.sp0 - depth)))
-                    keep = simplify(keep)
-                    parts.append(b if z3.is_true(keep) else z3.Select(inp.above, a) if z3.is_false(keep)
-                                 else z3.If(keep, b, z3.Select(inp.above, a)))
-                return parts[0] if n == 1 else z3.Concat(*reversed(parts))
 
         if second:
             def _assume_outside_frame(self, st, addr, n=1):
@@ -314,6 +301,46 @@ class _Differ(equiv.Differ):
         # What each part left out of the last parts() holds, by its name (dropped and "stack" twins): the
         # certificate's A17 line says what was left out (red team residuals F2).
         self.reasons: dict[str, str] = {}
+        # Entered by a call: the second run has a stack pointer of its own (_SplitInputs), so stack addresses are
+        # compared as places relative to each run's own (review-call-noreturn N2).
+        self._called = not second.sp0.eq(inputs.sp0)
+
+    def mem_differs(self, ma, mb, probe):
+        if not self._called:
+            return super().mem_differs(ma, mb, probe)
+        return z3.And(z3.Not(self.inputs.in_stack_window(probe)), z3.Not(self._second.in_stack_window(probe)),
+                      ma.byte(probe) != mb.byte(probe))
+
+    def _relocated(self, wa, wb) -> bool:
+        """Whether the 8-byte words wa (first run) and wb (second run) are the same stack address relative to each
+        run's own entry stack pointer (sp0 + c in both, one c): a stack address of its own the target stored, which
+        the other version has at its own place. Not any other function of the stack pointer."""
+        if not self._called:
+            return False
+        sp0, sp1 = self.inputs.sp0, self._second.sp0
+        c = simplify(z3.substitute(wa, (sp0, z3.BitVecVal(0, 64))))
+        if not z3.is_bv_value(c):
+            return False
+        for w, s in ((wa, sp0), (wb, sp1)):
+            if simplify(w - s).eq(c):
+                continue
+            q = budget(z3.Solver(), 200_000, 1000)
+            q.add(w != s + c)
+            if q.check() != z3.unsat:
+                return False
+        return True
+
+    def _frame_pointer_parts(self, k, i, ca, cb, declared, what=""):
+        out = super()._frame_pointer_parts(k, i, ca, cb, declared, what)
+        if self._called and ca is not None and ca == cb:
+            # The same place in each run's frame, which the two versions have at different addresses: a callee
+            # that takes the address for a number sees two numbers. Only a refuter leaves that out (A17).
+            name = f"call {k} {what or f'argument {i}'}: an address in its own stack frame (entry sp{ca:+d})"
+            if not self._refuting:
+                return out + [(name, z3.BoolVal(True))]
+            self.dropped.append((name, z3.BoolVal(True)))
+            self.reasons[name] = _RELOCATED
+        return out
 
     def parts(self, pa, pb):
         self.dropped = []
@@ -324,6 +351,8 @@ class _Differ(equiv.Differ):
         """What a byte left out holds, as _unstale's kind names it."""
         if kind == "stale":
             return "frame bytes it never wrote"
+        if kind == "relocated":
+            return _RELOCATED
         if kind == "RAX":
             return (f"its {self.who}'s RAX, which it stored in its frame untouched (clang's `push rax`), where a "
                     "callee may see it")
@@ -335,6 +364,12 @@ class _Differ(equiv.Differ):
 
     def _parts(self, pa, pb):
         out = super()._parts(pa, pb)
+        if self._called:
+            # The stack pointer at an exit, relative to each run's own entry one.
+            sp = self.arch.sp
+            name = f"callee-saved {sp}"
+            out = [(n, (pa.regs[sp] - self.inputs.sp0) != (pb.regs[sp] - self._second.sp0) if n == name else c)
+                   for n, c in out]
         if pa.kind == pb.kind and pa.kind in ("tailcall", "return"):
             out.extend(self._exit_stack_parts(pa, pb))
         return out
@@ -347,21 +382,27 @@ class _Differ(equiv.Differ):
         d = sp_offset(pa.regs[sp], self.inputs.sp0)
         if d is None or d < -4096:
             return [("stack pointer at the exit (not a known offset from the entry one)", z3.BoolVal(True))]
-        sp0 = self.inputs.sp0
+        sp0, sp1 = self.inputs.sp0, self._second.sp0
         return [(f"stack below the entry stack pointer at the exit (entry sp{x:+d})",
-                 pa.mem.byte(sp0 + x) != pb.mem.byte(sp0 + x)) for x in range(d, 0)
-                if not simplify(pa.mem.byte(sp0 + x)).eq(simplify(pb.mem.byte(sp0 + x)))]
+                 pa.mem.byte(sp0 + x) != pb.mem.byte(sp1 + x)) for x in range(d, 0)
+                if not simplify(pa.mem.byte(sp0 + x)).eq(simplify(pb.mem.byte(sp1 + x)))]
 
-    def _unstale(self, a, va, vb):
-        """The two runs' bytes at address `a` with the window's initial byte there made one value in both runs
-        (stale bytes of the window: neither run wrote them), and whether they are then equal ("stale") or hold
-        the jumper's RAX, or a saved register, untouched (its name: clang's `push rax`), else ""."""
+    def _unstale(self, a, va, vb, b=None, reloc=False):
+        """The two runs' bytes at address `a` (the second run's at `b`: its own stack, entered by a call) with the
+        window's initial byte there made one value in both runs (stale bytes of the window: neither run wrote
+        them), and whether they are then equal ("stale"), hold the jumper's RAX, or a saved register, untouched
+        (its name: clang's `push rax`), or bytes of a stack address at the same place in each run's own stack
+        (reloc, from _relocated: "relocated"), else ""."""
+        b = a if b is None else b
         m = z3.BitVec(f"ni_stale_{a}", 8)
-        pairs = [(simplify(z3.Select(self.inputs.mem0, a)), m), (simplify(z3.Select(self._second.window, a)), m),
-                 (z3.Select(self._second.mem0, a), m), (simplify(z3.Select(self._second.mem0, a)), m)]
+        pairs = [(simplify(z3.Select(self.inputs.mem0, a)), m), (simplify(z3.Select(self._second.window, b)), m),
+                 (z3.Select(self._second.mem0, b), m), (simplify(z3.Select(self._second.mem0, b)), m)]
         pairs = list({p[0].get_id(): p for p in pairs}.values())
         sa, sb = simplify(z3.substitute(va, *pairs)), simplify(z3.substitute(vb, *pairs))
-        return sa, sb, "stale" if sa.eq(sb) else self._rax_untouched(va, vb)
+        if sa.eq(sb):
+            return sa, sb, "stale"
+        kind = self._rax_untouched(va, vb)
+        return sa, sb, kind or ("relocated" if reloc else "")
 
     def _result_twins(self, pa, pb, out):
         """equiv's Differ leaves out a void callee's "result" twin when the register held RAX at entry: the
@@ -401,12 +442,16 @@ class _Differ(equiv.Differ):
             slot = int(t.detail.split("stack slot ", 1)[1].split(" ", 1)[0])
             diffs = []
             kinds = []
+            reloc = self._relocated(ea.mem.load(simplify(ea.stack_at + 8 * slot), 8),
+                                    eb.mem.load(simplify(eb.stack_at + 8 * slot), 8))
             for i in range(8):
                 aa, ab = simplify(ea.stack_at + 8 * slot + i), simplify(eb.stack_at + 8 * slot + i)
                 va, vb = ea.mem.load(aa, 1), eb.mem.load(ab, 1)
                 if va.eq(vb):
                     continue
-                sa, sb, stale = self._unstale(aa, va, vb) if aa.eq(ab) else (va, vb, "")
+                same = aa.eq(ab) or (self._called and sp_offset(aa, self.inputs.sp0) is not None
+                                     and sp_offset(aa, self.inputs.sp0) == sp_offset(ab, self._second.sp0))
+                sa, sb, stale = self._unstale(aa, va, vb, ab, reloc) if same else (va, vb, "")
                 if not stale:
                     diffs.append(sa != sb)
                 else:
@@ -425,10 +470,19 @@ class _Differ(equiv.Differ):
         lo = ea.frame[0]
         sp0 = self.inputs.sp0
         stale = {}
+        # Stack addresses of its own stored in the frame, word by word (8-byte aligned, as sp0 is).
+        reloc = set()
+        if self._called:
+            ba, bb = dict(zip(range(lo, 0), ea.frame[1])), dict(zip(range(lo, 0), eb.frame[1]))
+            for w in range(-((-lo) // 8) * 8 if lo % 8 else lo, 0, 8):
+                xs = range(w, w + 8)
+                if all(x in ba for x in xs) and any(not ba[x].eq(bb[x]) for x in xs) and self._relocated(
+                        z3.Concat(*[ba[x] for x in reversed(xs)]), z3.Concat(*[bb[x] for x in reversed(xs)])):
+                    reloc.update(xs)
         for x, va, vb in zip(range(lo, 0), ea.frame[1], eb.frame[1]):
             if va.eq(vb):
                 continue
-            kind = self._unstale(simplify(sp0 + x), va, vb)[2]
+            kind = self._unstale(simplify(sp0 + x), va, vb, simplify(self._second.sp0 + x), x in reloc)[2]
             if kind:
                 stale[f"stack frame byte at entry sp{x:+d}"] = kind
         if not stale:
@@ -468,13 +522,14 @@ def check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict,
     depth: the code is entered this many bytes below the caller's entry stack pointer (sp0), as by a call to code
     that never returns (symex._call; red team residuals F1): the caller's frame between, and on x86-64 the return
     address the call pushed at the bottom of it, are in the stack window, so leftovers too (fresh in the second
-    run), and memory from sp0 up is the caller's memory, compared at the call. None: a tail call at sp0. The
-    window is WINDOW bytes below the entry plus `depth`, so the caller's frame is in it at any depth. The two
-    versions call the target at different depths, so whatever it reads through its own stack pointer above its
-    entry is at a different address in each: fresh in the second run (from sp0 up as well), except the stack
-    arguments `stack_args` declares (the target's signature: each one's width in bytes, in 8-byte slots above the
-    return address), which equiv compares at the call relative to the stack pointer, and both runs see alike
-    (review-call-noreturn N2).
+    run). None: a tail call at sp0. The window is WINDOW bytes below the entry plus `depth`, so the caller's frame
+    is in it at any depth. The two versions call the target at different depths, so its stack pointer, and
+    whatever it reads or writes through it, is at a different address in each: the second run gets a stack
+    pointer of its own (a free symbol under A2, with its own window, _SplitInputs), memory elsewhere is shared,
+    and stack addresses are compared as places relative to each run's own (a target handing a callee one is
+    left out only by a refuter: A17). The stack arguments `stack_args` declares (the target's signature: each
+    one's width in bytes, in 8-byte slots above the return address), which equiv compares at the call relative
+    to the stack pointer, hold the same bytes in both runs relative to each one's entry (review-call-noreturn N2).
 
     Both runs read the code as SLEIGH does. Every instruction they lifted, whatever the answer (a run that stopped
     early included), is cross-checked against LLVM's decoder (decode_check); a problem is DEPENDS, with a `why`
@@ -521,9 +576,11 @@ def _check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict
 
         def args_at(rel):
             return z3.Or(*[z3.And(z3.UGE(rel, o), z3.ULT(rel, o + w)) for o, w in slots])
-    second = _SplitInputs(inputs, fresh, None if args_at is None else
-                          (lambda a: args_at(a - (inputs.sp0 - depth))))
+    second = _SplitInputs(inputs, fresh, depth is not None, depth or 0, args_at)
     assume = equiv.assumptions(arch, inputs, images)
+    if depth is not None:
+        # The second run's stack pointer: aligned, its window and the bytes above it clear of the images (A2).
+        assume += [f for n, f in equiv.named_assumptions(arch, second, images) if n.startswith("assume_A2")]
     two = sig.ret_bytes > 8 and not sig.sret
     kw = dict(callee_sigs=callee_sigs, assume=assume, loop_bound=limits.loop_bound, max_steps=limits.max_steps,
               max_paths=limits.max_paths, ret_two_regs=two, call_refusal=call_refusal, ends=ends, apple=apple)
@@ -532,7 +589,7 @@ def _check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict
         spr = regs[arch.sp]
         ex_a = _executor(False, deadline, limits.path_work, left, end, depth, spr)(prog_a, inputs, "A", **kw)
         paths_a = ex_a.run()
-        ex_b = _executor(True, deadline, limits.path_work, left, end, depth, spr, args_at)(prog_b, second, "B", **kw)
+        ex_b = _executor(True, deadline, limits.path_work, left, end, depth, spr)(prog_b, second, "B", **kw)
         paths_b = ex_b.run()
     except _LeftoverRead as e:
         stats["secs"] = round(time.monotonic() - t0, 2)
@@ -638,13 +695,13 @@ def _culprits(c: z3.ExprRef, left: dict[int, str], dead: str = _DEAD_STACK) -> s
                 names.add(left.get(int(n[len("ni_regbyte_"):], 16), n).split(",")[0])
             elif n == "ni_window":
                 names.add(dead)
-            elif n == "ni_above":
-                names.add(_ABOVE)
+            elif n == "ni_sp0":
+                names.add(_SP)
         if z3.is_app(e):
             todo.extend(e.children())
         elif z3.is_quantifier(e):
             todo.append(e.body())
-    regs = sorted(n for n in names if n not in (dead, _ABOVE))
+    regs = sorted(n for n in names if n not in (dead, _SP))
     out = ([f"{', '.join(regs)}, which its jumper left there (no call passes {'it' if len(regs) == 1 else 'them'})"]
-           if regs else []) + ([dead] if dead in names else []) + ([_ABOVE] if _ABOVE in names else [])
+           if regs else []) + ([dead] if dead in names else []) + ([_SP] if _SP in names else [])
     return " and ".join(out)
