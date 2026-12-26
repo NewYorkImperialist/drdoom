@@ -1465,7 +1465,9 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
             rep.certificate_extra.update(build_files(proof.pair))
         rep.detail = (f"assumes {'; '.join(proof.assumes)}; " if proof.assumes else "") + \
             (f"{contract.bounded_text(res.bound)}; " if res.verdict == equiv.BOUNDED else "") + \
-            f"{fz.conclusive} of {fz.runs} random runs ran to completion and agree" + \
+            runs_agree_text(fz, cross_check=True) + \
+            (f"; {fz.refused} of {fz.runs} reached code the prover refuses to take for a C function, which random "
+             f"testing does not run ({fz.refused_detail})" if fz.refused and fz.conclusive else "") + \
             (f", {rnd} repair(s)" if rnd else "")
         rep.rounds.append(Round(rnd, "prove", verdict))
         return Check(True)
@@ -1503,7 +1505,7 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
         fz.assumes = fz.assumes + [a for a in proof.assumes if a not in before and a not in fz.assumes]
     why = f"prover {res.verdict}" + (f" ({res.reason})" if res.reason else "")
     rep.counterexample = None
-    agree = f"{fz.conclusive} of {fz.runs} random runs ran to completion and agree"
+    agree = runs_agree_text(fz)
     # Values the comparison left out that differed between the versions (verify.FuzzReport.assumes): the
     # verdict rests on them as a labelled proof does, so it says so.
     labels = f"; assumes {'; '.join(fz.assumes)}" if fz.assumes else ""
@@ -1589,6 +1591,24 @@ def inconclusive_text(inconclusive: dict[str, int]) -> str:
         return ""
     parts = sorted(inconclusive.items(), key=lambda kv: -kv[1])
     return "; the other runs said nothing: " + ", ".join(f"{why} ({n})" for why, n in parts)
+
+
+def runs_agree_text(fz: verify.FuzzReport, cross_check: bool = False) -> str:
+    """"<n> of <runs> random runs ran to completion and agree" for FuzzReport `fz`, never "agree" when no run was
+    conclusive (red team residuals F4: a PROVEN read "0 of 200 random runs ran to completion and agree" when every
+    run was refused). cross_check (a PROVEN or BOUNDED's cross-check, where nothing else gives the reason): then
+    that random testing could not cross-check it, and why."""
+    if fz.conclusive == 0:
+        none = f"0 of {fz.runs} random runs ran to completion"
+        if not cross_check:
+            return none
+        if fz.refused and fz.refused_detail:
+            why = (f"{fz.refused} reached code the prover refuses to take for a C function, which random testing "
+                   f"does not run: {fz.refused_detail}")
+        else:
+            why = inconclusive_text(fz.inconclusive).removeprefix("; the other runs said nothing: ") or "no run"
+        return f"random testing could not cross-check it: {none} ({why})"
+    return f"{fz.conclusive} of {fz.runs} random runs ran to completion and agree"
 
 
 # ------------------------------------------------------------------------------------- the run

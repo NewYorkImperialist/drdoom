@@ -118,3 +118,40 @@ def test_a17_label_for_a_target_reached_by_a_call():
     h = recheck.Header()
     h.assumes = [equiv.a17_assumes_line(ln) for ln in lines]
     assert recheck.label_problems([label], h) == []
+
+
+# f's last instruction is the call to T, which never returns: its return address is the end of f's code.
+FINAL_CALL = {"x86_64-elf": " push %rax\\n call T\\n",
+              "aarch64-elf": " stp x29, x30, [sp, #-16]!\\n mov x29, sp\\n bl T\\n"}
+
+
+@pytest.mark.parametrize("fmt", ARCHES)
+def test_a_call_as_the_last_instruction_is_a_call_in_random_testing(fmt):
+    """F4: random testing took a call whose return address is the end of the code for a jump out of it, and with
+    f's frame still allocated refused every run ("0 of 200 random runs ... agree" under a PROVEN), while the
+    prover took it for a call. Now testing takes it for a call too, and labels what the prover labels."""
+    img = original(asm_fn(fmt, "T", TRAP[fmt]) + asm_fn(fmt, "f", FINAL_CALL[fmt]), fmt)
+    p = _pair(img, "f", REC, S(4, []), {}, ["T"])
+    res = p.prove()
+    assert res.verdict == equiv.PROVEN, (res.verdict, res.reason)
+    rep = p.fuzz(20)
+    assert rep.ok and not rep.refused and rep.conclusive == 20, rep.to_dict()
+    assert rep.assumes == res.relaxed, (rep.assumes, res.relaxed)
+
+
+def test_cross_check_text_never_says_agree_when_no_run_was_conclusive():
+    """F4: the verdict text says plainly that random testing could not run, and why."""
+    from drdoom import pipeline, verify
+    why = "the original version reached 0x2010: the code there is not a C function of what a call passes"
+    fz = verify.FuzzReport(runs=200, conclusive=0, refused=200, refused_detail=why,
+                           inconclusive={"reached code the prover refuses to take for a C function": 200})
+    text = pipeline.runs_agree_text(fz, cross_check=True)
+    assert "agree" not in text, text
+    assert text.startswith("random testing could not cross-check it: 0 of 200 random runs ran to completion"), text
+    assert why in text, text
+    fz = verify.FuzzReport(runs=200, conclusive=0, inconclusive={"both versions faulted": 200})
+    text = pipeline.runs_agree_text(fz, cross_check=True)
+    assert "agree" not in text and "both versions faulted (200)" in text, text
+    assert pipeline.runs_agree_text(fz) == "0 of 200 random runs ran to completion"
+    fz = verify.FuzzReport(runs=200, conclusive=180)
+    assert pipeline.runs_agree_text(fz, cross_check=True) == "180 of 200 random runs ran to completion and agree"

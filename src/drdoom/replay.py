@@ -1058,7 +1058,9 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         went to `address` (on_call, which works out its target before it runs), and the return address it left
         (x86: at the stack pointer; arm64: in x30) is right after it. Anything else is a jump (as the prover
         takes it), which `refused` is asked about as one: a pushed return address after a call instruction
-        that never ran is no call (red team merge-3 F5)."""
+        that never ran is no call (red team merge-3 F5). The call instruction must lie in the code, so the
+        return address may be the code's end (a call as the function's last instruction, to code that never
+        returns: red team residuals F4 took it for a jump)."""
         lc = last_call[0]
         if lc is None or lc[1] != address:
             return False
@@ -1073,7 +1075,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             if x86:
                 sp = mu_.reg_read(ids["RSP"])
                 back = int.from_bytes(mu_.mem_read(sp, 8), "little")
-                if not in_code(back):
+                if not in_code(back - 1):
                     return False
 
                 def reg(n: int) -> int:         # as at the call, which pushed the return address since
@@ -1091,7 +1093,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 before = bytes(15 - near) + bytes(mu_.mem_read(back - near, near))
                 return _x86_call_ends(before, back, address, reg, load)
             back = mu_.reg_read(ids["x30"])
-            if not in_code(back):
+            if not in_code(back - 4):
                 return False
             w = int.from_bytes(mu_.mem_read(back - 4, 4), "little")
         except uc.UcError:
