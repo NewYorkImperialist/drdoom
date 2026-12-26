@@ -475,7 +475,7 @@ class Session:
                                        and c.address in self.states
                                        and self.states[c.address].status in (*DONE, STALE))
                    for c in self.pipe._callees(f)]
-        return pipeline.build_request(self.image.arch.name, f, callees), callees
+        return pipeline.build_request(self.image.arch.name, f, callees, self.image), callees
 
     def library(self, callees: list) -> set[int]:
         """The callees that are a shared library's functions: an import's thunk or PLT stub (Ghidra: a thunk

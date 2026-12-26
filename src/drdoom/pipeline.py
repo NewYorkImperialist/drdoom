@@ -411,14 +411,43 @@ def callee_info(addr: int, funcs: dict[int, DecompiledFunction],
     return Callee(addr, name, proto, recovered=False)
 
 
-def build_request(arch: str, f: DecompiledFunction, callees: Sequence[Callee]) -> ScribeRequest:
+# An x86 memory operand with a constant base and an index register, as Ghidra writes it: [0x200920 + R8*0x8] (also
+# with the index first, or a segment prefix). A base register too ([RDI + RAX*0x8 + 0x10]) is no table base.
+_INDEXED = re.compile(r"\[(?:[a-z]s:)?\s*(?:(0x[0-9a-f]+)\s*\+\s*([a-z0-9]+)\*(0x[0-9a-f]+|\d+)|"
+                      r"([a-z0-9]+)\*(0x[0-9a-f]+|\d+)\s*\+\s*(0x[0-9a-f]+))\s*\]", re.I)
+
+
+def indexed_table_bases(disassembly: str, image: binfmt.Image | None) -> dict[int, int]:
+    """{base address: element size} of each table the code indexes with a constant base and an index register
+    ([base + index*scale]) where the base lies in a data segment of the image (mapped, not executable). Ghidra
+    makes no reference for such an operand, so the base went missing from <data_refs> (zlib's crc32_combine_gen
+    indexes 0x200920 + idx*8 but only 0x200938.. were listed), and a global the C declares there was refused."""
+    if image is None or getattr(image.arch, "name", "") != "x86_64":
+        return {}
+    data = [(s.addr, s.addr + len(s.data)) for s in getattr(image, "segments", ()) if s.data and not s.executable]
+    out: dict[int, int] = {}
+    for m in _INDEXED.finditer(disassembly):
+        base, scale = (m.group(1), m.group(3)) if m.group(1) else (m.group(6), m.group(5))
+        a, n = int(base, 16), int(scale, 0)
+        if any(lo <= a < hi for lo, hi in data):
+            out[a] = max(out.get(a, 0), n)
+    return out
+
+
+def build_request(arch: str, f: DecompiledFunction, callees: Sequence[Callee],
+                  image: binfmt.Image | None = None) -> ScribeRequest:
+    """image: the binary, to list the bases of tables the code indexes (indexed_table_bases)."""
     decompiled = f.c_code
     if not decompiled.strip():
         decompiled = (f"/* Ghidra could not decompile this function: {f.decompile_error or 'no output'}. "
                       f"Use the disassembly. */\n{f.signature};")
+    refs = [DataRef(a, label, hint) for a, label, hint in f.data_refs]
+    have = {d.address for d in refs}
+    refs += [DataRef(a, f"DAT_{a:08x}", f"table base, indexed in {n}-byte elements")
+             for a, n in indexed_table_bases(f.disassembly, image).items() if a not in have]
     return ScribeRequest(
         arch=arch, entry=f.entry, decompiled=decompiled, disassembly=f.disassembly, callees=tuple(callees),
-        data_refs=tuple(DataRef(a, label, hint) for a, label, hint in f.data_refs),
+        data_refs=tuple(sorted(refs, key=lambda d: d.address)),
         strings=tuple(StringRef(a, s) for a, s in f.strings), original_name=f.name)
 
 
@@ -1803,7 +1832,7 @@ class Pipeline:
         rep = FunctionReport(f.entry, f.name)
         callees = self._callees(f)
         callee_sigs = {c.address: self._callee_sig(c) for c in callees}
-        request = build_request(self.image.arch.name, f, callees)
+        request = build_request(self.image.arch.name, f, callees, self.image)
         code = function_code(self.image, f)
         result: ScribeResult | None = None
         feedback = ""
