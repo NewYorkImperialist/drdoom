@@ -173,3 +173,16 @@ def test_a_layout_difference_between_the_two_runs_reads_as_a_sentence():
     assert "at its call 0, argument 0 points to entry sp" in why, why
     assert "can differ between" not in why and "version" not in why.split(": ", 1)[1], why
 
+
+def test_the_a17_label_names_each_target_once():
+    """One target checked at two depths (or reached through two callers) has two A17 lines; the label named it once
+    per line ("(luaG_errormsg, luaD_throw, luaD_throw)" in the survey). Two targets of one name at different
+    addresses are still both named."""
+    a = f"g at 0x1000 (16 bytes, sha256 ab{equiv.A17_CALLED}): the check of its leftovers was not conclusive (x)"
+    b = f"g at 0x1000 (16 bytes, sha256 ab{equiv.A17_CALLED}): the check of its leftovers was not conclusive (y)"
+    c = f"h at 0x2000 (16 bytes, sha256 cd{equiv.A17_CALLED}): the check of its leftovers was not conclusive (x)"
+    assert equiv.tail_entry_label([a, b]).startswith(
+        "the function it reaches by a tail call or by a call that never returns (g) reads only what a call passes it")
+    assert "(h, g)" in equiv.tail_entry_label([c, a, f"{b} (reached through a call from h)"])
+    d = f"g at 0x3000 (16 bytes, sha256 ef{equiv.A17_CALLED}): the check of its leftovers was not conclusive (x)"
+    assert "(g, g)" in equiv.tail_entry_label([a, d])

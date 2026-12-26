@@ -2176,8 +2176,14 @@ def a17_header_line(line: str) -> str:
 
 def tail_entry_label(tails: list[str]) -> str:
     """The label of a proof that rests on A17 (Result.relaxed), naming the targets (the text before " at 0x"
-    in each line)."""
-    who = [ln.split(" at 0x", 1)[0] for ln in tails]
+    in each line), each once: one target may have several lines (checked at several call depths, or reached
+    through two callers), and the certificate lists them all. (Two targets of one name at different addresses, two
+    static functions say, are both named.)"""
+    at = {}
+    for ln in tails:
+        name, _, rest = ln.partition(" at 0x")
+        at.setdefault((name, rest.split(" ", 1)[0]), name)
+    who = list(at.values())
     one = len(who) == 1
     if any(A17_CALLED in ln for ln in tails):
         return (f"the function{'' if one else 's'} it reaches by a tail call or by a call that never returns "
