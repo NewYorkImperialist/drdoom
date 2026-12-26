@@ -262,16 +262,34 @@ class _Differ(equiv.Differ):
     answer can only refuse."""
 
     def __init__(self, inputs: Inputs, second: _SplitInputs, arch: Arch, sig: Signature, tail_rax, refuting: bool,
-                 saved: tuple = ()):
+                 saved: tuple = (), who: str = "jumper"):
         super().__init__(inputs, arch, sig, tail_rax)
         self._second = second
         self._refuting = refuting
         self.saved = saved              # registers kept in the frame untouched count as stale (_rax_untouched)
+        self.who = who                  # "jumper", or "caller" for code entered by a call (check's depth)
         self.dropped: list = []         # the frame-byte parts left out of the last parts() (refuting)
+        # What each part left out of the last parts() holds, by its name (dropped and "stack" twins): the
+        # certificate's A17 line says what was left out (red team residuals F2).
+        self.reasons: dict[str, str] = {}
 
     def parts(self, pa, pb):
         self.dropped = []
+        self.reasons = {}
         return super().parts(pa, pb)
+
+    def _reason(self, kind: str) -> str:
+        """What a byte left out holds, as _unstale's kind names it."""
+        if kind == "stale":
+            return "frame bytes it never wrote"
+        if kind == "RAX":
+            return (f"its {self.who}'s RAX, which it stored in its frame untouched (clang's `push rax`), where a "
+                    "callee may see it")
+        if kind == self.arch.link_reg:
+            return (f"its {self.who}'s {kind} (the return address), which it saved in its frame untouched, where a "
+                    "callee may see it")
+        return (f"its {self.who}'s {kind}, a callee-saved register it saved in its frame untouched, where a callee "
+                "may see it")
 
     def _parts(self, pa, pb):
         out = super()._parts(pa, pb)
@@ -294,14 +312,14 @@ class _Differ(equiv.Differ):
 
     def _unstale(self, a, va, vb):
         """The two runs' bytes at address `a` with the window's initial byte there made one value in both runs
-        (stale bytes of the window: neither run wrote them), and whether they are then equal or hold the
-        jumper's RAX untouched (clang's `push rax`)."""
+        (stale bytes of the window: neither run wrote them), and whether they are then equal ("stale") or hold
+        the jumper's RAX, or a saved register, untouched (its name: clang's `push rax`), else ""."""
         m = z3.BitVec(f"ni_stale_{a}", 8)
         pairs = [(simplify(z3.Select(self.inputs.mem0, a)), m), (simplify(z3.Select(self._second.window, a)), m),
                  (z3.Select(self._second.mem0, a), m), (simplify(z3.Select(self._second.mem0, a)), m)]
         pairs = list({p[0].get_id(): p for p in pairs}.values())
         sa, sb = simplify(z3.substitute(va, *pairs)), simplify(z3.substitute(vb, *pairs))
-        return sa, sb, sa.eq(sb) or self._rax_untouched(va, vb)
+        return sa, sb, "stale" if sa.eq(sb) else self._rax_untouched(va, vb)
 
     def _result_twins(self, pa, pb, out):
         """equiv's Differ leaves out a void callee's "result" twin when the register held RAX at entry: the
@@ -340,14 +358,19 @@ class _Differ(equiv.Differ):
                 continue
             slot = int(t.detail.split("stack slot ", 1)[1].split(" ", 1)[0])
             diffs = []
+            kinds = []
             for i in range(8):
                 aa, ab = simplify(ea.stack_at + 8 * slot + i), simplify(eb.stack_at + 8 * slot + i)
                 va, vb = ea.mem.load(aa, 1), eb.mem.load(ab, 1)
                 if va.eq(vb):
                     continue
-                sa, sb, stale = self._unstale(aa, va, vb) if aa.eq(ab) else (va, vb, False)
+                sa, sb, stale = self._unstale(aa, va, vb) if aa.eq(ab) else (va, vb, "")
                 if not stale:
                     diffs.append(sa != sb)
+                else:
+                    kinds.append(stale)
+            if kinds and not diffs:
+                self.reasons[t.detail] = "; ".join(dict.fromkeys(self._reason(k_) for k_ in kinds))
             if diffs:
                 out.append((f"call {k} stack slot {slot} above the stack pointer (a value handed on there)",
                             z3.Or(*diffs)))
@@ -363,18 +386,22 @@ class _Differ(equiv.Differ):
         for x, va, vb in zip(range(lo, 0), ea.frame[1], eb.frame[1]):
             if va.eq(vb):
                 continue
-            if self._unstale(simplify(sp0 + x), va, vb)[2]:
-                stale[x] = True
+            kind = self._unstale(simplify(sp0 + x), va, vb)[2]
+            if kind:
+                stale[f"stack frame byte at entry sp{x:+d}"] = kind
         if not stale:
             return out
-        names = {f"stack frame byte at entry sp{x:+d}" for x in stale}
-        keep = [(k_, c) for k_, c in out if not any(k_.endswith(n) for n in names)]
-        self.dropped += [(k_, c) for k_, c in out if any(k_.endswith(n) for n in names)]
+        keep = [(k_, c) for k_, c in out if not any(k_.endswith(n) for n in stale)]
+        for k_, c in out:
+            n = next((n for n in stale if k_.endswith(n)), None)
+            if n is not None:
+                self.dropped.append((k_, c))
+                self.reasons[k_] = self._reason(stale[n])
         return keep
 
-    def _rax_untouched(self, va, vb) -> bool:
-        """Whether the two runs' bytes are the same byte of a leftover register, untouched: the jumper's RAX
-        (x86-64), or, at a jump to code that never returns, a callee-saved register or x30 (`saved`), which
+    def _rax_untouched(self, va, vb) -> str:
+        """The leftover register the two runs' bytes are the same byte of, untouched ("" if none): the jumper's
+        RAX (x86-64), or, at a jump to code that never returns, a callee-saved register or x30 (`saved`), which
         compiled C stores in its frame to keep it (`push rbx`, `stp x29, x30, [sp, #-16]!`)."""
         names = (["RAX"] if self.arch.name == "x86_64" else []) + list(self.saved)
         va, vb = simplify(va), simplify(vb)
@@ -382,8 +409,8 @@ class _Differ(equiv.Differ):
             r = self.inputs.regs[n]
             for i in range(r.size):
                 if va.eq(simplify(self.inputs.reg_byte(r.offset + i))):
-                    return vb.eq(simplify(self._second.reg_byte(r.offset + i)))
-        return False
+                    return n if vb.eq(simplify(self._second.reg_byte(r.offset + i))) else ""
+        return ""
 
 
 def check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict, *, parts=(),
@@ -463,19 +490,21 @@ def _check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict
         return Outcome(UNDECIDED, f"a path runs past the check's loop bound (K={limits.loop_bound})", stats)
     refuting = limits.cuts_ok
     saved = tuple(n for n in junk if n in set(noreturn_jump_leftovers(arch)))
-    differ = _Differ(inputs, second, arch, sig, tail_rax, refuting, saved)
+    differ = _Differ(inputs, second, arch, sig, tail_rax, refuting, saved, "caller" if depth else "jumper")
     # Per path pair: (conditions, the parts compared, what only a proof compares: the twins, the frame bytes a
-    # refuter leaves out). Proving compares both; refuting the first only, then both for an exact answer.
+    # refuter leaves out, and what each of those holds). Proving compares both; refuting the first only, then
+    # both for an exact answer.
     pairs: list[tuple] = []
+    declared = "what a declaration says callees don't read"
     for pa in paths_a:
         for pb in paths_b:
             parts_ = differ.parts(pa, pb)
             extra = differ.dropped + [(t.detail, t.cond) for t in differ.twins]
-            pairs.append((pa, pb, parts_, extra))
+            pairs.append((pa, pb, parts_, extra, {w: differ.reasons.get(w, declared) for w, _ in extra}))
 
     def ask(strict: bool):
         disj = [z3.And(*pa.cond, *pb.cond, z3.Or(*[c for _, c in ps + (ex if strict else [])]))
-                for pa, pb, ps, ex in pairs if ps or (strict and ex)]
+                for pa, pb, ps, ex, _ in pairs if ps or (strict and ex)]
         s = budget(z3.Solver(), limits.rlimit, max(1, int((deadline - time.monotonic()) * 1000)))
         s.add(*assume, z3.Or(*disj) if disj else z3.BoolVal(False))
         return s.check(), s
@@ -488,17 +517,26 @@ def _check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict
     stats["result"] = str(r)
     if r == z3.unsat:
         cut = bool(ex_a.cuts or ex_b.cuts or ex_a.opaque or ex_b.opaque)
-        loose = refuting and any(ex for *_, ex in pairs)
+        loose = refuting and any(ex for _, _, _, ex, _ in pairs)
+        # What was left out (red team residuals F2: the line said "frame bytes it never wrote" where it was a
+        # saved callee-saved register): the reasons of the parts the strict question found differing, else all.
+        why = list(dict.fromkeys(rs[w] for _, _, _, ex, rs in pairs for w, _ in ex))
         if loose and not cut:
-            r2, _ = ask(True)           # what the refuter left out: an exact answer needs no assumption
+            r2, s2 = ask(True)          # what the refuter left out: an exact answer needs no assumption
             stats["strict"] = str(r2)
             loose = r2 != z3.unsat
+            if r2 == z3.sat:
+                m = s2.model()
+                hit = [rs[w] for pa, pb, _, ex, rs in pairs
+                       if z3.is_true(m.eval(z3.And(*pa.cond, *pb.cond), model_completion=True))
+                       for w, c in ex if z3.is_true(m.eval(c, model_completion=True))]
+                why = list(dict.fromkeys(hit)) or why
             stats["secs"] = round(time.monotonic() - t0, 2)
         if refuting and (cut or loose):
             left = (["paths past its loop bound"] if ex_a.cuts or ex_b.cuts else []) + \
                 (["where an indirect jump lands in its own code"] if ex_a.opaque or ex_b.opaque else []) + \
-                (["frame bytes it never wrote and what a declaration says callees don't read"] if loose else [])
-            return Outcome(INDEPENDENT, f"it left out {' and '.join(left)}", stats, exact=False)
+                (why if loose else [])
+            return Outcome(INDEPENDENT, f"it left out {'; '.join(left)}", stats, exact=False)
         return Outcome(INDEPENDENT, "", stats, exact=True)
     if r != z3.sat:
         stats["backstop"] = s.reason_unknown() in ("timeout", "canceled")
@@ -507,7 +545,7 @@ def _check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict
     # Report a part every proof compares before a twin (FULL counts both), and name the uncompared inputs in
     # the part, or else in the conditions of run B's path (a branch on the jumper's flags).
     for strict in ([False, True] if not refuting else [False]):
-        for pa, pb, ps, ex in pairs:
+        for pa, pb, ps, ex, _ in pairs:
             if not z3.is_true(m.eval(z3.And(*pa.cond, *pb.cond), model_completion=True)):
                 continue
             for what, c in (ex if strict else ps):

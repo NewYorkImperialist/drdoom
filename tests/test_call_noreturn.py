@@ -155,3 +155,26 @@ def test_cross_check_text_never_says_agree_when_no_run_was_conclusive():
     assert pipeline.runs_agree_text(fz) == "0 of 200 random runs ran to completion"
     fz = verify.FuzzReport(runs=200, conclusive=180)
     assert pipeline.runs_agree_text(fz, cross_check=True) == "180 of 200 random runs ran to completion and agree"
+
+
+# T never returns and saves its jumper's RBX / x19 in its frame, where nr (no signature) could read it as a
+# stack argument; f sets that register and jumps to T (red team residuals R2 'stack').
+SAVES = {"x86_64-elf": (" push %rbx\\n xor %eax, %eax\\n call nr\\n", " mov $1, %ebx\\n jmp T\\n"),
+         "aarch64-elf": (" stp x19, x30, [sp, #-16]!\\n bl nr\\n", " mov x19, #1\\n b T\\n")}
+
+
+@pytest.mark.parametrize("fmt", ARCHES)
+def test_a17_line_names_the_saved_register_it_left_out(fmt):
+    """F2: accepted under A17 (right), but the certificate's line said the check "left out frame bytes it never
+    wrote and what a declaration says callees don't read", where what it left out is the jumper's RBX / x19,
+    which T saved in its frame for nr to see. The line now names it."""
+    t, f = SAVES[fmt]
+    img = original(asm_fn(fmt, "nr", TRAP[fmt]) + asm_fn(fmt, "T", t) + asm_fn(fmt, "f", f), fmt)
+    p = _pair(img, "f", "void T(void);\nvoid f(void) { T(); }\n", S(0, []), {}, ["T"])
+    res = p.prove()
+    assert res.verdict == equiv.PROVEN and res.relaxed == [equiv.tail_entry_label(res.tail_assumed)], \
+        (res.verdict, res.relaxed, res.reason)
+    (line,) = [ln for ln in res.tail_assumed if ln.startswith("T at 0x")]
+    reg = "RBX" if fmt == "x86_64-elf" else "x19"
+    assert f"it left out its jumper's {reg}, a callee-saved register it saved in its frame untouched" in line, line
+    assert "frame bytes it never wrote" not in line, line
