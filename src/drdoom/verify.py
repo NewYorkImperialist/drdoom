@@ -344,6 +344,13 @@ class Pair:
             why = (f"{shown_name(twice, addr)} returns twice, and random testing models only its first return"
                    if twice else self.call_refusal(addr, False, junk, depth) if nr_call
                    else self.call_refusal(addr, jump, junk))
+            csig = self.callee_sigs.get(addr)
+            if not why and csig is not None and len(csig.arg_bytes) > len(self.arch.arg_regs) and \
+                    contract.abi_of(self.original) == contract.APPLE_ARM64:
+                # As the prover refuses it (symex._call_args): testing reads declared stack arguments from 8-byte
+                # slots, where Apple arm64 packs them (red team residuals F3).
+                why = (f"its signature passes arguments on the stack, which Apple arm64 packs at their natural size: "
+                       "random testing does not read them where they are")
             d = None if why else d
             if d is not None and d.unwinds:
                 why = (f"{self.ends.describe(addr)} leaves by unwinding the stack through this function; the "

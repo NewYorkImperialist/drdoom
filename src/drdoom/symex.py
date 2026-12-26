@@ -1935,6 +1935,15 @@ class Executor:
 
     def _call_args(self, st: State, target: z3.BitVecRef, site: Signature | None = None) -> list[z3.BitVecRef]:
         sig = self._callee_sig(simplify(target)) or site
+        if self.apple and self.arch.name == "aarch64" and sig is not None \
+                and len(sig.arg_bytes) > len(self.arch.arg_regs):
+            # Apple arm64 packs named stack arguments at their natural size and alignment (an int at [sp], the
+            # next at [sp+4]); args_by_signature reads 8-byte slots, which would compare the wrong bytes there
+            # (red team residuals F3). Refused, as build.apple_abi_problem refuses such calls in the C.
+            t = simplify(target)
+            who = f"{t.as_long():#x}" if z3.is_bv_value(t) else "a function pointer"
+            raise Unsupported(f"a call to {who} whose signature passes arguments on the stack, which Apple arm64 "
+                              "packs at their natural size: the prover does not model that layout")
         base = self.reg(st, self.arch.sp) + (8 if self.arch.call_pushes_return else 0)
         return args_by_signature(self.arch, sig, [self.reg(st, n) for n in self.arch.arg_regs],
                                  lambda: z3.ZeroExt(56, self.reg(st, "AL")),

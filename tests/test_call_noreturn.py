@@ -178,3 +178,32 @@ def test_a17_line_names_the_saved_register_it_left_out(fmt):
     reg = "RBX" if fmt == "x86_64-elf" else "x19"
     assert f"it left out its jumper's {reg}, a callee-saved register it saved in its frame untouched" in line, line
     assert "frame bytes it never wrote" not in line, line
+
+
+# Apple arm64 (red team residuals F3): g(long x 8, int j, int k) finds j at [sp] and k at [sp+4]; it returns k.
+# f is DrDoom's own build of the C below except that it stores 2 where the C stores 3, at [sp+4].
+APPLE_G = " ldrsw x0, [sp, #4]\\n ret\\n"
+APPLE_F = (" sub sp, sp, #32\\n mov w8, #1\\n mov w9, #2\\n mov x0, xzr\\n mov w1, #1\\n mov w2, #2\\n mov w3, #3\\n"
+           " mov w4, #4\\n mov w5, #5\\n mov w6, #6\\n mov w7, #7\\n stp x29, x30, [sp, #16]\\n add x29, sp, #16\\n"
+           " str w8, [sp, #8]\\n str w9, [sp, #4]\\n bl _g\\n ldp x29, x30, [sp, #16]\\n add x0, x0, #1\\n"
+           " add sp, sp, #32\\n ret\\n")
+APPLE_REC = ("long g(long, long, long, long, long, long, long, long);\n"
+             "long f(void) { volatile int *p = __builtin_alloca(8); p[0] = 1; p[1] = 3; "
+             "return g(0, 1, 2, 3, 4, 5, 6, 7) + 1; }\n")
+
+
+@pytest.mark.parametrize("trusted", [False, True])
+def test_apple_signature_with_stack_arguments_is_refused(trusted):
+    """F3: the prover and random testing read a declared stack argument i at sp + 8*i; Apple arm64 packs them,
+    so k was compared at [sp+8] and the real one at [sp+4] never: plain PROVEN (and with g's signature trusted,
+    200/200 TESTED), though on hardware the versions return 3 and 4. Refused now in both."""
+    fmt = "aarch64-macho"
+    img = original(asm_fn(fmt, "g", APPLE_G) + asm_fn(fmt, "f", APPLE_F), fmt)
+    g = img.symbols["_g"] if "_g" in img.symbols else img.symbols["g"]
+    p = _pair(img, "f", APPLE_REC, S(8, []), {g: S(8, [8] * 8 + [4, 4], trusted=trusted)}, ["g"])
+    res = p.prove()
+    assert res.verdict == equiv.UNSUPPORTED and "Apple arm64 packs" in res.reason, (res.verdict, res.reason)
+    rep = p.fuzz(20)
+    assert not rep.enough, rep.to_dict()
+    if trusted:
+        assert rep.refused and "Apple arm64 packs" in rep.refused_detail, rep.to_dict()
