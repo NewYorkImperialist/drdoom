@@ -107,6 +107,23 @@ def test_noreturn_target_reading_its_callers_frame_is_labelled():
                for ln in res.tail_assumed), res.tail_assumed
 
 
+@pytest.mark.parametrize("fmt", ARCHES)
+def test_a_caller_frame_of_unknown_size_is_never_exact(fmt):
+    """F1, a call made after a dynamic allocation (symex.UNKNOWN_DEPTH): the check can't place the caller's frame,
+    so it runs with the frame shared and is never exact (A17); a target reading RBX / x19 is still refused."""
+    from drdoom.symex import UNKNOWN_DEPTH, noreturn_jump_leftovers
+    benign = " xor %edi, %edi\\n call nr\\n" if fmt == "x86_64-elf" else " mov x0, #0\\n bl nr\\n"
+    for t, refused in ((benign, False), (READS_SAVED[fmt], True)):
+        img = original(asm_fn(fmt, "nr", TRAP[fmt]) + asm_fn(fmt, "T", t) + asm_fn(fmt, "f", CALLS_T[fmt]), fmt)
+        p = _pair(img, "f", REC, S(4, []), {}, ["T"])
+        why = p.call_refusal(img.symbols["T"], False, noreturn_jump_leftovers(p.arch), UNKNOWN_DEPTH)
+        if refused:
+            assert why and "reaches code that never returns" in why, why
+        else:
+            assert why is None, why
+            assert any(ln.startswith("T at 0x") and "no known size" in ln for ln in p._a17[img.symbols["T"]]), p._a17
+
+
 def test_a17_label_for_a_target_reached_by_a_call():
     """The label and spike/recheck agree on the wording for a target a call reaches."""
     from tests.test_certificate_hardening import recheck
