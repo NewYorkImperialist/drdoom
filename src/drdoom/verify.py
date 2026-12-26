@@ -21,7 +21,9 @@ import functools
 import random
 from dataclasses import dataclass, field
 
-from drdoom import abi_facts, binfmt, build, contract, decode_check, equiv, noreturn, placement, replay
+import pypcode
+
+from drdoom import abi_facts, binfmt, build, contract, decode_check, equiv, noreturn, placement, replay, symex
 from drdoom.arch import Arch
 from drdoom.scribe import shown_name
 from drdoom.symex import UNKNOWN_DEPTH, Signature, apple_stack_args_differ, noreturn_jump_leftovers
@@ -133,6 +135,21 @@ class ReplayReport:
     diffs: list[str]                            # the concrete differences (empty: none seen)
     conclusive: bool                            # False: the emulator couldn't run these inputs (reason)
     reason: str = ""                            # why not conclusive
+
+
+def indirect_call_sites(arch: Arch, code: bytes, base: int) -> list[int]:
+    """The addresses of the calls through a pointer (CALLIND) in `code` at `base`, by a linear sweep. One the sweep
+    misses gets no call-site type: its stack slots are then compared as the original stored them (A11)."""
+    prog, out, a = symex.Program(arch, code, base), [], base
+    try:
+        while a < base + len(code):
+            insn = prog.insn(a)
+            if any(o.opcode == pypcode.OpCode.CALLIND for o in insn.ops):
+                out.append(a)
+            a += insn.length
+    except Exception:  # noqa: BLE001 - bytes the lifter can't decode end the sweep (fewer types, never more)
+        pass
+    return out
 
 
 def float_layout(facts, arch: Arch, pinned: dict[str, int], reasons=()) -> replay.FloatLayout:
@@ -753,6 +770,8 @@ class Pair:
             images=placed.images,
             ends=self.ends,
             self_sig=self.self_sig,
+            site_sigs=({a: self.site_sig for a in indirect_call_sites(self.arch, self.rec.code, self.rec.base)}
+                       if self.site_sig is not None else None),
             placement=placed.placement,
             apple=getattr(self.original, "fmt", "elf") == "macho",
             tail_rax=self._rax_kept.__contains__,
@@ -1013,9 +1032,20 @@ class Pair:
         passes = self.floats.stack_passed if self.floats is not None else bool(build.apple_abi_problem(self.rec.ir))
         return replay.NOT_READ if passes else replay.PACKED
 
+    # The type of every call through a function pointer in the recovered code (pipeline Plan.site), handed to the
+    # prover as call-site Signatures (prove: equiv.check's site_sigs), and what random testing then can't compare
+    # (float_blind). None / "" for most functions.
+    site_sig: Signature | None = None
+    site_blind: str = ""
+
     @property
     def float_blind(self) -> str:
         """What float value fuzzing leaves uncompared ("" when none)."""
+        if self.site_blind:
+            return "; ".join(x for x in (self.site_blind, self._float_blind()) if x)
+        return self._float_blind()
+
+    def _float_blind(self) -> str:
         if self.floats is not None:
             blind = [self.floats.blind] if self.floats.blind else []
             for addr, views in sorted(self.floats.call_sites.items()):

@@ -201,6 +201,12 @@ A proof is only as good as what it rests on. DrDoom assumes:
   argument went on the stack anyway (a struct passed in memory, an `__int128` or
   `long double`, a floating-point argument past the vector registers, an Apple arm64
   variadic argument).
+  When the recovered C calls through function pointers of one type only, and that type
+  passes arguments on the stack, the prover reads every such call of the recovered code
+  by that type: the stack arguments it declares are compared, and the original's slots
+  past them (likely its locals) are left out with a label instead: the callee is assumed
+  to read only the arguments its function-pointer type declares. (With two or more such
+  types, the function is not proven: which call is which isn't known.)
 - Memory is always there: a load through any pointer returns a value, and a store through
   any pointer succeeds. Nothing faults except the two crashes described under
   [What "equivalent" means](equivalence.md): an x86 divide error and a store into

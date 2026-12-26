@@ -7,8 +7,9 @@ past its count, and the bits above a narrow argument, are left out only when the
 Result.relaxed says so. Its stack arguments are compared (they were not compared at all before: a ninth
 argument through a pointer could differ and still be PROVEN), and its result width is not trusted.
 
-Here the map is built by hand (every indirect call instruction of the recovered code gets the one type);
-the pipeline does not supply call-site types yet.
+Here the map is built by hand (every indirect call instruction of the recovered code gets the one type); the
+pipeline does the same when all the C's calls through a pointer have one type and pass stack arguments
+(pipeline.make_plan's Plan.site, tests/test_pointer_site_stack.py).
 """
 
 from __future__ import annotations

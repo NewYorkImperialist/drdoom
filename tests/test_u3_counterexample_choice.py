@@ -34,7 +34,7 @@ def _run(monkeypatch, replays: dict[str, bool]):
 
     monkeypatch.setattr(pipeline.verify, "Pair", FakePair)
     plan = SimpleNamespace(sig=DECLARED, strict_sig=STRICT, callees={}, strict_callees={}, narrow={}, nargs={},
-                           fnarrow={}, narrow_ret={})
+                           fnarrow={}, narrow_ret={}, site=None)
     ctx = SimpleNamespace(options=SimpleNamespace(timeout_ms=1, loop_bound=1), image=None, listed=None)
     proof = pipeline.prove_u3(ctx, SimpleNamespace(entry=0x1000), b"", None, plan, "f")
     return proof, seen

@@ -878,6 +878,11 @@ def _float_text(p: Part) -> str:
     return f"a {p.width}-byte floating-point value (in {p.loc})"
 
 
+# The reason for a call through a function pointer with stack arguments (signature). pipeline.make_plan drops
+# it when it can give the prover the pointer's type at every such call (Plan.site).
+POINTER_STACK = "a call through a function pointer passes arguments on the stack, which the prover does not compare yet"
+
+
 def signature(f: AbiFacts, arch: Arch, abi: str = "", addr: int | None = None) -> tuple[Signature, list[str]]:
     """`f` as the prover's `Signature` (widths in bytes, integer registers by position, then 8-byte stack
     slots; float and double values by vector register), and plain reasons why the prover can't compare it
@@ -974,9 +979,10 @@ def signature(f: AbiFacts, arch: Arch, abi: str = "", addr: int | None = None) -
             reasons.append(f"{who} passes stack arguments that are not in consecutive 8-byte slots")
             ok = False
         if f.indirect:
-            # Only a direct call's target has a Signature in the prover; through a function pointer it
-            # compares the argument registers alone (review R1).
-            reasons.append(f"{who} passes arguments on the stack, which the prover does not compare yet")
+            # A call through a function pointer has no Signature of its own in the prover: the pipeline hands it
+            # the pointer's type as a call-site one (pipeline.make_plan, Plan.site) when every call through a
+            # pointer in the C has the same type, and drops this reason then (coverage gap G13).
+            reasons.append(POINTER_STACK)
         if ok:
             widths += [w for _, w in sorted(stack)]
     if abi == APPLE_ARM64 and f.variadic and f.role != "declaration":

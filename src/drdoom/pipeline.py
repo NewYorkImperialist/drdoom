@@ -807,6 +807,10 @@ class Plan:
     # callee -> its float/double arguments, (vector register index, declared bytes): the strict pass compares
     # the whole 16-byte register (the declaration may be too narrow: a double declared float).
     fnarrow: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
+    # The function-pointer type of the C's calls through a pointer, when some pass arguments on the stack and all
+    # have this one type (make_plan): the prover reads every indirect call of the recovered code by it
+    # (verify.Pair.site_sig, equiv.check's site_sigs). None otherwise.
+    site: Signature | None = None
 
 
 # Words a return type may be spelled with whose width the label's text shows by itself: C's own type words and
@@ -898,11 +902,24 @@ def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[st
                                 *map(abi_facts.returns_twice_name, pinned)] if n})
     if twice:
         reasons.append(abi_facts.RETURNS_TWICE_TEXT.format(who="the call to " + ", ".join(twice)))
+    indirect: list[tuple[Signature, list[str]]] = []
     for c in facts.calls:
         s, why = abi_facts.signature(c, arch, abi, addr=pinned.get(c.callee) if c.callee is not None else None)
         reasons += why
         if c.callee is not None and c.callee in pinned:
             sites.setdefault(pinned[c.callee], []).append(s)
+        if c.indirect:
+            indirect.append((s, why))
+    # Calls through a function pointer with stack arguments (coverage gap G13): the prover compares them when it
+    # knows the pointer's type at the call instruction. The IR doesn't say which instruction is which call, so
+    # the type is given to every indirect call of the recovered code, only when all of them have this one type
+    # and nothing else about them is refused. Not trusted: what the type leaves out is labelled "site".
+    site = None
+    if any(abi_facts.POINTER_STACK in why for _, why in indirect) and \
+            all(s == indirect[0][0] and set(why) <= {abi_facts.POINTER_STACK} for s, why in indirect) and \
+            not indirect[0][0].variadic:
+        site = indirect[0][0]
+        reasons = [r for r in reasons if r != abi_facts.POINTER_STACK]
     wide_ret = bool(original_prototype) and _ghidra_ret_bytes(original_prototype) > 8
     if original_prototype:
         # Ghidra's view of the original machine code: a float there that the C doesn't have (a `void f(void)`
@@ -968,7 +985,7 @@ def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[st
         strict_ret = 16
     strict_sig = dataclasses.replace(own, ret_bytes=strict_ret, float_ret=fret)
     return Plan(sig, strict_sig, callees, strict, narrow, names, _ret_type_text(prototype, own.ret_bytes),
-                list(dict.fromkeys(reasons)), nargs, narrow_ret, fnarrow)
+                list(dict.fromkeys(reasons)), nargs, narrow_ret, fnarrow, site)
 
 
 # Parts of a counterexample a declared type can excuse: the return value, and arguments of calls.
@@ -1053,6 +1070,11 @@ class Proof:
     relaxed: set = field(default_factory=set)   # what the proof relies on: "ret", "args", "cret"
 
 
+# Random testing reads no call-site type (replay leaves the slots above the stack pointer at a call through a
+# pointer out, coverage gap G11): with the C passing stack arguments through a pointer, it can't end TESTED.
+SITE_BLIND = "a call through a function pointer passes arguments on the stack, which random testing doesn't compare"
+
+
 def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Recompiled, plan: Plan,
              name: str) -> Proof:
     """Policy U3 (spike/RETURN-WIDTH-PLAN.md), at the pipeline level: prove with the whole return register, every
@@ -1071,6 +1093,9 @@ def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Rec
         p = verify.Pair(ctx.image, rep.entry, code, rec, plan.sig if ret else plan.strict_sig,
                         callees(args, args if cret is None else cret), name, listed=ctx.listed)
         p.self_sig = plan.sig       # recursive calls: the declared widths, which equiv checks (A15)
+        if plan.site is not None:
+            p.site_sig = plan.site
+            p.site_blind = SITE_BLIND
         return p
 
     def attempt(relaxed: set) -> tuple[verify.Pair, equiv.Result]:

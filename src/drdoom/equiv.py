@@ -241,8 +241,8 @@ Relaxations (only with a label: Result.relaxed names them, the certificate heade
   "site": at a call through a function pointer whose type the recovered C gives (check's site_sigs), the
       argument registers past the type's count, and the bits above a narrow argument, are not compared
       (trusts the type); also when the original's callee there has a signature of its own, for the arguments
-      of that signature past the type's count. Its stack arguments are compared; its result width is not
-      used.
+      of that signature past the type's count. Its stack arguments are compared; the slots past them that the
+      original stored (A11's run, likely its locals) are not; its result width is not used.
   "sret": (arm64) a function declared to return a struct through x8 has x0 left out at its return.
   "x8": (arm64) at a call whose callee is not declared sret (or has no signature; also when its own proof
       was done: Signature.trusted doesn't bound what the original callee reads in x8), x8 (where a
@@ -1137,11 +1137,22 @@ class Differ:
         slots: dict[int, int] = {}
         for d in ea.stack_bytes:
             slots[d // 8] = slots.get(d // 8, 0) | (0xFF << (8 * (d % 8)))
+        # The rewrite's call goes through a pointer whose type the recovered C gives, the original's has no
+        # signature: the type's own stack arguments are compared (Differ._call_parts reads them), the slots past
+        # them are left out with the label "site" (coverage gap G13: OpenSSL's msg_callback, seven arguments,
+        # where the slots past the seventh hold each version's own locals).
+        declared = (max(0, len(eb.site.arg_bytes) - nregs)
+                    if eb.site is not None and ea.reg_origin is not None and not eb.site.variadic else None)
         out = []
         for slot, mask in sorted(slots.items()):
             x = ea.mem.load(ea.stack_at + 8 * slot, 8) & mask
             y = eb.mem.load(eb.stack_at + 8 * slot, 8) & mask
-            if full:
+            if declared is not None and slot >= declared:
+                if not x.eq(y):
+                    self.twins.append(Twin("site", f"call {k}: stack slot {slot} above the stack pointer is not "
+                                           f"compared (past the {declared} stack argument(s) its function-pointer "
+                                           "type declares)", x != y))
+            elif full:
                 out.append((f"call {k} stack argument {slot} (undeclared)", x != y))
             elif not x.eq(y):
                 self.twins.append(Twin("stack", f"call {k}: stack slot {slot} above the stack pointer is not compared "

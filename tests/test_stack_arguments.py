@@ -76,9 +76,12 @@ def test_indirect_call_stack_argument_without_a_type(target):
 
 @targets
 def test_stack_argument_past_those_a_pointer_type_declares(target):
-    """The type (wrongly) declares one argument fewer than the original passes: the ninth is still compared."""
+    """The type (wrongly) declares one argument fewer than the original passes: the ninth, which differs, is past
+    what the type declares, so it is left out only with the label "site" (coverage gap G13: the original's slots
+    there are as likely its locals), never a plain PROVEN; equal or not, the declared ones are compared
+    (tests/test_pointer_site_stack.py)."""
     r = run_site(target, IND_A, IND_BAD, S(8, [8, 8]), S(8, [8] * 8))
-    assert r.verdict == COUNTEREXAMPLE, (r.verdict, r.reason)
+    assert r.verdict == PROVEN and any("function pointer" in x for x in r.relaxed), (r.verdict, r.reason, r.relaxed)
 
 
 # A 16-byte-aligned __int128 after a long on the stack (x86-64): one slot of padding between them, which the
