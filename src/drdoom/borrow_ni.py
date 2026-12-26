@@ -129,6 +129,10 @@ FULL = Budget(loop_bound=4, max_steps=20_000, max_paths=256, path_work=200_000_0
 
 INDEPENDENT, DEPENDS, UNDECIDED = "independent", "depends", "undecided"
 
+# The stack window below the target's entry stack pointer (symex.Inputs' default stack_max); a target entered by
+# a call gets its caller's frame on top of it (check's depth).
+WINDOW = 0x10000
+
 
 @dataclass
 class Outcome:
@@ -426,7 +430,8 @@ def check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict,
     depth: the code is entered this many bytes below the caller's entry stack pointer (sp0), as by a call to code
     that never returns (symex._call; red team residuals F1): the caller's frame between, and on x86-64 the return
     address the call pushed at the bottom of it, are in the stack window, so leftovers too (fresh in the second
-    run), and memory from sp0 up is the caller's memory, compared at the call. 0: a tail call at sp0.
+    run), and memory from sp0 up is the caller's memory, compared at the call. 0: a tail call at sp0. The window
+    is WINDOW bytes below the entry plus `depth`, so the caller's frame is in it at any depth.
 
     Both runs read the code as SLEIGH does. Every instruction they lifted, whatever the answer (a run that stopped
     early included), is cross-checked against LLVM's decoder (decode_check); a problem is DEPENDS, with a `why`
@@ -452,7 +457,11 @@ def _check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict
     t0 = time.monotonic()
     deadline = t0 + limits.wall_s
     stats: dict = {}
-    inputs = Inputs(arch, list(rodata), readonly=readonly, images=images)
+    # Entered by a call `depth` bytes below sp0: the window covers the caller's frame between and the target's
+    # own frame below its entry, however deep the caller's frame (review-call-noreturn N1: with the default 64
+    # KiB window a frame deeper than that put the target's entry, and the caller's frame bytes just above it,
+    # below the window, where both runs share memory, so a read of them counted as compared).
+    inputs = Inputs(arch, list(rodata), stack_max=WINDOW + max(depth, 0), readonly=readonly, images=images)
     regs = register_table(arch)
     left = leftover_bytes(arch, regs, variadic, nargs, junk, narrow)
     fresh = set(left)
