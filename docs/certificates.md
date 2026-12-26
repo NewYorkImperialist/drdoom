@@ -4,6 +4,19 @@ The `.smt2` files a proof leaves behind, how to re-check them without DrDoom, an
 
 [Back to the README](../README.md) · [All docs pages](index.md)
 
+## Levels of checking
+
+Each level checks more for you, and leaves less to trust:
+
+| You run | It catches | You still trust |
+|---|---|---|
+| Nothing: read the verdict | Nothing on its own | All of DrDoom, Z3 and the [trusted base](trusted-base.md) |
+| `z3 <name>.smt2`, expecting `unsat` | A wrong answer from DrDoom's own solver run on this query | That the query asks whether the two versions behave the same (DrDoom's lifting and symbolic execution), the normalisation step unless you also run `<name>.original.smt2` or the lemmas, Ghidra's instruction semantics, the assumptions A1-A18 |
+| [`recheck.py`](../spike/recheck/README.md) on the whole set | Every query and lemma block answered, files that don't belong together, a normalisation step that doesn't follow, a `report.json` that disagrees with the certificates, and (with `--code-a`, `--code-b`, `--source`) certificates that aren't about the code you have | That the files hold the question DrDoom asked about this code (an edited set can still pass, as below), Ghidra's instruction semantics, the assumptions A1-A18 |
+| A second solver (`recheck.py` uses cvc5 when it is installed) | A bug in z3 itself | The same as the row above |
+
+## The certificate files and the re-check
+
 Each proof is exported as a standard SMT-LIB certificate (`.smt2`). You don't have
 to trust DrDoom's own solver run: re-check any certificate with the
 [z3](https://github.com/Z3Prover/z3) command-line program or another SMT-LIB solver

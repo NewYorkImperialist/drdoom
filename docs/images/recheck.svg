@@ -1,0 +1,151 @@
+<svg class="rich-terminal" viewBox="0 0 1531 733.1999999999999" xmlns="http://www.w3.org/2000/svg">
+    <!-- Generated with Rich https://www.textualize.io -->
+    <style>
+
+    .drdoom-recheck-matrix {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+        font-size: 20px;
+        line-height: 24.4px;
+        font-variant-east-asian: full-width;
+    }
+
+    .drdoom-recheck-title {
+        font-size: 18px;
+        font-weight: bold;
+        font-family: arial;
+    }
+
+    .drdoom-recheck-r1 { fill: #8b949e }
+.drdoom-recheck-r2 { fill: #e6edf3 }
+.drdoom-recheck-r3 { fill: #3fb950;font-weight: bold }
+    </style>
+
+    <defs>
+    <clipPath id="drdoom-recheck-clip-terminal">
+      <rect x="0" y="0" width="1511.8" height="682.1999999999999" />
+    </clipPath>
+    <clipPath id="drdoom-recheck-line-0">
+    <rect x="0" y="1.5" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-1">
+    <rect x="0" y="25.9" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-2">
+    <rect x="0" y="50.3" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-3">
+    <rect x="0" y="74.7" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-4">
+    <rect x="0" y="99.1" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-5">
+    <rect x="0" y="123.5" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-6">
+    <rect x="0" y="147.9" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-7">
+    <rect x="0" y="172.3" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-8">
+    <rect x="0" y="196.7" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-9">
+    <rect x="0" y="221.1" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-10">
+    <rect x="0" y="245.5" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-11">
+    <rect x="0" y="269.9" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-12">
+    <rect x="0" y="294.3" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-13">
+    <rect x="0" y="318.7" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-14">
+    <rect x="0" y="343.1" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-15">
+    <rect x="0" y="367.5" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-16">
+    <rect x="0" y="391.9" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-17">
+    <rect x="0" y="416.3" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-18">
+    <rect x="0" y="440.7" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-19">
+    <rect x="0" y="465.1" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-20">
+    <rect x="0" y="489.5" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-21">
+    <rect x="0" y="513.9" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-22">
+    <rect x="0" y="538.3" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-23">
+    <rect x="0" y="562.7" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-24">
+    <rect x="0" y="587.1" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-25">
+    <rect x="0" y="611.5" width="1512.8" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-recheck-line-26">
+    <rect x="0" y="635.9" width="1512.8" height="24.65"/>
+            </clipPath>
+    </defs>
+
+    <rect fill="#0d1117" stroke="rgba(255,255,255,0.35)" stroke-width="1" x="1" y="1" width="1529" height="731.2" rx="8"/><text class="drdoom-recheck-title" fill="#e6edf3" text-anchor="middle" x="764" y="27">re-checking&#160;the&#160;certificates</text>
+            <g transform="translate(26,22)">
+            <circle cx="0" cy="0" r="7" fill="#ff5f57"/>
+            <circle cx="22" cy="0" r="7" fill="#febc2e"/>
+            <circle cx="44" cy="0" r="7" fill="#28c840"/>
+            </g>
+        
+    <g transform="translate(9, 41)" clip-path="url(#drdoom-recheck-clip-terminal)">
+    
+    <g class="drdoom-recheck-matrix">
+    <text class="drdoom-recheck-r1" x="0" y="20" textLength="24.4" clip-path="url(#drdoom-recheck-line-0)">$&#160;</text><text class="drdoom-recheck-r2" x="24.4" y="20" textLength="158.6" clip-path="url(#drdoom-recheck-line-0)">z3&#160;clamp.smt2</text><text class="drdoom-recheck-r2" x="1512.8" y="20" textLength="12.2" clip-path="url(#drdoom-recheck-line-0)">
+</text><text class="drdoom-recheck-r3" x="0" y="44.4" textLength="61" clip-path="url(#drdoom-recheck-line-1)">unsat</text><text class="drdoom-recheck-r2" x="1512.8" y="44.4" textLength="12.2" clip-path="url(#drdoom-recheck-line-1)">
+</text><text class="drdoom-recheck-r2" x="1512.8" y="68.8" textLength="12.2" clip-path="url(#drdoom-recheck-line-2)">
+</text><text class="drdoom-recheck-r1" x="0" y="93.2" textLength="24.4" clip-path="url(#drdoom-recheck-line-3)">$&#160;</text><text class="drdoom-recheck-r2" x="24.4" y="93.2" textLength="451.4" clip-path="url(#drdoom-recheck-line-3)">z3&#160;clamp.lemmas.smt2&#160;|&#160;sort&#160;|&#160;uniq&#160;-c</text><text class="drdoom-recheck-r2" x="1512.8" y="93.2" textLength="12.2" clip-path="url(#drdoom-recheck-line-3)">
+</text><text class="drdoom-recheck-r2" x="0" y="117.6" textLength="61" clip-path="url(#drdoom-recheck-line-4)">&#160;&#160;48&#160;</text><text class="drdoom-recheck-r3" x="61" y="117.6" textLength="61" clip-path="url(#drdoom-recheck-line-4)">unsat</text><text class="drdoom-recheck-r2" x="1512.8" y="117.6" textLength="12.2" clip-path="url(#drdoom-recheck-line-4)">
+</text><text class="drdoom-recheck-r2" x="1512.8" y="142" textLength="12.2" clip-path="url(#drdoom-recheck-line-5)">
+</text><text class="drdoom-recheck-r1" x="0" y="166.4" textLength="24.4" clip-path="url(#drdoom-recheck-line-6)">$&#160;</text><text class="drdoom-recheck-r2" x="24.4" y="166.4" textLength="256.2" clip-path="url(#drdoom-recheck-line-6)">z3&#160;string_length.smt2</text><text class="drdoom-recheck-r2" x="1512.8" y="166.4" textLength="12.2" clip-path="url(#drdoom-recheck-line-6)">
+</text><text class="drdoom-recheck-r3" x="0" y="190.8" textLength="61" clip-path="url(#drdoom-recheck-line-7)">unsat</text><text class="drdoom-recheck-r2" x="1512.8" y="190.8" textLength="12.2" clip-path="url(#drdoom-recheck-line-7)">
+</text><text class="drdoom-recheck-r2" x="1512.8" y="215.2" textLength="12.2" clip-path="url(#drdoom-recheck-line-8)">
+</text><text class="drdoom-recheck-r1" x="0" y="239.6" textLength="24.4" clip-path="url(#drdoom-recheck-line-9)">$&#160;</text><text class="drdoom-recheck-r2" x="24.4" y="239.6" textLength="829.6" clip-path="url(#drdoom-recheck-line-9)">uv&#160;run&#160;python&#160;spike/recheck/recheck.py&#160;clamp.smt2&#160;string_length.smt2</text><text class="drdoom-recheck-r2" x="1512.8" y="239.6" textLength="12.2" clip-path="url(#drdoom-recheck-line-9)">
+</text><text class="drdoom-recheck-r2" x="0" y="264" textLength="12.2" clip-path="url(#drdoom-recheck-line-10)">…</text><text class="drdoom-recheck-r2" x="1512.8" y="264" textLength="12.2" clip-path="url(#drdoom-recheck-line-10)">
+</text><text class="drdoom-recheck-r2" x="0" y="288.4" textLength="1366.4" clip-path="url(#drdoom-recheck-line-11)">file&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;kind&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;expect&#160;&#160;&#160;z3&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;cvc5&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;result</text><text class="drdoom-recheck-r2" x="1512.8" y="288.4" textLength="12.2" clip-path="url(#drdoom-recheck-line-11)">
+</text><text class="drdoom-recheck-r2" x="0" y="312.8" textLength="1378.6" clip-path="url(#drdoom-recheck-line-12)">------------------------------&#160;&#160;-----------&#160;&#160;-------&#160;&#160;-------------------------&#160;&#160;-----------------------&#160;&#160;-------</text><text class="drdoom-recheck-r2" x="1512.8" y="312.8" textLength="12.2" clip-path="url(#drdoom-recheck-line-12)">
+</text><text class="drdoom-recheck-r2" x="0" y="337.2" textLength="549" clip-path="url(#drdoom-recheck-line-13)">clamp.smt2&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;query&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="drdoom-recheck-r3" x="549" y="337.2" textLength="61" clip-path="url(#drdoom-recheck-line-13)">unsat</text><text class="drdoom-recheck-r3" x="658.8" y="337.2" textLength="61" clip-path="url(#drdoom-recheck-line-13)">unsat</text><text class="drdoom-recheck-r2" x="719.8" y="337.2" textLength="268.4" clip-path="url(#drdoom-recheck-line-13)">&#160;0.0s&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="drdoom-recheck-r3" x="988.2" y="337.2" textLength="61" clip-path="url(#drdoom-recheck-line-13)">unsat</text><text class="drdoom-recheck-r2" x="1049.2" y="337.2" textLength="244" clip-path="url(#drdoom-recheck-line-13)">&#160;0.0s&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="drdoom-recheck-r3" x="1293.2" y="337.2" textLength="24.4" clip-path="url(#drdoom-recheck-line-13)">ok</text><text class="drdoom-recheck-r2" x="1512.8" y="337.2" textLength="12.2" clip-path="url(#drdoom-recheck-line-13)">
+</text><text class="drdoom-recheck-r2" x="0" y="361.6" textLength="549" clip-path="url(#drdoom-recheck-line-14)">clamp.lemmas.smt2&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;lemmas&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="drdoom-recheck-r3" x="549" y="361.6" textLength="61" clip-path="url(#drdoom-recheck-line-14)">unsat</text><text class="drdoom-recheck-r3" x="658.8" y="361.6" textLength="61" clip-path="url(#drdoom-recheck-line-14)">unsat</text><text class="drdoom-recheck-r2" x="719.8" y="361.6" textLength="268.4" clip-path="url(#drdoom-recheck-line-14)">&#160;48&#160;of&#160;48&#160;(1.5s)&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="drdoom-recheck-r3" x="988.2" y="361.6" textLength="61" clip-path="url(#drdoom-recheck-line-14)">unsat</text><text class="drdoom-recheck-r2" x="1049.2" y="361.6" textLength="244" clip-path="url(#drdoom-recheck-line-14)">&#160;48&#160;of&#160;48&#160;(0.1s)&#160;&#160;&#160;&#160;</text><text class="drdoom-recheck-r3" x="1293.2" y="361.6" textLength="24.4" clip-path="url(#drdoom-recheck-line-14)">ok</text><text class="drdoom-recheck-r2" x="1512.8" y="361.6" textLength="12.2" clip-path="url(#drdoom-recheck-line-14)">
+</text><text class="drdoom-recheck-r2" x="0" y="386" textLength="1293.2" clip-path="url(#drdoom-recheck-line-15)">clamp.link.smt2&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;link&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;follows&#160;&#160;follows&#160;0.0s&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;-&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="drdoom-recheck-r3" x="1293.2" y="386" textLength="24.4" clip-path="url(#drdoom-recheck-line-15)">ok</text><text class="drdoom-recheck-r2" x="1512.8" y="386" textLength="12.2" clip-path="url(#drdoom-recheck-line-15)">
+</text><text class="drdoom-recheck-r2" x="0" y="410.4" textLength="549" clip-path="url(#drdoom-recheck-line-16)">clamp.original.smt2&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;original&#160;&#160;&#160;&#160;&#160;</text><text class="drdoom-recheck-r3" x="549" y="410.4" textLength="61" clip-path="url(#drdoom-recheck-line-16)">unsat</text><text class="drdoom-recheck-r2" x="610" y="410.4" textLength="768.6" clip-path="url(#drdoom-recheck-line-16)">&#160;&#160;&#160;&#160;skipped&#160;(use&#160;--originals)&#160;&#160;-&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;skipped</text><text class="drdoom-recheck-r2" x="1512.8" y="410.4" textLength="12.2" clip-path="url(#drdoom-recheck-line-16)">
+</text><text class="drdoom-recheck-r2" x="0" y="434.8" textLength="1293.2" clip-path="url(#drdoom-recheck-line-17)">clamp.assumptions.smt2&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;assumptions&#160;&#160;sat&#160;&#160;&#160;&#160;&#160;&#160;sat&#160;0.0s&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;sat&#160;0.0s&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="drdoom-recheck-r3" x="1293.2" y="434.8" textLength="24.4" clip-path="url(#drdoom-recheck-line-17)">ok</text><text class="drdoom-recheck-r2" x="1512.8" y="434.8" textLength="12.2" clip-path="url(#drdoom-recheck-line-17)">
+</text><text class="drdoom-recheck-r2" x="0" y="459.2" textLength="549" clip-path="url(#drdoom-recheck-line-18)">string_length.smt2&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;query&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="drdoom-recheck-r3" x="549" y="459.2" textLength="61" clip-path="url(#drdoom-recheck-line-18)">unsat</text><text class="drdoom-recheck-r3" x="658.8" y="459.2" textLength="61" clip-path="url(#drdoom-recheck-line-18)">unsat</text><text class="drdoom-recheck-r2" x="719.8" y="459.2" textLength="268.4" clip-path="url(#drdoom-recheck-line-18)">&#160;0.0s&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="drdoom-recheck-r3" x="988.2" y="459.2" textLength="61" clip-path="url(#drdoom-recheck-line-18)">unsat</text><text class="drdoom-recheck-r2" x="1049.2" y="459.2" textLength="244" clip-path="url(#drdoom-recheck-line-18)">&#160;0.0s&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="drdoom-recheck-r3" x="1293.2" y="459.2" textLength="24.4" clip-path="url(#drdoom-recheck-line-18)">ok</text><text class="drdoom-recheck-r2" x="1512.8" y="459.2" textLength="12.2" clip-path="url(#drdoom-recheck-line-18)">
+</text><text class="drdoom-recheck-r2" x="0" y="483.6" textLength="549" clip-path="url(#drdoom-recheck-line-19)">string_length.lemmas.smt2&#160;&#160;&#160;&#160;&#160;&#160;&#160;lemmas&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="drdoom-recheck-r3" x="549" y="483.6" textLength="61" clip-path="url(#drdoom-recheck-line-19)">unsat</text><text class="drdoom-recheck-r3" x="658.8" y="483.6" textLength="61" clip-path="url(#drdoom-recheck-line-19)">unsat</text><text class="drdoom-recheck-r2" x="719.8" y="483.6" textLength="268.4" clip-path="url(#drdoom-recheck-line-19)">&#160;129&#160;of&#160;129&#160;(3.6s)&#160;&#160;&#160;&#160;</text><text class="drdoom-recheck-r3" x="988.2" y="483.6" textLength="61" clip-path="url(#drdoom-recheck-line-19)">unsat</text><text class="drdoom-recheck-r2" x="1049.2" y="483.6" textLength="244" clip-path="url(#drdoom-recheck-line-19)">&#160;129&#160;of&#160;129&#160;(0.4s)&#160;&#160;</text><text class="drdoom-recheck-r3" x="1293.2" y="483.6" textLength="24.4" clip-path="url(#drdoom-recheck-line-19)">ok</text><text class="drdoom-recheck-r2" x="1512.8" y="483.6" textLength="12.2" clip-path="url(#drdoom-recheck-line-19)">
+</text><text class="drdoom-recheck-r2" x="0" y="508" textLength="1293.2" clip-path="url(#drdoom-recheck-line-20)">string_length.link.smt2&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;link&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;follows&#160;&#160;follows&#160;0.1s&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;-&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="drdoom-recheck-r3" x="1293.2" y="508" textLength="24.4" clip-path="url(#drdoom-recheck-line-20)">ok</text><text class="drdoom-recheck-r2" x="1512.8" y="508" textLength="12.2" clip-path="url(#drdoom-recheck-line-20)">
+</text><text class="drdoom-recheck-r2" x="0" y="532.4" textLength="549" clip-path="url(#drdoom-recheck-line-21)">string_length.original.smt2&#160;&#160;&#160;&#160;&#160;original&#160;&#160;&#160;&#160;&#160;</text><text class="drdoom-recheck-r3" x="549" y="532.4" textLength="61" clip-path="url(#drdoom-recheck-line-21)">unsat</text><text class="drdoom-recheck-r2" x="610" y="532.4" textLength="768.6" clip-path="url(#drdoom-recheck-line-21)">&#160;&#160;&#160;&#160;skipped&#160;(use&#160;--originals)&#160;&#160;-&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;skipped</text><text class="drdoom-recheck-r2" x="1512.8" y="532.4" textLength="12.2" clip-path="url(#drdoom-recheck-line-21)">
+</text><text class="drdoom-recheck-r2" x="0" y="556.8" textLength="1293.2" clip-path="url(#drdoom-recheck-line-22)">string_length.assumptions.smt2&#160;&#160;assumptions&#160;&#160;sat&#160;&#160;&#160;&#160;&#160;&#160;sat&#160;0.0s&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;sat&#160;0.0s&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="drdoom-recheck-r3" x="1293.2" y="556.8" textLength="24.4" clip-path="url(#drdoom-recheck-line-22)">ok</text><text class="drdoom-recheck-r2" x="1512.8" y="556.8" textLength="12.2" clip-path="url(#drdoom-recheck-line-22)">
+</text><text class="drdoom-recheck-r2" x="0" y="581.2" textLength="549" clip-path="url(#drdoom-recheck-line-23)">string_length.feasible.smt2&#160;&#160;&#160;&#160;&#160;feasible&#160;&#160;&#160;&#160;&#160;</text><text class="drdoom-recheck-r3" x="549" y="581.2" textLength="61" clip-path="url(#drdoom-recheck-line-23)">unsat</text><text class="drdoom-recheck-r3" x="658.8" y="581.2" textLength="61" clip-path="url(#drdoom-recheck-line-23)">unsat</text><text class="drdoom-recheck-r2" x="719.8" y="581.2" textLength="268.4" clip-path="url(#drdoom-recheck-line-23)">&#160;0.0s&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="drdoom-recheck-r3" x="988.2" y="581.2" textLength="61" clip-path="url(#drdoom-recheck-line-23)">unsat</text><text class="drdoom-recheck-r2" x="1049.2" y="581.2" textLength="244" clip-path="url(#drdoom-recheck-line-23)">&#160;0.0s&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;</text><text class="drdoom-recheck-r3" x="1293.2" y="581.2" textLength="24.4" clip-path="url(#drdoom-recheck-line-23)">ok</text><text class="drdoom-recheck-r2" x="1512.8" y="581.2" textLength="12.2" clip-path="url(#drdoom-recheck-line-23)">
+</text><text class="drdoom-recheck-r2" x="1512.8" y="605.6" textLength="12.2" clip-path="url(#drdoom-recheck-line-24)">
+</text><text class="drdoom-recheck-r2" x="0" y="630" textLength="12.2" clip-path="url(#drdoom-recheck-line-25)">…</text><text class="drdoom-recheck-r2" x="1512.8" y="630" textLength="12.2" clip-path="url(#drdoom-recheck-line-25)">
+</text><text class="drdoom-recheck-r2" x="0" y="654.4" textLength="122" clip-path="url(#drdoom-recheck-line-26)">9&#160;file(s)&#160;</text><text class="drdoom-recheck-r3" x="122" y="654.4" textLength="24.4" clip-path="url(#drdoom-recheck-line-26)">ok</text><text class="drdoom-recheck-r2" x="146.4" y="654.4" textLength="268.4" clip-path="url(#drdoom-recheck-line-26)">,&#160;0&#160;failed,&#160;2&#160;skipped.</text><text class="drdoom-recheck-r2" x="1512.8" y="654.4" textLength="12.2" clip-path="url(#drdoom-recheck-line-26)">
+</text><text class="drdoom-recheck-r2" x="1512.8" y="678.8" textLength="12.2" clip-path="url(#drdoom-recheck-line-27)">
+</text>
+    </g>
+    </g>
+</svg>

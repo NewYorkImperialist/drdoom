@@ -33,6 +33,22 @@ input. A **certificate** is a text file (`.smt2`) holding the exact question the
 anyone can ask it again. **Differential testing** runs both versions on the same random inputs and
 compares what they do.
 
+## In action
+
+![A Claude Code session. Asked to decompile the stripped binary ~/demo/target, Claude submits C for clamp that tests the high bound before the low one. DrDoom answers COUNTEREXAMPLE: it differs in the return value, with the three input values and a replay where the original returns 0xfffff7fd and the C returns 0xffff8000. Claude swaps the two tests and submits again. DrDoom answers PROVEN, attempt 2: certificate clamp.smt2, 200 of 200 random runs agree. Running z3 on clamp.smt2 prints unsat.](docs/images/plugin.gif)
+
+*The plugin, replayed from a real session: every DrDoom reply is its actual output, from `drdoom mcp`
+driven over stdio on a stripped build of [`spike/target.c`](spike/target.c). The request, Claude's
+sentences and the C were written by hand in Claude's place, and the pauses are set for reading.
+Scripts: [`spike/readme/`](spike/readme/).*
+
+![The standalone CLI running drdoom prove on the same stripped binary for two functions. The DRDOOM banner and the run configuration appear, then a repair round, then clamp PROVEN with its certificate after one repair, and string_length BOUNDED with the bound it is proven for. Verdict tiles show PROVEN 1 and BOUNDED 1, and the cost line reads $0.0000.](docs/images/cli.gif)
+
+*The CLI, recorded from a real `drdoom prove` run in a terminal. The CLI is still under
+construction, and here the C came from a hand-written stand-in instead of the Claude API, so no
+model was called and the cost is $0 (the Model line shows the configured default). Waits longer
+than 2.5 seconds are shortened.*
+
 The CLI opens with:
 
 ```
@@ -45,6 +61,12 @@ The CLI opens with:
 ```
 
 ## A real result
+
+![The same plugin session as a still picture: the C for clamp with the high bound tested first gets COUNTEREXAMPLE with its inputs and replay; the fixed C gets PROVEN, attempt 2; z3 on the certificate prints unsat.](docs/images/hero.svg)
+
+*Real DrDoom output from the session above (the C was written by hand in Claude's place).*
+
+The same function as a re-checkable example in the repo:
 
 `clamp` from [`spike/target.c`](spike/target.c), compiled for x86-64 with clang `-O2`, is 13 bytes
 of machine code (`original_bytes` in [`examples/clamp/verdict.json`](examples/clamp/verdict.json)):
@@ -105,6 +127,10 @@ the recovered C and the original machine code behave differently (that the query
 DrDoom's lifting; see [Certificates](docs/certificates.md)).
 [`examples/README.md`](examples/README.md) explains each example and the other files.
 
+![Re-checking the certificates from the session above: z3 prints unsat for clamp.smt2, 48 unsat for its 48 lemma blocks, and unsat for string_length.smt2; recheck.py checks every file of both sets with z3 and cvc5 and ends with 9 files ok, 0 failed, 2 skipped.](docs/images/recheck.svg)
+
+*Real output of the re-check commands, run on the certificates from the session above.*
+
 ## Get started
 
 The Claude Code plugin is the main way in. It needs no API key: your own Claude Code session writes
@@ -120,6 +146,10 @@ system for anything missing (every package name per system: [Install](docs/insta
 - **A compiler sandbox**: built into macOS; on Linux, bubblewrap (or Landlock, Linux 5.13+)
 - **Java (a JDK) 21 or newer**, as your Ghidra needs (25 for Ghidra 12.2)
 - **Ghidra**: `drdoom setup` offers to download it
+
+![drdoom setup: the DRDOOM banner, then a check mark for each prerequisite (Python 3.12, clang, ld.lld, llvm-objdump and llvm-mc from LLVM 23, the macOS SDK, the Python modules, the MCP server, JDK 21, Ghidra 12.1.4, the compiler sandbox, disk space, z3), Claude credentials marked optional, and "All checks passed."](docs/images/setup.svg)
+
+*`drdoom setup` on a Mac (real output; home folder paths shortened to ~).*
 
 ### Install the Claude Code plugin
 
@@ -172,6 +202,15 @@ verdict for each word for word, and the output folder. The table has the same co
 
 It writes `clamp.c` and its certificate `clamp.smt2` to `drdoom-out/target.dylib/` in Claude's working
 folder; `uvx --from z3-solver z3 clamp.smt2` there prints `unsat`.
+
+When every function is done, `drdoom_status` sums them up:
+
+![drdoom_status for the stripped target: 13 functions, proven 10, bounded 2, todo 1, with a table of entry, Ghidra name, size, status and recovered name (clamp PROVEN after two attempts, string_length BOUNDED K=8, hash_bytes BOUNDED K=4, one function still todo), the reminder that BOUNDED holds only up to its loop bound and TESTED and UNKNOWN are not proofs, and verdict tiles.](docs/images/status.svg)
+
+*Real `drdoom_status` output for the session above, all C written by hand in Claude's place (the
+one todo, `copy_bytes`, a vectorized loop, was not submitted: on 2026-12-24 its proof was still running
+after 15 minutes). The tiles
+under it are drawn by the CLI's own tile code from the table's counts.*
 
 ### Other MCP clients, and the CLI
 

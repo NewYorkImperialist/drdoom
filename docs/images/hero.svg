@@ -1,0 +1,188 @@
+<svg class="rich-terminal" viewBox="0 0 1238 928.4" xmlns="http://www.w3.org/2000/svg">
+    <!-- Generated with Rich https://www.textualize.io -->
+    <style>
+
+    .drdoom-hero-matrix {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+        font-size: 20px;
+        line-height: 24.4px;
+        font-variant-east-asian: full-width;
+    }
+
+    .drdoom-hero-title {
+        font-size: 18px;
+        font-weight: bold;
+        font-family: arial;
+    }
+
+    .drdoom-hero-r1 { fill: #8b949e;font-weight: bold }
+.drdoom-hero-r2 { fill: #e6edf3;font-weight: bold }
+.drdoom-hero-r3 { fill: #e6edf3 }
+.drdoom-hero-r4 { fill: #8b949e }
+.drdoom-hero-r5 { fill: #3fb950 }
+.drdoom-hero-r6 { fill: #79c0ff }
+.drdoom-hero-r7 { fill: #f85149;font-weight: bold }
+.drdoom-hero-r8 { fill: #3fb950;font-weight: bold }
+    </style>
+
+    <defs>
+    <clipPath id="drdoom-hero-clip-terminal">
+      <rect x="0" y="0" width="1219.0" height="877.4" />
+    </clipPath>
+    <clipPath id="drdoom-hero-line-0">
+    <rect x="0" y="1.5" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-1">
+    <rect x="0" y="25.9" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-2">
+    <rect x="0" y="50.3" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-3">
+    <rect x="0" y="74.7" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-4">
+    <rect x="0" y="99.1" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-5">
+    <rect x="0" y="123.5" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-6">
+    <rect x="0" y="147.9" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-7">
+    <rect x="0" y="172.3" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-8">
+    <rect x="0" y="196.7" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-9">
+    <rect x="0" y="221.1" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-10">
+    <rect x="0" y="245.5" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-11">
+    <rect x="0" y="269.9" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-12">
+    <rect x="0" y="294.3" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-13">
+    <rect x="0" y="318.7" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-14">
+    <rect x="0" y="343.1" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-15">
+    <rect x="0" y="367.5" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-16">
+    <rect x="0" y="391.9" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-17">
+    <rect x="0" y="416.3" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-18">
+    <rect x="0" y="440.7" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-19">
+    <rect x="0" y="465.1" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-20">
+    <rect x="0" y="489.5" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-21">
+    <rect x="0" y="513.9" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-22">
+    <rect x="0" y="538.3" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-23">
+    <rect x="0" y="562.7" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-24">
+    <rect x="0" y="587.1" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-25">
+    <rect x="0" y="611.5" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-26">
+    <rect x="0" y="635.9" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-27">
+    <rect x="0" y="660.3" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-28">
+    <rect x="0" y="684.7" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-29">
+    <rect x="0" y="709.1" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-30">
+    <rect x="0" y="733.5" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-31">
+    <rect x="0" y="757.9" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-32">
+    <rect x="0" y="782.3" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-33">
+    <rect x="0" y="806.7" width="1220" height="24.65"/>
+            </clipPath>
+<clipPath id="drdoom-hero-line-34">
+    <rect x="0" y="831.1" width="1220" height="24.65"/>
+            </clipPath>
+    </defs>
+
+    <rect fill="#0d1117" stroke="rgba(255,255,255,0.35)" stroke-width="1" x="1" y="1" width="1236" height="926.4" rx="8"/><text class="drdoom-hero-title" fill="#e6edf3" text-anchor="middle" x="618" y="27">Claude&#160;Code&#160;+&#160;drdoom</text>
+            <g transform="translate(26,22)">
+            <circle cx="0" cy="0" r="7" fill="#ff5f57"/>
+            <circle cx="22" cy="0" r="7" fill="#febc2e"/>
+            <circle cx="44" cy="0" r="7" fill="#28c840"/>
+            </g>
+        
+    <g transform="translate(9, 41)" clip-path="url(#drdoom-hero-clip-terminal)">
+    
+    <g class="drdoom-hero-matrix">
+    <text class="drdoom-hero-r1" x="0" y="20" textLength="24.4" clip-path="url(#drdoom-hero-line-0)">&gt;&#160;</text><text class="drdoom-hero-r2" x="24.4" y="20" textLength="671" clip-path="url(#drdoom-hero-line-0)">Decompile&#160;the&#160;stripped&#160;binary&#160;~/demo/target&#160;with&#160;drdoom</text><text class="drdoom-hero-r3" x="1220" y="20" textLength="12.2" clip-path="url(#drdoom-hero-line-0)">
+</text><text class="drdoom-hero-r3" x="1220" y="44.4" textLength="12.2" clip-path="url(#drdoom-hero-line-1)">
+</text><text class="drdoom-hero-r3" x="0" y="68.8" textLength="24.4" clip-path="url(#drdoom-hero-line-2)">●&#160;</text><text class="drdoom-hero-r3" x="24.4" y="68.8" textLength="1012.6" clip-path="url(#drdoom-hero-line-2)">I&#x27;ll&#160;open&#160;it&#160;with&#160;drdoom,&#160;read&#160;its&#160;rules,&#160;and&#160;recover&#160;each&#160;function,&#160;callees&#160;first.</text><text class="drdoom-hero-r3" x="1220" y="68.8" textLength="12.2" clip-path="url(#drdoom-hero-line-2)">
+</text><text class="drdoom-hero-r4" x="0" y="93.2" textLength="585.6" clip-path="url(#drdoom-hero-line-3)">&#160;&#160;…&#160;drdoom_open,&#160;drdoom_rules,&#160;drdoom_function&#160;…</text><text class="drdoom-hero-r3" x="1220" y="93.2" textLength="12.2" clip-path="url(#drdoom-hero-line-3)">
+</text><text class="drdoom-hero-r3" x="1220" y="117.6" textLength="12.2" clip-path="url(#drdoom-hero-line-4)">
+</text><text class="drdoom-hero-r5" x="0" y="142" textLength="24.4" clip-path="url(#drdoom-hero-line-5)">●&#160;</text><text class="drdoom-hero-r2" x="24.4" y="142" textLength="256.2" clip-path="url(#drdoom-hero-line-5)">drdoom&#160;-&#160;drdoom_prove</text><text class="drdoom-hero-r4" x="280.6" y="142" textLength="683.2" clip-path="url(#drdoom-hero-line-5)">&#160;(MCP)(function:&#160;&quot;0x201190&quot;,&#160;name:&#160;&quot;clamp&quot;,&#160;c_source:&#160;…)</text><text class="drdoom-hero-r3" x="1220" y="142" textLength="12.2" clip-path="url(#drdoom-hero-line-5)">
+</text><text class="drdoom-hero-r6" x="0" y="166.4" textLength="134.2" clip-path="url(#drdoom-hero-line-6)">&#160;&#160;&#160;&#160;&#160;&#160;&#160;if&#160;(</text><text class="drdoom-hero-r7" x="134.2" y="166.4" textLength="146.4" clip-path="url(#drdoom-hero-line-6)">value&#160;&gt;&#160;high</text><text class="drdoom-hero-r6" x="280.6" y="166.4" textLength="12.2" clip-path="url(#drdoom-hero-line-6)">)</text><text class="drdoom-hero-r3" x="1220" y="166.4" textLength="12.2" clip-path="url(#drdoom-hero-line-6)">
+</text><text class="drdoom-hero-r6" x="0" y="190.8" textLength="280.6" clip-path="url(#drdoom-hero-line-7)">&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;return&#160;high;</text><text class="drdoom-hero-r3" x="1220" y="190.8" textLength="12.2" clip-path="url(#drdoom-hero-line-7)">
+</text><text class="drdoom-hero-r6" x="0" y="215.2" textLength="280.6" clip-path="url(#drdoom-hero-line-8)">&#160;&#160;&#160;&#160;&#160;&#160;&#160;if&#160;(value&#160;&lt;&#160;low)</text><text class="drdoom-hero-r3" x="1220" y="215.2" textLength="12.2" clip-path="url(#drdoom-hero-line-8)">
+</text><text class="drdoom-hero-r6" x="0" y="239.6" textLength="268.4" clip-path="url(#drdoom-hero-line-9)">&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;return&#160;low;</text><text class="drdoom-hero-r3" x="1220" y="239.6" textLength="12.2" clip-path="url(#drdoom-hero-line-9)">
+</text><text class="drdoom-hero-r6" x="0" y="264" textLength="244" clip-path="url(#drdoom-hero-line-10)">&#160;&#160;&#160;&#160;&#160;&#160;&#160;return&#160;value;</text><text class="drdoom-hero-r3" x="1220" y="264" textLength="12.2" clip-path="url(#drdoom-hero-line-10)">
+</text><text class="drdoom-hero-r4" x="0" y="288.4" textLength="61" clip-path="url(#drdoom-hero-line-11)">&#160;&#160;⎿&#160;&#160;</text><text class="drdoom-hero-r7" x="61" y="288.4" textLength="170.8" clip-path="url(#drdoom-hero-line-11)">COUNTEREXAMPLE</text><text class="drdoom-hero-r4" x="231.8" y="288.4" textLength="573.4" clip-path="url(#drdoom-hero-line-11)">:&#160;clamp&#160;for&#160;FUN_00201190&#160;@&#160;0x201190&#160;(attempt&#160;1)</text><text class="drdoom-hero-r3" x="1220" y="288.4" textLength="12.2" clip-path="url(#drdoom-hero-line-11)">
+</text><text class="drdoom-hero-r4" x="0" y="312.8" textLength="353.8" clip-path="url(#drdoom-hero-line-12)">&#160;&#160;&#160;&#160;&#160;differs&#160;in:&#160;return&#160;value</text><text class="drdoom-hero-r3" x="1220" y="312.8" textLength="12.2" clip-path="url(#drdoom-hero-line-12)">
+</text><text class="drdoom-hero-r4" x="0" y="337.2" textLength="793" clip-path="url(#drdoom-hero-line-13)">&#160;&#160;&#160;&#160;&#160;inputs&#160;(argument&#160;registers&#160;at&#160;the&#160;widths&#160;of&#160;your&#160;prototype):</text><text class="drdoom-hero-r3" x="1220" y="337.2" textLength="12.2" clip-path="url(#drdoom-hero-line-13)">
+</text><text class="drdoom-hero-r4" x="0" y="361.6" textLength="597.8" clip-path="url(#drdoom-hero-line-14)">&#160;&#160;&#160;&#160;&#160;&#160;&#160;arg&#160;0&#160;(RDI,&#160;4&#160;bytes)&#160;=&#160;0xffff8003&#160;(-32765)</text><text class="drdoom-hero-r3" x="1220" y="361.6" textLength="12.2" clip-path="url(#drdoom-hero-line-14)">
+</text><text class="drdoom-hero-r4" x="0" y="386" textLength="585.6" clip-path="url(#drdoom-hero-line-15)">&#160;&#160;&#160;&#160;&#160;&#160;&#160;arg&#160;1&#160;(RSI,&#160;4&#160;bytes)&#160;=&#160;0xfffff7fd&#160;(-2051)</text><text class="drdoom-hero-r3" x="1220" y="386" textLength="12.2" clip-path="url(#drdoom-hero-line-15)">
+</text><text class="drdoom-hero-r4" x="0" y="410.4" textLength="597.8" clip-path="url(#drdoom-hero-line-16)">&#160;&#160;&#160;&#160;&#160;&#160;&#160;arg&#160;2&#160;(RDX,&#160;4&#160;bytes)&#160;=&#160;0xffff8000&#160;(-32768)</text><text class="drdoom-hero-r3" x="1220" y="410.4" textLength="12.2" clip-path="url(#drdoom-hero-line-16)">
+</text><text class="drdoom-hero-r4" x="0" y="434.8" textLength="988.2" clip-path="url(#drdoom-hero-line-17)">&#160;&#160;&#160;&#160;&#160;concrete&#160;replay&#160;of&#160;these&#160;inputs&#160;(original&#160;=&#160;the&#160;binary,&#160;recovered&#160;=&#160;your&#160;C):</text><text class="drdoom-hero-r3" x="1220" y="434.8" textLength="12.2" clip-path="url(#drdoom-hero-line-17)">
+</text><text class="drdoom-hero-r4" x="0" y="459.2" textLength="756.4" clip-path="url(#drdoom-hero-line-18)">&#160;&#160;&#160;&#160;&#160;&#160;&#160;return&#160;value:&#160;original&#160;0xfffff7fd,&#160;recovered&#160;0xffff8000</text><text class="drdoom-hero-r3" x="1220" y="459.2" textLength="12.2" clip-path="url(#drdoom-hero-line-18)">
+</text><text class="drdoom-hero-r3" x="1220" y="483.6" textLength="12.2" clip-path="url(#drdoom-hero-line-19)">
+</text><text class="drdoom-hero-r3" x="0" y="508" textLength="24.4" clip-path="url(#drdoom-hero-line-20)">●&#160;</text><text class="drdoom-hero-r3" x="24.4" y="508" textLength="1159" clip-path="url(#drdoom-hero-line-20)">The&#160;binary&#160;tests&#160;the&#160;low&#160;bound&#160;first.&#160;Mine&#160;tests&#160;the&#160;high&#160;bound&#160;first,&#160;which&#160;differs&#160;when&#160;low&#160;&gt;</text><text class="drdoom-hero-r3" x="1220" y="508" textLength="12.2" clip-path="url(#drdoom-hero-line-20)">
+</text><text class="drdoom-hero-r3" x="24.4" y="532.4" textLength="61" clip-path="url(#drdoom-hero-line-21)">high.</text><text class="drdoom-hero-r3" x="1220" y="532.4" textLength="12.2" clip-path="url(#drdoom-hero-line-21)">
+</text><text class="drdoom-hero-r3" x="1220" y="556.8" textLength="12.2" clip-path="url(#drdoom-hero-line-22)">
+</text><text class="drdoom-hero-r5" x="0" y="581.2" textLength="24.4" clip-path="url(#drdoom-hero-line-23)">●&#160;</text><text class="drdoom-hero-r2" x="24.4" y="581.2" textLength="256.2" clip-path="url(#drdoom-hero-line-23)">drdoom&#160;-&#160;drdoom_prove</text><text class="drdoom-hero-r4" x="280.6" y="581.2" textLength="683.2" clip-path="url(#drdoom-hero-line-23)">&#160;(MCP)(function:&#160;&quot;0x201190&quot;,&#160;name:&#160;&quot;clamp&quot;,&#160;c_source:&#160;…)</text><text class="drdoom-hero-r3" x="1220" y="581.2" textLength="12.2" clip-path="url(#drdoom-hero-line-23)">
+</text><text class="drdoom-hero-r6" x="0" y="605.6" textLength="280.6" clip-path="url(#drdoom-hero-line-24)">&#160;&#160;&#160;&#160;&#160;&#160;&#160;if&#160;(value&#160;&lt;&#160;low)</text><text class="drdoom-hero-r3" x="1220" y="605.6" textLength="12.2" clip-path="url(#drdoom-hero-line-24)">
+</text><text class="drdoom-hero-r6" x="0" y="630" textLength="268.4" clip-path="url(#drdoom-hero-line-25)">&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;return&#160;low;</text><text class="drdoom-hero-r3" x="1220" y="630" textLength="12.2" clip-path="url(#drdoom-hero-line-25)">
+</text><text class="drdoom-hero-r6" x="0" y="654.4" textLength="292.8" clip-path="url(#drdoom-hero-line-26)">&#160;&#160;&#160;&#160;&#160;&#160;&#160;if&#160;(value&#160;&gt;&#160;high)</text><text class="drdoom-hero-r3" x="1220" y="654.4" textLength="12.2" clip-path="url(#drdoom-hero-line-26)">
+</text><text class="drdoom-hero-r6" x="0" y="678.8" textLength="280.6" clip-path="url(#drdoom-hero-line-27)">&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;&#160;return&#160;high;</text><text class="drdoom-hero-r3" x="1220" y="678.8" textLength="12.2" clip-path="url(#drdoom-hero-line-27)">
+</text><text class="drdoom-hero-r6" x="0" y="703.2" textLength="244" clip-path="url(#drdoom-hero-line-28)">&#160;&#160;&#160;&#160;&#160;&#160;&#160;return&#160;value;</text><text class="drdoom-hero-r3" x="1220" y="703.2" textLength="12.2" clip-path="url(#drdoom-hero-line-28)">
+</text><text class="drdoom-hero-r4" x="0" y="727.6" textLength="61" clip-path="url(#drdoom-hero-line-29)">&#160;&#160;⎿&#160;&#160;</text><text class="drdoom-hero-r8" x="61" y="727.6" textLength="73.2" clip-path="url(#drdoom-hero-line-29)">PROVEN</text><text class="drdoom-hero-r4" x="134.2" y="727.6" textLength="573.4" clip-path="url(#drdoom-hero-line-29)">:&#160;clamp&#160;for&#160;FUN_00201190&#160;@&#160;0x201190&#160;(attempt&#160;2)</text><text class="drdoom-hero-r3" x="1220" y="727.6" textLength="12.2" clip-path="url(#drdoom-hero-line-29)">
+</text><text class="drdoom-hero-r4" x="0" y="752" textLength="1146.8" clip-path="url(#drdoom-hero-line-30)">&#160;&#160;&#160;&#160;&#160;The&#160;compiled&#160;C&#160;equals&#160;the&#160;machine&#160;code&#160;for&#160;every&#160;input,&#160;under&#160;drdoom&#x27;s&#160;stated&#160;assumptions</text><text class="drdoom-hero-r3" x="1220" y="752" textLength="12.2" clip-path="url(#drdoom-hero-line-30)">
+</text><text class="drdoom-hero-r4" x="0" y="776.4" textLength="1159" clip-path="url(#drdoom-hero-line-31)">&#160;&#160;&#160;&#160;&#160;(certificate&#160;clamp.smt2;&#160;200&#160;of&#160;200&#160;random&#160;runs&#160;ran&#160;to&#160;completion&#160;and&#160;agree,&#160;1&#160;repair(s)).</text><text class="drdoom-hero-r3" x="1220" y="776.4" textLength="12.2" clip-path="url(#drdoom-hero-line-31)">
+</text><text class="drdoom-hero-r4" x="0" y="800.8" textLength="414.8" clip-path="url(#drdoom-hero-line-32)">&#160;&#160;&#160;&#160;&#160;Wrote&#160;clamp.c&#160;and&#160;clamp.smt2.</text><text class="drdoom-hero-r3" x="1220" y="800.8" textLength="12.2" clip-path="url(#drdoom-hero-line-32)">
+</text><text class="drdoom-hero-r3" x="1220" y="825.2" textLength="12.2" clip-path="url(#drdoom-hero-line-33)">
+</text><text class="drdoom-hero-r4" x="0" y="849.6" textLength="24.4" clip-path="url(#drdoom-hero-line-34)">$&#160;</text><text class="drdoom-hero-r3" x="24.4" y="849.6" textLength="463.6" clip-path="url(#drdoom-hero-line-34)">z3&#160;~/demo/drdoom-out/target/clamp.smt2</text><text class="drdoom-hero-r3" x="1220" y="849.6" textLength="12.2" clip-path="url(#drdoom-hero-line-34)">
+</text><text class="drdoom-hero-r8" x="0" y="874" textLength="61" clip-path="url(#drdoom-hero-line-35)">unsat</text><text class="drdoom-hero-r3" x="1220" y="874" textLength="12.2" clip-path="url(#drdoom-hero-line-35)">
+</text>
+    </g>
+    </g>
+</svg>

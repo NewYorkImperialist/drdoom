@@ -16,5 +16,4 @@ result, how to get started and the limits in short; these pages have the details
 | [Security](security.md) | Where the binary is read, the compiler sandbox and how it is tested, checks on the C, API keys, output, saved progress, limits, cost |
 | [Contributing](../CONTRIBUTING.md) | The test tiers, parallel runs, the LLVM tools the tests need, CI and shards, the stack |
 
-The compiler sandbox's setup and the opt-out stay in the README: [Sandbox](../README.md#sandbox) and
-[Running without a sandbox (humans only)](../README.md#running-without-a-sandbox-humans-only).
+What to do when no compiler sandbox works is in the README: [Sandbox](../README.md#sandbox).
