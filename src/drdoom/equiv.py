@@ -58,7 +58,15 @@ Assumptions (part of the trusted base, recorded in every certificate):
   A6. The original's accesses through addresses not computed from the entry stack pointer (pointer
       arguments, pointers loaded from memory or returned by callees, plus offsets) touch no byte of the function's stack window,
       nor (x86-64) the return address its call pushed, unless a callee that may have reached the frame (A7)
-      produced the address. The recovered C's accesses add no such assumption.
+      produced the address. A value counts as computed from the stack pointer if it depends on it in any
+      way, including through a read whose address depends on it other than as the stack pointer plus an
+      offset (a table lookup indexed by bits of a stack address) and through a choice made on it (a cmov per
+      bit); "loaded from memory" means a pointer the memory holds, not one the function rebuilds from what
+      it reads. Not counted: a choice by an equality test of the stack pointer plus an offset against an
+      address not computed from it (it says only whether that address is a stack address), and a branch on
+      the stack pointer itself (a test for a fixed stack address; A6 covers what such a path reaches). A
+      proof is refused when A6 alone makes a whole path of the original impossible. The recovered C's
+      accesses add no such assumption.
   A7. A callee that may reach the caller's frame (a frame address is in an argument register, in the
       struct-return or static-chain register (x8, for every callee, whatever its signature or proof says;
       R10 or x18), in a declared stack argument, in an undeclared stack slot, or anywhere in
@@ -1927,6 +1935,10 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         if not consistent:
             return Result(UNKNOWN, why, paths=paths, seconds=time.monotonic() - t0, smt2=smt2,
                           assumptions_smt2=assumptions_certificate(named, about), backstop=backstop)
+        vacuous, a6_backstop = _a6_vacuous(ex_a, paths_a, assume, inputs, timeout_ms)
+        backstop = backstop or a6_backstop
+        if vacuous:
+            return Result(UNSUPPORTED, vacuous, paths=paths, seconds=time.monotonic() - t0, backstop=backstop)
         hashes = [f"; sha256 A (original bytes): {hashlib.sha256(a.code).hexdigest()}",
                   f"; sha256 B (recompiled bytes): {hashlib.sha256(b.code).hexdigest()}",
                   *[f"; sha256 A cold part {addr:#x}: {hashlib.sha256(code).hexdigest()}" for addr, code in a.parts]]
@@ -2657,6 +2669,57 @@ def _rodata_mismatch(inputs: Inputs, m: z3.ModelRef, fs: list[z3.BoolRef]) -> li
         if not z3.is_bv_value(got) or got.as_long() != real:
             bad.append(v)
     return bad
+
+
+# Work budget of each _a6_vacuous question.
+A6_RLIMIT = 50_000_000
+
+
+def _a6_vacuous(ex_a, paths_a: list[PathResult], assume: list[z3.BoolRef], inputs: Inputs,
+                timeout_ms: int | None) -> tuple[str, bool]:
+    """Why the proof can't stand because assumption A6 alone makes one of the original's paths (or cut paths)
+    impossible, else "": (reason, backstop). A6 is put on addresses the executor finds not computed from the
+    entry stack pointer; an original that launders a frame address past that test (red team 2 X1: through a
+    read-only table, or by bits) gets "outside the stack window" on its own slot, and its path drops out of the
+    query unseen, so any rewrite would be proven there. A path with A6 conditions that is unsat with them
+    (assumptions and read-only facts included) is asked again without them: possible then, or undecided, is a
+    refusal. Unsat both ways is a path no input takes. Unsat with fewer facts is unsat with all; a sat answer
+    without A6 is checked against the image (_rodata_mismatch) and asked again with every byte when it reads
+    one against it."""
+    if not ex_a.a6_conds:
+        return "", False
+    backstop = False
+
+    def ask(conds):
+        nonlocal backstop
+        for _ in range(2):
+            fs = [*assume, *inputs.facts, *conds]
+            s = budget(z3.Solver(), A6_RLIMIT, timeout_ms)
+            s.add(*fs)
+            t0 = time.monotonic()
+            r = s.check()
+            backstop = backstop or (r == z3.unknown and hit_backstop(s, time.monotonic() - t0, timeout_ms))
+            if r == z3.sat and _rodata_mismatch(inputs, s.model(), fs):
+                inputs.state_all()          # a model reading a byte against the image: ask with every byte
+                continue
+            return r
+        return r
+
+    conds = [p.cond for p in paths_a] + [list(c) for c in ex_a.cuts]
+    for cond in conds:
+        rest = [c for c in cond if c.get_id() not in ex_a.a6_conds]
+        if len(rest) == len(cond):
+            continue
+        if ask(cond) != z3.unsat:
+            continue                    # possible with A6 (or undecided: not shown impossible by it)
+        r = ask(rest)
+        if r != z3.unsat:
+            return ("assumption A6 alone makes a path of the original impossible: it reaches an address the prover "
+                    "takes for one not computed from the stack pointer, and only if that address is outside its "
+                    "stack window can the path be taken; the original computes a stack address in a way the "
+                    "prover can't follow (through a table, bit by bit, or by comparing the stack pointer with a "
+                    "fixed address), so a proof would leave that path out unseen"), backstop
+    return "", backstop
 
 
 def _image_checked(inputs: Inputs, m: z3.ModelRef, checked: z3.ModelRef, query: list[z3.BoolRef]) -> z3.ModelRef:

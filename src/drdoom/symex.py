@@ -385,6 +385,15 @@ class Inputs:
                                       else [(a, a + len(d)) for a, d in rodata if d])
         self.mem0_raw = z3.Array("mem0", BV64, z3.BitVecSort(8))
         self.mem0 = self.mem0_raw
+        # The stack-range tests the memory model builds after a call (Memory._base_byte), as built and as
+        # simplified: _ac_key -> (condition, the addresses it tests), the condition kept alive so the ids in its
+        # key stay its own. They pick which byte a load reads: the walks that ask whether a value is computed
+        # from the stack pointer (Executor._picks_only) skip them unless an address they test is laundered.
+        self.mem_conds: dict[tuple, tuple[z3.BoolRef, tuple]] = {}
+        # Initial memory built as a lambda over an address variable (borrow_ni's second run: its own stack
+        # window, else shared memory): (variable, a condition of its body). A read of it becomes, once
+        # simplified, an if-then-else on that condition at the read's address (Executor._picks_only).
+        self.mem_templates: list[tuple[z3.BitVecRef, z3.BoolRef]] = []
         # Read-only data is stated as facts about initial memory rather than built in as a chain of stores:
         # same meaning, but symbolic loads stay small instead of expanding into nested if-then-elses. One fact
         # per byte, stated only for the bytes some read of initial memory may land on (note_read; coverage gap
@@ -617,6 +626,15 @@ def _join_bytes(parts: list[z3.BitVecRef]) -> z3.BitVecRef:
 
 # --------------------------------------------------------------------------- memory
 
+def _mem_ite(inputs: "Inputs", addrs: tuple, c: z3.BoolRef, t: z3.BitVecRef, e: z3.BitVecRef) -> z3.BitVecRef:
+    """If(c, t, e), one of the memory model's own choices of where a byte comes from, c comparing the addresses
+    addrs (Inputs.mem_conds)."""
+    inputs.mem_conds[_ac_key(c)] = (c, addrs)       # (c kept alive: the key holds its leaves' ids)
+    sc = simplify(c)                # as it stands in a loaded value once that is simplified
+    inputs.mem_conds[_ac_key(sc)] = (sc, addrs)
+    return z3.If(c, t, e)
+
+
 class Memory:
     """Byte memory: a base (initial memory or the world after a call) plus the stores made since.
 
@@ -746,18 +764,20 @@ class Memory:
             if self.argout is None:
                 return self.prev.byte(a)
         inp.note_read(a)
-        expr = z3.If(inp.in_stack_window(a), self.prev.byte(a), z3.Select(self.base, a))
+        expr = _mem_ite(inp, (a,), inp.in_stack_window(a), self.prev.byte(a), z3.Select(self.base, a))
         if self.frame is not None:
             d = simplify(a - inp.sp0)
             seen = z3.And(d >= self.frame[0], d < 0)
-            expr = z3.If(seen, z3.Select(self.frame[1], d), expr)
+            expr = _mem_ite(inp, (a,), seen, z3.Select(self.frame[1], d), expr)
         if self.argout is not None:
             rel = simplify(a - self.argout[0])
-            expr = z3.If(z3.ULT(rel, self.argout[2]), z3.Select(self.argout[3], rel), expr)
+            expr = _mem_ite(inp, (a, self.argout[0]), z3.ULT(rel, self.argout[2]), z3.Select(self.argout[3], rel),
+                            expr)
         if self.kept:
-            expr = z3.If(z3.And(z3.UGE(a, inp.sp0), z3.ULT(a, inp.sp0 + self.kept)), self.prev.byte(a), expr)
+            expr = _mem_ite(inp, (a,), z3.And(z3.UGE(a, inp.sp0), z3.ULT(a, inp.sp0 + self.kept)),
+                            self.prev.byte(a), expr)
         below = z3.And(z3.ULE(inp.sp0 - inp.stack_max, a), z3.ULT(a, sp_call))
-        return z3.If(below, z3.Select(fresh, a), expr)
+        return _mem_ite(inp, (a, sp_call), below, z3.Select(fresh, a), expr)
 
     def load(self, a: z3.BitVecRef, nbytes: int) -> z3.BitVecRef:
         pl = self.inputs.placement
@@ -1209,13 +1229,25 @@ MAX_VISIBLE_FRAME = 4096
 CARRY_WALK_LIMIT = 2_000_000
 
 
-def _may_carry_sp(e: z3.ExprRef, sp0: z3.ExprRef, limit: int = 20000) -> bool:
-    """Whether the value e may be computed from the entry stack pointer: sp0 occurs in a value position.
+def _may_carry_sp(e: z3.ExprRef, sp0: z3.ExprRef, limit: int = 20000, picks=None) -> bool:
+    """Whether the value e may be computed from the entry stack pointer: sp0 occurs in it, through the
+    conditions of if-then-elses too (a cmov or setcc per bit of a stack address rebuilds it; red team 2 X1),
+    except conditions that only pick which byte a load reads: picks(c) (Executor._picks_only), or without it
+    equalities of values none of which is laundered. Reads of memory at entry or after a call (array selects)
+    give what the memory holds: by assumption A6 (equiv.assumptions) no pointer into this function's frame;
+    but a read at a laundered address, computed from sp0 other than as sp0 plus an offset, gives a value
+    computed from it (a table lookup, X1). True if e is too big to tell. (Executor._carries_sp is the same
+    walk, exact for terms of any size.)"""
 
-    The conditions of If terms (store-chain address comparisons) are skipped: they choose which value
-    is read, not what it is built from. Reads of memory at entry or after a call (array selects) are
-    leaves: by assumption A6 (equiv.assumptions) such memory holds no pointers into this function's
-    frame. True if e is too big to tell."""
+    def launders(idx):
+        return _may_carry_sp(idx, sp0, limit, picks) and all(
+            _may_carry_sp(simplify(idx - b), sp0, limit, picks) for b in _realigned(sp0))
+
+    def picks_only(c):
+        ops = _equality_operands(c, sp0.size())
+        return ops is not None and not any(launders(a) for a in ops)
+
+    picks = picks or picks_only
     seen, todo = set(), [e]
     while todo:
         x = todo.pop()
@@ -1228,17 +1260,63 @@ def _may_carry_sp(e: z3.ExprRef, sp0: z3.ExprRef, limit: int = 20000) -> bool:
         if x.eq(sp0):
             return True
         if z3.is_select(x):
+            # Executor._launders: a read at an address computed from sp0 other than sp0 plus an offset
+            if launders(x.arg(1)):
+                return True
             continue
-        if z3.is_app_of(x, z3.Z3_OP_ITE):
+        if z3.is_app_of(x, z3.Z3_OP_ITE) and picks(x.arg(0)):
             todo.extend((x.arg(1), x.arg(2)))
             continue
         todo.extend(x.children())
     return False
 
 
+def _equality_operands(c: z3.BoolRef, width: int) -> list | None:
+    """The operands of c if it is built (and, or, not) from equalities of `width`-bit values only, else None."""
+    out, todo = [], [c]
+    while todo:
+        x = todo.pop()
+        if z3.is_true(x) or z3.is_false(x):
+            continue
+        if z3.is_and(x) or z3.is_or(x) or z3.is_not(x):
+            todo.extend(x.children())
+            continue
+        if z3.is_eq(x) and x.num_args() == 2 and z3.is_bv(x.arg(0)) and x.arg(0).size() == width:
+            out.extend((x.arg(0), x.arg(1)))
+            continue
+        return None
+    return out
+
+
+def _ac_key(e: z3.ExprRef, memo: dict | None = None):
+    """A key equal for terms that differ only in the order of the arguments of and/or (z3's simplify orders
+    them by term id, which depends on what was built before)."""
+    memo = {} if memo is None else memo
+    hit = memo.get(e.get_id())
+    if hit is not None:
+        return hit
+    if e.num_args() == 0:
+        out = (e.get_id(),)
+    else:
+        kids = [_ac_key(k, memo) for k in e.children()]
+        if z3.is_and(e) or z3.is_or(e):
+            kids.sort()
+        out = (e.decl().kind(), e.decl().name(), *kids)
+    memo[e.get_id()] = out
+    return out
+
+
+def _realigned(sp0: z3.BitVecRef) -> tuple:
+    """The entry stack pointer and the stack pointer realigned down from it (a frame aligned for vectors or a
+    page): the bases a read of the stack is at, plus an offset."""
+    return (sp0, sp0 & -16, sp0 & -32, sp0 & -64, sp0 & -4096)
+
+
 def _leaf_ids(e: z3.ExprRef, limit: int = 20000) -> frozenset | None:
-    """Ids of the constants and arrays e's value is built from (as _may_carry_sp walks it: array reads are
-    leaves, if-then-else conditions are skipped). None if e is too big to tell."""
+    """Ids of the constants and arrays e's value is built from: an array read adds its array and its
+    address's leaves, an if-then-else its condition's leaves too (red team 2 X1, V1b: a pointer a callee handed
+    back, re-encoded through a table or a cmov per bit, is still built from it). None if e is too big to
+    tell."""
     seen, todo, out = set(), [e], set()
     while todo:
         x = todo.pop()
@@ -1250,9 +1328,7 @@ def _leaf_ids(e: z3.ExprRef, limit: int = 20000) -> frozenset | None:
             return None
         if z3.is_select(x):
             out.add(x.arg(0).get_id())
-            continue
-        if z3.is_app_of(x, z3.Z3_OP_ITE):
-            todo.extend((x.arg(1), x.arg(2)))
+            todo.append(x.arg(1))       # a table read at an address built from a leaf (red team 2 X1, V1b)
             continue
         if x.num_args() == 0:
             out.add(xid)
@@ -1494,6 +1570,9 @@ class Executor:
     def run(self) -> list[PathResult]:
         self._extra_exits: list[PathResult] = []
         self._carry_cache: dict[int, tuple[z3.ExprRef, bool]] = {}
+        self._launder_cache: dict[int, tuple[z3.ExprRef, bool]] = {}
+        self._pick_cache: dict[int, tuple[z3.ExprRef, bool]] = {}
+        self.a6_conds: dict[int, z3.BoolRef] = {}      # the A6 conditions put on paths (_assume_outside_frame)
         self._leaf_cache: dict[int, tuple[z3.ExprRef, frozenset | None]] = {}
         self._saved_ids: set[int] | None = None
         self._q_bases: set[int] | None = None
@@ -2327,7 +2406,7 @@ class Executor:
             x, y = c.arg(0), c.arg(1)
             if not (z3.is_bv(x) and z3.is_bv(y)):
                 return False
-            cx, cy = _may_carry_sp(x, sp0), _may_carry_sp(y, sp0)
+            cx, cy = _may_carry_sp(x, sp0, picks=self._picks_only), _may_carry_sp(y, sp0, picks=self._picks_only)
             if cx == cy:
                 return False
             ptr = y if cx else x
@@ -2959,9 +3038,19 @@ class Executor:
                 cache[xid] = (x, True)          # keep x alive so its id stays unique
                 continue
             if z3.is_select(x):
-                cache[xid] = (x, False)         # a read of memory: a leaf (A6)
+                # A read of memory: what the memory holds (A6), unless its address is computed from the entry
+                # stack pointer other than as the stack pointer plus an offset (_launders: red team 2 X1).
+                if not expanded:
+                    todo.append((x, True))
+                    if x.arg(1).get_id() not in cache:
+                        todo.append((x.arg(1), False))
+                    continue
+                cache[xid] = (x, cache[x.arg(1).get_id()][1] and self._launders(x.arg(1)))
                 continue
-            kids = (x.arg(1), x.arg(2)) if z3.is_app_of(x, z3.Z3_OP_ITE) else x.children()
+            if z3.is_app_of(x, z3.Z3_OP_ITE) and self._picks_only(x.arg(0)):
+                kids = (x.arg(1), x.arg(2))
+            else:
+                kids = x.children()
             if expanded:
                 cache[xid] = (x, any(cache[k.get_id()][1] for k in kids))
                 continue
@@ -2971,6 +3060,88 @@ class Executor:
             todo.append((x, True))
             todo.extend((k, False) for k in kids if k.get_id() not in cache)
         return cache[e.get_id()][1]
+
+    def _picks_only(self, c: z3.BoolRef) -> bool:
+        """Whether an if-then-else with condition c is built from its branches only, not from c (the walks of
+        _carries_sp and _may_carry_sp). An if-then-else is built from its condition too (red team 2 X1, V1: a
+        cmov per bit of a stack address rebuilds it from 64 conditions), except when c compares values none of
+        which is laundered (_launders: each is computed from the stack pointer as sp0, or sp0 realigned, plus an
+        offset, or not from it at all), and c is either
+          * built from equalities only (a store chain's address comparisons, Memory._overlay, which z3 rewrites
+            when it simplifies a loaded value). Such a condition says at most that the stack pointer equals a
+            value not computed from it (v - u for sp0 + u == v) or what its low bits are (two realignments):
+            a branch it picks that equals a frame address there is a value not computed from the stack pointer
+            pointing into the frame, a pointer plus an offset, what A6 states no pointer does. An ordering
+            comparison would not do: 64 of them find the stack pointer by bisection;
+          * or one of the memory model's own stack-range tests: after a call (Memory._base_byte,
+            Inputs.mem_conds, as built or simplified, up to the order of and/or arguments), or in a lambda
+            initial memory (borrow_ni's second run, Inputs.mem_templates). They pick which byte a load reads (the
+            load put A6 on its address if that isn't computed from the stack pointer, and the tests are false
+            then). Each tests one address against a window of fixed width at the stack pointer; finding the stack
+            pointer with such tests would take about 2**48 of them, where an ordering comparison takes 64."""
+        hit = self._pick_cache.get(c.get_id())
+        if hit is None:
+            ops = _equality_operands(c, self.inputs.sp0.size())
+            if ops is None:
+                ops = self._mem_cond_address(c)
+            out = ops is not None and not any(self._launders(a) for a in ops)
+            hit = self._pick_cache[c.get_id()] = (c, out)
+        return hit[1]
+
+    def _mem_cond_address(self, c: z3.BoolRef) -> tuple | None:
+        """The addresses c tests if it is one of the memory model's stack-range tests (Inputs.mem_conds,
+        Inputs.mem_templates) or built from them with and, or, not (z3 merges two nested tests that pick the
+        same byte into one disjunction); else None."""
+        m = self.inputs.mem_conds.get(_ac_key(c))
+        if m is not None:
+            return m[1]
+        if self.inputs.mem_templates:
+            t = self._template_address(c)
+            if t is not None:
+                return t
+        if (z3.is_and(c) or z3.is_or(c) or z3.is_not(c)) and c.num_args():
+            out = ()
+            for k in c.children():
+                a = self._mem_cond_address(k)
+                if a is None:
+                    return None
+                out += a
+            return out
+        return None
+
+    def _template_address(self, c: z3.BoolRef) -> tuple | None:
+        """(a,) if c is one of Inputs.mem_templates' conditions at the address a (one of c's subterms), as a read
+        of that lambda memory at a leaves it once simplified; else None."""
+        seen, todo, cands = set(), [c], []
+        while todo:
+            x = todo.pop()
+            if x.get_id() in seen or len(seen) > 200:
+                continue
+            seen.add(x.get_id())
+            if z3.is_bv(x) and x.size() == self.inputs.sp0.size() and not z3.is_bv_value(x):
+                cands.append(x)
+            todo.extend(x.children())
+        want = _ac_key(c)
+        for x in cands:
+            for var, tmpl in self.inputs.mem_templates:
+                if _ac_key(simplify(z3.substitute(tmpl, (var, x)))) == want:
+                    return (x,)
+        return None
+
+    def _launders(self, idx: z3.BitVecRef) -> bool:
+        """Whether a read at idx, an address computed from the entry stack pointer, gives a value computed from
+        the stack pointer too: unless idx is the stack pointer (or the stack pointer rounded down to an
+        alignment, a realigned frame) plus an offset not computed from it, a read of the stack itself, which
+        gives what the memory holds (A6). An original can rebuild a frame address byte by byte through a
+        256-byte identity table, read-only or filled in by other code (red team 2 X1): with such reads taken for
+        leaves, A6 put "outside the stack window" on that address, which is its own slot, the original's path
+        became impossible, and any rewrite was PROVEN."""
+        hit = self._launder_cache.get(idx.get_id())
+        if hit is None:
+            out = self._carries_sp(idx) and all(self._carries_sp(simplify(idx - base))
+                                                for base in _realigned(self.inputs.sp0))
+            hit = self._launder_cache[idx.get_id()] = (idx, out)     # idx kept alive: its id stays unique
+        return hit[1]
 
     def _assume_outside_frame(self, st: State, addr: z3.BitVecRef, n: int = 1) -> None:
         """Assumption A6: an address not computed from the entry stack pointer (a pointer argument, a
@@ -3010,6 +3181,7 @@ class Executor:
         if self.arch.call_pushes_return:
             sp0 = self.inputs.sp0
             c = z3.And(c, z3.Not(z3.And(z3.UGE(addr, sp0), z3.ULT(addr, sp0 + self.arch.pointer_bytes))))
+        self.a6_conds[c.get_id()] = c       # equiv._a6_vacuous: a path A6 alone makes impossible is refused
         st.cond.append(c)
 
     def _readonly_store(self, st: State, addr: z3.BitVecRef, n: int) -> None:

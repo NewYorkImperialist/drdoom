@@ -179,9 +179,11 @@ class _SplitInputs:
         if called:
             inside = z3.Or(inside, base.in_stack_window(a))
         expr = z3.If(inside, z3.Select(self.window, a), z3.Select(base.mem0, a))
+        self.mem_templates = [(a, inside)]      # (Executor._picks_only: where a read lands, not what it holds)
         if called and args is not None:
             rel = a - (self.sp0 - depth)
             expr = z3.If(args(rel), z3.Select(base.mem0, base.sp0 - depth + rel), expr)
+            self.mem_templates.append((a, args(rel)))
         self.mem0 = z3.Lambda([a], expr)
 
     def in_stack_window(self, a: z3.BitVecRef) -> z3.BoolRef:

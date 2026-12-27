@@ -60,7 +60,22 @@ A proof is only as good as what it rests on. DrDoom assumes:
 - Pointer arguments do not point into the callee's own stack frame, or (on x86-64)
   at the return address its call pushed. The same holds for every address the
   function did not compute from its own stack pointer: pointers loaded from memory
-  or returned by callees, plus any offset from them. No byte of the original's
+  or returned by callees, plus any offset from them. A value counts as computed from
+  the stack pointer if it depends on it in any way, including through a read whose
+  address depends on it other than as the stack pointer plus an offset (a table
+  lookup indexed by bits of a stack address) and through a choice made on it (a
+  conditional move per bit); "loaded from memory" means a pointer the memory holds,
+  not one the function rebuilds from what it reads. A choice made by an equality
+  test of the stack pointer plus an offset against an address not computed from it
+  (the memory model's "is this load at that stored slot?") does not count: it says
+  only whether that address is a stack address, which is the pointer plus an offset
+  this assumption is about. Nor does a branch on the stack pointer itself: a function
+  that tests whether its stack sits at a fixed address (possible only without address
+  randomization) and then reaches its own frame through an address it computed
+  without the stack pointer is outside what the proof covers. A proof is refused
+  when this assumption alone makes a whole path of the original impossible, which
+  catches that case when the whole path depends on it, but not when only some
+  inputs of a path do. No byte of the original's
   accesses through such an address lands there. (No real caller can hand a
   function a pointer into a stack frame that does not exist yet.) An argument
   register counts as a pointer argument here only if the original reads it: tests
