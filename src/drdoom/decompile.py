@@ -52,7 +52,8 @@ def _timeout_message(what: str, limit: float) -> str:
 #    in a run whose first candidate failed (gap G19).
 # 4: _fill_gaps also makes functions whose code Ghidra disassembled outside any function: code reached through a
 #    pointer, and code that runs into a switch's case blocks found through an address table (gap G20).
-ANALYSIS_VERSION = 4
+# 5: _recover_jump_tables keeps out of a body the cases that are not its function's own (G18-M1).
+ANALYSIS_VERSION = 5
 PROJECT_NAME = "drdoom"
 _DONE_OPTION = "drdoom.analysis"          # program-info option written once analysis has been saved
 _MASK64 = (1 << 64) - 1
@@ -505,8 +506,8 @@ def _is_subroutine(program, pd, a, existing: bool, exec_set, monitor, created: l
     return False
 
 
-def _computed_jump_tables(program) -> set[int]:
-    """The code addresses stored in the pointer tables that computed jumps index (`jmp [table + rcx*8]`): a
+def _jump_table_slots(program) -> dict[int, int]:
+    """{slot address: code address} for the pointer tables that computed jumps index (`jmp [table + rcx*8]`): a
     switch's case blocks, even where Ghidra could not bound the table (no range check before the jump). Each
     table is read from the address the jump refers to, a pointer at a time, while the pointers land in code."""
     listing = program.getListing()
@@ -514,8 +515,8 @@ def _computed_jump_tables(program) -> set[int]:
     exec_set = _executable_set(program)
     size = int(program.getDefaultPointerSize())
     if size not in (4, 8):
-        return set()
-    out: set[int] = set()
+        return {}
+    out: dict[int, int] = {}
     for ins in listing.getInstructions(exec_set, True):
         ft = ins.getFlowType()
         if not ft.isJump() or not ft.isComputed():
@@ -534,12 +535,17 @@ def _computed_jump_tables(program) -> set[int]:
                     break
                 if not exec_set.contains(target):
                     break
-                out.add(v)
+                out[_u(t)] = v
                 try:
                     t = t.add(size)
                 except Exception:
                     break
     return out
+
+
+def _computed_jump_tables(program) -> set[int]:
+    """The code addresses in the tables computed jumps index (`_jump_table_slots`)."""
+    return set(_jump_table_slots(program).values())
 
 
 def _orphan_entries(program) -> list:
@@ -683,13 +689,68 @@ def _fill_gaps(program, monitor, mgr) -> list:
     return [a for a in created if fm.getFunctionAt(a) is not None]
 
 
+def _case_like(program, a, slots) -> bool:
+    """Whether `a` is reached only the way a switch's case is: jumps, and pointers in a table a computed jump
+    indexes (`slots`). No call, no other pointer to it."""
+    rs = list(program.getReferenceManager().getReferencesTo(a))
+    for r in rs:
+        rt = r.getReferenceType()
+        if rt.isFlow():
+            if not rt.isJump() or rt.isCall():
+                return False
+        elif _u(r.getFromAddress()) not in slots:
+            return False
+    return bool(rs)
+
+
+def _span_end(program, f, slots, created=()):
+    """Where the code that can be f's own ends: the entry of the next function after f's entry, or the end of its
+    memory block. Functions `_fill_gaps` made (`created`) that are reached only as cases are (`_case_like`: case
+    blocks it took for functions, which get folded back) don't count."""
+    fm = program.getFunctionManager()
+    entry = f.getEntryPoint()
+    made = {_u(c) for c in created}
+    for g in fm.getFunctions(entry.next(), True):
+        e = g.getEntryPoint()
+        if g.isExternal() or (_u(e) in made and _case_like(program, e, slots)):
+            continue
+        return _u(e)
+    block = program.getMemory().getBlock(entry)
+    return _u(block.getEnd()) + 1 if block is not None else _MASK64
+
+
+def _pointed_to_from_data(program, t, slots, exclude=()) -> bool:
+    """Whether a pointer in data refers to `t`: a function called through a table of callbacks. Pointers in the
+    tables computed jumps index (`slots`, from `_jump_table_slots`, and the [lo, hi) ranges in `exclude`, the tables
+    the decompiler read for a switch) don't count: those are a switch's cases."""
+    listing = program.getListing()
+    for r in program.getReferenceManager().getReferencesTo(t):
+        if r.getReferenceType().isFlow():
+            continue
+        src = r.getFromAddress()
+        if not src.isMemoryAddress() or listing.getInstructionContaining(src) is not None or _u(src) in slots:
+            continue
+        if not any(lo <= _u(src) < hi for lo, hi in exclude):
+            return True
+    return False
+
+
+def _foreign(program, f, t, span_end, slots, exclude=()) -> bool:
+    """Whether a computed jump's target `t` in f is not f's to take in: outside [f's entry, `span_end`), or the
+    address of a function the program also calls through a pointer in data (G18-M1)."""
+    return not (_u(f.getEntryPoint()) <= _u(t) < span_end) or _pointed_to_from_data(program, t, slots, exclude)
+
+
 def _fold_jump_only_functions(program, entries, monitor) -> int:
     """Remove functions (that we created) whose only references are jumps from a single other function,
-    and regrow that function's body over the freed blocks. Returns how many were removed."""
+    and regrow that function's body over the freed blocks. A function outside the span the other one can own
+    (`_span_end`: before its entry, or past the next function) stays a function: it is not a block of that one, and
+    folding it would hide it from the unlisted-code report. Returns how many were removed."""
     from ghidra.app.cmd.function import CreateFunctionCmd
     fm = program.getFunctionManager()
     refs = program.getReferenceManager()
     removed = 0
+    slots = None
     for a in entries:
         f = fm.getFunctionAt(a)
         if f is None:
@@ -705,6 +766,10 @@ def _fold_jump_only_functions(program, entries, monitor) -> int:
         if not ok or len(owners) != 1:
             continue
         owner = fm.getFunctionContaining(next(iter(refs.getReferencesTo(a))).getFromAddress())
+        if slots is None:
+            slots = _jump_table_slots(program)
+        if not (_u(owner.getEntryPoint()) < _u(a) < _span_end(program, owner, slots, created=entries)):
+            continue
         fm.removeFunction(a)
         CreateFunctionCmd.fixupFunctionBody(program, owner, monitor)
         removed += 1
@@ -726,19 +791,78 @@ def _switch_labelled(program, ins) -> bool:
     return False
 
 
-def _jumps_outside(program, ins, f) -> list[int]:
-    """Targets of the jump's computed-jump references that are code outside f's body and not a function."""
+def _jumps_outside(program, ins, f, slots, created=()) -> list[int]:
+    """Targets of the jump's computed-jump references that are code outside f's body and outside every function,
+    and that f may take in (not `_foreign`). A reference into another function is one Ghidra got wrong (G18-L3):
+    regrowing f over it changes nothing."""
     body = f.getBody()
     fm = program.getFunctionManager()
     listing = program.getListing()
     out = []
+    end = None
     for r in ins.getReferencesFrom():
         rt = r.getReferenceType()
         to = r.getToAddress()
         if rt.isFlow() and rt.isComputed() and not rt.isCall() and not body.contains(to) \
-                and fm.getFunctionAt(to) is None and listing.getInstructionAt(to) is not None:
-            out.append(_u(to))
+                and fm.getFunctionContaining(to) is None and listing.getInstructionAt(to) is not None:
+            end = _span_end(program, f, slots, created=created) if end is None else end
+            if not _foreign(program, f, to, end, slots):
+                out.append(_u(to))
     return out
+
+
+def _table_ranges(table) -> list[tuple[int, int]]:
+    """[lo, hi) of each table of addresses or offsets the decompiler read for this switch."""
+    out = []
+    try:
+        for lt in table.getLoadTables() or []:
+            lo = _u(lt.getAddress())
+            out.append((lo, lo + int(lt.getSize()) * int(lt.getNum())))
+    except Exception:   # noqa: BLE001 - an older Ghidra without load tables: no range to leave out
+        pass
+    return out
+
+
+def _keep_foreign_cases(program, f, tables, created, slots, monitor) -> int:
+    """After DecompilerSwitchAnalysisCmd completed `tables` in f: keep out of f's body each case that is not f's to
+    take in (`_foreign`; G18-M1). The command disassembles every case and regrows the body over any that is not a
+    function, so a table entry into another function's code, or to a function the program also calls through a
+    pointer, made that code part of f: it was never offered as a function, and the unlisted-code report lost it.
+    A case the program points to from data becomes a function of its own (the jump is then a tail call, as the
+    prover took it before); any other is dropped from the jump's references, so it stays unlisted code. Then f's
+    body is regrown. Returns how many cases were kept out."""
+    from ghidra.app.cmd.function import CreateFunctionCmd
+    listing = program.getListing()
+    fm = program.getFunctionManager()
+    rm = program.getReferenceManager()
+    end = _span_end(program, f, slots, created=created)
+    kept = 0
+    for table in tables:
+        ins = listing.getInstructionAt(table.getSwitchAddress())
+        exclude = _table_ranges(table)
+        for c in {_u(a): a for a in table.getCases()}.values():
+            if fm.getFunctionAt(c) is not None or not _foreign(program, f, c, end, slots, exclude):
+                continue
+            if listing.getInstructionAt(c) is not None and _pointed_to_from_data(program, c, slots, exclude):
+                if fm.getFunctionContaining(c) is not None and not fm.getFunctionContaining(c).equals(f):
+                    pass                                # inside another function: leave that one alone
+                else:
+                    CreateFunctionCmd(c).applyTo(program, monitor)
+                if fm.getFunctionAt(c) is not None:
+                    kept += 1
+                    log.info("kept the case at %#x of the switch at %#x out of %s: a function of its own", _u(c),
+                             _u(table.getSwitchAddress()), f.getName())
+                    continue
+            if ins is not None:
+                for r in ins.getReferencesFrom():
+                    if r.getToAddress().equals(c) and r.getReferenceType().isFlow():
+                        rm.delete(r)
+            kept += 1
+            log.info("kept the case at %#x of the switch at %#x out of %s: outside the code it can own", _u(c),
+                     _u(table.getSwitchAddress()), f.getName())
+    if kept:
+        CreateFunctionCmd.fixupFunctionBody(program, f, monitor)
+    return kept
 
 
 def _recover_jump_tables(program, monitor, mgr, created, timeout: int = 60) -> int:
@@ -759,6 +883,12 @@ def _recover_jump_tables(program, monitor, mgr, created, timeout: int = 60) -> i
     no table) gets its function's body regrown the same way. Repeats while the new code has computed jumps not
     tried yet. Returns how many tables were completed plus how many bodies were regrown.
 
+    A case that is not the function's own stays out of its body (G18-M1): one outside the span from its entry to
+    the next function's, or the address of a function the program also calls through a pointer in data. The
+    second becomes a function of its own, the first stays unlisted code (`_keep_foreign_cases`); neither is a
+    target to regrow over, nor folded in (`_jumps_outside`, `_fold_jump_only_functions`). The prover then takes
+    the jump there for a tail call, as before.
+
     This only decides which of the original's bytes count as the function. The prover still reads the table
     from the image and follows each target under the path condition, so a wrong table costs completeness, not
     soundness."""
@@ -774,6 +904,7 @@ def _recover_jump_tables(program, monitor, mgr, created, timeout: int = 60) -> i
         while not monitor.isCancelled():
             todo: dict[int, object] = {}
             regrow: dict[int, object] = {}
+            slots = _jump_table_slots(program)
             for ins in listing.getInstructions(_executable_set(program), True):
                 ft = ins.getFlowType()
                 if not (ft.isJump() and ft.isComputed()) or ft.isCall():
@@ -781,7 +912,7 @@ def _recover_jump_tables(program, monitor, mgr, created, timeout: int = 60) -> i
                 f = fm.getFunctionContaining(ins.getAddress())
                 if f is None:               # orphan code: tried once a function's body takes it in
                     continue
-                for t in _jumps_outside(program, ins, f):
+                for t in _jumps_outside(program, ins, f, slots, created):
                     if t not in grown:
                         grown.add(t)
                         regrow.setdefault(_u(f.getEntryPoint()), f)
@@ -818,6 +949,7 @@ def _recover_jump_tables(program, monitor, mgr, created, timeout: int = 60) -> i
                 if not missing:
                     continue
                 cmd.applyTo(program, monitor)
+                _keep_foreign_cases(program, f, missing, created, slots, monitor)
                 fixed += len(missing)
                 for table in missing:
                     log.info("recovered the jump table at %#x in %s (%d cases)", _u(table.getSwitchAddress()),
