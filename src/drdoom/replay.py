@@ -184,6 +184,13 @@ class Run:
     tail: bool = False
     # The run ended at a call to a callee that never returns (never_returns): the last event.
     noreturn: bool = False
+    # {call index: the address it returns to} (the return address the call left; verify.Pair._mark_calls).
+    call_back: dict[int, int] = field(default_factory=dict)
+    # {call index: argument registers the C's pointer type declares} at the recompiled code's calls through a
+    # pointer (verify.Pair._mark_calls; coverage gap G16): _events_skipped leaves the registers past them out.
+    site_regs: dict[int, int] = field(default_factory=dict)
+    # The calls of the original that went through a pointer (verify.Pair._mark_calls): _stack_arg_diffs.
+    indirect_calls: set[int] = field(default_factory=set)
     # The first address the run reached that the prover refuses to take for a callee (execute's `refused`), and
     # why: the run modelled it as one all the same.
     refused: str | None = None
@@ -1181,6 +1188,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         back = mu_.reg_read(ids[arch.link_reg]) if arch.name == "aarch64" else \
             int.from_bytes(mu_.mem_read(sp_now, 8), "little")
         run.tail = sp_now == sp0 and back == ret_target
+        run.call_back[kk] = back
         if sig is None or sig.variadic:
             run.origins[kk] = tuple(origin(n, f) for n, f in zip(arch.arg_regs, full))
             if x86:
@@ -2380,10 +2388,11 @@ def _stack_arg_diffs(arch: Arch, sig: Signature, a: Run, b: Run, left_out: list 
     left_out (skips_that_mattered: SKIP_STACK). Not when both versions' callee saw the frame (compared there).
     A slot the rewrite's run didn't read (no stack_need) is a difference, never agreement. `a` is the original.
 
-    At a call whose callee has no Signature at all (through a function pointer: random testing knows no type for
-    it), nothing declares a stack argument, and the run of slots the original stored is as likely its own locals
-    as arguments (coverage gap G11: OpenSSL's tls1_process_heartbeat was shown a COUNTEREXAMPLE on "call 0 stack
-    argument 3", a local, at its seven-argument msg_callback call). A COUNTEREXAMPLE never rests on such a slot:
+    At a call the original makes through a function pointer (Run.indirect_calls) to a callee with no Signature
+    (random testing knows no type for it), nothing declares a stack argument, and the run of slots the original
+    stored is as likely its own locals as arguments (coverage gap G11: OpenSSL's tls1_process_heartbeat was shown
+    a COUNTEREXAMPLE on "call 0 stack argument 3", a local, at its seven-argument msg_callback call; a direct
+    call keeps the comparison). A COUNTEREXAMPLE never rests on such a slot:
     one that differs is left out under SKIP_PTR_STACK, whose label a TESTED verdict then carries (and the C's
     own stack arguments through a pointer make random testing blind anyway: verify.float_layout, review E4).
     The prover still compares them (A11): it never says PROVEN with them left out."""
@@ -2395,7 +2404,7 @@ def _stack_arg_diffs(arch: Arch, sig: Signature, a: Run, b: Run, left_out: list 
             continue
         full = sa.full or (sb is not None and sb.full) or sa.last == SET or \
             (sa.last == ENTRY and (sig.variadic or len(sig.arg_bytes) >= nregs))
-        untyped = not sa.typed and not sa.full and not (sb is not None and sb.full)
+        untyped = kk in a.indirect_calls and not sa.typed and not sa.full and not (sb is not None and sb.full)
         for slot, mask in sorted(sa.stored.items()):
             va = sa.mem[slot] & mask
             vb = sb.mem[slot] & mask if sb is not None and slot in sb.mem else None
@@ -2433,10 +2442,11 @@ SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_UNSET, SKIP_NAN = "clobber", "ret2", "
 SKIP_VARARGS = "varargs"
 SKIP_STACK = "stack"
 SKIP_PTR_STACK = "pointer stack"
+SKIP_SITE = "site"
 SKIP_FPFLAGS = "fpflags"
 SKIP_X8, SKIP_X8_ENTRY = "x8", "x8 entry"
-SKIP_ORDER = (SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_VARARGS, SKIP_STACK, SKIP_PTR_STACK, SKIP_X8, SKIP_X8_ENTRY,
-              SKIP_FPFLAGS, SKIP_UNSET, SKIP_NAN)
+SKIP_ORDER = (SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_VARARGS, SKIP_SITE, SKIP_STACK, SKIP_PTR_STACK, SKIP_X8,
+              SKIP_X8_ENTRY, SKIP_FPFLAGS, SKIP_UNSET, SKIP_NAN)
 
 
 def _x8_pairs(a: Run, b: Run):
@@ -2523,6 +2533,7 @@ def _events_skipped(sig: Signature, a: Run, b: Run, ea: list, eb: list,
             continue
         ob = b.origins.get(k)
         fixed = a.var_fixed.get(k)
+        site = b.site_regs.get(k) if fixed is None else None
         xa, xb = list(ea[k][1]), list(eb[k][1])
         for i, o in enumerate(oa[:len(xa)]):
             if isinstance(xa[i], tuple) or isinstance(xb[i], tuple):
@@ -2530,6 +2541,8 @@ def _events_skipped(sig: Signature, a: Run, b: Run, ea: list, eb: list,
             if fixed is not None and i < fixed:
                 continue                        # a variadic callee's named parameter: compared
             why = _skip_reason(sig, i, o, ob[i] if ob is not None and i < len(ob) else None)
+            if why is None and site is not None and i >= site:
+                why = SKIP_SITE     # past the parameters of the C's pointer type, as the prover reads the call
             if why is not None:
                 if differed is not None and xa[i] != xb[i]:
                     differed.add(why)

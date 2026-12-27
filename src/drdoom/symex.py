@@ -2504,7 +2504,10 @@ class Executor:
                 self.pointer_calls.append((tuple(st.cond), *ro))
         noreturn = noreturn_tail or self._ends_here(t, jump=False)
         csig = self._callee_sig(t)
-        site = site if csig is None else None
+        # A call-site type is for a call through a pointer: not when the callee has a signature of its own, nor
+        # when the target is a known constant (an indirect instruction to a fixed address, such as a call through
+        # an address table, is no call through the C's function pointer; coverage gap G16).
+        site = site if csig is None and not z3.is_bv_value(t) else None
         args = self._call_args(st, target, site)
         origin, clobbered_by, var_origin = self._reg_origins(st, csig or site)
         x8, x8_declared, x8_origin, x8_by = self._sret_ptr(st, csig or site)

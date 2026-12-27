@@ -21,12 +21,16 @@ from tests.test_stack_arguments import IND_A, IND_B, IND_BAD
 T = 0x5000
 
 
-def _runs(typed: bool, last: str = SET, full: bool = False, va: int = 1, vb: int = 0x1000000BD391):
+def _runs(typed: bool, last: str = SET, full: bool = False, va: int = 1, vb: int = 0x1000000BD391,
+          pointer: bool = True):
     def run(v: int) -> replay.Run:
         r = replay.Run({}, {}, events=[(T, (1, 2, 3, 4, 5, 6))])
         r.stack_args = {0: replay.StackArgs({3: (1 << 64) - 1}, {3: v}, last, full, typed=typed)}
         return r
-    return run(va), run(vb)
+    a = run(va)
+    if pointer:
+        a.indirect_calls = {0}          # the original made call 0 through a pointer (verify.Pair._mark_calls)
+    return a, run(vb)
 
 
 def test_an_untyped_callee_slot_that_differs_is_left_out_with_its_label():
@@ -44,6 +48,16 @@ def test_a_typed_callee_slot_that_differs_is_still_a_difference():
     assert out == ["call 0 stack argument 3 (undeclared): original 0x1, recovered 0x1000000bd391"], out
     a, b = _runs(typed=True, full=True, last=CLOBBER)     # the signature itself takes stack arguments
     assert replay._stack_arg_diffs(X86_64, S(8, [8]), a, b, [])
+
+
+def test_an_untyped_slot_at_a_direct_call_is_still_a_difference():
+    """Guard: a direct call to a callee with no Signature (a helper declared without a prototype, or none given)
+    keeps the comparison; only calls the original made through a pointer leave the slot out."""
+    a, b = _runs(typed=False, pointer=False)
+    left: list[str] = []
+    out = replay._stack_arg_diffs(X86_64, S(8, [8]), a, b, left)
+    assert out == ["call 0 stack argument 3 (undeclared): original 0x1, recovered 0x1000000bd391"], out
+    assert replay.SKIP_PTR_STACK not in left
 
 
 def test_an_untyped_slot_with_the_last_register_unset_keeps_the_stack_label():

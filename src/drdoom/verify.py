@@ -139,13 +139,23 @@ class ReplayReport:
 
 def indirect_call_sites(arch: Arch, code: bytes, base: int) -> list[int]:
     """The addresses of the calls through a pointer (CALLIND) in `code` at `base`, by a linear sweep. One the sweep
-    misses gets no call-site type: its stack slots are then compared as the original stored them (A11)."""
+    misses gets no call-site type: its arguments are then compared as they would be without one."""
+    return [a for a, _ in _indirect_calls(arch, code, base)]
+
+
+def indirect_call_returns(arch: Arch, code: bytes, base: int) -> set[int]:
+    """The return addresses of those calls (the address after each instruction): how random testing tells them
+    apart (replay.Run.call_back)."""
+    return {a + n for a, n in _indirect_calls(arch, code, base)}
+
+
+def _indirect_calls(arch: Arch, code: bytes, base: int) -> list[tuple[int, int]]:
     prog, out, a = symex.Program(arch, code, base), [], base
     try:
         while a < base + len(code):
             insn = prog.insn(a)
             if any(o.opcode == pypcode.OpCode.CALLIND for o in insn.ops):
-                out.append(a)
+                out.append((a, insn.length))
             a += insn.length
     except Exception:  # noqa: BLE001 - bytes the lifter can't decode end the sweep (fewer types, never more)
         pass
@@ -915,6 +925,7 @@ class Pair:
         ra = replay.execute(self.arch, self.segments, self.entry, sc, callees, targets, **kw)
         rb = replay.execute(self.arch, self.segments, self.rec.base, sc, callees, targets, **kw,
                             side="recompiled", stack_need=replay.stack_need_of(ra))
+        self._mark_calls(ra, rb)
         # One version returned and the other ran out of steps: often only a speed difference (a
         # vectorized original against a plain loop, a recursion deeper than RECURSIVE_STEPS). Give the slow
         # one far more steps before calling it a difference; one that still doesn't return is reported (it
@@ -935,10 +946,26 @@ class Pair:
             else:
                 rb = replay.execute(self.arch, self.segments, self.rec.base, sc, callees, targets, **budget,
                                     side="recompiled", stack_need=replay.stack_need_of(ra))
+        self._mark_calls(ra, rb)
         if self._too_deep(ra, rb):
             for r in (ra, rb):
                 r.emulator_limit, r.limit_kind = LIMIT_RECURSION, LIMIT_RECURSION
         return ra, rb
+
+    def _mark_calls(self, ra: replay.Run, rb: replay.Run) -> None:
+        """ra.indirect_calls: the original's calls through a pointer (each returned to the address after one of
+        its indirect call instructions; replay._stack_arg_diffs). rb.site_regs: at each call the recompiled code
+        made through a pointer, the argument registers the C's pointer type declares, as the prover reads them
+        (site_sig, coverage gap G16). replay leaves the rest out under the label "site"."""
+        if self._orig_returns is None:
+            self._orig_returns = indirect_call_returns(self.arch, self.code, self.entry)
+        ra.indirect_calls = {k for k, back in ra.call_back.items() if back in self._orig_returns}
+        if self.site_sig is None or self.site_sig.variadic:
+            return
+        if self._site_returns is None:
+            self._site_returns = indirect_call_returns(self.arch, self.rec.code, self.rec.base)
+        n = min(len(self.site_sig.arg_bytes), len(self.arch.arg_regs))
+        rb.site_regs = {k: n for k, back in rb.call_back.items() if back in self._site_returns}
 
     def _run_u3(self, sc: replay.Scenario, count_visits: bool = False
                 ) -> tuple[list[str], replay.Run, replay.Run, set[str]]:
@@ -1037,6 +1064,8 @@ class Pair:
     # (float_blind). None / "" for most functions.
     site_sig: Signature | None = None
     site_blind: str = ""
+    _site_returns: set[int] | None = None       # indirect_call_returns of the recompiled code (_mark_calls)
+    _orig_returns: set[int] | None = None       # and of the original (_mark_calls)
 
     @property
     def float_blind(self) -> str:
@@ -1079,7 +1108,7 @@ class Pair:
         text = equiv._relaxation_labels(self.arch, self.sig)
         return {**{k: text[k] for k in (replay.SKIP_CLOBBER, replay.SKIP_RET2, replay.SKIP_ENTRY,
                                         replay.SKIP_VARARGS, replay.SKIP_STACK, replay.SKIP_X8,
-                                        replay.SKIP_X8_ENTRY, replay.SKIP_FPFLAGS)},
+                                        replay.SKIP_X8_ENTRY, replay.SKIP_FPFLAGS, replay.SKIP_SITE)},
                 **SKIP_LABELS}
 
     def fuzz(self, runs: int = 200, seed: str | None = None) -> FuzzReport:

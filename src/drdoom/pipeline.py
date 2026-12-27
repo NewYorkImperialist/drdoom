@@ -807,9 +807,9 @@ class Plan:
     # callee -> its float/double arguments, (vector register index, declared bytes): the strict pass compares
     # the whole 16-byte register (the declaration may be too narrow: a double declared float).
     fnarrow: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
-    # The function-pointer type of the C's calls through a pointer, when some pass arguments on the stack and all
-    # have this one type (make_plan): the prover reads every indirect call of the recovered code by it
-    # (verify.Pair.site_sig, equiv.check's site_sigs). None otherwise.
+    # The function-pointer type of the C's calls through a pointer, when they all have this one type (make_plan):
+    # the prover reads every indirect call of the recovered code by it (verify.Pair.site_sig, equiv.check's
+    # site_sigs), and so does random testing (verify.Pair._mark_calls). None otherwise.
     site: Signature | None = None
 
 
@@ -910,13 +910,13 @@ def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[st
             sites.setdefault(pinned[c.callee], []).append(s)
         if c.indirect:
             indirect.append((s, why))
-    # Calls through a function pointer with stack arguments (coverage gap G13): the prover compares them when it
-    # knows the pointer's type at the call instruction. The IR doesn't say which instruction is which call, so
-    # the type is given to every indirect call of the recovered code, only when all of them have this one type
-    # and nothing else about them is refused. Not trusted: what the type leaves out is labelled "site".
+    # Calls through a function pointer: the prover reads them by the pointer's type when it knows it at the call
+    # instruction (coverage gaps G13, stack arguments, and G16, argument registers past the type's parameters,
+    # where the original may leave junk). The IR doesn't say which instruction is which call, so the type is
+    # given to every indirect call of the recovered code, only when all of them have this one type and nothing
+    # else about them is refused. Not trusted: what the type leaves out is labelled "site".
     site = None
-    if any(abi_facts.POINTER_STACK in why for _, why in indirect) and \
-            all(s == indirect[0][0] and set(why) <= {abi_facts.POINTER_STACK} for s, why in indirect) and \
+    if indirect and all(s == indirect[0][0] and set(why) <= {abi_facts.POINTER_STACK} for s, why in indirect) and \
             not indirect[0][0].variadic:
         site = indirect[0][0]
         reasons = [r for r in reasons if r != abi_facts.POINTER_STACK]
@@ -1106,7 +1106,8 @@ def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Rec
         p.self_sig = plan.sig       # recursive calls: the declared widths, which equiv checks (A15)
         if plan.site is not None:
             p.site_sig = plan.site
-            p.site_blind = SITE_BLIND
+            if len(plan.site.arg_bytes) > len(ctx.image.arch.arg_regs):
+                p.site_blind = SITE_BLIND   # its stack arguments: random testing reads none by the type
         return p
 
     def attempt(relaxed: set, strict: frozenset = frozenset()) -> tuple[verify.Pair, equiv.Result]:
