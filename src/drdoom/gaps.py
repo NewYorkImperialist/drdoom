@@ -39,7 +39,9 @@ class Gap:
 
 def exec_sections(path: Path) -> list[tuple[int, int]]:
     """[start, end) of every section that holds instructions (ELF SHF_EXECINSTR, Mach-O instruction
-    sections), from the file's own section table."""
+    sections), from the file's own section table. An ELF file with no section table (`llvm-objcopy
+    --strip-sections`, sstrip) gives its executable PT_LOAD segments instead, so code no function covers is still
+    reported."""
     import lief
     b = lief.parse(str(path))
     out: list[tuple[int, int]] = []
@@ -47,6 +49,11 @@ def exec_sections(path: Path) -> list[tuple[int, int]]:
         for s in b.sections:
             if s.has(lief.ELF.Section.FLAGS.EXECINSTR) and s.type != lief.ELF.Section.TYPE.NOBITS and s.size:
                 out.append((s.virtual_address, s.virtual_address + s.size))
+        if not any(s.type != lief.ELF.Section.TYPE.SHT_NULL_ for s in b.sections):
+            for seg in b.segments:
+                if seg.type == lief.ELF.Segment.TYPE.LOAD and seg.has(lief.ELF.Segment.FLAGS.X) \
+                        and seg.physical_size:
+                    out.append((seg.virtual_address, seg.virtual_address + seg.physical_size))
     elif isinstance(b, lief.MachO.Binary):
         instr = (lief.MachO.Section.FLAGS.PURE_INSTRUCTIONS, lief.MachO.Section.FLAGS.SOME_INSTRUCTIONS)
         for s in b.sections:
@@ -147,6 +154,31 @@ def find_gaps(read, arch: str, sections: list[tuple[int, int]],
             if pos >= s_hi:
                 break
     return gaps
+
+
+def warning(gaps: list[Gap]) -> str:
+    """One line for the CLI when the code sections hold unlisted code (what `summary` says in drdoom_open, short),
+    else ""."""
+    code = [g for g in gaps if not g.padding]
+    if not code:
+        return ""
+    at = ", ".join(f"{g.start:#x}-{g.end:#x}" for g in code[:3]) + (", ..." if len(code) > 3 else "")
+    return (f"the code sections hold {len(code)} run{'s' if len(code) != 1 else ''} of unlisted code "
+            f"({_bytes(sum(g.size for g in code))} in all, at {at}). Ghidra found no function there, so the "
+            "results don't cover that code.")
+
+
+def unlisted(path: Path, image, funcs) -> list[Gap]:
+    """The runs of unlisted code (not padding) in `path`'s code sections, outside every body in `funcs`
+    ({entry: DecompiledFunction}); [] when the file's code sections can't be read."""
+    try:
+        sections = exec_sections(path)
+    except Exception:  # noqa: BLE001 - lief raises many kinds; no section table, no gap report
+        return []
+    if not sections:
+        return []
+    bodies = [r for f in funcs.values() for r in f.body]
+    return [g for g in find_gaps(image.read, image.arch.name, sections, bodies) if not g.padding]
 
 
 def _bytes(n: int) -> str:

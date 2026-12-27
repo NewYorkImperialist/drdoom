@@ -24,6 +24,10 @@ def z3_answers(path: Path, timeout_ms: int | None = None) -> list[str]:
     if timeout_ms is not None:
         text = f"(set-option :timeout {timeout_ms})\n" + text
     out = z3.Z3_eval_smtlib2_string(ctx.ref(), text)
+    if timeout_ms is not None:
+        # z3 keeps (set-option :timeout) as a global parameter, so it would also cut short every later file's
+        # check in this process (new contexts included): set it back to z3's default (no timeout).
+        z3.set_param("timeout", 4294967295)
     return [ln.strip() for ln in out.splitlines() if ln.strip() in ("sat", "unsat", "unknown")]
 
 
@@ -38,7 +42,7 @@ def test_example_rechecks(d: Path):
     doc = json.loads((d / "verdict.json").read_text())
     for name in doc["files"]:
         assert (d / name).is_file(), f"{d.name}: verdict.json lists {name}, which is missing"
-    stem = doc["function"]
+    stem = doc.get("name", doc["function"])     # the recovered C's name, when it differs (examples/deobf)
     if doc["verdict"] == "COUNTEREXAMPLE":
         assert z3_answers(d / f"{stem}.query.smt2") == ["sat"]
         assert doc["replay"], "a counterexample example must replay"

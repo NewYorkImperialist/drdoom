@@ -109,8 +109,8 @@ uv installs with `curl -LsSf https://astral.sh/uv/install.sh | sh` (restart your
 
 [`examples/`](examples/) holds four real results: two PROVEN functions (one of them, on arm64,
 under a stated assumption about its return type), a BOUNDED loop and a COUNTEREXAMPLE, each with
-its recovered C and certificate files. Checking them needs only z3, which
-uvx fetches:
+its recovered C and certificate files, plus the [backdoor](examples/backdoor/) demo. Checking them
+needs only z3, which uvx fetches:
 
 ```sh
 git clone https://github.com/NewYorkImperialist/drdoom.git
@@ -160,8 +160,10 @@ system for anything missing (every package name per system: [Install](docs/insta
 2. Start Claude Code the first time with a longer start-up timeout: `MCP_TIMEOUT=180000 claude`. The
    first start installs DrDoom's Python packages (1-2 minutes), and the first analysis of a binary
    takes about a minute. Later starts are fast.
-3. Ask Claude to decompile a binary, or run `/drdoom:prove <binary>`. If anything is missing, the
-   first call stops with a SETUP ERROR that gives the exact command to fix it.
+3. Ask Claude to decompile a binary, or run `/drdoom:prove <binary>`. If Ghidra or Java is missing, the
+   first call (`drdoom_open`) stops with a SETUP ERROR that gives the exact command to fix it; a missing
+   clang or compiler sandbox stops the first `drdoom_prove` the same way. Missing LLVM tools give no error:
+   every proof comes back UNKNOWN (see the prerequisites above).
 
 Results go to `./drdoom-out/<binary name>/`: the C, the certificates, `report.json` and `SUMMARY.md`.
 
@@ -322,6 +324,8 @@ z3 (`uvx --from z3-solver z3 ...`, or `uv run z3 ...` in a checkout). Details:
 | [`str_len`](examples/str_len/) (x86-64) | Is this strlen-like loop equal, for strings of up to 8 characters? | BOUNDED (K=8) | `z3 examples/str_len/str_len.smt2` prints `unsat` |
 | [`clamp-counterexample`](examples/clamp-counterexample/) (x86-64) | Does `<=` in place of `<` change anything? | COUNTEREXAMPLE | `z3 examples/clamp-counterexample/clamp.query.smt2` prints `sat` |
 | [`backdoor`](examples/backdoor/) (x86-64, arm64) | Does a binary match its published source? (We planted a master password in one build.) | PROVEN for the honest build; COUNTEREXAMPLE for the other, and the input is the password | `z3 examples/backdoor/shipped-x86_64/check_token.query.smt2` prints `sat` |
+| [`patchdiff`](examples/patchdiff/) (x86-64, arm64) | Did a security fix (cJSON 1.7.18, CVE-2024-31755) change these 4 chosen functions? Each is 1.7.17's source against 1.7.18's machine code: three whose source didn't change, then `cJSON_SetValuestring`, where the counterexample's input is `valuestring = NULL`, the case the fix is about. | PROVEN, PROVEN, PROVEN; COUNTEREXAMPLE | `z3 examples/patchdiff/x86_64/cJSON_SetValuestring/cJSON_SetValuestring.query.smt2` prints `sat` |
+| [`deobf`](examples/deobf/) (x86-64) | Is a short, readable rewrite equal to a scrambled function? (We scrambled four functions by hand; a Claude run that was not given the source wrote the C.) | PROVEN for Claude's C; COUNTEREXAMPLE for a believable wrong rewrite of each, including one 2,000 random test runs miss | `z3 examples/deobf/add_or_magic-wrong-x86_64/add_or_magic.query.smt2` prints `sat` |
 
 ## Benchmarks
 

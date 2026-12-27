@@ -350,6 +350,10 @@ class _Region:
     name: str                 # function name, "f+0x10" inside one, "stub for abort", "code at 0x..."
     unnamed: bool = False     # code outside every known function: `name` is drdoom's own "code at 0x..."
     stub_of: str = ""         # the import this code only jumps to: `name` is drdoom's own "stub for <import>"
+    more: tuple[tuple[int, int], ...] = ()    # the function's other body ranges [lo, hi) (BodyFunction.more)
+
+    def inside(self, t: int) -> bool:
+        return self.lo <= t < self.hi or any(lo <= t < hi for lo, hi in self.more)
 
     @property
     def label(self) -> str:
@@ -433,10 +437,20 @@ class Analysis:
         for sl in self.slots.values():
             if sl.imported and sl.name not in self.decisions:
                 self.decisions[sl.name] = self._import_decision(sl)
+        functions = list(functions)
         fs = sorted({(f.addr, f.addr + f.size, f.name) for f in functions if f.size > 0})
         self._funcs = fs
         self._starts = [f[0] for f in fs]
         self._entries = {lo: (lo, hi, name) for lo, hi, name in fs}
+        # A function's other body ranges (BodyFunction): code of that function too, so a walk follows a jump into
+        # them instead of taking it for a tail call. Only code no entry's range holds is found through them.
+        self._more: dict[int, tuple[tuple[int, int], ...]] = {}
+        for f in functions:
+            more = tuple((lo, hi) for lo, hi in getattr(f, "more", ()) if hi > lo)
+            if f.size > 0 and more and f.addr in self._entries:
+                self._more[f.addr] = tuple(sorted(set(self._more.get(f.addr, ()) + more)))
+        self._pieces = sorted((lo, hi, e) for e, more in self._more.items() for lo, hi in more)
+        self._piece_starts = [p[0] for p in self._pieces]
         self._regions: dict[int, _Region] = {}
         self._prepass: dict[int, _Walk] = {}
         self._final: dict[int, _Walk] = {}
@@ -447,14 +461,19 @@ class Analysis:
         if t in self._regions:
             return self._regions[t]
         r = None
+        j = bisect.bisect_right(self._piece_starts, t) - 1
+        owner = self._pieces[j][2] if j >= 0 and t < self._pieces[j][1] else None
         if t in self._entries:
             lo, hi, name = self._entries[t]
-            r = _Region(t, lo, hi, name)
+            r = _Region(t, lo, hi, name, more=self._more.get(t, ()))
         else:
             i = bisect.bisect_right(self._starts, t) - 1
             if i >= 0 and t < self._funcs[i][1]:
                 lo, hi, name = self._funcs[i]
-                r = _Region(t, lo, hi, f"{name}+{t - lo:#x}")
+                r = _Region(t, lo, hi, f"{name}+{t - lo:#x}", more=self._more.get(lo, ()))
+            elif owner is not None:             # in another range of a function's body
+                lo, hi, name = self._entries[owner]
+                r = _Region(t, lo, hi, f"{name}+{t - lo:#x}", more=self._more[owner])
             else:
                 seg = self.dec.segment(t)
                 if seg is not None:
@@ -496,7 +515,7 @@ class Analysis:
         stack: list[tuple[int, dict]] = [(start, {})]
 
         def jump(t: int, site: int, tail_kind: str) -> None:
-            if reg.lo <= t < reg.hi:
+            if reg.inside(t):
                 w.targets.add(t)
                 stack.append((t, {}))
                 return
@@ -517,7 +536,7 @@ class Analysis:
                 t = v[1] & _MASK64
                 if call:
                     return direct_call(t, site)
-                if reg.lo <= t < reg.hi:       # computed jump inside: its target's tracker state is unknown
+                if reg.inside(t):              # computed jump inside: its target's tracker state is unknown
                     w.blockers.append(f"indirect jump at {site:#x}")
                     return True
                 jump(t, site, "tailcall")
@@ -625,7 +644,7 @@ class Analysis:
                 todo.append(i + 1)
             if falls:
                 nxt = addr + insn.length
-                if not reg.lo <= nxt < reg.hi:
+                if not reg.inside(nxt):
                     w.blockers.append(f"the code at {addr:#x} runs past the end of {reg.label} (to {nxt:#x})")
                     continue
                 # Straight-line code keeps what the tracker knows (P-code temporaries end with their instruction);
@@ -647,7 +666,7 @@ class Analysis:
         if not self._prefilled:
             self._prefilled = True
             ranges = []
-            for lo, hi, _ in self._funcs:
+            for lo, hi, _ in self._funcs + self._pieces:
                 try:
                     ranges.append((lo, self.image.read(lo, hi - lo)))
                 except Exception:  # noqa: BLE001 - bytes the image can't give: checked when a walk decodes them
@@ -924,15 +943,32 @@ def analyze(image: binfmt.Image, functions: Iterable[binfmt.Function] | None = N
     return a
 
 
+@dataclass
+class BodyFunction(binfmt.Function):
+    """A function whose body has more code than [addr, addr + size): `more` holds its other ranges [lo, hi)."""
+    more: tuple[tuple[int, int], ...] = ()
+
+
 def functions_from_bodies(funcs: dict) -> list[binfmt.Function]:
-    """binfmt.Function records from Ghidra's function list (decompile.DecompiledFunction: entry -> body ranges):
-    the contiguous range holding each entry (a jump to another range is then a jump outside: "may return")."""
+    """Function records from Ghidra's function list (decompile.DecompiledFunction: entry -> body ranges): the
+    part of the range holding each entry from the entry on, and every other range of the body (with the part of
+    the entry's range before the entry) in `more`, merged where ranges overlap or touch. A jump into any of them
+    stays in the function; a jump anywhere else is a tail call."""
     out = []
     for entry, f in funcs.items():
-        for lo, hi in getattr(f, "body", ()) or ():
-            if lo <= entry < hi:
-                out.append(binfmt.Function(getattr(f, "name", f"sub_{entry:x}"), entry, hi - entry))
-                break
+        merged: list[list[int]] = []
+        for lo, hi in sorted((lo, hi) for lo, hi in getattr(f, "body", ()) or () if hi > lo):
+            if merged and lo <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], hi)
+            else:
+                merged.append([lo, hi])
+        head = next(((lo, hi) for lo, hi in merged if lo <= entry < hi), None)
+        if head is None:
+            continue
+        more = [(lo, hi) for lo, hi in merged if (lo, hi) != head]
+        if head[0] < entry:
+            more.append((head[0], entry))
+        out.append(BodyFunction(getattr(f, "name", f"sub_{entry:x}"), entry, head[1] - entry, tuple(sorted(more))))
     return out
 
 

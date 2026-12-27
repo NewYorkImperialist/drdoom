@@ -1,0 +1,77 @@
+# What the blind Claude run was shown for the function at 0x2011e0 of the stripped binary: the part of
+# drdoom_function's answer that comes from the binary (Ghidra 12.1.4's decompilation and disassembly),
+# regenerated from that run's saved Ghidra analysis. This is data from a binary we built, not C to run.
+# Before the G18 fix, Ghidra's function ended at 0x201223, before the jump table's case blocks, so the
+# disassembly stops at the jump. The decompilation above it shows all six states.
+
+original symbol: FUN_002011e0
+
+<callees>
+None: this function calls no other functions.
+</callees>
+
+<data_refs>
+Global data this function references (address, label, type hint).
+0x200120  PTR_LAB_00200120  pointer (8 bytes), address
+0x200150  PTR_LAB_00200150  8 bytes, read
+</data_refs>
+
+<strings>
+None.
+</strings>
+
+<ghidra_decompilation>
+
+int FUN_002011e0(int param_1,int param_2,int param_3)
+
+{
+  int iVar1;
+  char cVar2;
+  
+  iVar1 = 0;
+  cVar2 = '\a';
+  do {
+    switch(cVar2) {
+    case '\x01':
+      cVar2 = '\t';
+      iVar1 = param_1;
+      break;
+    case '\x03':
+      cVar2 = '\t';
+      iVar1 = param_2;
+      break;
+    case '\x05':
+      cVar2 = '\t';
+      iVar1 = param_3;
+      break;
+    case '\a':
+      cVar2 = (param_2 <= param_1) * '\t' + '\x03';
+      break;
+    case '\t':
+      return iVar1;
+    case '\f':
+      cVar2 = (param_3 < param_1) * '\x04' + '\x01';
+    }
+  } while( true );
+}
+</ghidra_decompilation>
+
+<disassembly>
+002011e0: XOR EAX,EAX
+002011e2: CMP EDI,EDX
+002011e4: SETG AL
+002011e7: LEA ECX,[0x1 + RAX*0x4]
+002011ee: XOR EAX,EAX
+002011f0: CMP EDI,ESI
+002011f2: SETGE AL
+002011f5: LEA R8D,[RAX + RAX*0x8]
+002011f9: ADD R8D,0x3
+002011fd: MOV R9D,0x7
+00201203: XOR EAX,EAX
+00201205: NOP dword ptr CS:[RAX + RAX*0x1]
+00201210: MOV R10D,R9D
+00201213: DEC R10D
+00201216: CMP R10D,0xb
+0020121a: JA 0x00201210
+0020121c: JMP qword ptr [0x200120 + R10*0x8]
+</disassembly>

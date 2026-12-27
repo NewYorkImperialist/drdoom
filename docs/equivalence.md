@@ -18,7 +18,7 @@ match:
   to the callee at the time of the call (including the function's own stack frame,
   once a callee may reach it). Arguments are compared whole: every argument
   register (only the declared ones when the callee's own recovered C was proven,
-  not just BOUNDED, and calls nothing itself: then its proof bounds what it reads) and every stack argument, at 8 bytes, including the
+  not just BOUNDED, is not variadic and calls nothing itself: then its proof bounds what it reads) and every stack argument, at 8 bytes, including the
   undeclared ones the original stores (see the trusted base). If the two
   differ only where the callee's prototype says it doesn't look, the proof is
   repeated with the declared arguments and labelled, e.g. PROVEN (assumes argument
@@ -58,7 +58,8 @@ match:
   equal. A vector register no prototype declares a float in is compared at a call
   whose callee has no known prototype (when the original writes it or it holds a
   floating-point parameter) and otherwise left out with a label; so are the vector
-  result registers of a function declared `void`. As with integer widths, the
+  result registers of a function whose declared return type has no floating-point part
+  (`void`, an integer, a pointer, a struct of integers). As with integer widths, the
   whole vector register is compared first; a proof that needs the declared float
   or double width (a callee declared to take a float, a function declared to
   return one) is labelled, e.g. PROVEN (assumes argument types of g). At an x86-64
@@ -83,7 +84,9 @@ match:
 
 A path can also end in a call that never returns (`abort`, `exit`, the program's own `die`). Then both
 versions must make that call, on the same inputs, with the same arguments and the same memory visible to
-it; there is no return value to compare. A GCC `.cold` part of the function is executed as part of it.
+it; there is no return value to compare. A GCC `.cold` part of the function, found by its symbol name,
+is executed as part of it (in a stripped binary it has no name and is checked as a tail-call target
+instead).
 
 Crashes count too. An x86 divide error, or a store into the binary's read-only
 data or code, stops the program on real hardware. If one version crashes and the

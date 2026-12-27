@@ -49,7 +49,8 @@ A BOUNDED verdict promises the same for inputs within its loop bound K only. A l
   convention, callees' results depend only on what they can see, memory never faults, floating
   point runs in its default mode. All of them, numbered A1-A18 in `src/drdoom/equiv.py`:
   [Trusted base and assumptions](trusted-base.md).
-- **The Unicorn emulator**, for TESTED verdicts and for replaying counterexamples only.
+- **The Unicorn emulator**, for TESTED verdicts and for replaying counterexamples (it also
+  cross-checks every PROVEN and BOUNDED verdict, but that can only turn one into PROVER_BUG).
 
 ## What is not trusted
 

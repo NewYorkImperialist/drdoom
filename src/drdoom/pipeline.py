@@ -45,6 +45,7 @@ from typing import Any, Callable, Protocol, Sequence
 
 from drdoom import abi_facts, binfmt, build, contract, cproto, decode_check, equiv, noreturn, outdir, placement, replay, retuse, symex, verify
 from drdoom import decompile as _decompile
+from drdoom import gaps as _gaps
 from drdoom import scribe as _scribe
 from drdoom.decompile import DecompiledFunction
 from drdoom.outdir import OutDir, OutputError
@@ -177,7 +178,8 @@ def certificate_extra(res: equiv.Result, header: list[str] = ()) -> dict[str, st
 def build_record(arch=None, abi: str = "") -> dict[str, Any]:
     """What a proof is about besides the C: drdoom's version, the clang that compiled it (its version line) and
     the exact front-end flags, the loop bound, and the compiler sandbox. Goes into report.json and the
-    certificates (README: "The compiler flags are recorded, because the proof is about this exact build")."""
+    certificates (docs/how-it-works.md: "The compiler flags are recorded, because the proof is about this exact
+    build")."""
     from drdoom import __version__, sandbox
     rec: dict[str, Any] = {"drdoom_version": __version__, "clang": _clang_version()}
     if arch is not None:
@@ -343,11 +345,15 @@ class RunReport:
         return t
 
     build: dict[str, Any] = field(default_factory=dict)   # build_record(): compiler, flags, sandbox, loop bound
+    # Runs of code-section bytes outside every function Ghidra found (not padding): no result covers them.
+    unlisted_code: list[_gaps.Gap] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {"binary": self.binary, "arch": self.arch, "model": self.model, "effort": self.effort,
                 "out_dir": self.out_dir, "seconds": round(self.seconds, 2), "counts": self.counts,
                 "cost_usd": self.cost_usd, "tokens": self.tokens, **self.build,
+                "unlisted_code": [{"start": f"{g.start:#x}", "end": f"{g.end:#x}", "size": g.size}
+                                  for g in self.unlisted_code],
                 "functions": [f.to_dict() for f in self.functions]}
 
 
@@ -636,18 +642,21 @@ def _never_returns_oracle(image: binfmt.Image, funcs: dict) -> Callable[[int], b
 
 
 def return_use_lookup(image: binfmt.Image, funcs: dict) -> Callable[[int], retuse.ReturnUse]:
-    """A cached `entry -> ReturnUse` over the analysed functions (each function's contiguous range
-    holding its entry is scanned for call sites). Calls that never return (noreturn.py) are not scanned
-    past. Also carries `demand(entry)` and `return_label(entry, width)` (ReturnLabelCheck)."""
+    """A cached `entry -> ReturnUse` over the analysed functions (every range of each function's body is
+    scanned for call sites: a jump table's case blocks, say, can sit in a range of their own after another
+    function). Calls that never return (noreturn.py) are not scanned past. Also carries `demand(entry)` and
+    `return_label(entry, width)` (ReturnLabelCheck)."""
     ranges: dict[int, retuse.CodeRange] = {}
     for entry, f in funcs.items():
+        pieces = []
         for lo, hi in getattr(f, "body", ()) or ():
-            if lo <= entry < hi:
-                try:
-                    ranges[entry] = retuse.CodeRange(lo, image.read(lo, hi - lo))
-                except Exception:  # noqa: BLE001 - a range the image can't read is just skipped
-                    pass
-                break
+            try:
+                pieces.append((lo, image.read(lo, hi - lo)))
+            except Exception:  # noqa: BLE001 - a range the image can't read is just skipped
+                pass
+        rng = retuse.body_range(entry, pieces)
+        if rng is not None:
+            ranges[entry] = rng
     never_returns = _never_returns_oracle(image, funcs)
     cache: dict[int, retuse.ReturnUse] = {}
 
@@ -1833,6 +1842,7 @@ class Pipeline:
                            getattr(self.scribe, "effort", None), str(self.out_dir))
         self.record = build_record(image.arch, contract.abi_of(image))
         report.build = {**self.record, "loop_bound": self.opt.loop_bound}
+        report.unlisted_code = _gaps.unlisted(self.binary, image, self.funcs)
         self.out.plan_rare(self.funcs[e].name for e in order)
         with tempfile.TemporaryDirectory(prefix="drdoom-work-") as work:
             self.work = Path(work)
@@ -1999,4 +2009,5 @@ def run(binary: Path, out_dir: Path | OutDir, scribe: ScribeLike, output: Output
     p = Pipeline(binary, out_dir, scribe, output, analyze=analyze, options=options)
     report = p.run(functions)
     output.summary(report.counts, cost_usd=report.cost_usd, tokens=report.tokens)
+    output.warning(_gaps.warning(report.unlisted_code))
     return report

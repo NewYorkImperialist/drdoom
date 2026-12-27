@@ -100,4 +100,5 @@ The induction is spelled out in `lemmas()` in `src/drdoom/equiv.py`. For each
 certificate, `recheck.py` checks the step itself, without a solver: it rebuilds each
 lemma instance in `<name>.link.smt2` from the lemma's own block in `<name>.lemmas.smt2`
 and derives by congruence closure that every assertion of `<name>.smt2` follows from
-those of `<name>.original.smt2` (the value widths are not checked, as said above).
+those of `<name>.original.smt2` (first, z3 checks that each lemma instance has the value widths
+its lemma declares).

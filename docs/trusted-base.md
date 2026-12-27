@@ -32,7 +32,8 @@ A proof is only as good as what it rests on. DrDoom assumes:
   relocation the linker applied to the C's object still fits (on x86-64 an R_X86_64_32
   field below 4 GiB, an R_X86_64_32S field below 2 GiB, a rip-relative one within 2 GiB
   of its instruction, a 64-bit one anywhere; on arm64 an adrp within 4 GiB of its
-  instruction, an adr, literal load or conditional branch within 1 MiB; a b or bl limits
+  instruction, an adr, literal load or conditional branch within 1 MiB, a tbz or tbnz within
+  32 KiB, a 32-bit field within its 32-bit range; a b or bl limits
   nothing, since a linker gives one that doesn't reach a thunk), and clear of the
   original's segments, of the stack and of the C's other sections. That is a claim about
   DrDoom's build of the C, which keeps every object whose address the code can observe
@@ -92,14 +93,14 @@ A proof is only as good as what it rests on. DrDoom assumes:
   on their arguments and the memory visible to them. A plain PROVEN takes nothing
   from a callee's prototype beyond where its arguments and result sit and how wide
   its result is at most: not how many argument registers or stack arguments it reads
-  (unless the callee's own recovered C was proven, not just BOUNDED, and makes no
-  call: a recovered callee that calls something passes every argument register it
-  leaves untouched on to that callee, as the original does), not their widths, and
-  not that the unused bits of its result are zero. Prototypes of callees whose
-  recovered C was not proven are not used for comparison at all (Ghidra's prototype
-  is: its float and double values are compared in their vector registers; a
-  floating-point value only the recovered prototype has, or one of another type,
-  makes the call unsupported).
+  (unless the callee's own recovered C was proven, not just BOUNDED, is not variadic
+  and makes no call: a recovered callee that calls something passes every argument
+  register it leaves untouched on to that callee, as the original does), not their
+  widths, and not that the unused bits of its result are zero. Prototypes of callees
+  whose recovered C was neither PROVEN nor BOUNDED are not used for comparison at all
+  (Ghidra's prototype is: its float and double values are compared in their vector
+  registers; a floating-point value only the recovered prototype has, or one of another
+  type, makes the call unsupported).
 - Out-parameters and local buffers (`int v; get(&v);`): a callee may reach the
   caller's stack frame when a pointer into it is in an argument register (on arm64
   also x8, where a function returning a struct takes the address to fill; and GCC's
@@ -164,8 +165,9 @@ A proof is only as good as what it rests on. DrDoom assumes:
   "assumes a register the original left untouched across earlier calls holds nothing the next
   callee reads ..." (`clobber` in `drdoom/equiv.py`).
   A jump the original makes out of the function is taken for a tail call, so its
-  target must be a function: one named as a part of a function (GCC's `f.cold`), or
-  code inside another function, is refused. Of code in the binary DrDoom also checks
+  target must be a function: one named as a part of another function (GCC's `f.cold`), or
+  code inside another function, is refused (the function's own `.cold` parts, found by
+  name, run as part of it). Of code in the binary DrDoom also checks
   that what it does doesn't depend on what the jump left in registers no call passes
   (x86-64 RAX, R10, R11, the AVX-512 mask registers; arm64 x9-x18, the SVE predicates;
   vector registers no call passes; argument registers past a prototype for code with no
@@ -244,8 +246,9 @@ A proof is only as good as what it rests on. DrDoom assumes:
 - Floating point runs in its default mode, in the function and in every callee:
   round to nearest, ties to even, no flush-to-zero or denormals-are-zero, exceptions
   masked (x86-64 MXCSR = 0x1F80; arm64 FPCR = 0). Code that writes the control
-  register or reads the exception flags is not proven; a callee that changes the
-  rounding mode (`fesetround`) breaks this assumption unseen. The exception flags (and
+  register or reads the exception flags is not proven; a call to `fesetround`
+  or another `<fenv.h>` function is not proven either, but a callee that changes the rounding
+  mode inside itself breaks this assumption unseen. The exception flags (and
   arm64's saturation flag QC, which saturating integer vector instructions set) are not
   compared: where the two versions ran different floating-point operations
   before a call or the return, the proof is labelled (assumes callees, and this
@@ -292,9 +295,9 @@ A proof is only as good as what it rests on. DrDoom assumes:
 
 Where DrDoom can see that code would break one of these assumptions, it doesn't try a proof: the
 function is "not supported" and falls back to differential testing (TESTED at best). Besides the
-cases named above (a floating-point value the prover doesn't model, such as a vector type or
-`long double`, a struct returned through a
-hidden pointer, a frame the two versions lay out differently), that covers:
+cases named above and in [What "equivalent" means](equivalence.md) (a floating-point value the
+prover doesn't model, such as a vector type or `long double`, a struct returned through a hidden
+pointer, a frame the two versions lay out differently), that covers:
 
 - a function that calls itself other than by a direct call, through a pointer the prover knows
   (a constant function pointer, or one read from a constant table of them, as an interpreter's
@@ -305,9 +308,17 @@ hidden pointer, a frame the two versions lay out differently), that covers:
   recursion;
 - a call to a function that can return twice (`setjmp`, `sigsetjmp`, `vfork`, `getcontext`):
   its second return, after a `longjmp`, is a path the prover doesn't model;
+- a recursive call the recursion rule doesn't cover
+  (see [Recursive functions](verdicts.md#recursive-functions)): of a function that is variadic, returns a struct or more than 8 bytes, takes stack arguments
+  or an argument wider than 8 bytes, or has a floating-point parameter or result; one made
+  with the x86-64 direction flag possibly set; or recursion unrolled so deep it would leave
+  the stack window;
+- on Apple arm64, a call to a variadic callee (the C's own, or one Ghidra's prototype says is
+  variadic): Apple passes variadic arguments on the stack;
 - a call or jump to a part of a function rather than a function: GCC's `f.cold` parts (code
   it moved out of the function because it rarely runs), found by that name, or an address
-  inside a known function past its entry. Such code may read registers, flags and stack its
+  inside a known function past its entry (the function's own `.cold` parts are not calls:
+  they run as part of it). Such code may read registers, flags and stack its
   parent left, which the prover doesn't compare;
 - a call to code that breaks the C calling convention in its first straight-line
   instructions: it changes a callee-saved register without saving it first, writes the

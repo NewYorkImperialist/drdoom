@@ -1,0 +1,72 @@
+{
+ "entry": "0x2012b0",
+ "worker": "b1",
+ "tag": "",
+ "submission": 1,
+ "checked": true,
+ "check_number": 1,
+ "first_checked": true,
+ "started": "2026-12-27T05:07:22.138394Z",
+ "ended": "2026-12-27T05:07:44.642035Z",
+ "check_seconds": 22.32,
+ "seconds_since_claim": 28.5,
+ "name": "combine",
+ "prototype": "int64_t combine(uint32_t a, uint32_t b, uint32_t c)",
+ "globals": [],
+ "callees_used": [
+  "add32",
+  "add_or_magic",
+  "FUN_002011e0",
+  "check_key",
+  "mul32"
+ ],
+ "notes": "Faithful, already simple: calls add32(a,b), add_or_magic(a,c), FUN_002011e0(a,b,c), check_key(b), mul32(b,c) in that order and returns their 64-bit sum (add_or_magic and mul32 zero-extended, FUN_002011e0 and check_key sign-extended, add32 used as its full 64-bit result). FUN_002011e0 is not recovered (its case bodies lie in unlisted code); from the disassembly it takes three 32-bit ints and returns a 32-bit int (I believe it is clamp(value, lo, hi)).",
+ "c_source": "#include <stdint.h>\n\nextern int64_t add32(int32_t a, int32_t b);\nextern uint32_t add_or_magic(uint32_t a, uint32_t b);\nextern int32_t FUN_002011e0(int32_t value, int32_t lo, int32_t hi); /* clamp(value, lo, hi) */\nextern int check_key(uint32_t key);\nextern uint32_t mul32(uint32_t a, uint32_t b);\n\n/* Sums the results of the five helpers, in 64-bit wrapping arithmetic. */\nint64_t combine(uint32_t a, uint32_t b, uint32_t c)\n{\n    uint64_t sum = (uint64_t)add32((int32_t)a, (int32_t)b);\n    sum += (uint64_t)add_or_magic(a, c);                                   /* zero-extended */\n    sum += (uint64_t)(int64_t)FUN_002011e0((int32_t)a, (int32_t)b, (int32_t)c); /* sign-extended */\n    sum += (uint64_t)(int64_t)check_key(b);                                /* sign-extended */\n    sum += (uint64_t)mul32(b, c);                                          /* zero-extended */\n    return (int64_t)sum;\n}\n",
+ "verdict": "PROVEN_ASSUMING",
+ "verdict_text": "PROVEN (assumes argument types of FUN_002011e0, add32, add_or_magic, check_key, mul32; callees write their result to RAX (and RDX, for a 16-byte result) or, for a floating-point result, to XMM0-1 rather than leave the value it held before the call (wrong for a callee that returns nothing, if the compiler kept a value there across the call, as GCC's -fipa-ra does))",
+ "status": "proven_assuming",
+ "label": "PROVEN (assumes argument types of FUN_002011e0, add32, add_or_magic, check_key, mul32; callees write their result to RAX (and RDX, for a 16-byte result) or, for a floating-point result, to XMM0-1 rather than leave the value it held before the call (wrong for a callee that returns nothing, if the compiler kept a value there across the call, as GCC's -fipa-ra does))",
+ "assumes": [
+  "argument types of FUN_002011e0, add32, add_or_magic, check_key, mul32",
+  "callees write their result to RAX (and RDX, for a 16-byte result) or, for a floating-point result, to XMM0-1 rather than leave the value it held before the call (wrong for a callee that returns nothing, if the compiler kept a value there across the call, as GCC's -fipa-ra does)"
+ ],
+ "bound": null,
+ "detail": "certificate combine.smt2; assumes argument types of FUN_002011e0, add32, add_or_magic, check_key, mul32; callees write their result to RAX (and RDX, for a 16-byte result) or, for a floating-point result, to XMM0-1 rather than leave the value it held before the call (wrong for a callee that returns nothing, if the compiler kept a value there across the call, as GCC's -fipa-ra does); 200 of 200 random runs ran to completion and agree",
+ "prover": {
+  "verdict": "PROVEN_ASSUMING",
+  "reason": "",
+  "full_width": {
+   "verdict": "COUNTEREXAMPLE",
+   "reason": "call 2 argument 3, call 2 argument 4, call 2 argument 5, call 4 argument 2, call 4 argument 3, call 4 argument 4, call 4 argument 5"
+  },
+  "assumes": [
+   "argument types of FUN_002011e0, add32, add_or_magic, check_key, mul32",
+   "callees write their result to RAX (and RDX, for a 16-byte result) or, for a floating-point result, to XMM0-1 rather than leave the value it held before the call (wrong for a callee that returns nothing, if the compiler kept a value there across the call, as GCC's -fipa-ra does)"
+  ]
+ },
+ "fuzz": {
+  "runs": 200,
+  "conclusive": 200,
+  "failure": null,
+  "inconclusive": {},
+  "min_conclusive": 50,
+  "enough": true
+ },
+ "counterexample": null,
+ "compiled": true,
+ "counted": false,
+ "is_error": false,
+ "tool_text": "{\"message\": \"PROVEN (assumes argument types of FUN_002011e0, add32, add_or_magic, check_key, mul32; callees write their result to RAX (and RDX, for a 16-byte result) or, for a floating-point result, to XMM0-1 rather than leave the value it held before the call (wrong for a callee that returns nothing, if the compiler kept a value there across the call, as GCC's -fipa-ra does)): combine for FUN_002012b0 @ 0x2012b0 (attempt 1)\\n\\nProven, but only under assumptions drdoom cannot check: argument types of FUN_002011e0, add32, add_or_magic, check_key, mul32; callees write their result to RAX (and RDX, for a 16-byte result) or, for a floating-point result, to XMM0-1 rather than leave the value it held before the call (wrong for a callee that returns nothing, if the compiler kept a value there across the call, as GCC's -fipa-ra does). For a type it names, compared in full the two versions differ in bits that the type says are unused (e.g. the upper bits of the return register), so the proof holds only if every caller and callee uses the values as the type says; for the rest, the proof holds only if the calls and the calling convention behave as the label says (certificate combine.smt2; assumes argument types of FUN_002011e0, add32, add_or_magic, check_key, mul32; callees write their result to RAX (and RDX, for a 16-byte result) or, for a floating-point result, to XMM0-1 rather than leave the value it held before the call (wrong for a callee that returns nothing, if the compiler kept a value there across the call, as GCC's -fipa-ra does); 200 of 200 random runs ran to completion and agree). Accepted with this label, never as plain PROVEN.\\nWrote combine.c and combine.smt2.\\nCallers now get: int64_t combine(uint32_t a, uint32_t b, uint32_t c)\\n\\nDone, as PROVEN (assumes argument types of FUN_002011e0, add32, add_or_magic, check_key, mul32; callees write their result to RAX (and RDX, for a 16-byte result) or, for a floating-point result, to XMM0-1 rather than leave the value it held before the call (wrong for a callee that returns nothing, if the compiler kept a value there across the call, as GCC's -fipa-ra does)). If the original really returns or passes a wider value than a type in the label, declare that type and resubmit for a plain proof; otherwise always show the label with it. Next: drdoom_function(binary, \\\"0x2011e0\\\") (FUN_002011e0).\", \"function\": \"0x2012b0\", \"ghidra_name\": \"FUN_002012b0\", \"name\": \"combine\", \"attempt\": 1, \"verdict\": \"PROVEN_ASSUMING\", \"status\": \"proven_assuming\", \"detail\": \"certificate combine.smt2; assumes argument types of FUN_002011e0, add32, add_or_magic, check_key, mul32; callees write their result to RAX (and RDX, for a 16-byte result) or, for a floating-point result, to XMM0-1 rather than leave the value it held before the call (wrong for a callee that returns nothing, if the compiler kept a value there across the call, as GCC's -fipa-ra does); 200 of 200 random runs ran to completion and agree\", \"prover\": {\"verdict\": \"PROVEN_ASSUMING\", \"reason\": \"\", \"full_width\": {\"verdict\": \"COUNTEREXAMPLE\", \"reason\": \"call 2 argument 3, call 2 argument 4, call 2 argument 5, call 4 argument 2, call 4 argument 3, call 4 argument 4, call 4 argument 5\"}, \"assumes\": [\"argument types of FUN_002011e0, add32, add_or_magic, check_key, mul32\", \"callees write their result to RAX (and RDX, for a 16-byte result) or, for a floating-point result, to XMM0-1 rather than leave the value it held before the call (wrong for a callee that returns nothing, if the compiler kept a value there across the call, as GCC's -fipa-ra does)\"]}, \"fuzz\": {\"runs\": 200, \"conclusive\": 200, \"failure\": null, \"inconclusive\": {}, \"min_conclusive\": 50, \"enough\": true}, \"label\": \"PROVEN (assumes argument types of FUN_002011e0, add32, add_or_magic, check_key, mul32; callees write their result to RAX (and RDX, for a 16-byte result) or, for a floating-point result, to XMM0-1 rather than leave the value it held before the call (wrong for a callee that returns nothing, if the compiler kept a value there across the call, as GCC's -fipa-ra does))\", \"assumes\": [\"argument types of FUN_002011e0, add32, add_or_magic, check_key, mul32\", \"callees write their result to RAX (and RDX, for a 16-byte result) or, for a floating-point result, to XMM0-1 rather than leave the value it held before the call (wrong for a callee that returns nothing, if the compiler kept a value there across the call, as GCC's -fipa-ra does)\"], \"verdict_text\": \"PROVEN (assumes argument types of FUN_002011e0, add32, add_or_magic, check_key, mul32; callees write their result to RAX (and RDX, for a 16-byte result) or, for a floating-point result, to XMM0-1 rather than leave the value it held before the call (wrong for a callee that returns nothing, if the compiler kept a value there across the call, as GCC's -fipa-ra does))\", \"c_file\": \"combine.c\", \"certificate\": \"combine.smt2\", \"certificate_extra\": {\".original.smt2\": \"combine.original.smt2\", \".lemmas.smt2\": \"combine.lemmas.smt2\", \".link.smt2\": \"combine.link.smt2\", \".assumptions.smt2\": \"combine.assumptions.smt2\", \".o\": \"combine.o\", \".own.elf\": \"combine.own.elf\"}, \"next\": \"0x2011e0\", \"next_step\": \"Done, as PROVEN (assumes argument types of FUN_002011e0, add32, add_or_magic, check_key, mul32; callees write their result to RAX (and RDX, for a 16-byte result) or, for a floating-point result, to XMM0-1 rather than leave the value it held before the call (wrong for a callee that returns nothing, if the compiler kept a value there across the call, as GCC's -fipa-ra does)). If the original really returns or passes a wider value than a type in the label, declare that type and resubmit for a plain proof; otherwise always show the label with it. Next: drdoom_function(binary, \\\"0x2011e0\\\") (FUN_002011e0).\"}",
+ "merged": true,
+ "restore_problem": null,
+ "stem_before": null,
+ "stem": "combine",
+ "first_attempt": {
+  "compiled": true,
+  "fuzz_agrees": true,
+  "prover_refuted": false,
+  "fuzz_found": false,
+  "hidden_error": false,
+  "hidden_error_replayed": false
+ }
+}

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -316,6 +317,52 @@ def test_cli_normal_output_shows_verdicts_and_cost(x86, tmp_path, monkeypatch):
     assert "Run configuration" in r.stdout
     assert "[1/1] clamp" in r.stdout and "PROVEN" in r.stdout and "so far" in r.stdout
     assert "PROVEN 1" in r.stdout
+
+
+def _cli_prove(x86, tmp_path, monkeypatch, names, *mode):
+    """`drdoom [mode] prove -f clamp` with Ghidra faked to list only `names`."""
+    _patch_cli(monkeypatch, x86, {"clamp": [good("clamp")]})
+    monkeypatch.setattr(cli, "_make_analyzer", lambda cfg, out: fake_analyze(x86, names))
+    r = CliRunner().invoke(cli.main, [*mode, "prove", str(x86.path), "-f", "clamp", "--out", str(tmp_path / "o")],
+                           catch_exceptions=False)
+    assert r.exit_code == 0, r.output
+    return r
+
+
+def test_cli_warns_about_unlisted_code(x86, tmp_path, monkeypatch):
+    """Code Ghidra found no function in (here: every function the fake analysis leaves out) gets one warning line
+    after the tally, in normal and quiet mode, as drdoom_open's note says it."""
+    left_out = sorted(set(x86.functions) - set(ALL))
+    assert left_out
+    for mode in ((), ("--quiet",)):
+        r = _cli_prove(x86, tmp_path, monkeypatch, ALL, *mode)
+        lines = [ln for ln in r.stderr.splitlines() if "unlisted code" in ln]
+        assert len(lines) == 1 and lines[0].startswith("warning: the code sections hold "), r.stderr
+        assert "Ghidra found no function there, so the results don't cover that code." in lines[0]
+        named = [tuple(int(x, 16) for x in m.split("-")) for m in re.findall(r"0x[0-9a-f]+-0x[0-9a-f]+", lines[0])]
+        first = min(x86.functions[n].addr for n in left_out)
+        assert any(lo <= first < hi for lo, hi in named) and "unlisted code" not in r.stdout
+    report = json.loads((tmp_path / "o" / "report.json").read_text())
+    assert report["unlisted_code"] and all(set(g) == {"start", "end", "size"} for g in report["unlisted_code"])
+
+
+def test_cli_json_puts_unlisted_code_in_the_report_not_in_the_messages(x86, tmp_path, monkeypatch):
+    r = _cli_prove(x86, tmp_path, monkeypatch, ALL, "--json")
+    doc = json.loads(r.stdout)
+    gaps_ = doc["report"]["unlisted_code"]
+    covered = sorted((x86.functions[n].addr, x86.functions[n].addr + x86.functions[n].size) for n in ALL)
+    for g in gaps_:
+        lo, hi = int(g["start"], 16), int(g["end"], 16)
+        assert g["size"] == hi - lo > 0 and not any(a < hi and lo < b for a, b in covered)
+    assert any(int(g["start"], 16) <= x86.functions["checksum"].addr < int(g["end"], 16) for g in gaps_)
+    assert not any("unlisted" in m for m in doc["messages"] + doc["errors"])
+    assert "warning:" not in r.output.replace(r.stdout, "")
+
+
+def test_cli_says_nothing_when_the_functions_cover_the_code(x86, tmp_path, monkeypatch):
+    r = _cli_prove(x86, tmp_path, monkeypatch, sorted(x86.functions))
+    assert "unlisted" not in r.output and "warning:" not in r.stderr
+    assert json.loads((tmp_path / "o" / "report.json").read_text())["unlisted_code"] == []
 
 
 def test_cli_refuses_a_planted_symlink_in_the_default_output_path(x86, tmp_path, monkeypatch):
