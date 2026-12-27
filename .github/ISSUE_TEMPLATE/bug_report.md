@@ -25,10 +25,13 @@ command that builds it, if you can share them.
 
 **Versions and setup**
 
-- `drdoom version`:
+- DrDoom version (`drdoom version`; plugin users: the `; drdoom <version>` line of a certificate or
+  `drdoom_version` in `report.json`):
 - How you run it (Claude Code plugin, another MCP client, `drdoom prove`):
 - OS and architecture:
-- Output of `drdoom setup`:
+- Output of `drdoom setup`, if it is about setup. In a checkout run `uv run drdoom setup`; plugin users
+  run the `uv run --frozen --project <plugin folder> ... drdoom setup` line that a SETUP ERROR prints.
+  The output holds absolute paths: shorten your home folder to `~` before posting.
 
 ```text
 

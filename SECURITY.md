@@ -10,10 +10,13 @@ Report it privately through GitHub: on the repository's **Security** tab, choose
 vulnerability** (GitHub's private vulnerability reporting). Please don't open a public issue for it.
 
 <!-- owner: confirm contact -->
+<!-- owner: private vulnerability reporting only works once the repo is public and the feature is turned
+     on (Settings, Code security). Until then this route and the link in .github/ISSUE_TEMPLATE/config.yml
+     don't work, and there is no other contact here. -->
 
-Say what you ran (`drdoom version`, the OS, and the output of `drdoom setup`), what happened and what
-you expected. A file or C source that triggers it helps most. Only the latest commit on `main` is
-supported; there are no older releases to patch.
+Say what happened and what you expected, the OS, and the DrDoom version (it is in `report.json` and in
+the header of every certificate). A file or C source that triggers it helps most. Only the latest commit
+on `main` is supported; there are no older releases to patch.
 
 ## What counts as a security issue
 
@@ -21,21 +24,30 @@ DrDoom reads untrusted binaries and compiles C that a language model wrote, so b
 hostile. [Security](docs/security.md) describes the threat model and the defences. Examples of a
 vulnerability:
 
-- C that gets clang or lld out of the compiler sandbox: reading a file outside its work folder (or
-  learning whether one exists, where the sandbox promises to hide that), writing outside it,
-  reaching the network, or signalling DrDoom. The macOS `sandbox-exec` profile, bubblewrap and
-  Landlock are all in scope. `tests/test_sandbox.py` holds the attacks already tried.
-- C that gets past DrDoom's checks on what the compiler opened or what the object file contains, in
-  a way that leaks your files to the agent or into the output folder.
+- C that gets clang or lld out of the compiler sandbox. The sandbox lets them see only the compiler,
+  the system libraries it loads and one work folder: reading anything else (or learning whether a file
+  exists, where the sandbox hides that), writing outside the work folder, reaching the network or
+  signalling DrDoom is in scope. The macOS `sandbox-exec` profile, bubblewrap and Landlock all count.
+  `tests/test_sandbox.py` holds the attacks already tried.
 - A binary that makes DrDoom run its code natively, or that gets past the size, time and memory
   limits listed under "Limits" in [Security](docs/security.md).
-- Writing outside `./drdoom-out` (or the `--out-root` folder), for example through a symbolic link.
-- A `report.json` that came with a download and is picked up as proven without a valid signature.
-- Your API key or other environment variables reaching the compiler or the agent.
+- Output written outside the folder the agent is confined to (`./drdoom-out`, or the folder given to
+  `drdoom mcp --out-root`), for example through a symbolic link. `drdoom prove --out DIR` writes where
+  you tell it, and DrDoom's own files in `~/.drdoom` and Ghidra's per-user cache are there by design.
+- A `report.json` that came with a download and is picked up by the plugin as proven without a valid
+  signature.
+- Environment variables such as your API key reaching the compiler or the agent, beyond the macOS
+  limit that [Security](docs/security.md) describes (a process can read the environment other
+  processes of the same user were started with).
+
+DrDoom's checks on the C (allowed headers, the files clang opened, the sections in the object) give the
+model feedback; the sandbox is the boundary. A way past the checks matters when it also gets past the
+sandbox.
 
 Not a vulnerability by itself: anything run with `--no-sandbox` or `DRDOOM_NO_SANDBOX=1`, text from a
 binary that tries to steer the agent (a known limit, see [Security](docs/security.md)), and bugs in
-Ghidra, LIEF, Z3, Unicorn or clang that DrDoom only passes through. Those are still worth an issue.
+Ghidra and its JVM, pypcode, LIEF, Z3, Unicorn, clang or lld that DrDoom only passes through. Those are
+still worth an issue.
 
 ## Reporting a wrong PROVEN (a soundness bug)
 
