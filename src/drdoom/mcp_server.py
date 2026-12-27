@@ -1141,7 +1141,7 @@ _REPORT_FIELDS: dict[str, Any] = {
     "orig_name": str, "name": str, "prototype": str, "signature": (dict, _NONE), "verdict": str,
     "label": str, "assumes": list, "abi": (dict, _NONE), "detail": str, "attempts": int, "repairs": int, "model": str, "cost_usd": (int, float), "tokens": dict,
     "prover": (dict, _NONE), "counterexample": (dict, _NONE), "fuzz": (dict, _NONE), "c_file": (str, _NONE),
-    "certificate": (str, _NONE), "certificate_extra": dict, "notes": str, "rounds": list}
+    "certificate": (str, _NONE), "certificate_extra": dict, "notes": str, "rounds": list, "budget": (dict, _NONE)}
 _ROUND_FIELDS = {"round": int, "stage": str, "outcome": str, "detail": str}
 
 
