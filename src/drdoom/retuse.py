@@ -30,8 +30,38 @@ _STOP = {pypcode.OpCode.BRANCH, pypcode.OpCode.CBRANCH, pypcode.OpCode.BRANCHIND
 
 @dataclass(frozen=True)
 class CodeRange:
+    """One function's code: the contiguous range holding its entry, and in `more` the other ranges of its body
+    (Ghidra's bodies need not be contiguous: case blocks placed after another function, cold blocks). Every
+    piece is the function's code: call sites in any of them count, and a jump into any of them stays inside."""
     start: int
     code: bytes               # the caller's bytes, starting at `start`
+    more: tuple["CodeRange", ...] = ()    # the body's other ranges, disjoint from this one and each other
+
+    @property
+    def pieces(self) -> tuple["CodeRange", ...]:
+        return (self, *self.more)
+
+    def holds(self, addr: int) -> bool:
+        """`addr` is in one of the function's ranges."""
+        return self.start <= addr < self.start + len(self.code) or \
+            any(p.start <= addr < p.start + len(p.code) for p in self.more)
+
+
+def body_range(entry: int, pieces: list[tuple[int, bytes]]) -> CodeRange | None:
+    """A function's CodeRange from its body's ranges as (start, code): overlapping or adjacent ranges merged (no
+    byte is swept twice), the one holding `entry` first. None when no range holds it."""
+    merged: list[tuple[int, bytearray]] = []
+    for lo, code in sorted(((lo, bytes(c)) for lo, c in pieces if c), key=lambda t: t[0]):
+        if merged and lo <= merged[-1][0] + len(merged[-1][1]):
+            plo, pc = merged[-1]
+            pc.extend(code[plo + len(pc) - lo:])
+        else:
+            merged.append((lo, bytearray(code)))
+    rngs = [CodeRange(lo, bytes(c)) for lo, c in merged]
+    head = next((r for r in rngs if r.start <= entry < r.start + len(r.code)), None)
+    if head is None:
+        return None
+    return CodeRange(head.start, head.code, tuple(r for r in rngs if r is not head))
 
 
 @dataclass
@@ -48,12 +78,14 @@ def unreadable(arch: Arch, functions: dict[int, CodeRange], skip: int | None = N
     other function counts, as a call can hide in bytes SLEIGH misreads (decode-check-review.md F2:
     `66 66 b8 00 00 89 03` is a mov of an immediate to SLEIGH and `mov ax, 0; mov [rbx], eax` to the CPU,
     which reads the callee's result). Each answer here is then the safe one: every byte is read. The whole
-    binary goes to LLVM once (decode_check.check_functions remembers the answer)."""
-    probs = decode_check.check_functions(arch, [(r.start, r.code) for r in functions.values()])
+    binary goes to LLVM once (decode_check.check_functions remembers the answer). `skip`'s own code is what the
+    proof and the testing read (pipeline.function_code): from its entry to the end of its last range above it.
+    Its ranges below the entry are not, so they count like any other function's."""
+    probs = decode_check.check_functions(arch, [(p.start, p.code) for r in functions.values() for p in r.pieces])
     own = functions.get(skip) if skip is not None else None
     if own is not None:
-        probs = [p for p in probs if p.why.startswith(decode_check.UNAVAILABLE)
-                 or not own.start <= p.addr < own.start + len(own.code)]
+        end = max((p.start + len(p.code) for p in own.pieces if p.start + len(p.code) > skip), default=skip)
+        probs = [p for p in probs if p.why.startswith(decode_check.UNAVAILABLE) or not skip <= p.addr < end]
     return decode_check.reason(probs, "the binary's code") if probs else ""
 
 
@@ -142,19 +174,20 @@ def _zero_idiom(op) -> bool:
 
 
 def _call_sites(lifter: _Lifter, rng: CodeRange, target: int):
-    """(site, end, tail) for direct calls to `target` inside `rng`; tail = a jump to it (tail call)."""
-    end_of_range = rng.start + len(rng.code)
-    for addr, length, ops in lifter.insns(rng):
-        for op in ops:
-            if op.opcode not in (pypcode.OpCode.CALL, pypcode.OpCode.BRANCH):
-                continue
-            dest = op.inputs[0]
-            if dest.space.name != "ram" or dest.offset != target:
-                continue
-            tail = op.opcode == pypcode.OpCode.BRANCH
-            if tail and rng.start <= target < end_of_range:
-                continue                           # a jump inside the caller is not a call
-            yield addr, addr + length, tail
+    """(site, end, tail, piece) for direct calls to `target` in any of `rng`'s pieces (the piece holding the
+    call); tail = a jump to it (tail call)."""
+    for piece in rng.pieces:
+        for addr, length, ops in lifter.insns(piece):
+            for op in ops:
+                if op.opcode not in (pypcode.OpCode.CALL, pypcode.OpCode.BRANCH):
+                    continue
+                dest = op.inputs[0]
+                if dest.space.name != "ram" or dest.offset != target:
+                    continue
+                tail = op.opcode == pypcode.OpCode.BRANCH
+                if tail and rng.holds(target):
+                    continue                       # a jump inside the caller is not a call
+                yield addr, addr + length, tail, piece
 
 
 def return_use(arch: Arch, target: int, functions: dict[int, CodeRange], depth: int = 2,
@@ -183,11 +216,11 @@ def _use(lifter: _Lifter, target: int, functions: dict[int, CodeRange], depth: i
     except Exception:  # noqa: BLE001 - no answer: it may return
         ends = False
     for entry, rng in functions.items():
-        for site, end, tail in _call_sites(lifter, rng, target):
+        for site, end, tail, piece in _call_sites(lifter, rng, target):
             sites += 1
             if ends:
                 continue                           # nothing comes back: the bytes after the call aren't its result
-            r = "returned" if tail else lifter.after_call(rng, end)
+            r = "returned" if tail else lifter.after_call(piece, end)
             if r == "returned" and depth > 0 and entry not in seen:
                 up = _use(lifter, entry, functions, depth - 1, seen, noreturn)
                 r = up.width or "unknown"
@@ -337,12 +370,13 @@ def _demand_inputs(op, d: int) -> list[int]:
 
 
 class _Func:
-    """One function's instructions, lifted once."""
+    """One function's instructions (every piece of its body), lifted once."""
 
-    def __init__(self, lifter: _Lifter, rng: CodeRange):
+    def __init__(self, lifter: _Lifter, rng: CodeRange, entry: int):
         self.rng = rng
-        self.lo, self.hi = rng.start, rng.start + len(rng.code)
-        self.insns = list(lifter.insns(rng))
+        self.entry = entry
+        self.spans = [(p.start, p.start + len(p.code)) for p in rng.pieces]
+        self.insns = sorted((i for p in rng.pieces for i in lifter.insns(p)), key=lambda i: i[0])
         self.index = {a: i for i, (a, _, _) in enumerate(self.insns)}
         self.preds: dict[int, set[int]] = {a: set() for a, _, _ in self.insns}
         for i, (a, n, ops) in enumerate(self.insns):
@@ -355,7 +389,10 @@ class _Func:
                         self.preds[t].add(a)
 
     def inside(self, addr: int) -> bool:
-        return self.lo <= addr < self.hi
+        for lo, hi in self.spans:
+            if lo <= addr < hi:
+                return True
+        return False
 
 
 @dataclass
@@ -514,7 +551,7 @@ class DemandAnalysis:
 
     def _func(self, entry: int) -> _Func:
         if entry not in self._funcs:
-            self._funcs[entry] = _Func(self.lifter, self.functions[entry])
+            self._funcs[entry] = _Func(self.lifter, self.functions[entry], entry)
         return self._funcs[entry]
 
     def _sites_in(self, f: _Func, target: int):
@@ -618,7 +655,7 @@ class DemandAnalysis:
         def at(addr: int) -> _St:
             if f.inside(addr):
                 return states.get(addr, _St())
-            if self.never_returns(f.lo):
+            if self.never_returns(f.entry):
                 # No path of a function that never returns runs past its end (noreturn.py counts such a path
                 # as "may return"): what follows its last instruction is a trap's or a noreturn call's.
                 return _St()
@@ -662,7 +699,7 @@ class DemandAnalysis:
                     st = self._exit_state(ret_mask)
                     st.add(op.inputs[0], _low(8 * op.inputs[0].size))
                 elif oc == _OP.BRANCHIND:
-                    if self.never_returns(f.lo):
+                    if self.never_returns(f.entry):
                         # In a function that never returns, an indirect jump is a trap (x86 ud2 lifts to one)
                         # or a tail call to a noreturn import: nothing comes back, so only the arguments the
                         # callee may read are demanded, as at a call to an unknown target.
@@ -744,9 +781,9 @@ def address_taken(arch: Arch, functions: dict[int, CodeRange],
     lifter = _Lifter(arch)
     entries = set(functions)
     found: set[int] = set()
-    for rng in functions.values():
+    for piece in (p for r in functions.values() for p in r.pieces):
         consts: dict[tuple[str, int, int], int] = {}
-        for _, _, ops in lifter.insns(rng):
+        for _, _, ops in lifter.insns(piece):
             for op in ops:
                 if op.opcode in (_OP.CALL, _OP.BRANCH, _OP.CBRANCH):
                     continue

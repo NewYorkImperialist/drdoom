@@ -598,18 +598,21 @@ def _never_returns_oracle(image: binfmt.Image, funcs: dict) -> Callable[[int], b
 
 
 def return_use_lookup(image: binfmt.Image, funcs: dict) -> Callable[[int], retuse.ReturnUse]:
-    """A cached `entry -> ReturnUse` over the analysed functions (each function's contiguous range
-    holding its entry is scanned for call sites). Calls that never return (noreturn.py) are not scanned
-    past. Also carries `demand(entry)` and `return_label(entry, width)` (ReturnLabelCheck)."""
+    """A cached `entry -> ReturnUse` over the analysed functions (every range of each function's body is
+    scanned for call sites: a jump table's case blocks, say, can sit in a range of their own after another
+    function). Calls that never return (noreturn.py) are not scanned past. Also carries `demand(entry)` and
+    `return_label(entry, width)` (ReturnLabelCheck)."""
     ranges: dict[int, retuse.CodeRange] = {}
     for entry, f in funcs.items():
+        pieces = []
         for lo, hi in getattr(f, "body", ()) or ():
-            if lo <= entry < hi:
-                try:
-                    ranges[entry] = retuse.CodeRange(lo, image.read(lo, hi - lo))
-                except Exception:  # noqa: BLE001 - a range the image can't read is just skipped
-                    pass
-                break
+            try:
+                pieces.append((lo, image.read(lo, hi - lo)))
+            except Exception:  # noqa: BLE001 - a range the image can't read is just skipped
+                pass
+        rng = retuse.body_range(entry, pieces)
+        if rng is not None:
+            ranges[entry] = rng
     never_returns = _never_returns_oracle(image, funcs)
     cache: dict[int, retuse.ReturnUse] = {}
 
