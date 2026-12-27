@@ -1,7 +1,9 @@
-"""Regenerate the certificate sets in examples/ from spike/target.c (and examples/backdoor/ from its source/).
+"""Regenerate the certificate sets in examples/ from spike/target.c (examples/backdoor/ and examples/patchdiff/
+from their source/ folders).
 
     uv run python examples/generate.py              # every example
     uv run python examples/generate.py backdoor     # only the folders whose path starts with "backdoor"
+    uv run python examples/generate.py patchdiff    # examples/patchdiff: cJSON 1.7.17's C against 1.7.18's code
 
 Needs clang and ld.lld (and, for the arm64 Mach-O example, macOS with Xcode's SDK), but no Ghidra,
 no Java and no model: the "recovered" C below is written by hand, standing in for what the model
@@ -26,17 +28,20 @@ import os
 import shutil
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))     # for tests.fakes, as spike/run_spike.py --canned
+sys.path.insert(0, str(HERE))            # for patchdiff/cjson.py
 
 from rich.console import Console
 
 from drdoom import binfmt, build, contract, equiv, pipeline
 from drdoom.arch import AARCH64, X86_64
+from drdoom.decompile import DecompiledFunction
 from drdoom.persona import Output
+from patchdiff import cjson
 from tests.fakes import FakeScribe, answer, fake_analyze
 
 TARGET_C = HERE.parent / "spike" / "target.c"
@@ -56,6 +61,11 @@ class Example:
     about: str             # one line for verdict.json
     source: Path = TARGET_C    # the C the original is built from
     random_runs: int = 0   # > 0: also DrDoom's random testing alone, this many runs (verdict.json "random_testing")
+    # For a function that calls others or uses globals (examples/patchdiff), what Ghidra would report: each callee
+    # with its prototype as Ghidra prints it, the globals, and the function's own prototype.
+    calls: dict[str, str] = field(default_factory=dict)
+    data: tuple[str, ...] = ()
+    ghidra: str = ""
 
 
 EXAMPLES = [
@@ -124,6 +134,46 @@ for _target, _arch in (("x86_64-elf", "x86_64"), ("aarch64-macho", "arm64")):
     ]
 
 
+# examples/patchdiff: a security fix in cJSON (1.7.17 -> 1.7.18, CVE-2024-31755). The original is the 1.7.18 build
+# of the library (a folder: patchdiff/cjson.py makes its files into one), and the recovered C is the 1.7.17 source
+# of the function. PROVEN: the release didn't change what the function does. COUNTEREXAMPLE: it did, and the input
+# shows how. See examples/patchdiff/README.md.
+for _target, _arch in (("x86_64-elf", "x86_64"), ("aarch64-macho", "arm64")):
+    for _f in cjson.FUNCTIONS:
+        EXAMPLES.append(Example(
+            f"patchdiff/{_arch}/{_f.name}", _f.name, _target, _f.prototype, cjson.recovered_c(_f.name),
+            pipeline.COUNTEREXAMPLE if _f.changed else pipeline.PROVEN,
+            ("Changed by the fix: the 1.7.17 source differs from the 1.7.18 machine code, and the input z3 found "
+             "(valuestring = NULL) is the case the fix is about; random_testing is DrDoom's random testing alone on "
+             "the same pair.") if _f.changed else
+            "Not changed by the release: the 1.7.17 source, proven equal to the 1.7.18 machine code.",
+            source=cjson.release(cjson.NEW), random_runs=2000 if _f.changed else 0,
+            calls=_f.calls, data=_f.data, ghidra=_f.ghidra))
+
+
+def _analyze(ex: Example, image: binfmt.Image):
+    """fake_analyze with what Ghidra would report about the function's callees, globals and prototype."""
+    if not (ex.calls or ex.data or ex.ghidra):
+        return fake_analyze(image, [ex.function], calls={}, data={})
+
+    def analyze(binary: Path) -> dict[int, DecompiledFunction]:
+        f = image.functions[ex.function]
+        callees = [(image.functions[c].addr, c) for c in ex.calls]
+        out = {f.addr: DecompiledFunction(
+            name=ex.function, entry=f.addr, body=[(f.addr, f.addr + f.size)],
+            c_code=f"/* Ghidra's C for {ex.function} */", signature=ex.ghidra or f"undefined4 {ex.function}(void)",
+            disassembly="", callees=callees, callers=[],
+            data_refs=[(image.symbols[d], d, "read/write") for d in ex.data],
+            strings=[], is_thunk=False, is_external=False)}
+        for addr, name in callees:
+            out[addr] = DecompiledFunction(
+                name=name, entry=addr, body=[(addr, addr + image.functions[name].size)], c_code="",
+                signature=ex.calls[name], disassembly="", callees=[], callers=[], data_refs=[], strings=[],
+                is_thunk=False, is_external=False)
+        return out
+    return analyze
+
+
 def _hexify(d: dict[int, int]) -> dict[str, str]:
     return {f"{k:#x}": f"{v:#x}" for k, v in sorted(d.items())}
 
@@ -185,11 +235,13 @@ def _run_pipeline(ex: Example, image: binfmt.Image, out: Path) -> tuple[pipeline
     def keep(*a, **kw):
         proofs.append(real(*a, **kw))
         return proofs[-1]
-    scribe = FakeScribe({ex.function: [answer(ex.function, ex.recovered_c, prototype=ex.prototype)]})
+    scribe = FakeScribe({ex.function: [answer(ex.function, ex.recovered_c, prototype=ex.prototype,
+                                              globals={d: image.symbols[d] for d in ex.data},
+                                              callees_used=list(ex.calls))]})
     pipeline.prove_u3 = keep
     try:
         report = pipeline.run(image.path, out, scribe, Output("quiet", console=Console(quiet=True)),
-                              functions=[ex.function], analyze=fake_analyze(image, [ex.function], calls={}, data={}),
+                              functions=[ex.function], analyze=_analyze(ex, image),
                               options=pipeline.Options(max_repairs=0))
     finally:
         pipeline.prove_u3 = real
@@ -297,8 +349,12 @@ def build_originals(examples: list[Example], work: Path) -> dict[tuple[Path, str
     images = {}
     for i, (source, name) in enumerate(sorted({(ex.source, ex.target) for ex in examples})):
         arch, fmt = TARGETS[name]
-        out = work / f"orig{i}" / (f"{source.stem}.dylib" if fmt == "macho" else f"{source.stem}.elf")
-        images[(source, name)] = binfmt.load(build.build_original(source, arch, out, fmt))
+        if source.is_dir():                 # a cJSON release (examples/patchdiff), made into one file
+            src, stem = cjson.amalgamate(source, work / f"orig{i}" / f"{source.name}.c"), source.name
+        else:
+            src, stem = source, source.stem
+        out = work / f"orig{i}" / (f"{stem}.dylib" if fmt == "macho" else f"{stem}.elf")
+        images[(source, name)] = binfmt.load(build.build_original(src, arch, out, fmt))
     return images
 
 
