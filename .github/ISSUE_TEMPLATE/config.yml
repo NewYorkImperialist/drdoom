@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a vulnerability privately
+    url: https://github.com/NewYorkImperialist/drdoom/security/advisories/new
+    about: A sandbox escape or another security issue (see SECURITY.md). Please don't open a public issue for it.
+  - name: Documentation
+    url: https://github.com/NewYorkImperialist/drdoom/blob/main/docs/index.md
+    about: How DrDoom works, what a verdict guarantees, and the known gaps.
