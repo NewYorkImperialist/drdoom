@@ -109,8 +109,8 @@ uv installs with `curl -LsSf https://astral.sh/uv/install.sh | sh` (restart your
 
 [`examples/`](examples/) holds four real results: two PROVEN functions (one of them, on arm64,
 under a stated assumption about its return type), a BOUNDED loop and a COUNTEREXAMPLE, each with
-its recovered C and certificate files. Checking them needs only z3, which
-uvx fetches:
+its recovered C and certificate files, plus the [backdoor](examples/backdoor/) demo. Checking them
+needs only z3, which uvx fetches:
 
 ```sh
 git clone https://github.com/NewYorkImperialist/drdoom.git
@@ -160,8 +160,10 @@ system for anything missing (every package name per system: [Install](docs/insta
 2. Start Claude Code the first time with a longer start-up timeout: `MCP_TIMEOUT=180000 claude`. The
    first start installs DrDoom's Python packages (1-2 minutes), and the first analysis of a binary
    takes about a minute. Later starts are fast.
-3. Ask Claude to decompile a binary, or run `/drdoom:prove <binary>`. If anything is missing, the
-   first call stops with a SETUP ERROR that gives the exact command to fix it.
+3. Ask Claude to decompile a binary, or run `/drdoom:prove <binary>`. If Ghidra or Java is missing, the
+   first call (`drdoom_open`) stops with a SETUP ERROR that gives the exact command to fix it; a missing
+   clang or compiler sandbox stops the first `drdoom_prove` the same way. Missing LLVM tools give no error:
+   every proof comes back UNKNOWN (see the prerequisites above).
 
 Results go to `./drdoom-out/<binary name>/`: the C, the certificates, `report.json` and `SUMMARY.md`.
 

@@ -99,8 +99,8 @@ sections moved. `spike/recheck` recomputes those lines from them.
   stays within the bound takes the recovered C past its own bound. That query asks for the pair
   `drdoom_cutB_K8` and `drdoom_within_K8`, defined in the main query the same way.
 - **clamp-counterexample.** The same `clamp` with a planted off-by-one (`<=` where the original
-  has `<`). z3 says `sat`. The input in `verdict.json` is `value = low = 10`, `high = 0`: the
-  original returns `high` (`0`), the recovered C returns `low` (`10`). DrDoom
+  has `<`). z3 says `sat`. The input in `verdict.json` is `value = low = 3`, `high = 0`: the
+  original returns `high` (`0`), the recovered C returns `low` (`3`). DrDoom
   replayed that input on both versions in the Unicorn emulator and saw the same difference.
   In a real run this input goes back to the model for repair.
 

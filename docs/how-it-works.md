@@ -29,12 +29,12 @@ obvious way to automate it.
 
 The problem is checking the result. A decompiler-plus-LLM pipeline gives you an
 answer and no way to know if it's right. A 2026 study of LLM decompilers
-("Decompile-Diverge") found that their output can compile and pass its tests
-and still behave differently from the original binary on 4.9 to 13% of
-functions. Nothing flags those functions. You find out later, when the code you
-relied on does something the binary never did. Tests only cover the inputs
-someone thought to try, and reviewing every function by hand defeats the point
-of automating the work.
+(arXiv 2609.05370, with a method it calls Decompile-Diverge) found that their output
+can compile and pass its tests and still behave differently from the original binary:
+5.4% of such functions overall, and up to 13% for one system. Nothing flags those
+functions. You find out later, when the code you relied on does something the
+binary never did. Tests only cover the inputs someone thought to try, and
+reviewing every function by hand defeats the point of automating the work.
 
 DrDoom splits the job: the LLM proposes, and the solver checks. Claude does what
 LLMs are good at, reading decompiler output and writing C a person can follow.

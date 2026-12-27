@@ -177,7 +177,8 @@ def certificate_extra(res: equiv.Result, header: list[str] = ()) -> dict[str, st
 def build_record(arch=None, abi: str = "") -> dict[str, Any]:
     """What a proof is about besides the C: drdoom's version, the clang that compiled it (its version line) and
     the exact front-end flags, the loop bound, and the compiler sandbox. Goes into report.json and the
-    certificates (README: "The compiler flags are recorded, because the proof is about this exact build")."""
+    certificates (docs/how-it-works.md: "The compiler flags are recorded, because the proof is about this exact
+    build")."""
     from drdoom import __version__, sandbox
     rec: dict[str, Any] = {"drdoom_version": __version__, "clang": _clang_version()}
     if arch is not None:

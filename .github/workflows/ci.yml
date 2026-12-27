@@ -2,7 +2,7 @@ name: CI
 
 # The fast tier: every test file not marked slow (pytest -m "not slow"), in three shards of whole files on Linux
 # (one job ran past 30 minutes once the tier passed ~3,000 tests). The slow prover tests run nightly in shards
-# (slow.yml). See "Running the tests" in the README.
+# (slow.yml). See "Running the tests" in CONTRIBUTING.md.
 on:
   push:
   pull_request:

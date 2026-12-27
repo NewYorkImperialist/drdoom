@@ -208,8 +208,8 @@ FAILED are drdoom problems, not problems with the C. A SETUP_ERROR (compiler san
 not a problem with the C either: stop and tell the user the fix it names.\
 """
 
-CAVEAT = ("PROVEN and BOUNDED results hold under drdoom's stated assumptions (README: Trusted base and "
-          "assumptions); BOUNDED holds only up to its loop bound K; TESTED and UNKNOWN are not proofs.")
+CAVEAT = ("PROVEN and BOUNDED results hold under drdoom's stated assumptions (docs/trusted-base.md in "
+          "drdoom's repository); BOUNDED holds only up to its loop bound K; TESTED and UNKNOWN are not proofs.")
 
 
 # --------------------------------------------------------------------------------------- the rules
@@ -1962,8 +1962,8 @@ def create_server(store: Store | None = None) -> MCPServer:
     def drdoom_rules() -> str:
         """The rules for writing C that drdoom can prove equivalent to the machine code: what the prover
         compares (the return value, calls and their arguments, memory writes and
-        their order), exact types, no undefined behaviour, no string literals for referenced strings, how
-        to declare callees and globals, and how to read a counterexample. Read once before the first
+        their order relative to calls), exact types, no undefined behaviour, no string literals for referenced
+        strings, how to declare callees and globals, and how to read a counterexample. Read once before the first
         drdoom_prove."""
         return agent_rules()
 
@@ -2004,8 +2004,8 @@ def create_server(store: Store | None = None) -> MCPServer:
           callers and callees use values as the types in `assumes` say. If the original really returns a
           wider value, declare it and resubmit.
         - TESTED: no proof; random tests found no difference.
-        - UNKNOWN: no proof, and too few random runs ran to completion to count as TESTED (`detail` says how
-          many and why the others said nothing): not checked (kept under attempts/).
+        - UNKNOWN: no proof, and too few random runs ran to completion to count as TESTED, or random testing
+          can't stand in for a proof here (`detail` says why): not checked (kept under attempts/).
         - PROVER_BUG: a drdoom bug, not your C (for example a difference inside a BOUNDED proof's loop
           bound). Tell the user and move on.
         Not done:

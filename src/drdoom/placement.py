@@ -24,7 +24,7 @@ Also here: what the pipeline asks of placement (`for_pair`, the arguments of a p
 repair text when the C matches the original only at drdoom's layout) and `own_rodata_problems`, the
 address-literal check for the words of the C's own read-only data where the original can move (design part 2).
 
-Known limits (README, "Known gaps"): one variable per output section, not per input section (lld merges
+Known limits (docs/known-gaps.md has the first): one variable per output section, not per input section (lld merges
 .rodata, .rodata.cst* and .rodata.str* into one, so the distance between a string literal and a const table is
 fixed here though a real link may change it); an own address truncated to 16 bits or less looks like a
 number (the distances have their low 20 bits clear)."""
