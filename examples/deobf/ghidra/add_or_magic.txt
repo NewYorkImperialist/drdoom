@@ -1,0 +1,66 @@
+# What the blind Claude run was shown for the function at 0x2011a0 of the stripped binary: the part of
+# drdoom_function's answer that comes from the binary (Ghidra 12.1.4's decompilation and disassembly),
+# regenerated from that run's saved Ghidra analysis. This is data from a binary we built, not C to run.
+
+original symbol: FUN_002011a0
+
+<callees>
+None: this function calls no other functions.
+</callees>
+
+<data_refs>
+None.
+</data_refs>
+
+<strings>
+None.
+</strings>
+
+<ghidra_decompilation>
+
+uint FUN_002011a0(uint param_1,uint param_2)
+
+{
+  uint uVar1;
+  uint uVar2;
+  
+  uVar1 = param_1 * 0x1f ^ param_2;
+  if ((~param_1 * param_1 & 1) == 0) {
+    uVar1 = param_2 + param_1;
+  }
+  uVar2 = 0;
+  if (~(param_2 * param_2) + param_2 * param_2 * 8 != param_1 * param_1) {
+    uVar2 = uVar1;
+  }
+  if (param_1 * param_1 == -0x7fffffff) {
+    uVar2 = param_2 ^ 0xdeadbeef;
+  }
+  return uVar2;
+}
+</ghidra_decompilation>
+
+<disassembly>
+002011a0: LEA EAX,[RSI + RDI*0x1]
+002011a3: MOV ECX,EDI
+002011a5: NOT ECX
+002011a7: IMUL ECX,EDI
+002011aa: MOV EDX,EDI
+002011ac: SHL EDX,0x5
+002011af: SUB EDX,EDI
+002011b1: XOR EDX,ESI
+002011b3: TEST CL,0x1
+002011b6: CMOVZ EDX,EAX
+002011b9: MOV EAX,ESI
+002011bb: IMUL EAX,EAX
+002011be: MOV ECX,EAX
+002011c0: NOT EAX
+002011c2: LEA ECX,[RAX + RCX*0x8]
+002011c5: IMUL EDI,EDI
+002011c8: XOR EAX,EAX
+002011ca: CMP ECX,EDI
+002011cc: CMOVNZ EAX,EDX
+002011cf: XOR ESI,0xdeadbeef
+002011d5: CMP EDI,0x80000001
+002011db: CMOVZ EAX,ESI
+002011de: RET
+</disassembly>

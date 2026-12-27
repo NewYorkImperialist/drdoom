@@ -42,7 +42,7 @@ def test_example_rechecks(d: Path):
     doc = json.loads((d / "verdict.json").read_text())
     for name in doc["files"]:
         assert (d / name).is_file(), f"{d.name}: verdict.json lists {name}, which is missing"
-    stem = doc["function"]
+    stem = doc.get("name", doc["function"])     # the recovered C's name, when it differs (examples/deobf)
     if doc["verdict"] == "COUNTEREXAMPLE":
         assert z3_answers(d / f"{stem}.query.smt2") == ["sat"]
         assert doc["replay"], "a counterexample example must replay"

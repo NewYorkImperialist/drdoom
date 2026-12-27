@@ -1,0 +1,95 @@
+{
+  "example": "deobf/add32-claude-x86_64",
+  "about": "The scrambled original is a 32-bit add, widened to 64 bits, written as two layers of mixed boolean-arithmetic identities. The C a blind Claude run wrote for it, proven equal to the machine code.",
+  "function": "sum_widen",
+  "name": "add32",
+  "source": "examples/deobf/source/obfuscated.c",
+  "target": "x86_64-elf",
+  "arch": "x86_64",
+  "entry": "0x201180",
+  "original_bytes": "89f021f831fe01c089c131f121f08d04414898c3",
+  "prototype": "int64_t add32(int32_t a, int32_t b)",
+  "signature": {
+    "ret_bytes": 8,
+    "arg_bytes": [
+      4,
+      4
+    ]
+  },
+  "compared": {
+    "ret_bytes": 8,
+    "arg_bytes": [
+      4,
+      4
+    ]
+  },
+  "verdict": "PROVEN",
+  "shown": "PROVEN",
+  "reason": "",
+  "bound": null,
+  "paths": [
+    1,
+    1
+  ],
+  "detail": "certificate add32.smt2; 200 of 200 random runs ran to completion and agree",
+  "abi": "sysv",
+  "compiler": "Homebrew clang version 23.1.1",
+  "recompile_flags": [
+    "--target=x86_64-linux-gnu",
+    "-nostdinc",
+    "-isystem",
+    "<clang resource dir>/include",
+    "-O2",
+    "-ffreestanding",
+    "-fno-stack-protector",
+    "-fno-asynchronous-unwind-tables",
+    "-fno-unwind-tables",
+    "-fno-exceptions",
+    "-std=gnu17",
+    "-fno-pic",
+    "-fno-builtin",
+    "-fno-inline-functions",
+    "-fno-vectorize",
+    "-fno-slp-vectorize",
+    "-ferror-limit=20",
+    "-fno-color-diagnostics"
+  ],
+  "drdoom_version": "0.0.1",
+  "compiler_sandbox": "sandbox-exec",
+  "files": {
+    "add32.c": "the recovered C, as the pipeline saved it",
+    "add32.smt2": "unsat",
+    "add32.original.smt2": "unsat (the query before the rewriting)",
+    "add32.lemmas.smt2": "unsat for every block",
+    "add32.link.smt2": "the lemma instances tying this query to the original (checked by spike/recheck, not by a solver)",
+    "add32.assumptions.smt2": "sat: the assumptions alone allow some input",
+    "add32.o": "the compiled C (assumption A16: spike/recheck recomputes the header's \"; A16\" lines from it)",
+    "add32.own.elf": "the C linked with its sections moved (assumption A16, as for the .o)"
+  },
+  "assumptions": [
+    "A1. Ghidra's SLEIGH semantics for the instruction set are correct, and the processor implements every instruction the original uses.",
+    "A2. The stack pointer at entry is ABI-aligned; the stack window [sp - stack_max, sp) and the STACK_ABOVE bytes above sp (the caller's frame, stack arguments) don't wrap past either end of the address space and overlap no segment of either binary image (equiv.check's `images`; without them, the read-only ranges). Nothing more: a real stack may sit anywhere else (arm64 macOS 0x16f..., Linux 0xffff..., a thread stack on the heap; main review 5 F4).",
+    "A3. Of the integer argument registers, only those the original reads are assumed to hold an argument. A register counts as read when its entry value occurs, at any width, in the original's own path conditions (its branches, and the A6 facts of its accesses through addresses not computed from the stack pointer), in a value it loads and uses, in the address or value of a store it makes, in its return or callee-saved registers at its exit (unless the register there still holds its own entry value untouched), in a call's target, or in a call's argument: one computed from it, or the entry value passed on untouched as an argument the callee's signature declares (not a variadic callee's extra ones, nor at a call to the function itself, whose signature comes from the recovered C). The set is read off the original's paths alone, explored without A3 and before the recovered C is, so nothing the recovered C does or declares can widen it, and those paths hold under any assumption added later. Every other argument register is the caller's junk, which may point anywhere, a dead callee's frame just below the stack pointer included, so nothing is assumed about it: a recovered C that declares a parameter the original lacks, and tests where it points, is compared on every value. (Why this is enough: A3 is a fact about the values callers pass, and callers pass a value only in a register the function takes as a parameter. One the original's behaviour depends on is such a parameter as far as its callers can tell; one it never looks at, or only passes on to a callee not declared to take it, may be junk, whatever the recovered C declares. Leaving A3 out for a register only adds entry states to the check.) An argument register so read doesn't point into the stack window (callers don't pass pointers into a callee's future frame), nor, on x86-64, at the return address the call pushed.",
+    "A4. Callees behave as functions of what they can observe (same inputs -> same results). Of a callee's result register, only the bytes its Signature says the callee defines are such a function; the bits above are separate unknowns per version, unless the Signature trusts the declared type (a proof that needs that is labelled by the pipeline).",
+    "A5. (x86-64) The direction flag is clear at entry.",
+    "A6. The original's accesses through addresses not computed from the entry stack pointer (pointer arguments, pointers loaded from memory or returned by callees, plus offsets) touch no byte of the function's stack window, nor (x86-64) the return address its call pushed, unless a callee that may have reached the frame (A7) produced the address. The recovered C's accesses add no such assumption.",
+    "A7. A callee that may reach the caller's frame (a frame address is in an argument register, in the struct-return or static-chain register (x8, for every callee, whatever its signature or proof says; R10 or x18), in a declared stack argument, in an undeclared stack slot, or anywhere in the live frame, at this call or an earlier one) may read and write every byte of the live frame, from its stack pointer at the call up to the caller's entry stack pointer, saved-register slots included, and leaves the same bytes there in both versions. It reaches the frame no other way. It doesn't write the caller's return address or anything above the entry stack pointer. The address it returns (in its result registers) doesn't point below its stack pointer at the call (into its own frame), or at that return address (x86-64) or at a slot the caller saved a register in (one holding the register's entry value at the call, from which the register is restored at exit), past the first byte (which is the one-past-the-end pointer of the object below, allowed in C), unless it or an earlier callee was given that slot's address; nor does the object the original accesses at exactly that address overlap such a slot or that return address (the original doesn't overflow at exactly a returned pointer; the recovered C's accesses add nothing). Nothing is assumed about pointers it leaves in memory, nor about the caller's other accesses through what it returns (at an offset from it they may land anywhere, saved-register slots included).",
+    "A8. A callee may overwrite the stack-argument slots its signature declares (the ABI gives them to it); the caller doesn't read back undeclared outgoing stack-argument slots after a call (compiled code never reads its outgoing argument area back).",
+    "A9. Memory is total: no load or store faults, except a store into read-only data or code (symex.py).",
+    "A10. The original follows the C calling convention at its calls (results come back in the result registers only, not, as Swift or LLVM's fastcc may return them, in further argument registers), and when it passes a callee a caller-saved register (a vector register included) that an earlier call left untouched, either the callee doesn't read it, or the calls since the register was last set are direct calls that left it unchanged, so it still holds its value from before them (compilers that allocate registers across functions, such as GCC's -fipa-ra, keep live values in caller-saved registers across direct calls they know don't touch them; no compiler does so across a call through a pointer). So at a call whose callee has no signature such a register is not compared (if its values from before those calls can differ between the versions, the proof is labelled \"clobber\"); the second result register likewise when both versions pass on what the same earlier call left there (if it is part of that call's result, the two are equal: that call's target and inputs are compared). On arm64 the same goes for x8 when it holds what an earlier call left there; and through a tail call. Likewise a direct callee's result register after the call holds its result (A4) or, if it returns nothing, possibly its value from before the call: labelled \"result\" when a pair of paths uses that result and the versions held different values there. A jump out of the function is a tail call to a C function of what a call passes; of a target in the binary, drdoom/borrow_ni.py checks that (A17 for a function's entry). On x86-64, at a call to a variadic or unprototyped callee the original sets AL to the number of vector registers the call uses (a constant from 0 to 8; at a call made in a variadic function it may instead pass on its own AL untouched), so a callee with no known signature, called with anything else in AL, doesn't read AL.",
+    "A11. At a call whose stack arguments no signature fully describes (no signature, a function-pointer type from the recovered C, a variadic callee's extra arguments, a signature its callee's own proof doesn't bound: Signature.trusted), the callee reads only stack-argument bytes the original stored at a constant offset from the stack pointer, in the run of 8-byte slots from the first undeclared one, below the entry stack pointer, with at most three empty slots in a row (alignment padding, up to a 32-byte alignment). Those bytes are compared (compiled code stores every stack argument it passes, right above the stack pointer). A run longer than 128 slots is refused.",
+    "A12. A call or jump that noreturn.py shows never returns does not: code in the binary from which no return can be reached never returns (judged by its instructions; where it ends in a call of a library function, A18 says that one never returns). Such a callee reads nothing of its caller but what an ordinary callee may (arguments, memory, a frame it can reach), so the caller's callee-saved registers and return address are not compared there; the same goes for a callee A18 covers. The certificate header lists each use.",
+    "A13. Floating point runs in its default mode throughout, in this function and in every callee: round to nearest, ties to even, no flush-to-zero or denormals-are-zero, exceptions masked (MXCSR = 0x1F80 on x86-64). Code the proof covers that writes the control register, or reads the exception flags, is refused; a callee that changes the mode (fesetround) is outside this assumption. The exception flags are not compared: a callee, or this function's caller, is assumed not to read them where the versions ran different floating-point operations before (labelled \"fpflags\"); the pipeline refuses calls to the C library's flag functions (<fenv.h>), and covered code that writes FPSR or touches the x87 state is refused. The bits of a NaN result follow drdoom/floatsem.py's rules (the first NaN operand quieted, else the default NaN, on x86-64 SSE), measured under Rosetta 2 (x86-64).",
+    "A14. Floating-point values cross calls as the C calling convention puts them in vector registers: a float or double argument or result in the low 4 or 8 bytes of its register (arguments XMM0-7, results XMM0-1), the rest of the register junk that the receiver doesn't read. A callee reads a vector argument register only where its signature declares a float or double (else it is compared, or left out with the label \"fargs\"), or the whole of XMM i at an x86-64 variadic call when AL > i (compared; where AL <= i, left out with the label \"varargs\"). A caller of this function reads its vector result registers only as its declared return type says: one declared to return a float or double (or a struct with float parts) has the registers past those parts left out, with no label (as the second result register past an 8-byte integer result); one whose declared return type has no float part (void, an integer, a pointer, a struct of integers) has them left out with the label \"fret\", unless both versions return what the same call left there (junk, A10: the label \"clobber\" if the calls may have left them as they were). A callee's float result is a function of what it can observe (A4; with no signature, the low 8 bytes of each vector result register are its result), and the rest of every caller-saved vector register is junk after a call. A complex float or double is its two parts, as the calling convention passes them. Vector (SIMD) values, long double, half precision and binary128 are refused.",
+    "A15. Recursion. In a function that calls itself, no callee writes the function's own return address (as A7 says of callees that see the frame). When both versions call themselves directly, each such call is taken to be a call of the original: the two must pass equal arguments there, and get one shared result (induction over the calls, spike/recursion/REPORT.md). Checked for each proof: the original's observable behaviour depends on nothing but its declared arguments and the memory outside its stack window (not on its stack address, stale stack bytes or other registers; that includes, at its calls, the vector argument registers it writes or a signature declares, the operands of its floating-point operations (the exception flags), on x86-64 the direction flag and AL at a callee with no signature or call-site type, and DF at its exits); both versions return to their caller with the stack pointer and callee-saved registers restored (x86-64: and DF clear) and store nothing through the stack pointer into the caller's frame; no pointer into the frame is passed on; at each self-call DF is clear (x86-64), no declared argument is wider than 8 bytes, and the function has no floating-point or vector parameter or result. In such a proof A3 is stated only for the declared full-width arguments the original reads (_self_a3): a self-call compares nothing else, so the recompiled side may pass anything in the other registers and bits, and the claim must cover that state at depth (rd/recursion review F1). Assumed: the other assumptions also hold at every recursive call (in particular, no pointer that wasn't computed from the stack pointer points into the frame of any activation, and no argument's value lies in a recursive call's stack window); what the comparison takes for granted without a label when both versions hold the same value (callees read no undeclared stack argument or x8 where it wouldn't be compared, and leave their result in the result register) also holds at depth, where the two values may differ; and neither version runs out of stack (the proof says nothing about how deep the stack gets). A function that calls itself in one version only has those calls executed instead, up to the loop bound. A call to either version's entry other than as a direct call is refused: to a known address (a constant function pointer, say), or through a pointer read only from read-only data (a const table of function pointers at a computed index) that can be either entry on some path. Assumed: a call through a pointer not known at proof time (passed in, or loaded from writable memory or through a pointer passed in) reaches neither version's entry; it is compared as an ordinary call (A4), as in mutual recursion.",
+    "A16. The recompiled C's own sections (its code, constants, string literals, jump tables and variables: one per output section of its link) may be anywhere a linker can put them, and the claim holds for every such placement (drdoom/placement.py; variables own<k>_<section>_shift, the distance from drdoom's address for the section, named assume_A16_* in certificates). As a linker places them, each section starts at a multiple of the smallest alignment of the C's input sections of its kind (a page at most: a linker aligns each input section by itself), lies in user address space (from 0x1000 and below 2**47 on x86-64), lies where every field of the relocations lld applied to the C's object still holds its value (assume_A16_fit_*; on x86-64 an R_X86_64_32 field below 4 GiB, an R_X86_64_32S field below 2 GiB, a PC32 or PLT32 field within 2 GiB of itself; other relocations constrain nothing), and overlaps no other, no segment of the original, and neither the stack window nor the bytes above it (A2). That holds for drdoom's build of the C: it keeps every object whose address the code can observe out of mergeable sections, so no linker merges it with equal bytes elsewhere (equal string literals of the C and the original stay apart, which C leaves unspecified). The certificate header lists the sections, the relocations' fits, the segments and the stack window these are built from, and the sha256 of the build files (the C's object, its placement link) they come from. The original's symbols the C names stay where the original has them. The C's own read-only data is read as placed when the address is computed from one of its own addresses; other addresses that happen to land on it read unknown bytes, in both versions alike. drdoom's own layout satisfies all this (checked before each proof)."
+  ],
+  "fuzz": {
+    "runs": 200,
+    "conclusive": 200,
+    "failure": null,
+    "inconclusive": {},
+    "min_conclusive": 50,
+    "enough": true
+  }
+}

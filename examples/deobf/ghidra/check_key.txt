@@ -1,0 +1,49 @@
+# What the blind Claude run was shown for the function at 0x201250 of the stripped binary: the part of
+# drdoom_function's answer that comes from the binary (Ghidra 12.1.4's decompilation and disassembly),
+# regenerated from that run's saved Ghidra analysis. This is data from a binary we built, not C to run.
+
+original symbol: FUN_00201250
+
+<callees>
+None: this function calls no other functions.
+</callees>
+
+<data_refs>
+None.
+</data_refs>
+
+<strings>
+None.
+</strings>
+
+<ghidra_decompilation>
+
+bool FUN_00201250(uint param_1)
+
+{
+  int iVar1;
+  
+  iVar1 = (param_1 ^ 0x5bd1e995) - param_1;
+  return (iVar1 + (param_1 & 0xdbd1e995) * 2 + 0xe09d09dd ^ param_1 ^
+         (iVar1 + (param_1 & 0xdbd1e995) * 2) * 0x2545f491 + 0x129fa3d5) == 0x7f4a7c15;
+}
+</ghidra_decompilation>
+
+<disassembly>
+00201250: MOV EAX,EDI
+00201252: XOR EAX,0x5bd1e995
+00201257: MOV ECX,EDI
+00201259: AND ECX,0xdbd1e995
+0020125f: SUB EAX,EDI
+00201261: LEA EDX,[RAX + RCX*0x2]
+00201264: LEA ECX,[RAX + RCX*0x2]
+00201267: ADD ECX,0xe09d09dd
+0020126d: IMUL EAX,EDX,0x2545f491
+00201273: ADD EAX,0x129fa3d5
+00201278: XOR ECX,EDI
+0020127a: XOR ECX,EAX
+0020127c: XOR EAX,EAX
+0020127e: CMP ECX,0x7f4a7c15
+00201284: SETZ AL
+00201287: RET
+</disassembly>

@@ -1,5 +1,5 @@
-"""Regenerate the certificate sets in examples/ from spike/target.c (examples/backdoor/ and examples/patchdiff/
-from their source/ folders).
+"""Regenerate the certificate sets in examples/ from spike/target.c (examples/backdoor/, examples/deobf/ and
+examples/patchdiff/ from their source/ folders).
 
     uv run python examples/generate.py              # every example
     uv run python examples/generate.py backdoor     # only the folders whose path starts with "backdoor"
@@ -46,6 +46,7 @@ from tests.fakes import FakeScribe, answer, fake_analyze
 
 TARGET_C = HERE.parent / "spike" / "target.c"
 BACKDOOR = HERE / "backdoor" / "source"
+DEOBF = HERE / "deobf" / "source"
 TARGETS = {"x86_64-elf": (X86_64, "elf"), "aarch64-macho": (AARCH64, "macho")}
 H = "#include <stddef.h>\n#include <stdint.h>\n\n"
 
@@ -61,6 +62,7 @@ class Example:
     about: str             # one line for verdict.json
     source: Path = TARGET_C    # the C the original is built from
     random_runs: int = 0   # > 0: also DrDoom's random testing alone, this many runs (verdict.json "random_testing")
+    name: str | None = None    # the recovered C's name for the function, when it isn't `function` (the file stem)
     # For a function that calls others or uses globals (examples/patchdiff), what Ghidra would report: each callee
     # with its prototype as Ghidra prints it, the globals, and the function's own prototype.
     calls: dict[str, str] = field(default_factory=dict)
@@ -132,6 +134,47 @@ for _target, _arch in (("x86_64-elf", "x86_64"), ("aarch64-macho", "arm64")):
             "alone (random_testing) finds no difference.",
             source=BACKDOOR / "login-shipped.c", random_runs=2000),
     ]
+
+# examples/deobf: five functions we scrambled by hand (source/obfuscated.c). For four of them, the C a blind Claude run
+# wrote from the stripped binary (source/claude-<name>.c, the name it chose) and a believable wrong rewrite we wrote
+# (source/wrong-<name>.c), each checked against the scrambled original. See examples/deobf/README.md.
+DEOBF_CASES = [   # (the scrambled function, the name Claude gave it, its prototype, what the scrambling is)
+    ("opaque", "add_or_magic", "uint32_t add_or_magic(uint32_t a, uint32_t b)",
+     "a + b behind three branches that look dead (opaque predicates); one runs for four values of a"),
+    ("check_key", "check_key", "int check_key(uint32_t key)",
+     "a key check whose constants are computed at run time, so the key is not in the code"),
+    ("sum_widen", "add32", "int64_t add32(int32_t a, int32_t b)",
+     "a 32-bit add, widened to 64 bits, written as two layers of mixed boolean-arithmetic identities"),
+    ("clamp", "clamp_i32", "int32_t clamp_i32(int32_t value, int32_t lo, int32_t hi)",
+     "a clamp flattened into a six-state dispatcher loop (a jump table on x86-64)"),
+]
+
+
+def deobf_examples(target: str) -> list[Example]:
+    """examples/deobf's checks for one target: Claude's C and the wrong rewrite, for each case."""
+    arch = "x86_64" if target.startswith("x86") else "arm64"
+    out = []
+    for func, name, proto, what in DEOBF_CASES:
+        # On arm64 the original's clamp copies the whole 64-bit argument register into x0 (mov x3, x2 ... mov x0, x3),
+        # so x0's upper half is the caller's, and the proof trusts the declared return type: PROVEN_ASSUMING.
+        claude_verdict = pipeline.PROVEN_ASSUMING if (name, arch) == ("clamp_i32", "arm64") else pipeline.PROVEN
+        out += [
+            Example(
+                f"deobf/{name}-claude-{arch}", func, target, proto, (DEOBF / f"claude-{name}.c").read_text(),
+                claude_verdict, f"The scrambled original is {what}. The C a blind Claude run wrote for it, proven "
+                "equal to the machine code.", source=DEOBF / "obfuscated.c", name=name),
+            Example(
+                f"deobf/{name}-wrong-{arch}", func, target, proto, (DEOBF / f"wrong-{name}.c").read_text(),
+                pipeline.COUNTEREXAMPLE, f"The scrambled original is {what}. A believable wrong rewrite (ours): z3 "
+                "finds an input where the two differ, the emulator replay confirms it, and random_testing is "
+                "DrDoom's random testing alone on the same pair.",
+                source=DEOBF / "obfuscated.c", name=name, random_runs=2000),
+        ]
+    return out
+
+
+# Only the x86-64 folders are checked in (the blind run's target; examples/deobf/demo.py runs arm64 too).
+EXAMPLES += deobf_examples("x86_64-elf")
 
 
 # examples/patchdiff: a security fix in cJSON (1.7.17 -> 1.7.18, CVE-2024-31755). The original is the 1.7.18 build
@@ -235,7 +278,7 @@ def _run_pipeline(ex: Example, image: binfmt.Image, out: Path) -> tuple[pipeline
     def keep(*a, **kw):
         proofs.append(real(*a, **kw))
         return proofs[-1]
-    scribe = FakeScribe({ex.function: [answer(ex.function, ex.recovered_c, prototype=ex.prototype,
+    scribe = FakeScribe({ex.function: [answer(ex.name or ex.function, ex.recovered_c, prototype=ex.prototype,
                                               globals={d: image.symbols[d] for d in ex.data},
                                               callees_used=list(ex.calls))]})
     pipeline.prove_u3 = keep
@@ -270,7 +313,7 @@ def generate(ex: Example, images: dict[str, binfmt.Image], out_root: Path, work:
     d = out_root / ex.directory
     shutil.rmtree(d, ignore_errors=True)
     d.mkdir(parents=True)
-    stem = ex.function
+    stem = ex.name or ex.function
     c_file = Path(rep.c_file)
     if c_file.name != f"{stem}.c":
         raise SystemExit(f"{ex.directory}: the pipeline saved the C as {c_file.name}")
@@ -306,7 +349,8 @@ def generate(ex: Example, images: dict[str, binfmt.Image], out_root: Path, work:
     sig = proof.pair.sig
     doc = {
         "example": ex.directory, "about": ex.about,
-        "function": ex.function, "source": ex.source.relative_to(HERE.parent).as_posix(), "target": ex.target,
+        "function": ex.function, **({"name": ex.name} if ex.name else {}),
+        "source": ex.source.relative_to(HERE.parent).as_posix(), "target": ex.target,
         "arch": arch.name,
         "entry": f"{entry:#x}", "original_bytes": code.hex(),
         "prototype": rep.prototype or ex.prototype,
