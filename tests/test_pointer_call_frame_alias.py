@@ -14,12 +14,16 @@ still refused (tests/test_sysreg3_fixes.py), and a table in the function's own f
 
 from __future__ import annotations
 
+import pytest
+
 from drdoom import equiv, symex
 from drdoom.arch import X86_64
 from drdoom.equiv import check
 from drdoom.symex import Signature as S
 from tests.helpers import prove
 from tests.test_holes_f2 import asm as x86_asm
+
+pytestmark = pytest.mark.slow  # ~2.5-3.5 min, over the fast tier's 3-minute file budget on CI
 
 # A big constant table, as zlib's crc tables are: the read-only facts every query carries.
 TABLE = "const unsigned long long big_table[1200] = {" + ", ".join(str(i * 2654435761 % 2**64) for i in range(1200)) + "};\n" \
