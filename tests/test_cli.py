@@ -221,6 +221,20 @@ def test_json_mode_prints_nothing_until_emit(capsys):
         out.emit_json({})
 
 
+def test_warning_is_one_line_in_normal_and_quiet_mode_and_silent_in_json(capsys):
+    """Output.warning (the CLI's unlisted-code line): printed whole on one line even when wider than the terminal,
+    never collected into the json document's messages or errors (the command puts the facts in a field)."""
+    msg = "the code sections hold 2 runs of unlisted code " + "x" * 200
+    for mode in ("normal", "quiet"):
+        out, c = recording_output(mode)
+        out.warning(msg)
+        out.warning("")
+        assert c.export_text() == f"warning: {msg}\n"
+    out, c = recording_output("json")
+    out.warning(msg)
+    assert c.export_text() == "" and out.messages == [] and out.errors == []
+
+
 def test_cli_json_prints_only_json(tmp_path):
     binary = tmp_path / "t.bin"
     binary.write_bytes(b"\x7fELF")

@@ -25,6 +25,7 @@ import contextlib
 import logging
 import re
 import struct
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -254,3 +255,113 @@ def test_before_the_fix_the_correct_c_was_blamed(flat, tmp_path, monkeypatch):
     monkeypatch.setattr(dc, "_recover_jump_tables", lambda *a, **k: 0)
     (right,) = _prove(flat, tmp_path, monkeypatch, CLAMP)
     assert right["verdict"] == "COUNTEREXAMPLE", right
+
+
+# -- a table entry into code that is not the switch's function's own (G18-M1) -----------------------------------
+
+# Appended to clang's assembly for flatten.c. victim is a function the program calls through a pointer in .data
+# (`callbacks`); last follows it so victim is not in the last bytes of .text. FX instead points the entry into the
+# middle of a victim placed last.
+_FY_TAIL = """
+	.text
+	.p2align 4
+	.globl	victim
+	.type	victim,@function
+victim:
+	leal	(%rdi,%rdi,2), %eax
+	addl	$7, %eax
+	retq
+	.size	victim, .-victim
+	.p2align 4
+	.globl	last
+	.type	last,@function
+last:
+	movl	%edi, %eax
+	imull	%esi, %eax
+	subl	$3, %eax
+	retq
+	.size	last, .-last
+
+	.data
+	.p2align 3
+	.globl	callbacks
+callbacks:
+	.quad	victim
+"""
+_FX_TAIL = """
+	.text
+	.globl	victim
+	.type	victim,@function
+victim:
+	leal	(%rdi,%rdi,2), %eax
+.Lvmid:
+	addl	$7, %eax
+	retq
+	.size	victim, .-victim
+"""
+
+
+def _flatten_with_table_entry(work: Path, name: str, entry: str, tail: str) -> Path:
+    """flatten.c built through clang's assembly, with entry 1 of clamp_flat's jump table (a state its loop never
+    reaches) replaced by `entry`, and `tail` appended; linked as build_original links. The unstripped ELF."""
+    s = work / f"{name}.s"
+    subprocess.run([build.clang(), f"--target={X86_64.clang_target_elf}", *build.COMMON_CFLAGS, "-fno-pic",
+                    *X86_64.extra_cflags, "-S", "-o", str(s), str(FLATTEN)], check=True)
+    asm = s.read_text()
+    head, table = asm.split(".LJTI1_0:\n", 1)
+    rows = table.split("\n")
+    assert rows[0].strip().startswith(".quad") and rows[1].strip().startswith(".quad"), rows[:2]
+    rows[1] = f"\t.quad\t{entry}"
+    s.write_text(head + ".LJTI1_0:\n" + "\n".join(rows) + tail)
+    obj, elf = work / f"{name}.o", work / f"{name}.elf"
+    subprocess.run([build.clang(), f"--target={X86_64.clang_target_elf}", "-c", "-o", str(obj), str(s)], check=True)
+    subprocess.run([build.tool("ld.lld"), *build.LLD_FLAGS, "--entry=0", "-o", str(elf), str(obj)], check=True)
+    return elf
+
+
+@pytest.fixture(scope="module")
+def foreign(tmp_path_factory):
+    work = tmp_path_factory.mktemp("foreign-case")
+    out = {}
+    for name, entry, tail in (("fy", "victim", _FY_TAIL), ("fx", ".Lvmid", _FX_TAIL)):
+        unstripped = _flatten_with_table_entry(work, name, entry, tail)
+        stripped = build.strip(unstripped, work / f"{name}-stripped.elf")
+        root = work / f"projects-{name}"
+        with pytest.MonkeyPatch.context() as mp:       # the G18 pass without the guard (cached under version 98)
+            mp.setattr(dc, "ANALYSIS_VERSION", 98)
+            mp.setattr(dc, "_keep_foreign_cases", lambda *a, **k: 0)
+            mp.setattr(dc, "_foreign", lambda *a, **k: False)
+            unguarded = dc.analyze(stripped, GHIDRA, project_dir=root)
+        out[name] = SimpleNamespace(image=binfmt.load(unstripped), stripped_image=binfmt.load(stripped),
+                                    unguarded=unguarded, after=dc.analyze(stripped, GHIDRA, project_dir=root))
+    return SimpleNamespace(**out)
+
+
+def test_a_function_called_through_a_pointer_is_not_taken_into_the_switch(foreign):
+    """FY: entry 1 of clamp_flat's table is victim's entry, and victim's address is in a .data callback table.
+    Without the guard victim became part of clamp_flat's body, was never listed, and drdoom_open said the list
+    covers all the code. Now victim is a function of its own and clamp_flat's body stays within its symbol."""
+    fx = foreign.fy
+    victim, clamp = fx.image.functions["victim"], fx.image.functions["clamp_flat"]
+    assert _inside(victim.addr, fx.unguarded[clamp.addr].body) and victim.addr not in fx.unguarded
+    body = fx.after[clamp.addr].body
+    assert not _inside(victim.addr, body) and max(hi for _, hi in body) <= clamp.addr + clamp.size
+    assert fx.after[victim.addr].body == [(victim.addr, victim.addr + victim.size)]
+    (targets,) = _tables(fx.image, "clamp_flat").values()       # the real cases are still clamp_flat's
+    assert all(_inside(t, body) for t in targets)
+
+
+def test_a_table_entry_into_another_functions_code_stays_unlisted(foreign):
+    """FX: entry 1 points into the middle of victim, the last function of .text (which no check can accept as a
+    function: Ghidra's check can't read its last 7 bytes and it is a single add+ret behind a lea). Without the guard
+    clamp_flat's body took victim's tail, 0x290 bytes away, and the report lost it. Now that tail is no part of
+    clamp_flat, and victim's bytes are still reported as unlisted code or are a function of their own."""
+    fx = foreign.fx
+    victim, clamp = fx.image.functions["victim"], fx.image.functions["clamp_flat"]
+    tail = victim.addr + 3
+    assert _inside(tail, fx.unguarded[clamp.addr].body)
+    body = fx.after[clamp.addr].body
+    assert not _inside(tail, body) and max(hi for _, hi in body) <= clamp.addr + clamp.size
+    covered_by_victim = victim.addr in fx.after and _inside(tail, fx.after[victim.addr].body)
+    left = _unlisted(fx.stripped_image, fx.after)
+    assert covered_by_victim or any(g.start <= tail < g.end for g in left)

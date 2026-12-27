@@ -403,6 +403,10 @@ class Session:
     def next_text(self, nxt: int | None) -> str:
         if nxt is not None:
             return f"Next: drdoom_function(binary, \"{nxt:#x}\") ({self.shown(nxt)})."
+        if not self.order:
+            unlisted = any(g["kind"] != "padding" for g in self.coverage()[1])
+            return ("No functions were found in this binary, so there is nothing to prove."
+                    + (" Its code is unlisted: Ghidra found no function there (see the notes)." if unlisted else ""))
         left = [e for e in self.order if self.states[e].status not in DONE]
         if not left:
             return "Every function is done; call drdoom_status for the report."
@@ -717,6 +721,8 @@ class Session:
         rr = RunReport(str(self.binary), self.image.arch.name, "mcp", None, str(self.out_dir))
         rr.functions = [self.states[e].rep for e in self.order if self.states[e].rep is not None]
         rr.seconds = time.monotonic() - self.started
+        rr.unlisted_code = [gaps.Gap(int(g["start"], 16), int(g["end"], 16), False)
+                            for g in self.coverage()[1] if g["kind"] != "padding"]
         return rr
 
     def report_dict(self) -> dict[str, Any]:

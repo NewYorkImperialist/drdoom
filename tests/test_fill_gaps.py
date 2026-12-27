@@ -102,12 +102,15 @@ UNFINDABLE = {"spin", "trap"}          # never return: no check accepts them, an
 
 
 def _before(binary: Path, root: Path):
-    """analyze() as drdoom ran it before the fix: none of the three new candidate paths, cached under version 2."""
+    """analyze() as drdoom ran it before the fix: none of the three new candidate paths (nor G20's orphan candidates:
+    Ghidra's check alone), cached under version 2."""
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(dc, "ANALYSIS_VERSION", 2)
         mp.setattr(dc, "_orphan_section_starts", lambda *a, **k: [])
         mp.setattr(dc, "_short_leaf", lambda *a, **k: False)
         mp.setattr(dc, "_next_start", lambda *a, **k: None)
+        mp.setattr(dc, "_orphan_entries", lambda *a, **k: [])
+        mp.setattr(dc, "_is_subroutine", lambda program, pd, a, existing, *rest: pd.isValidSubroutine(a, existing))
         return dc.analyze(binary, GHIDRA, project_dir=root)
 
 

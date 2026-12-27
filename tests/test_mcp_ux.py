@@ -764,3 +764,32 @@ def test_failed_open_leaves_no_empty_output_folder(x86, tmp_path, monkeypatch):
     ok = call(mcp_server.create_server(store_for(x86, root=root)),
               lambda c: c.call_tool("drdoom_open", {"binary": str(x86.path)}))
     assert not ok.is_error and (root / x86.path.name).is_dir()
+
+
+def test_open_with_no_functions_says_none_were_found_and_keeps_the_unlisted_code_note(x86, tmp_path):
+    """0 functions (Ghidra found none): the next step says so plainly instead of "Every function is done", and the
+    notes still name the code Ghidra found no function in."""
+    store = store_for(x86, analyze=lambda *a, **k: {}, root=tmp_path)
+
+    async def steps(c):
+        return [await c.call_tool("drdoom_open", {"binary": str(x86.path), "out_dir": "o"}),
+                await c.call_tool("drdoom_status", {"binary": str(x86.path)})]
+    opened, status = call(mcp_server.create_server(store), steps)
+    for r in (opened, status):
+        step = r.structured_content["next_step"]
+        assert step.startswith("No functions were found in this binary, so there is nothing to prove.")
+        assert "unlisted" in step and "Every function is done" not in text(r)
+        assert r.structured_content["next"] is None
+    note = next(n for n in opened.structured_content["notes"] if "of unlisted code" in n)
+    assert "Ghidra found no function there" in note
+    clamp = x86.functions["clamp"].addr
+    assert any(int(g["start"], 16) <= clamp < int(g["end"], 16) for g in opened.structured_content["gaps"])
+    report = json.loads((tmp_path / "o" / "report.json").read_text())
+    assert any(int(g["start"], 16) <= clamp < int(g["end"], 16) for g in report["unlisted_code"])
+
+
+def test_every_function_done_is_still_said_when_there_are_functions(x86, tmp_path):
+    s = store_for(x86, root=tmp_path).open(str(x86.path), "o")
+    for e in s.order:
+        s.states[e].status = "proven"
+    assert s.next_text(None) == "Every function is done; call drdoom_status for the report."

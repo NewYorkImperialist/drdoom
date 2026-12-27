@@ -156,6 +156,31 @@ def find_gaps(read, arch: str, sections: list[tuple[int, int]],
     return gaps
 
 
+def warning(gaps: list[Gap]) -> str:
+    """One line for the CLI when the code sections hold unlisted code (what `summary` says in drdoom_open, short),
+    else ""."""
+    code = [g for g in gaps if not g.padding]
+    if not code:
+        return ""
+    at = ", ".join(f"{g.start:#x}-{g.end:#x}" for g in code[:3]) + (", ..." if len(code) > 3 else "")
+    return (f"the code sections hold {len(code)} run{'s' if len(code) != 1 else ''} of unlisted code "
+            f"({_bytes(sum(g.size for g in code))} in all, at {at}). Ghidra found no function there, so the "
+            "results don't cover that code.")
+
+
+def unlisted(path: Path, image, funcs) -> list[Gap]:
+    """The runs of unlisted code (not padding) in `path`'s code sections, outside every body in `funcs`
+    ({entry: DecompiledFunction}); [] when the file's code sections can't be read."""
+    try:
+        sections = exec_sections(path)
+    except Exception:  # noqa: BLE001 - lief raises many kinds; no section table, no gap report
+        return []
+    if not sections:
+        return []
+    bodies = [r for f in funcs.values() for r in f.body]
+    return [g for g in find_gaps(image.read, image.arch.name, sections, bodies) if not g.padding]
+
+
 def _bytes(n: int) -> str:
     return f"{n} byte{'s' if n != 1 else ''}"
 

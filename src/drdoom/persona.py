@@ -318,6 +318,14 @@ class Output:
         if not self.json:
             self.console.print(Text(msg))
 
+    def warning(self, msg: str) -> None:
+        """A caveat about the results (normal and quiet mode, on stderr). Not collected for json mode: the command
+        puts what it is about in a structured field instead."""
+        if msg and not self.json:
+            line = Text("warning: ", style="bold yellow")
+            line.append(msg)
+            self.err_console.print(line, soft_wrap=True)
+
     def error(self, msg: str) -> None:
         self.errors.append(msg)
         if not self.json:
