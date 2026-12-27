@@ -2777,14 +2777,42 @@ def _filled_block(seed: int, block: int, word: bytes) -> bytes:
     return bytes(d)
 
 
+@functools.lru_cache(maxsize=1 << 14)
+def _small_block(seed: int, block: int) -> bytes:
+    """64 bytes of small memory (Sampler.small) as eight 8-byte words of two 4-byte values, each drawn from the
+    seed and its own address. The low value: mostly 1 to 64, sometimes 0, and in 30% of words 0x80 to 0xff or
+    -64 to -1 (a low byte with its top bit set). The high value: 1 to 64, 0, or 0x80 to 0xff, never negative, so
+    a word loaded as a pointer stays below 2^40, inside the emulator's addresses. Sizes and counts read from it
+    are mostly small, while two fields, array elements or loaded pointers at different addresses almost never
+    hold the same value, and a signed and an unsigned read of a byte differ in some runs (red team R1: one word
+    repeated at every address made a rewrite reading the field 8 bytes on, or a byte as signed, agree on every
+    such run)."""
+    d = hashlib.blake2b(f"{seed}:small:{block}".encode(), digest_size=32).digest()
+    out = bytearray()
+    for k in range(16):
+        c, r = d[2 * k], d[2 * k + 1]
+        low = k % 2 == 0
+        if c < (158 if low else 205):           # low 62%, high 80%: 1..64
+            v = 1 + (r & 63)
+        elif c < (179 if low else 230):         # 8% / 10%: 0
+            v = 0
+        elif c < (217 if low else 256):         # 15% / 10%: 0x80..0xff
+            v = 0x80 | (r & 0x7F)
+        else:                                   # low only, 15%: -64..-1
+            v = (-1 - (r & 63)) & 0xFFFF_FFFF
+        out += v.to_bytes(4, "little")
+    return bytes(out)
+
+
 def _sampled_mem(seed: int, fill: list[bytes | None]) -> Callable[[int], int]:
-    """Memory nobody wrote: _hash_byte, or, once fill[0] is set (Sampler), _filled_block with that word."""
+    """Memory nobody wrote: _hash_byte, or, once fill[0] is set (Sampler), _filled_block with that word, or with
+    Sampler.small, _small_block."""
     def f(addr: int) -> int:
         word = fill[0]
         if word is None:
             return _mem_block(seed, addr >> 6)[addr & 63]
-        if len(fill) > 1:           # Sampler.small: every word
-            return word[addr & 7]
+        if len(fill) > 1:           # Sampler.small
+            return _small_block(seed, addr >> 6)[addr & 63]
         return _filled_block(seed, addr >> 6, word)[addr & 63]
     return f
 
@@ -2867,9 +2895,10 @@ class Sampler:
     """
     seed: int
     fill: list[bytes | None]                  # read by the scenario's memory (_sampled_mem)
-    # Small memory (random_scenario's `small`, coverage gap G15): every word of memory nobody wrote holds two
-    # small 4-byte values, so size and count fields read through argument pointers are small and loops over
-    # them finish. verify.Pair.fuzz retries with it when too few runs complete.
+    # Small memory (random_scenario's `small`, coverage gap G15): memory nobody wrote holds mostly small 4-byte
+    # values, each drawn for its own address (_small_block), so size and count fields read through argument
+    # pointers are small and loops over them finish. verify.Pair.fuzz retries with it when too few runs
+    # complete.
     small: bool = False
     regs: dict[str, int] = field(default_factory=dict)      # random_scenario's registers and first callee
     results: list[int] = field(default_factory=list)        # results, which the modes start from
@@ -2897,8 +2926,12 @@ def _draw_from_code(arch: Arch, sc: Scenario, segments: list[tuple[int, bytes]],
     regs, results = dict(s.regs), list(s.results)
     args = [r for r in arch.arg_regs if r in regs]
     if s.small:
-        s.fill[0] = rng.randrange(1, 65).to_bytes(4, "little") + rng.randrange(1, 65).to_bytes(4, "little")
-        s.fill.append(b"every word")
+        s.fill[0] = b"small"
+        s.fill.append(b"small")     # _sampled_mem: _small_block
+        for r in args:              # as the fill below: so that a field lines up with a word
+            if rng.random() < 0.5:
+                v = regs[r] if HEAP <= regs[r] < HEAP + (1 << 20) else HEAP + rng.randrange(0, 1 << 20)
+                regs[r] = v & ~7
     elif fill:
         if consts and rng.random() < 0.5:
             value, size = rng.choice(consts)

@@ -24,9 +24,11 @@ TESTED is weaker evidence than PROVEN, and DrDoom reports it as such; UNKNOWN is
 
 When fewer than 50 of the random runs complete because runs ran out of steps, faulted, or reached memory the
 emulator can't serve, random testing runs up to half as many again with small values in the memory it makes up
-(every 8 bytes nobody wrote hold two small 4-byte numbers), so that sizes and counts read through a pointer
-argument are small and loops over them end, until 50 complete. They are ordinary runs on valid inputs, counted
-in the totals the verdict gives: a difference in one is a real difference.
+(each 4-byte value nobody wrote is drawn for its own address: mostly 1 to 64, sometimes 0, a byte of 0x80 or
+more, or a small negative number), so that sizes and counts read through a pointer argument are small and loops
+over them end, until 50 complete. They are ordinary runs on valid inputs, counted in the totals the verdict
+gives: a difference in one is a real difference, and the verdict says how many of the agreeing runs had small
+values in memory.
 
 Random testing leaves out what the prover leaves out, and a little more: at a call through a function
 pointer, argument registers that hold only what an earlier call left there or, past the function's declared

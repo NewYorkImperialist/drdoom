@@ -58,6 +58,7 @@ SKIP_LABELS = {
 class FuzzReport:
     runs: int = 0
     conclusive: int = 0                         # runs that say something (replay.conclusive)
+    small: int = 0                              # of them, runs with small values in memory (SMALL_RETRY_SHARE)
     failure: list[str] = field(default_factory=list)   # the first difference found, if any
     failing_run: int | None = None
     scenario: replay.Scenario | None = field(default=None, repr=False)   # the failing run's inputs
@@ -115,6 +116,8 @@ class FuzzReport:
     def to_dict(self) -> dict:
         d = {"runs": self.runs, "conclusive": self.conclusive, "failure": self.failure or None,
              "inconclusive": dict(self.inconclusive), "min_conclusive": MIN_CONCLUSIVE, "enough": self.enough}
+        if self.small:
+            d["small"] = self.small
         if self.max_visits is not None:
             d["max_visits"] = list(self.max_visits)
         if self.float_blind:
@@ -1144,13 +1147,15 @@ class Pair:
                 total = runs + int(runs * SMALL_RETRY_SHARE)
             if i >= total or (i > runs and rep.conclusive >= MIN_CONCLUSIVE):
                 break
-            sc = replay.random_scenario(self.arch, rng, small=i >= runs)
+            small = i >= runs
+            sc = replay.random_scenario(self.arch, rng, small=small)
             i += 1
             diffs, ra, rb, used = self._run_u3(sc)
             why = replay.inconclusive_reason(ra, rb) or replay.refused_reason(ra, rb, diffs)
             rep.runs += 1
             if why is None:
                 rep.conclusive += 1
+                rep.small += small
                 if not diffs:
                     relaxed |= used
                     if self.float_aware and not rep.float_blind:

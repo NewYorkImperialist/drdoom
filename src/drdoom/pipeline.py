@@ -1765,7 +1765,8 @@ def runs_agree_text(fz: verify.FuzzReport, cross_check: bool = False) -> str:
         else:
             why = inconclusive_text(fz.inconclusive).removeprefix("; the other runs said nothing: ") or "no run"
         return f"random testing could not cross-check it: {none} ({why})"
-    return f"{fz.conclusive} of {fz.runs} random runs ran to completion and agree"
+    small = f" ({fz.small} of them with small values in memory)" if fz.small else ""
+    return f"{fz.conclusive} of {fz.runs} random runs ran to completion and agree{small}"
 
 
 # ------------------------------------------------------------------------------------- the run
