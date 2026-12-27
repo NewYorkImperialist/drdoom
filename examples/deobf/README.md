@@ -243,5 +243,8 @@ same pair with its default seed.
 deobf` rebuilds only these folders. The solver's term names in the `.smt2` files depend on what ran
 earlier in the same process, so the checked-in files are from a full run; a run of only `deobf` gives
 the same answers under other names. `tests/test_examples.py` re-checks these certificates and queries
-with z3, and `uv run python spike/recheck/recheck.py examples/deobf` re-checks every file here with z3
-and cvc5.
+with z3, and `tests/test_deobf_example.py` checks what this page says about them (Claude's C is the blind
+run's C unchanged, the opaque counterexample is one of the four values, random testing missed it); it also
+runs the pipeline again on the wrong `add_or_magic` rewrite against a freshly built x86-64 original, which
+has to land on one of the four values. `uv run python spike/recheck/recheck.py examples/deobf` re-checks
+every file here with z3 and cvc5.
