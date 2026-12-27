@@ -520,7 +520,7 @@ class Inputs:
             _, off = _split(simplify(a))
             if not any(x <= off < y for x, y, _ in self._ro):
                 return
-            lo, hi = off, off
+            lo, hi = off, 2**64 - 1         # the window from the constant part on
         self.state(lo, min(hi + 1, lo + RO_WINDOW))
 
 

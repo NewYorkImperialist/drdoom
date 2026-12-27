@@ -91,3 +91,49 @@ def test_a_model_against_an_unstated_byte_is_no_witness():
     assert not ok and "contradict" in why, why
     ok, _, _ = equiv._assumptions_hold([z3.Select(inp.mem0_raw, z3.BitVecVal(0x200000, 64)) == 7], None, inp)
     assert ok
+
+
+def test_a_read_at_an_unbounded_index_states_the_window_from_the_table_on():
+    """Review of G12: a read whose range can't be bounded (a table at a 64-bit index) got one byte stated, not
+    the window, so a jump table's entries were unconstrained (an "unbounded indirect jump" refusal)."""
+    inp = symex.Inputs(X86_64, [(0x200000, bytes(range(256)) * 512)])
+    x = z3.BitVec("x", 64)
+    inp.note_read(z3.BitVecVal(0x200010, 64) + x * 8)
+    assert len(inp.facts) == symex.RO_WINDOW and min(inp.fact_addrs) == 0x200010, len(inp.facts)
+
+
+def test_a_fact_stated_but_not_in_the_query_does_not_count_as_held():
+    inp = symex.Inputs(X86_64, [(0x200000, b"\x07")])
+    inp.state(0x200000, 0x200001)                  # stated, but not part of the query below
+    claim = z3.Select(inp.mem0_raw, z3.BitVecVal(0x200000, 64)) == 5
+    s = z3.Solver()
+    s.add(claim)
+    assert s.check() == z3.sat
+    assert equiv._rodata_mismatch(inp, s.model(), [claim]) == [0x200000]
+    assert equiv._rodata_mismatch(inp, s.model(), [claim, *inp.facts]) == []
+
+
+def test_a_nicer_model_against_the_image_is_not_the_counterexample(monkeypatch):
+    """Guard (review of G12): the model reported is chosen after the verdict (_friendly_model, replayable.prefer);
+    one that reads an unstated byte with a value the image doesn't have is dropped for the checked one."""
+    inp = symex.Inputs(X86_64, [(0x200000, b"\x07")])
+    y = z3.BitVec("y", 8)
+    fs = [z3.Select(inp.mem0_raw, z3.BitVecVal(0x200000, 64)) == y]
+
+    def model(v: int) -> z3.ModelRef:
+        s = z3.Solver()
+        s.add(*fs, y == v)
+        assert s.check() == z3.sat
+        return s.model()
+    checked, bad, good = model(7), model(5), model(7)
+    assert equiv._image_checked(inp, bad, checked, fs) is checked
+    assert equiv._image_checked(inp, good, checked, fs) is good
+    calls = []
+    orig = equiv._image_checked
+
+    def spy(inputs, m, checked, query):
+        calls.append(1)
+        return orig(inputs, m, checked, query)
+    monkeypatch.setattr(equiv, "_image_checked", spy)
+    r = prove(original(F, "x86_64-elf"), "f", F_BAD, S(4, [4, 4]))
+    assert r.verdict == equiv.COUNTEREXAMPLE and len(calls) == 2, (r.verdict, calls)

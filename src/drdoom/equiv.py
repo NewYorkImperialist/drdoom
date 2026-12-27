@@ -1910,6 +1910,11 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                 backstop = backstop or split.backstop
         if res != z3.sat or not _rodata_refinement(inputs, s.model(), query):
             break
+    if res == z3.sat and _rodata_mismatch(inputs, s.model(), query):
+        # Can't happen: the last round states every byte. Never a counterexample against the image.
+        return Result(UNKNOWN, "the difference found reads read-only data with values the binary doesn't have",
+                      paths=(len(paths_a), len(paths_b)), seconds=time.monotonic() - t0, smt2=smt2,
+                      backstop=backstop)
     secs = time.monotonic() - t0
     paths = (len(paths_a), len(paths_b))
     if res == z3.unsat:
@@ -2027,7 +2032,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             more = [f for f in inputs.facts if id(f) not in stated]
             query, q = [*more, *query], [*more, *q]     # (the goal stays last: split_pairs still apply)
             r0, s0, why0, bs0 = _at_link_layout(s, placement, inputs, query, q, split_pairs, disjuncts, rlimit,
-                                                timeout_ms)
+                                                timeout_ms, quick=False)    # (s lacks the facts just stated)
         backstop = backstop or bs0
         if r0 == z3.sat:
             s = s0
@@ -2041,7 +2046,8 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                           f"links them ({why0})", paths=paths, seconds=time.monotonic() - t0, smt2=smt2,
                           backstop=backstop)
     keep = _keep_saved(inputs, paths_a)
-    m = _friendly_model(s, arch, inputs, sig, rlimit, keep)
+    m0 = s.model()
+    m = _image_checked(inputs, _friendly_model(s, arch, inputs, sig, rlimit, keep), m0, query)
     differs, events, original = _explain(m, explain)
     layout = [name[len(LAYOUT):] for name in differs if name.startswith(LAYOUT)]
     if layout:
@@ -2060,6 +2066,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     args = [(inputs.named[r], declared.get(r, 8)) for r in arch.arg_regs if r in inputs.named]
     better = replayable.prefer(s, m, paths_a + paths_b, inputs.sp0, _merge_ranges(images + list(readonly or [])),
                                args, keep)
+    better = _image_checked(inputs, better, m, query)
     if better is not m and _satisfies(better, query):
         d2, e2, _ = _explain(better, explain)
         if d2 and not any(name.startswith(LAYOUT) for name in d2):
@@ -2632,9 +2639,11 @@ def _with_rodata(named: list[tuple[str, z3.BoolRef]], inputs: Inputs) -> list[tu
 
 
 def _rodata_mismatch(inputs: Inputs, m: z3.ModelRef, fs: list[z3.BoolRef]) -> list[int]:
-    """The read-only addresses not stated (Inputs.note_read) where the model of fs reads initial memory with
-    another value than the image's. Empty: setting initial memory to the image at every byte not read keeps the
+    """The read-only addresses whose facts fs doesn't hold (Inputs.note_read) where the model of fs reads initial
+    memory with another value than the image's. Empty: setting initial memory to the image at every byte not read keeps the
     model, so it is a model with every fact stated (fs read initial memory only through these selects)."""
+    ids = {f.get_id() for f in fs}
+    held = {x for x, f in zip(inputs.fact_addrs, inputs.facts) if f.get_id() in ids}
     bad = []
     for addr in _mem_reads(fs, inputs.mem0_raw):
         a = m.eval(addr, model_completion=True)
@@ -2642,12 +2651,18 @@ def _rodata_mismatch(inputs: Inputs, m: z3.ModelRef, fs: list[z3.BoolRef]) -> li
             continue
         v = a.as_long()
         real = inputs.rodata_value(v)
-        if real is None or v in inputs._stated:
+        if real is None or v in held:
             continue
         got = m.eval(z3.Select(inputs.mem0_raw, a), model_completion=True)
         if not z3.is_bv_value(got) or got.as_long() != real:
             bad.append(v)
     return bad
+
+
+def _image_checked(inputs: Inputs, m: z3.ModelRef, checked: z3.ModelRef, query: list[z3.BoolRef]) -> z3.ModelRef:
+    """m, a model chosen after the verdict (a nicer counterexample), unless it reads read-only bytes the query
+    doesn't state with values the image doesn't have: then `checked`, the model the verdict rests on (G12)."""
+    return checked if m is not checked and _rodata_mismatch(inputs, m, query) else m
 
 
 def _rodata_refinement(inputs: Inputs, m: z3.ModelRef, query: list[z3.BoolRef]) -> bool:
@@ -2710,14 +2725,15 @@ def _feasible(assume: list[z3.BoolRef], cuts: list[list[z3.BoolRef]],
 
 
 def _at_link_layout(s: z3.Solver, placement, inputs: Inputs, query: list[z3.BoolRef], q: list[z3.BoolRef],
-                    split_pairs, disjuncts, rlimit: int, timeout_ms: int | None):
+                    split_pairs, disjuncts, rlimit: int, timeout_ms: int | None, quick: bool = True):
     """The sat query `s` (a model where the versions differ, with A16's distances anywhere) asked again at
     drdoom's own layout, where initial memory holds the C's own read-only data as drdoom linked it: (answer, the
     solver holding the model, why unknown, backstop). The model in `s` is kept when it is already such a layout.
-    Asked like the main query: whole, and per path pair when the whole query runs out of budget."""
+    Asked like the main query: whole, and per path pair when the whole query runs out of budget. quick=False:
+    always asked anew (`s` doesn't hold all of `query`)."""
     at0 = placement.at_link_layout()
     facts = placement.link_layout_facts(inputs.mem0_raw)
-    if _satisfies(s.model(), at0 + facts):
+    if quick and _satisfies(s.model(), at0 + facts):
         # Already one: asked again with the layout asserted, so that the nicer models picked next keep it.
         s.add(*at0, *facts)
         if _layout_check(s) == z3.sat:
