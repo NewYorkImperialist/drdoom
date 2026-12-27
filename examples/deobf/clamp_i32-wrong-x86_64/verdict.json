@@ -64,9 +64,9 @@
   },
   "counterexample": {
     "arguments": [
-      "RDI = 1293 (0x50d)",
-      "RSI = 50402 (0xc4e2)",
-      "RDX = -32768 (0xffff8000)"
+      "RDI = -32768 (0xffff8000)",
+      "RSI = 0 (0x0)",
+      "RDX = -65532 (0xffff0004)"
     ],
     "registers": {
       "AF": "0x0",
@@ -80,22 +80,30 @@
       "R13": "0x0",
       "R14": "0x0",
       "R15": "0x0",
-      "R8": "0x4",
+      "R8": "0x2",
       "R9": "0x1",
       "RAX": "0x0",
       "RBP": "0x0",
       "RBX": "0x0",
-      "RCX": "0x1",
-      "RDI": "0x50d",
-      "RDX": "0xffff8000",
-      "RSI": "0xc4e2",
-      "RSP": "0x80000f0938",
+      "RCX": "0x2",
+      "RDI": "0xffff8000",
+      "RDX": "0xffff0004",
+      "RSI": "0x0",
+      "RSP": "0x480e8",
       "SF": "0x0",
       "ZF": "0x0"
     },
     "memory_default_byte": "0x0",
     "memory": {
       "0x0": "0x0",
+      "0x480e8": "0x0",
+      "0x480e9": "0x0",
+      "0x480ea": "0x0",
+      "0x480eb": "0x0",
+      "0x480ec": "0x0",
+      "0x480ed": "0x0",
+      "0x480ee": "0x0",
+      "0x480ef": "0x0",
       "0x200120": "0x24",
       "0x200121": "0x12",
       "0x200122": "0x20",
@@ -191,15 +199,7 @@
       "0x20017c": "0x0",
       "0x20017d": "0x0",
       "0x20017e": "0x0",
-      "0x20017f": "0x0",
-      "0x80000f0938": "0x0",
-      "0x80000f0939": "0x0",
-      "0x80000f093a": "0x0",
-      "0x80000f093b": "0x0",
-      "0x80000f093c": "0x0",
-      "0x80000f093d": "0x0",
-      "0x80000f093e": "0x0",
-      "0x80000f093f": "0x0"
+      "0x20017f": "0x0"
     },
     "call_results": {},
     "differs": [
@@ -207,7 +207,7 @@
     ]
   },
   "replay": [
-    "return value: original 0xc4e2, recovered 0xffff8000"
+    "return value: original 0x0, recovered 0xffff0004"
   ],
   "replay_conclusive": true,
   "random_testing": {

@@ -16,7 +16,7 @@ DRDOOM_ASCII = """\
 ██████╔╝██║  ██║██████╔╝╚██████╔╝╚██████╔╝██║ ╚═╝ ██║
 ╚═════╝ ╚═╝  ╚═╝╚═════╝  ╚═════╝  ╚═════╝ ╚═╝     ╚═╝"""
 
-# The owner's pick for the banner art (spike/decisions/ascii, candidate 02 "Two-tone shadow"): the same letters,
+# Two-tone banner art: the same letters,
 # with each character coloured by this mask. g = the letter blocks, h = their outline, drawn in a darker green
 # so the letters stand out. Without colour it is exactly the plain banner above.
 DRDOOM_MASK = """\

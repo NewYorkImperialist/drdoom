@@ -1,4 +1,4 @@
-"""Pipeline regressions from spike/review/HOLES-FIX-REVIEW.md: which callee signatures a caller is compared at.
+"""Pipeline regressions from the review of the prover-holes fix: which callee signatures a caller is compared at.
 
 H1: a callee's proof made its signature `trusted` (callers then compare only its declared argument registers),
     but a recovered callee that leaves a register untouched passes it on to its own callees exactly as the

@@ -148,7 +148,7 @@ class FunctionReport:
 CERT_SUFFIXES = (".smt2", ".original.smt2", ".lemmas.smt2", ".pairs.smt2", ".link.smt2", ".assumptions.smt2",
                  ".feasible.smt2", ".recursion.smt2")
 # A placed certificate's build files (assumption A16): the compiled C and the placement link its "; A16" lines come
-# from, copied next to it so that a re-checker can recompute those lines (spike/recheck --object, or found by
+# from, copied next to it so that a re-checker can recompute those lines (recheck/recheck.py --object, or found by
 # name). In certificate_extra they are paths: the build folder's until write_certificate copies them.
 BUILD_SUFFIXES = (".o", ".own.elf")
 
@@ -214,7 +214,7 @@ def _clang_version() -> str:
 
 def _with_build_lines(smt2: str, record: dict[str, Any] | None, c_source: str | None = None) -> str:
     """The certificate with `; recompiled with: ...` and `; drdoom <version>` after its comment header, and
-    with c_source, the recovered C's sha256 (spike/recheck checks it against <name>.c)."""
+    with c_source, the recovered C's sha256 (recheck/recheck.py checks it against <name>.c)."""
     if not smt2 or (not record and c_source is None):
         return smt2
     lines = smt2.split("\n")
@@ -595,7 +595,7 @@ def listed_functions(funcs: dict) -> dict[int, tuple[str, tuple]]:
 @dataclass
 class ReturnLabelCheck:
     """What the original binary's code says about a proof that holds only in the low `width` bytes of the
-    return register (review M3, spike/review/PRECISION2.md problem 1)."""
+    return register (review M3)."""
     width: int
     seen: retuse.DemandedBits         # demand from code in the binary only (no unseen callers anywhere)
     full: retuse.DemandedBits         # demand when every function may also have callers outside the binary
@@ -1099,7 +1099,7 @@ ARGS_MINIMIZE = 4
 
 def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Recompiled, plan: Plan,
              name: str) -> Proof:
-    """Policy U3 (spike/RETURN-WIDTH-PLAN.md), at the pipeline level: prove with the whole return register, every
+    """Policy U3 (contract.py), at the pipeline level: prove with the whole return register, every
     argument of a direct call at 8 bytes (every argument register for a callee whose own proof doesn't bound
     what it reads), and the unused bits of a callee's narrow result as separate unknowns per version
     (RETURN-WIDTH.md 5(d)). If that gives a counterexample, and the declared types say the differing bits may
@@ -1206,7 +1206,7 @@ def _refuted_return_label(ctx: CheckContext, entry: int, plan: Plan, proof: Proo
     - The extra bytes reach only the results of functions whose callers can't be seen (exported, address
       taken), which return a value computed from this function's result, and their prototypes (Ghidra's)
       return no more than the declared width: the proof is kept, and `proof` gets one more assumption naming
-      those functions (spike/review/PRECISION2.md, problem 1). The verdict is then never plain PROVEN. If no
+      those functions. The verdict is then never plain PROVEN. If no
       such assumption would be enough, or it would contradict one of those prototypes, the candidate is
       rejected.
     - No caller is known: the label alone states the assumption."""

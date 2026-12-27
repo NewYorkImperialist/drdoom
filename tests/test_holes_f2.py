@@ -1,5 +1,5 @@
 """Wrong-PROVEN holes (and false alarms) in the out-parameter ("frame") callee model, from
-spike/review/F2-REVIEW.md. Findings are numbered as in that review.
+the F2 review. Findings are numbered as in that review.
 
 Every `test_*_not_proven` test is a pair that behaves differently on real hardware and must NOT be PROVEN
 (they fail on main until the prover is fixed). Every `*_twin` is the correct version and must stay PROVEN

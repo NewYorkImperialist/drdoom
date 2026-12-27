@@ -1,5 +1,5 @@
-"""Regression tests for spike/review/ROUND2-REVIEW.md (the second independent review of the prover-holes fix).
-Each test is the review's repro (spike/review/round2/) at the prover level."""
+"""Regression tests for the second independent review of the prover-holes fix.
+Each test is the review's repro at the prover level."""
 
 from __future__ import annotations
 
@@ -83,7 +83,7 @@ def test_n2_an_original_overflowing_right_at_a_returned_pointer_is_the_stated_a7
 
 
 # ------------------------------------------------------------------ A6 taken from the recovered C's accesses
-# spike/review/IDENTICAL-CX.md, a6_vacuous.py: A6 was added for whichever version made the access, and the inputs
+# Identical-C review (a6_vacuous): A6 was added for whichever version made the access, and the inputs
 # are shared, so the recovered C could make an access A6 rules out exactly where it misbehaves. Original: return 0.
 # Recovered: when p is just above a local, read far below it (inside the stack window) and return 1.
 

@@ -4,7 +4,7 @@ A compiler puts nothing after a call to a function that never returns (`abort`, 
 that ends in one): no `ret`, often not even padding, so the next function's code follows the call. A
 prover that does not know this walks off the end of the function. This module answers "does the callee at
 this address never return?" for the original binary, with the evidence for each answer, so the symbolic
-executor can end a path at such a call (spike/noreturn/DESIGN.md).
+executor can end a path at such a call.
 
 Sound in one direction only, the one that matters: "never returns" is claimed only when it is certain,
 because a wrong claim would let the prover ignore code that runs after a call that does return. Every
@@ -72,7 +72,7 @@ class Known:
     runtime: str = ""         # no header marks it: the implementations that never return
     # It leaves by unwinding the stack through the caller's frame with the unwind tables (C++ exceptions,
     # glibc's pthread_exit): the unwinder reads the caller's saved registers and return address, which a
-    # call event does not compare (spike/noreturn/DESIGN.md: such ends are refused for now).
+    # call event does not compare (such ends are refused for now).
     unwinds: bool = False
 
     def citation(self) -> str:
@@ -824,7 +824,7 @@ class Analysis:
 
 # Functions that return twice (`returns_twice`): a later longjmp resumes after their call, in the function
 # that called them. Ending a path at longjmp is sound only if the function did not call one of these (the
-# second return is a path symex does not model): spike/noreturn/DESIGN.md, "setjmp".
+# second return is a path symex does not model).
 RETURNS_TWICE = frozenset({"setjmp", "_setjmp", "sigsetjmp", "__sigsetjmp", "savectx", "vfork", "getcontext"})
 
 
@@ -843,8 +843,8 @@ def split_parent(name: str) -> str | None:
 
 
 class PathEnds:
-    """The questions the prover asks about an address the code calls or jumps to (spike/noreturn-jumps/
-    DESIGN.md). Every answer comes from the ORIGINAL binary, and both versions get the same one: recovered C
+    """The questions the prover asks about an address the code calls or jumps to.
+    Every answer comes from the ORIGINAL binary, and both versions get the same one: recovered C
     reaches its callees at their addresses in the original."""
 
     def __init__(self, image: binfmt.Image, analysis: Analysis | None = None):

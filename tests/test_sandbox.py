@@ -1,6 +1,6 @@
 """The OS sandbox around clang and lld (src/drdoom/sandbox.py), attacked with the text checks switched off.
 
-Ported from spike/rd16/attacks.py (the fast attacks). Each attack is a C file that tries to make the compiler
+Each attack is a C file that tries to make the compiler
 read or probe something outside its work folder. With build.py's text checks monkeypatched away, only the
 sandbox stands in the way, so every attack must fail. Where it is cheap, the same attack is also run with no
 sandbox, to show the test would catch a sandbox that lets it through.
@@ -156,7 +156,7 @@ def probe(path: Path | str, pasted: bool) -> str:
 def test_file_existence_probe_sees_nothing(kind, lab, pasted):
     d, secret, work = lab
     if kind == sandbox.LANDLOCK:
-        pytest.skip("Landlock hides contents, not existence (spike/rd16/SANDBOX.md section 4)")
+        pytest.skip("Landlock hides contents, not existence (docs/security.md)")
     there = compile_c(probe(secret / "pin.txt", pasted), work)
     absent = compile_c(probe(secret / "no-such-file", pasted), d / "work2")
     assert there.code == absent.code
@@ -365,7 +365,7 @@ def test_landlock_preexec_is_deferred(tmp_path):
     assert callable(pre) and argv[0].endswith("clang")       # restriction happens in the child, not here
 
 
-# -- a compromised tool leaves links behind (spike/review/SANDBOX-REVIEW.md H1) --------------------------
+# -- a compromised tool leaves links behind (sandbox review, H1) --------------------------
 # Stand-in for a clang or lld that hostile C took over: after every real tool call, the test plants links in
 # the folder that call was allowed to write, under every name drdoom reads or writes there. drdoom's own
 # Python (unsandboxed) must not follow them: no file outside is written or read, and no later call is

@@ -7,7 +7,7 @@ Each folder holds the recovered C, the certificate files, and `verdict.json` (th
 DrDoom shows it, the original function's bytes, the prototype the proof is about and the widths it
 compared, the calling convention, the clang version and flags the C was recompiled with, for the
 proofs the assumptions and the random-testing cross-check, and for the counterexample the input and
-its replay). The originals are functions from [`spike/target.c`](../spike/target.c), compiled with
+its replay). The originals are functions from [`target.c`](target.c), compiled with
 clang `-O2`. The recovered C was written by hand, standing in for what the model would write, so
 that anyone can rebuild these examples without an API key; everything else is DrDoom's own pipeline
 (see [Rebuilding](#rebuilding)).
@@ -32,7 +32,7 @@ each. It has its own [README](deobf/README.md).
 
 To check every file of every example in one go (each certificate, its companions, and the
 verdicts in `verdict.json` against the certificate headers), with z3 and, if installed, cvc5:
-`uv run python spike/recheck/recheck.py examples/` (see [`spike/recheck`](../spike/recheck/README.md)).
+`uv run python recheck/recheck.py examples/` (see [`recheck`](../recheck/README.md)).
 
 No z3 installed? After `uv sync --extra ghidra`, use `uv run z3 ...`. Without cloning the Python
 dependencies, `uvx --from z3-solver z3 ...` works too. `brew install z3` and
@@ -67,7 +67,7 @@ clang's own headers on the machine that built the examples.
 The three proofs place the recompiled C's own sections symbolically (assumption A16: the proof
 holds wherever a linker may put them), so each folder also holds the build files the header's
 `; A16` lines come from: `<name>.o`, the compiled C, and `<name>.own.elf`, the C linked with its
-sections moved. `spike/recheck` recomputes those lines from them.
+sections moved. `recheck/recheck.py` recomputes those lines from them.
 
 ## The four examples
 
@@ -87,7 +87,7 @@ sections moved. `spike/recheck` recomputes those lines from them.
     nothing else. Each block proves one rewrite step, so you don't have to trust the rewriting.
   - `header_sum.link.smt2` ties the rewritten query to the original: an instance of each lemma,
     from which every assertion of the certificate follows from those of the original. It is not a
-    solver query; [`spike/recheck`](../spike/recheck/README.md) checks it.
+    solver query; [`recheck`](../recheck/README.md) checks it.
   - `header_sum.original.smt2` is the same question before the rewrite. The lemmas make it
     `unsat` too (`header_sum.link.smt2` is how), but z3 struggles with it directly: when these
     files were made, `z3 -T:300` gave up with `timeout` after 5 minutes (an earlier version of the
@@ -114,10 +114,10 @@ what each file is.
 
 ## Rebuilding
 
-`uv run python examples/generate.py` rebuilds every folder from `spike/target.c` (the four in
+`uv run python examples/generate.py` rebuilds every folder from `examples/target.c` (the four in
 `backdoor/` from `backdoor/source/`, the eight in `patchdiff/` from the cJSON releases in
 `patchdiff/source/`, the eight in `deobf/` from `deobf/source/`) with DrDoom's own pipeline (`pipeline.run`), offline: the
-stand-ins `spike/run_spike.py --canned` and the tests use ([`tests/fakes.py`](../tests/fakes.py))
+stand-ins the tests use ([`tests/fakes.py`](../tests/fakes.py))
 give it the C in `generate.py` (for `backdoor/`, the published source; for `patchdiff/`, the
 1.7.17 source of each function) as the model's only
 answer and the unstripped build's symbols in place of Ghidra. The files are the ones the pipeline

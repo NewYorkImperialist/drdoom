@@ -108,7 +108,7 @@ TOOL_MAX_OUTPUT = 64 << 20            # bytes of a tool's stdout kept (the prepr
 TOOL_MAX_STDERR = 1 << 20             # bytes of its stderr kept (filter_log keeps far less)
 WATCH_INTERVAL_S = 0.1                # how often the watchdog measures a running tool
 # ld.lld for recovered C. No dependent libraries: `#pragma comment(lib, "<path>")` records a path in the
-# object, and lld would open it and quote its first line in an error (spike/review/SANDBOX-REVIEW.md H2).
+# object, and lld would open it and quote its first line in an error (sandbox review, H2).
 LLD_FLAGS = ["--no-pie", "-static", "--no-dependent-libraries"]
 
 
@@ -361,7 +361,7 @@ def group_memory(pgid: int) -> int:
 # -- work folders ----------------------------------------------------------------------------------
 # A compromised clang or lld can leave anything in the folder it may write: a link to ~/.zshrc where drdoom
 # will write the retargeted IR, a link to a key file where drdoom will read the IR, a `facts` link that would
-# make the next call's work folder a bigger one (spike/review/SANDBOX-REVIEW.md H1). So no tool ever writes
+# make the next call's work folder a bigger one (sandbox review, H1). So no tool ever writes
 # the folder drdoom keeps a build's files in (`_work_root`): each tool call writes into a new folder of its
 # own inside it (`_produce`), drdoom reads the one output it expects from there without following links and
 # only if it is a regular file (`_take`), keeps its own copy, and removes the tool's folder. Later tool calls

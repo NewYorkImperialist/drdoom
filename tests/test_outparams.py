@@ -1,7 +1,7 @@
 """Out-parameters and local buffers: a callee that reads or writes the caller's frame through a pointer
-(spike/SOUNDNESS-AUDIT.md F2; the model is spike/rd2/CALLEE-MODELS.md, "frame" policy).
+(soundness audit F2; the model is equiv's "frame" policy).
 
-The corpus is spike/rd2/pairs.py: 6 wrong pairs (B*) and 8 correct ones (G*), each on both targets. Each case
+The corpus: 6 wrong pairs (B*) and 8 correct ones (G*), each on both targets. Each case
 is first checked against real execution with the real callee code (tests/realrun.py), so the labels are
 ground truth, not opinions. Then:
   * a wrong pair must not be PROVEN;

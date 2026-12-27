@@ -1,4 +1,4 @@
-"""Recursive functions (spike/recursion/REPORT.md).
+"""Recursive functions (docs/verdicts.md, "Recursive functions").
 
 Two ways a self-call is proven, chosen by the code of the two versions (equiv._calls_itself):
 
@@ -359,7 +359,7 @@ def test_recursion_proof_states_its_assumption():
 
 
 def test_same_recursion_at_different_stack_depths_is_not_proven():
-    """The attack on a bare "same arguments, same result" rule (spike/review/recursion/naive_rule_unsound.py):
+    """The attack on a bare "same arguments, same result" rule (the recursion review's repro):
     f(n) = n ? f(n - 1) : its own stack pointer, with a different frame size in each version. They agree at the
     top level and differ on hardware from n = 1 on."""
     def code(frame: int):

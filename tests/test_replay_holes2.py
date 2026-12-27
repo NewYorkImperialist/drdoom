@@ -1,5 +1,5 @@
-"""Wrong TESTED verdicts (or a missing label) from random testing, found in the review of the replay-holes branch
-(spike/patches/burn/review-replay-holes.md). Each needs the prover to stop early (an undecided instruction), so
+"""Wrong TESTED verdicts (or a missing label) from random testing, found in the review of the replay-holes fixes.
+Each needs the prover to stop early (an undecided instruction), so
 that random testing stands in for it.
 
 H1: the original tail-calls g, passing its own incoming stack argument through; the rewrite makes an ordinary call

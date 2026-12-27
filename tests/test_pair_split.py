@@ -1,7 +1,7 @@
 """When the one big equivalence query runs out of budget, it is asked one path pair at a time.
 
 The query is assumptions AND (pair_1 OR ... OR pair_n), so it is unsat exactly when every
-assumptions AND pair_i is unsat (spike/rd12/SOLVERS.md: the biggest single lever, z3 answers 14 of 20 hard
+assumptions AND pair_i is unsat (the biggest single lever: z3 answers 14 of 20 hard
 queries this way against 6 whole). A PROVEN still needs every pair unsat; one sat pair is a counterexample;
 anything else is UNKNOWN. The split proof comes with its own certificate, one block per pair.
 """

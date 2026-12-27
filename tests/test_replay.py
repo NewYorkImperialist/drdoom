@@ -121,7 +121,7 @@ def test_top_page_stores_survive_a_tlb_resize():
 def test_x86_pinned_bytes_above_52_bits_make_the_run_inconclusive():
     """Unicorn's x86-64 CPU cuts addresses to 52 bits, so pinned counterexample bytes written at a higher
     address are never read back: the run must say it can't be trusted rather than report wrong values as
-    conclusive (mutation test, spike/mutation/replay_high_addr.py)."""
+    conclusive (found by a mutation test)."""
     from drdoom.arch import X86_64
     code, load, value = 0x400000, bytes.fromhex("488b07c3"), 0x1122334455667788   # mov rax, [rdi]; ret
     sp, ret = 0x7800_0000_FD00, (0x5000_0000_0000).to_bytes(8, "little")

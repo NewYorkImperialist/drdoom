@@ -13,8 +13,8 @@ Backends, picked in this order by `pick()` after a real probe:
                  (read-only) and the work folder (read-write) exist.
   landlock       Linux fallback through ctypes, no extra binary (kernel >= 5.13): same file rules, no
                  namespaces, so file *existence* outside stays visible.
-The Linux backends are the reviewed prototype from spike/rd16/sandbox.py (tested on Linux there); the macOS
-one is what tests/test_sandbox.py attacks on a Mac.
+The Linux backends were reviewed and tested on Linux 6.18 / Ubuntu 24.04, and CI attacks each one with
+tests/test_sandbox.py; the macOS one is what tests/test_sandbox.py attacks on a Mac.
 
 Fail closed: when no backend works, `current()` raises `SandboxUnavailable`, unless the user opted out
 (`drdoom --no-sandbox`, `allow_unsandboxed()`, or DRDOOM_NO_SANDBOX=1 in the environment). The opt-out
@@ -403,7 +403,7 @@ def macos_profile(cmd: list[str], workdir: str | None, read: list[str] = (), run
 
 
 # ---------------------------------------------------------------------------------- Linux bubblewrap
-# From spike/rd16/sandbox.py (reviewed, tested on Linux 6.18 / Ubuntu 24.04 there, not on this Mac).
+# Reviewed, and tested on Linux 6.18 / Ubuntu 24.04 (CI runs tests/test_sandbox.py with each Linux backend).
 
 def bwrap_cmd(cmd: list[str], workdir: str | None, read: Iterable[str] = (),
               env: dict[str, str] | None = None) -> list[str]:

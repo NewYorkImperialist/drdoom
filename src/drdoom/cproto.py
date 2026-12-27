@@ -7,7 +7,7 @@ Ghidra prototype (`parse_prototype`), which `pipeline.make_plan` merges with wha
 
 The parser is deliberately small: it reads the return type and each parameter's type from one prototype
 line, LP64 (int 4, long and pointers 8). It does not understand C: a typedef it doesn't know counts as 8
-bytes, a struct by value as one 8-byte slot, a struct return as 16 bytes (spike/review/PROVER-REVIEW.md R4,
+bytes, a struct by value as one 8-byte slot, a struct return as 16 bytes (review findings R4,
 R6, R7, L2 are what that got wrong when it was the source of truth).
 
 Ghidra's own type names (undefined4, uint, ulong, ...) are understood too.

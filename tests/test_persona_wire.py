@@ -1,4 +1,4 @@
-"""The owner-approved persona items (spike/decisions/PERSONA-APPROVED.md), wired into the CLI and MCP output."""
+"""The approved persona items, wired into the CLI and MCP output."""
 
 from __future__ import annotations
 

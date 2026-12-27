@@ -46,7 +46,7 @@ log = logging.getLogger(__name__)
 FABLE = "claude-fable-5-2"
 OPUS = "claude-opus-5-6"
 OPUS_55 = "claude-opus-5-5"
-DEFAULT_MODEL = OPUS_55          # the project owner's choice (2026-12-22)
+DEFAULT_MODEL = OPUS_55          # chosen 2026-12-22
 SUPPORTED_MODELS = (OPUS_55, OPUS, FABLE)
 # Fable 5.2: the docs say start at `high`. Opus 5.5 and 5.6 default to `medium`; exact behavioural
 # equivalence is intelligence-sensitive work, so drdoom asks for `high` there too.

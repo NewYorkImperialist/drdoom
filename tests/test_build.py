@@ -45,7 +45,7 @@ def test_stdin_is_not_the_parents(text_checks_only):
         build.recompile(src, "f", AARCH64, {})
 
 
-# -- file reads the text check missed (spike/rd16/SANDBOX.md): ask clang what it opened ------------------
+# -- file reads the text check missed : ask clang what it opened ------------------
 
 SECRET = "int secret_value = 42;\n"
 
@@ -79,7 +79,7 @@ def test_including_a_file_outside_is_refused(outside, tmp_path, make, text_check
     assert "secret" not in str(e.value) and "42" not in e.value.log
 
 
-# -- directives scribe refuses, refused by the build too (red team: spike/patches/burn/attr-redteam.md) -----
+# -- directives scribe refuses, refused by the build too (attribute red team) -------------------------------
 
 REFUSED_DIRECTIVES = {
     "ident": '#ident "x"\n' + OK,
@@ -288,7 +288,7 @@ def test_tools_missing_from_path_come_from_clangs_own_folder(monkeypatch, tmp_pa
     assert build.tool("llvm-mc") == "llvm-mc"                # not installed anywhere: the bare name, which fails
 
 
-# -- pragmas (spike/review/SANDBOX-REVIEW.md H2): refused before clang runs, however they are spelled ------
+# -- pragmas (sandbox review, H2): refused before clang runs, however they are spelled ------
 # `#pragma comment(lib, "<path>")` makes lld open a file and quote its first line; `#pragma GCC dependency`
 # is a file-existence oracle evaluated by the preprocessor itself; `#pragma clang __debug ...` crashes or
 # spins clang. Recovered C needs none of them.

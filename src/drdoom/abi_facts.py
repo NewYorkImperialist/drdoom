@@ -2,7 +2,7 @@
 
 The prover needs to know which registers carry a function's arguments and result, and the same for every
 call it makes. `cproto` guessed that from the prototype's words, and the guess was wrong in ways that hide
-differences (spike/review/PROVER-REVIEW.md R4-R7, L2): a `typedef double real` hid a float, a 16-byte struct
+differences (review findings R4-R7 and L2): a `typedef double real` hid a float, a 16-byte struct
 passed by value took one register instead of two, a struct of doubles counted as integers, every struct
 return was 16 bytes, and nothing checked the prototype against the C.
 
@@ -18,8 +18,6 @@ The C is untrusted: `build.emit_ir` compiles it with recompile's compiler, flags
 API: `facts_of` (compile and read), `analyze_ir` (read IR you already have), `mismatches` (the prototype
 field against the definition, as repair feedback), `signature` (onto the prover's `Signature`, plus the
 reasons it can't be exact), `merge`.
-
-Ported from the RD19 spike (spike/rd19/ctypes_clang.py on the rd/types-from-clang branch).
 """
 
 from __future__ import annotations
@@ -833,7 +831,7 @@ def mismatches(claimed: AbiFacts, actual: AbiFacts) -> list[str]:
 # --------------------------------------------------------------------------- onto the prover's Signature
 
 # A call that returns twice (setjmp): after a longjmp, control comes back from it a second time, with this
-# function's frame as the longjmp left it. symex models one return only (spike/noreturn/DESIGN.md, "setjmp").
+# function's frame as the longjmp left it. symex models one return only.
 RETURNS_TWICE_TEXT = ("{who} may return twice (setjmp, sigsetjmp, vfork, getcontext): its second return, after "
                       "a longjmp, is a path the prover does not model")
 

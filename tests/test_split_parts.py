@@ -1,4 +1,4 @@
-"""A jump into a part of a function, not a function (GCC red team R1, spike/redteam-x86/REDTEAM.md).
+"""A jump into a part of a function, not a function (GCC red team R1).
 
 GCC moves a function's unlikely code to `f.cold` (in .text.unlikely, which GNU ld places below the parent) and
 jumps there with live values in registers no call passes: RAX, R10, R11, the flags, the red zone. The prover

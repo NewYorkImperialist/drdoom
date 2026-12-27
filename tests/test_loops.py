@@ -1,6 +1,6 @@
 """Bounded loop proofs: loops are unrolled up to K, and the verdict BOUNDED states K.
 
-The originals are spike/target.c's loop functions at -O2 (vectorized and unrolled by clang, so the two
+The originals are examples/target.c's loop functions at -O2 (vectorized and unrolled by clang, so the two
 versions' loops have different shapes); the recovered C is written differently on purpose.
 """
 
@@ -15,7 +15,7 @@ from tests.helpers import _pair, original, prove_and_replay
 
 pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
 
-TARGET = (Path(__file__).parent.parent / "spike" / "target.c").read_text()
+TARGET = (Path(__file__).parent.parent / "examples" / "target.c").read_text()
 H = "#include <stdint.h>\n#include <stddef.h>\n"
 
 # name: (signature, good recovered C, bad recovered C); each bad one differs on short inputs
@@ -145,7 +145,7 @@ class _StopAfterSymex(Exception):
 def test_loop_bound_is_chosen_bottom_up(monkeypatch, name, k):
     """K is chosen by trying 1, 2, 4, 8 and stopping at the first bound that is too big (path counts only
     grow with K), so no time goes into exploring bounds above it. Top-down (8, 4, 2, 1) spent 95% of
-    copy_bytes' symbolic execution on bounds it then threw away (spike/rd18/PROVER-SPEED.md). Same K."""
+    copy_bytes' symbolic execution on bounds it then threw away. Same K."""
     from drdoom import symex
     o = original(TARGET, "x86_64-elf")
     sig, good, _ = LOOP_CASES[name]

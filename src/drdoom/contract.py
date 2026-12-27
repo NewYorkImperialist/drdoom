@@ -1,6 +1,6 @@
 """Calling-convention facts about the original binary that decide how recovered code is built and compared.
 
-`abi_of`, and what policy U3 (spike/RETURN-WIDTH-PLAN.md) needs: the bytes a declared type guarantees per
+`abi_of`, and what policy U3 (below) needs: the bytes a declared type guarantees per
 ABI for return values and arguments, and the label text for verdicts that rely on a declared type.
 """
 
@@ -21,7 +21,7 @@ def abi_of(image: binfmt.Image) -> str:
 
 # ------------------------------------------------------------------------------ return and argument widths
 #
-# Policy U3 (spike/RETURN-WIDTH-PLAN.md): the full register is compared first. Only if that fails, and the
+# Policy U3: the full register is compared first. Only if that fails, and the
 # declared type says the differing bits are junk, is the function proven again at the declared width, and the
 # verdict then carries a label naming the type it relies on. Never plain PROVEN.
 

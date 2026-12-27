@@ -1,7 +1,7 @@
 """Signatures from clang's IR of the recovered C, and policy U3, at the level the pipeline and MCP server use
 (`pipeline.check_candidate`).
 
-Review items (spike/review/PROVER-REVIEW.md): R1 (calls through function pointers), R4 (structs by value),
+Review items: R1 (calls through function pointers), R4 (structs by value),
 R5 (variadic arguments on the stack), R6 (structs holding doubles), R7 (types from unchecked prototype
 text), L2 (struct return widths). For each wrong pair there is a twin with correct C: representable cases
 must still be PROVEN, cases the prover can't compare yet end UNSUPPORTED -> TESTED (never a
@@ -76,7 +76,7 @@ def test_prototype_says_void_but_body_returns_double_is_rejected():
 @pytest.mark.parametrize("target", BOTH)
 def test_typedef_hiding_a_double_is_compared(target):
     """W9: `typedef double real` gave has_float=False from the prototype words. The IR's types are used, and
-    doubles are modelled now (spike/floats/PLAN.md step 4): compared in XMM0 / v0."""
+    doubles are modelled now: compared in XMM0 / v0."""
     orig = "double f(double a, double b, int c) { return c ? a : b; }\n"
     wrong, _ = check(target, orig, "typedef double real;\nreal f(real a, real b, int c) { return c ? b : a; }\n",
                      "real f(real a, real b, int c)")

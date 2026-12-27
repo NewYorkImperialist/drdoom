@@ -46,9 +46,9 @@ compares what they do.
 ![A Claude Code session. Asked to decompile the stripped binary ~/demo/target, Claude submits C for clamp that tests the high bound before the low one. DrDoom answers COUNTEREXAMPLE: it differs in the return value, with the three input values and a replay where the original returns 0xfffff7fd and the C returns 0xffff8000. Claude swaps the two tests and submits again. DrDoom answers PROVEN, attempt 2: certificate clamp.smt2, 200 of 200 random runs agree. Running z3 on clamp.smt2 prints unsat.](docs/images/plugin.gif)
 
 *The plugin, replayed from a real session: every DrDoom reply is its actual output, from `drdoom mcp`
-driven over stdio on a stripped build of [`spike/target.c`](spike/target.c). The request, Claude's
+driven over stdio on a stripped build of [`examples/target.c`](examples/target.c). The request, Claude's
 sentences and the C were written by hand in Claude's place, and the pauses are set for reading.
-Scripts: [`spike/readme/`](spike/readme/).*
+Scripts: [`scripts/readme/`](scripts/readme/).*
 
 ![The standalone CLI running drdoom prove on the same stripped binary for two functions. The DRDOOM banner and the run configuration appear, then a repair round, then clamp PROVEN with its certificate after one repair, and string_length BOUNDED with the bound it is proven for. Verdict tiles show PROVEN 1 and BOUNDED 1, and the cost line reads $0.0000.](docs/images/cli.gif)
 
@@ -65,7 +65,7 @@ than 2.5 seconds are shortened.*
 
 The same function as a re-checkable example in the repo:
 
-`clamp` from [`spike/target.c`](spike/target.c), compiled for x86-64 with clang `-O2`, is 13 bytes
+`clamp` from [`examples/target.c`](examples/target.c), compiled for x86-64 with clang `-O2`, is 13 bytes
 of machine code (`original_bytes` in [`examples/clamp/verdict.json`](examples/clamp/verdict.json)):
 
 ```
@@ -171,13 +171,13 @@ Results go to `./drdoom-out/<binary name>/`: the C, the certificates, `report.js
 
 **Your first binary.** DrDoom reads ELF and Mach-O binaries for x86-64 and arm64 (an x86-64 Mach-O
 loads but is untested; see [Supported targets](#supported-targets)).
-[`spike/target.c`](spike/target.c) holds thirteen small test functions (`clamp`, `abs_diff`, a
+[`examples/target.c`](examples/target.c) holds thirteen small test functions (`clamp`, `abs_diff`, a
 `switch`, three loops, ...). Build it in a clone of this repo (the one from
 [the one-minute check](#check-a-proof-yourself-in-one-minute-without-ghidra) will do):
 
 ```sh
-clang -O2 -dynamiclib -o target.dylib spike/target.c   # macOS: an arm64 Mach-O library
-clang --target=x86_64-linux-gnu -O2 -ffreestanding -fno-pic -c spike/target.c -o target.o \
+clang -O2 -dynamiclib -o target.dylib examples/target.c   # macOS: an arm64 Mach-O library
+clang --target=x86_64-linux-gnu -O2 -ffreestanding -fno-pic -c examples/target.c -o target.o \
   && ld.lld --entry=0 -o target.elf target.o           # Linux: a static x86-64 ELF
 ```
 

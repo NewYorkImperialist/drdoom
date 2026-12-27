@@ -1,4 +1,4 @@
-"""Among the counterexamples of a query, prefer one the emulator can run (spike/replayable-cx/REPORT.md).
+"""Among the counterexamples of a query, prefer one the emulator can run.
 
 The solver's memory is total, so a model may put a dereferenced pointer anywhere: at a non-canonical or
 huge address (x86 Unicorn cuts addresses to 52 bits), on top of the code, or on another object. Such a

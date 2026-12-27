@@ -1,4 +1,4 @@
-"""Counterexamples the emulator can run (replayable.py, spike/replayable-cx/REPORT.md).
+"""Counterexamples the emulator can run (replayable.py).
 
 Each pair is run twice: with the preference switched off (the model as before) and on. Switched off, the
 x86-64 counterexample does not replay; switched on it does. The verdict must be the same both times.

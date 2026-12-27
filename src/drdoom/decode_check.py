@@ -3,7 +3,7 @@
 The prover trusts SLEIGH's semantics (assumption A1). SLEIGH also decides which byte strings are
 instructions at all, and it accepts some that the CPU rejects: a VEX instruction with reserved bits set,
 x86 `FF /7` with a memory operand read as INC, an arm64 logical immediate with the reserved all-ones
-pattern read as #-1 (spike/patches/burn/merge3-redteam.md F6, F7). Such an instruction traps on the
+pattern read as #-1 (red team merge-3, F6 and F7). Such an instruction traps on the
 hardware (SIGILL), so an original that reaches it crashes where the prover's model goes on.
 
 `check` asks LLVM's disassembler, which ships next to the clang drdoom already uses (build.tool), about
@@ -22,7 +22,7 @@ x86-64 goes through llvm-objdump (variable lengths: each instruction gets its ow
 object, with up to 15 following bytes, so LLVM's own length shows); arm64 through llvm-mc, one 4-byte
 group per instruction (llvm-objdump does not report SoftFail; llvm-mc does).
 
-spike/rd/decode-check.md has the measurements: cost, false refusals on clang output, true positives.
+scripts/decode_check_survey.py measures it: false refusals on clang output, and true positives from a random sweep run on the CPU.
 """
 
 from __future__ import annotations
@@ -143,9 +143,9 @@ class Unavailable(Exception):
 # (decode-check-review3.md: 22 was accepted without a survey). Another version may print other text, accept
 # other encodings or word its warnings differently (a SoftFail warning that is not recognised would pass), so
 # the check refuses with any other. To add one: run tests/test_decode_check.py and
-# spike/rd/decode_check_survey.py with that LLVM's llvm-objdump and llvm-mc (the decode-check-survey CI workflow
+# scripts/decode_check_survey.py with that LLVM's llvm-objdump and llvm-mc (the decode-check-survey CI workflow
 # does it on ubuntu-latest), and fix whatever they show, before changing this. 21: Ubuntu 26.04's LLVM 21.1.8,
-# surveyed on ubuntu-latest (spike/rd/decode-check.md); 23: Homebrew's 23.1.1.
+# surveyed on ubuntu-latest; 23: Homebrew's 23.1.1.
 LLVM_TESTED = frozenset({21, 23})
 _MAJORS: dict[str, int | str] = {}
 
@@ -336,7 +336,7 @@ def llvm_decode(arch, windows: list[bytes]) -> list[_Llvm]:
 # them prints an alias the other doesn't (movabs, arm64 mov for orr, uxtl for ushll #0). A name stands for
 # the set of instructions it can be an alias of (`_X86_BASES`, `_A64_ALIASES`); two names are one family
 # when their sets meet.
-# The table is the observed differences on clang output (spike/rd/decode-check.md) plus the alias lists of
+# The table is the observed differences on clang output (the survey's) plus the alias lists of
 # the Intel SDM and the Arm ARM for the same instructions; it is not transitive (cmp and negs share subs,
 # neither shares anything with add).
 
@@ -560,7 +560,7 @@ def _x86_vector_classes(sl, g: _Llvm) -> str | None:
 
 
 # Encodings both decoders accept that the architecture leaves undefined (found by running the random sweep
-# on the CPU, spike/rd/decode-check.md).
+# on the CPU).
 _X86_STRING = re.compile(r"^(?:movs|stos|lods|cmps|scas|ins|outs)[bwdq]?$")
 _X86_BRANCH = re.compile(r"^(?:ret|retq|jmp|call|j[a-z]+)$")      # rep ret, bnd jmp: compilers emit these
 _A64_WRITEBACK = re.compile(r"^(?:st|ld)\w*\s+([wx])(\d+)(?:,\s*[wx](\d+))?,\s*\[x(\d+)(?:,[^\]]*\]!|\],)", re.I)

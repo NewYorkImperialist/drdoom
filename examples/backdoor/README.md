@@ -132,7 +132,7 @@ Some things to know when reading the files:
 - `replay` is the emulator's run of both versions on that input: `return value: original 0x1,
   recovered 0x0`. Here "original" means the shipped binary and "recovered" means the published source.
 - The certificates were made with z3 5.5.0 (through its Python package). The `z3` command on this
-  machine is 5.1.0 and gives the same answers. `uv run python spike/recheck/recheck.py examples/backdoor`
+  machine is 5.1.0 and gives the same answers. `uv run python recheck/recheck.py examples/backdoor`
   re-checks every file here with z3 and cvc5.
 - The native check in `demo.py` loads the arm64 dylibs with ctypes and calls `check_token`. It runs
   only on an arm64 Mac. An x86-64 Linux ELF can't run on a Mac, so for that target the emulator

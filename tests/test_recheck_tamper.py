@@ -1,10 +1,10 @@
-"""Certificate sets edited after drdoom wrote them, which recheck must fail (spike/patches/burn/cert-redteam.md,
+"""Certificate sets edited after drdoom wrote them, which recheck must fail (certificate red team,
 C1-C6), and the genuine sets they start from, which must still pass.
 
 Every set is built here with tests/helpers (x86_64-elf, the fastest target). What recheck can't catch from
 the files alone (C2: an edited question with the genuine hashes) is stated in its output and its README; the
 test of that statement is at the end. Tests marked "format 3" check what the certificate writer change in
-spike/patches/burn/cert-writer.diff adds (the loop bound and the self-calls in the query, hashes in the
+certificate format 3 adds (the loop bound and the self-calls in the query, hashes in the
 feasibility file); they skip on certificates from a writer without it.
 """
 

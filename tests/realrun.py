@@ -1,7 +1,7 @@
 """Ground truth for out-parameter tests: run the original and the recompiled function in Unicorn with the REAL
 callee code (no callee model) on random inputs, and say whether they ever behave differently.
 
-Ported from spike/rd2/realrun.py. Both images are mapped; the recompiled function calls the original's callees
+Both images are mapped; the recompiled function calls the original's callees
 at their pinned addresses, so the callee code is the same in both runs, and both runs start with the same
 leftover stack bytes. Compared: the return value at the declared width, faults, and every writable-data byte
 of the original image (globals a callee may have written).

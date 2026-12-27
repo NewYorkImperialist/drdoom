@@ -1,4 +1,4 @@
-"""Wrong PROVEN found where the noreturn and x86-literals branches meet (spike/patches/burn/batch-seams-review.md).
+"""Wrong PROVEN found where the noreturn and x86-literals work met (batch-seams review).
 
 F1: the literal-address check read only a function's main part, while the prover runs its cold parts too, so a
 number that only the cold part computes was not compared with the symbol the recovered C names.
@@ -233,7 +233,7 @@ def test_x86_call_decoding_checks_the_target():
     assert not ends(b"\xff\xe0") and not ends(b"\xff\x25\x10\x00\x00\x00")   # jmp *%rax, jmp *0x10(%rip)
 
 
-# Red team of the attribute checks (spike/patches/burn/attr-redteam.md, finding 1): a Unicode space before `#`
+# Red team of the attribute checks (finding 1): a Unicode space before `#`
 # made a directive that every text check (and clang -E) read as text but the compile ran.
 NBSP_INCLUDE = "\u00a0#include <arm_acle.h>\nlong f(long x) { return x + 1; }\n"
 

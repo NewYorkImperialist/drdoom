@@ -40,7 +40,6 @@
  "tests/test_signature_review9.py": 223,
  "tests/test_small_memory_retry.py": 556,
  "tests/test_soundness.py": 63,
- "tests/test_survey_scripts.py": 111,
  "tests/test_symex_ops.py": 7,
  "tests/test_sysreg3_fixes.py": 370,
  "tests/test_sysreg3_holes.py": 800,

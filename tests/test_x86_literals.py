@@ -539,7 +539,7 @@ def test_thread_local_variables_are_not_proven():
     assert "thread" in rep.detail + " " + (c.feedback or ""), (rep.detail, c.kind, c.feedback)
 
 
-# ------------------------------------------------------------------ red team of A16 (spike/patches/burn/a16-redteam.md)
+# ------------------------------------------------------------------ red team of A16
 # Each own section's range comes from the relocations the linker applies to the C's object: a placement the
 # fields of those relocations still fit is one a linker may pick, and the proof must cover it.
 

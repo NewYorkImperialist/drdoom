@@ -1,6 +1,6 @@
 """Corrections to Ghidra's SLEIGH semantics where real CPUs were seen to disagree.
 
-Each fix comes from spike/SEMANTICS-VALIDATION.md (checked on an M1 and under Rosetta) and has a
+Each fix comes from checking SLEIGH against real CPUs (an M1, and x86-64 under Rosetta 2) and has a
 regression test in tests/test_semantics_regressions.py. The prover trusts SLEIGH (trusted base, A1), so a
 wrong instruction model can give a wrong PROVEN. Until Ghidra fixes them, Program.insn rewrites the
 P-code of these instructions:
@@ -38,7 +38,7 @@ Instructions are matched by mnemonic and operands from the disassembler, and the
 that the P-code has the shape these notes describe. If the shape differs (a future SLEIGH that fixed
 the bug, say), the instruction is left alone.
 
-Floating point (spike/floats/PLAN.md section 6; tests/test_float_sleigh_fixes.py checks every fix against the
+Floating point (tests/test_float_sleigh_fixes.py checks every fix against the
 M1, Unicorn and, for x86-64, Rosetta 2 on edge inputs):
 
   AArch64 FMADD/FMSUB/FNMADD/FNMSUB (S, D)   one CALLOTHER drdoom_fma(x, y, z) = x*y + z rounded once, operands
@@ -54,7 +54,7 @@ M1, Unicorn and, for x86-64, Rosetta 2 on edge inputs):
                                              NaN and out of range give 0x80..0 explicitly
 
 Everything else that is a float instruction is checked against a list of instructions verified on the
-chips (spike/floats/PLAN.md 6.7); the rest are refused (`drdoom_refused: <reason>` CALLOTHER, which the
+chips (_A64_CHECKED below, and the x86-64 list); the rest are refused (`drdoom_refused: <reason>` CALLOTHER, which the
 executor turns into UNSUPPORTED): vector and by-element float ops, half precision and x87 (FLOAT ops on
 sizes other than 4 and 8 bytes), x86 FMA3/FMA4 (NaN order unverified on Intel/AMD: refused in strict
 NaN mode), VEX scalar float ops (Ghidra zeroes bits 127:64), packed conversions that round by MXCSR,
@@ -64,7 +64,7 @@ checked. A float fix whose P-code shape is not the one checked is refused too
 (leaving Ghidra's float P-code in place would be wrong, not just slow).
 
 The float fixes use only ordinary P-code ops plus drdoom_fma, with this meaning (which the executor must
-give them; spike/floats/PLAN.md sections 4-5): IEEE 754 binary32/binary64 with round-to-nearest-even (A13);
+give them; drdoom.floatsem implements it): IEEE 754 binary32/binary64 with round-to-nearest-even (A13);
 FLOAT_FLOOR / FLOAT_CEIL round to integral toward -inf / +inf, keep the sign of zero, and return the
 quieted input for a NaN; FLOAT_ABS / FLOAT_NEG only touch the sign bit; comparisons are IEEE (false
 with a NaN, -0 == +0). FLOAT_TRUNC is only reached with NaN-free, in-range operands on any path whose
@@ -158,10 +158,10 @@ def patch(arch_name: str, mnem: str, body: str, ops: list, registers: dict) -> l
         if m in ("sbcs", "ngcs") and b.startswith("wzr,"):
             return _sbcs_wzr(ops)
         if m == "rmif":
-            return _refuse(f"rmif {b}: SLEIGH's flag selection is wrong (spike/liftfuzz)")
+            return _refuse(f"rmif {b}: SLEIGH's flag selection is wrong")
         if _LSE.fullmatch(m):
             return _refuse(f"{m} {b}: SLEIGH gets LSE atomics wrong (bits 63:32 of a W register kept, byte and "
-                           f"halfword min/max comparing the whole register; spike/liftfuzz)")
+                           f"halfword min/max comparing the whole register)")
         if m.startswith(("sq", "uq")) or m in ("suqadd", "usqadd"):
             return _saturating_arm64(m, b, ops, registers)
         return _float_arm64(m, b, ops, registers)
@@ -703,7 +703,7 @@ _A64_FRINT = {"frintz": "z", "frintm": "m", "frintp": "p", "frinta": "a", "frint
               "frintx": "n", "frinti": "n"}      # x and i: FPCR's rounding mode, nearest-even under A13
 _A64_FCVT = re.compile(r"fcvt([zamnp])([su])$")
 _A64_MINMAX = ("fmin", "fmax", "fminnm", "fmaxnm")
-# Checked on the M1 against Ghidra's P-code (spike/floats/PLAN.md 6.7), scalar forms only.
+# Checked on the M1 against Ghidra's P-code, scalar forms only.
 _A64_CHECKED = frozenset({"fadd", "fsub", "fmul", "fdiv", "fsqrt", "fneg", "fabs", "fnmul", "fcmp", "fcmpe",
                           "fccmp", "fccmpe", "fcsel", "fcvt", "scvtf", "ucvtf", "fmov", "movi"})
 _A64_WRONG = {

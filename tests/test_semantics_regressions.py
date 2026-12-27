@@ -1,4 +1,4 @@
-"""Regression tests for the SLEIGH bugs found by checking against real CPUs (spike/SEMANTICS-VALIDATION.md).
+"""Regression tests for the SLEIGH bugs found by checking against real CPUs.
 
 Each pair below behaves the same way on hardware (expect PROVEN) or differently (expect COUNTEREXAMPLE).
 Before src/drdoom/sleigh_fixes.py, every one of them got the opposite verdict.

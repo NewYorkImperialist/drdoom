@@ -1,4 +1,4 @@
-"""Holes in what the recovered C may say (spike/patches/burn/merge3-redteam.md F2-F4).
+"""Holes in what the recovered C may say (red team merge-3, F2-F4).
 
 F2: C that reads the build's file name, date or time can be PROVEN for drdoom's build (a long absolute path,
 today's date) and behave differently when the user compiles the saved `.c` with the same clang and flags.

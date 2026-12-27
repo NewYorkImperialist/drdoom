@@ -1,6 +1,6 @@
 """The term-construction fast paths in symex build exactly the terms the plain construction builds.
 
-spike/rd18/PROVER-SPEED.md: most of symbolic execution is z3's Python wrapper creating objects, mainly in
+Most of symbolic execution is z3's Python wrapper creating objects, mainly in
 Memory.byte's store chains and join_bytes. The fast paths (a per-memory byte memo, If/== through the C API,
 memoised join_bytes and simplify) must only save work, never change a term: the formulas, and so every
 verdict, stay the same.

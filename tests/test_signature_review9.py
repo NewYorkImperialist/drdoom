@@ -159,7 +159,7 @@ def test_f1_twin_no_caller_reads_the_second_register(target):
     assert "second half" not in (c.feedback or ""), c.feedback
 
 
-# The GCC red team's R2 pairs (spike/redteam-x86/REDTEAM.md): a two-field struct and an unsigned __int128.
+# The GCC red team's R2 pairs : a two-field struct and an unsigned __int128.
 P_ORIG = ("struct P { long sum, diff; };\n"
           "__attribute__((noinline)) struct P f(long a, long b) { struct P p = {a + b, a - b}; return p; }\n"
           "__attribute__((noinline)) long h(long a, long b) { struct P p = f(a, b); return p.sum * 1000 + p.diff; }\n")

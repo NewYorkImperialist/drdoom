@@ -1,4 +1,4 @@
-"""Wrong TESTED verdicts from what the emulator can't see (red team merge-3, spike/patches/burn/merge3-redteam.md).
+"""Wrong TESTED verdicts from what the emulator can't see (red team merge-3).
 
 F1: Unicorn runs code as the kernel (x86 ring 0, arm64 EL1), with no system calls and its own CPU's ids: syscall
 and sysenter do nothing, privileged instructions (mov cr0, cli, wrmsr, mrs sctlr_el1, msr daifset) just run, and
@@ -249,7 +249,7 @@ def test_f5_random_testing_takes_the_jump_for_a_jump(target):
     assert rep.refused == 60 and not rep.enough and "reached" in rep.refused_detail, rep.to_dict()
 
 
-# S2 (spike/patches/burn/source-holes-review.md): C with a float signature for an integer function. Ghidra's
+# S2 (source-holes review): C with a float signature for an integer function. Ghidra's
 # prototype and the C disagree about floats, so the prover is skipped (pipeline.make_plan), and random testing
 # compared only xmm0 / d0, which neither version touches: TESTED, 500 of 500, for C that reads its argument
 # from the wrong register and leaves the result register as it was. Now random testing also watches the integer
@@ -285,7 +285,7 @@ def test_f1_a_guarded_system_instruction_in_the_c_is_found(target, mnem):
     assert found.startswith(f"the recovered C: {mnem}"), found
 
 
-# F4 (red team merge-4, spike/patches/burn/merge4-redteam.md): instructions that machines run differently, the
+# F4 (red team merge-4): instructions that machines run differently, the
 # emulator being one of them. Unicorn runs pointer authentication with the keys off (every pac / aut hint and
 # retaa / retab a no-op), keeps no memory tags and has no shadow stack. The prover refuses return-address signing
 # that does not pair up (symex._PAC_NO), and sleigh_fixes the rest, but random testing then agreed on every run:

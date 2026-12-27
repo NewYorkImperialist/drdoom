@@ -67,7 +67,7 @@ def test_typedef_double_is_seen(t, reg):
     assert (d.ret.cls, d.ret.size, locs(d.ret.parts)) == ("float", 8, [reg])
     assert sh(d.args[0].parts) == [("float", 8, reg)]
     s, why = sig(d, t)
-    # A double is modelled now (spike/floats/PLAN.md step 4): compared in the low 8 bytes of XMM0 / v0.
+    # A double is modelled now: compared in the low 8 bytes of XMM0 / v0.
     assert s.has_float and s.float_exact and not why, why
     assert s.float_args == ((0, 8),) and s.float_ret == ((0, 8),) and s.ret_bytes == 0
 

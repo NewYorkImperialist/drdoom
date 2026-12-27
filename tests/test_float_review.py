@@ -1,5 +1,5 @@
 """Float soundness review (round 3): three pairs the float branch called PROVEN with no true label, though they
-differ on real hardware (the reviewer's probes, spike/floats/PLAN.md 10.3), and one silent skip.
+differ on real hardware (the reviewer's probes), and one silent skip.
 
   1. FP exception flags. The original runs an extra, discarded divide, then calls rd(), which reads the sticky
      flags (FPSR / MXCSR): on the M1 it returns 0x10 (inexact) for the original and 0 for the rewrite. A13

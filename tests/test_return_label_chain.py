@@ -1,5 +1,5 @@
 """The return-type label check (review M3) when the result is passed up to callers outside the binary
-(spike/review/PRECISION2.md, problem 1).
+(precision review 2, problem 1).
 
 A proof that holds only in the declared width of the return value ("assumes return type int") is rejected when
 code in the original binary uses more bytes of the return register than that. When the extra bytes only travel
@@ -8,7 +8,7 @@ the binary uses them. Those proofs are kept, with a label that names the functio
 through. They are never plain PROVEN.
 
 The functions are shaped like zlib's deflateInit2_ / deflateInit_ / compress2 / compress
-(spike/review/precision2/repro_m3.py): `inner` takes enough arguments that some go on the stack, so `mid` must
+(the review's repro_m3): `inner` takes enough arguments that some go on the stack, so `mid` must
 `call` it (no tail call) and returns its whole return register; `mid` is the function under test; `top` tests
 the low 4 bytes of mid's result and returns it unchanged on its error path.
 """

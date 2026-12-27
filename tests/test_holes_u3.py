@@ -1,5 +1,5 @@
 """Wrong-PROVEN holes from callee prototypes that are trusted without a check, from
-spike/review/TYPES-U3-REVIEW.md (findings H1, H2, H3, M1, M2, M3). L1-L3 are not wrong-PROVEN findings and have
+the U3 types review (findings H1, H2, H3, M1, M2, M3). L1-L3 are not wrong-PROVEN findings and have
 no test here (see HOLES.md).
 
 `*_not_proven` tests: the pair behaves differently on hardware if the callee really is what the original code

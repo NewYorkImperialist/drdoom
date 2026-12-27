@@ -1,4 +1,4 @@
-"""ELF loader model (spike/review/BINFMT-REVIEW.md, F1-F4, F6, F7): which bytes are facts and which ranges a
+"""ELF loader model (binary-format review, F1-F4, F6, F7): which bytes are facts and which ranges a
 store crashes in, as the dynamic loader leaves memory before any code runs.
 
 Every fact must come from a mapped, non-writable PT_LOAD segment (by address, never via section headers),

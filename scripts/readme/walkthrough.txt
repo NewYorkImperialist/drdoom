@@ -1,0 +1,131 @@
+> /drdoom:prove ~/demo/target
+
+● drdoom - drdoom_open (MCP)(binary: "~/demo/target")
+  ⎿  ~/demo/target (x86_64): 13 functions, callees first. Output: ~/demo/drdoom-out/target
+     todo 13
+     Between the listed functions the code sections hold only padding: 11 gaps of padding (62 bytes of nop in all). The list covers all the code.
+
+       #  entry        ghidra name             size  status           recovered as
+       1  0x201190     FUN_00201190              13  todo
+       2  0x2011a0     FUN_002011a0              10  todo
+       3  0x2011b0     FUN_002011b0               7  todo
+          …
+      13  0x2013a0     FUN_002013a0             236  todo
+
+     Next: drdoom_function(binary, "0x201190") (FUN_00201190).
+
+● drdoom - drdoom_rules (MCP)()
+  ⎿  # How to write C that drdoom can prove
+     … (14,650 characters: what the prover compares, how to write C it can prove)
+
+● drdoom - drdoom_function (MCP)(binary: "~/demo/target", function: "0x201190")
+  ⎿  function 0x201190 FUN_00201190: 1 of 13 in call-graph order; status todo
+     …
+     <ghidra_decompilation>
+
+     int FUN_00201190(int param_1,int param_2,int param_3)
+
+     {
+       if (param_1 < param_3) {
+         param_3 = param_1;
+       }
+       if (param_1 < param_2) {
+         param_3 = param_2;
+       }
+       return param_3;
+     }
+     </ghidra_decompilation>
+
+     <disassembly>
+     00201190: MOV EAX,EDX
+     00201192: CMP EDI,EDX
+     00201194: CMOVL EAX,EDI
+     00201197: CMP EDI,ESI
+     00201199: CMOVL EAX,ESI
+     0020119c: RET
+     </disassembly>
+     …
+
+● FUN_00201190 clamps its first argument between the other two. Submitting it as clamp.
+
+● drdoom - drdoom_prove (MCP)(binary: "~/demo/target", function: "0x201190", name: "clamp",
+    prototype: "int32_t clamp(int32_t value, int32_t low, int32_t high)", c_source:
+       #include <stdint.h>
+
+       int32_t clamp(int32_t value, int32_t low, int32_t high)
+       {
+           if (value > high)
+               return high;
+           if (value < low)
+               return low;
+           return value;
+       }
+  )
+  ⎿  COUNTEREXAMPLE: clamp for FUN_00201190 @ 0x201190 (attempt 1)
+     COUNTEREXAMPLE: the prover found inputs on which the original machine code and your compiled C behave differently.
+     differs in: return value
+     inputs (argument registers at the widths of your prototype):
+       arg 0 (RDI, 4 bytes) = 0xffff8003 (-32765)
+       arg 1 (RSI, 4 bytes) = 0xfffff7fd (-2051)
+       arg 2 (RDX, 4 bytes) = 0xffff8000 (-32768)
+     memory bytes the counterexample depends on (address: value):
+       0x0: 0x00, 0x7fffff7fbfd8: 0x00, …
+     concrete replay of these inputs (original = the binary, recovered = your C):
+       return value: original 0xfffff7fd, recovered 0xffff8000
+     Fix the C and call drdoom_prove again with the complete translation unit.
+
+● On those inputs low > high. The binary tests the low bound first and my C tests the high bound first. Swapping the two tests.
+
+● drdoom - drdoom_prove (MCP)(binary: "~/demo/target", function: "0x201190", name: "clamp",
+    prototype: "int32_t clamp(int32_t value, int32_t low, int32_t high)", c_source:
+       #include <stdint.h>
+
+       int32_t clamp(int32_t value, int32_t low, int32_t high)
+       {
+           if (value < low)
+               return low;
+           if (value > high)
+               return high;
+           return value;
+       }
+  )
+  ⎿  PROVEN: clamp for FUN_00201190 @ 0x201190 (attempt 2)
+     The compiled C equals the machine code for every input, under drdoom's stated assumptions (certificate clamp.smt2; 200 of 200 random runs ran to completion and agree, 1 repair(s)).
+     Wrote clamp.c and clamp.smt2.
+     Callers now get: int32_t clamp(int32_t value, int32_t low, int32_t high)
+     Done. Next: drdoom_function(binary, "0x2011a0") (FUN_002011a0).
+
+  …
+
+● drdoom - drdoom_prove (MCP)(binary: "~/demo/target", function: "0x2012e0", name: "string_length", …)
+  ⎿  BOUNDED (K=8): string_length for FUN_002012e0 @ 0x2012e0 (attempt 1)
+     Not a full proof: certificate string_length.smt2; proven for every input on which no instruction of the original runs more than 9 times (each loop at most 8 iterations, an inner loop's counted over all trips of the outer one; where both versions call themselves, in each recursive call on its own); inputs that run longer are not covered by the proof; 182 of 200 random runs ran to completion and agree.
+     Wrote string_length.c and string_length.smt2.
+     Callers now get: size_t string_length(const char *s)
+     Done, as BOUNDED (K=8): proven only for inputs whose loops stay within the bound; always show it with K, never as plain PROVEN. Next: drdoom_function(binary, "0x201300") (FUN_00201300).
+
+  …
+
+● drdoom - drdoom_status (MCP)(binary: "~/demo/target")
+  ⎿  ~/demo/target: 13 functions; proven 10, bounded 2, todo 1
+     Output: ~/demo/drdoom-out/target (report: report.json, summary: SUMMARY.md)
+     Between the listed functions the code sections hold only padding: 11 gaps of padding (62 bytes of nop in all). The list covers all the code.
+
+       #  entry        ghidra name             size  status           recovered as
+       1  0x201190     FUN_00201190              13  PROVEN (2x)      clamp
+       2  0x2011a0     FUN_002011a0              10  PROVEN           absolute_difference
+       3  0x2011b0     FUN_002011b0               7  PROVEN           rotate_left_32
+       4  0x2011c0     FUN_002011c0              21  PROVEN           is_power_of_two
+       5  0x2011e0     FUN_002011e0              29  PROVEN           saturate_to_int16
+       6  0x201200     FUN_00201200              13  PROVEN           move_point
+       7  0x201210     FUN_00201210              61  PROVEN           header_checksum
+       8  0x201250     FUN_00201250              96  PROVEN           next_state
+       9  0x2012b0     FUN_002012b0              23  PROVEN           scale_and_clamp
+      10  0x2012d0     FUN_002012d0              15  PROVEN           add_to_counter
+      11  0x2012e0     FUN_002012e0              28  BOUNDED (K=8)    string_length
+      12  0x201300     FUN_00201300             150  BOUNDED (K=4)    hash_bytes
+      13  0x2013a0     FUN_002013a0             236  todo
+
+     Next: drdoom_function(binary, "0x2013a0") (FUN_002013a0).
+
+     PROVEN and BOUNDED results hold under drdoom's stated assumptions (README: Trusted base and assumptions); BOUNDED holds only up to its loop bound K; TESTED and UNKNOWN are not proofs.

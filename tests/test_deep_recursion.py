@@ -1,5 +1,5 @@
 """Random testing of recursive functions when one version returns and the other recurses on
-(spike/patches/burn/batch2-seams-review.md F1).
+(second batch-seams review, F1).
 
 A run that a recursive version doesn't finish in its small step budget is dropped as "too deep" only when
 neither version returned. When the other one returned, the recursive one is rerun with a larger budget and,

@@ -1,4 +1,4 @@
-"""Regression tests for the wrong-PROVEN classes found by the soundness audit (spike/SOUNDNESS-AUDIT.md).
+"""Regression tests for the wrong-PROVEN classes found by the soundness audit.
 
 Each test is the audit's pair: the two versions behave differently on real hardware, so the prover must
 not say PROVEN.

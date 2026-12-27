@@ -234,7 +234,7 @@ A proof is only as good as what it rests on. DrDoom assumes:
   where the other doesn't, the two can still be PROVEN equal, although on real hardware
   the first one crashes there. Differential testing doesn't catch it either, because the
   emulator maps memory wherever the function looks. Labelling such proofs "assumes valid
-  pointers", or turning them into counterexamples, is planned (`spike/rd-memfault/DESIGN.md`).
+  pointers", or turning them into counterexamples, is planned.
 - On x86-64, the direction flag is clear at entry (the ABI requires it).
 - A call that never returns does not: code in the binary from which no return can be reached never
   returns (DrDoom reads its instructions to decide). Each use is written in the certificate header (A12).

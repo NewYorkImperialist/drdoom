@@ -1,6 +1,6 @@
 """Solver work budgets: every check is limited by z3 resource units (rlimit), not by wall-clock time.
 
-A wall-clock limit makes the verdict depend on how busy the machine is (spike/rd18/PROVER-SPEED.md: x86
+A wall-clock limit makes the verdict depend on how busy the machine is (x86
 copy_bytes came out UNKNOWN under load). With work budgets the same proof gets the same answer on a busy and
 an idle machine; a wall clock is kept only as a far-off backstop, and when it fires the reason says so.
 """
@@ -163,7 +163,7 @@ def _count_pruning_checks(monkeypatch):
 
 def test_branch_pruning_has_a_per_function_budget(monkeypatch):
     """Loop functions like zlib longest_match make hundreds of feasibility checks that each use up their 2M
-    units (spike/rd18). After FEASIBLE_TOTAL_RLIMIT units in one run the executor stops asking and keeps both
+    units. After FEASIBLE_TOTAL_RLIMIT units in one run the executor stops asking and keeps both
     sides of a branch (what an unknown answer does anyway): it fails fast and the same way every time, and
     a difference is still never proven equal."""
     orig = original("#include <stddef.h>\nsize_t str_len(const char *s) { size_t n = 0; while (s[n]) n++; "

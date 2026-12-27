@@ -6,7 +6,7 @@ callee sees different when "the two versions keep saved registers in different f
 by content (bytes of the entry register symbols), which the second run's fresh registers never are. So compiled C
 that saves a callee-saved register (x86-64 `push rbx` to keep fmt across a call) and then hands a callee a pointer
 into its frame (va_start's save area) was refused at every call: in the survey of call-noreturn
-(spike/patches/burn/survey-call-noreturn.md) 21 of the 23 refusals, every x86-64 `die` of the CLI corpus and Lua's
+21 of the 23 refusals, every x86-64 `die` of the CLI corpus and Lua's
 luaL_error / luaG_runerror. Now the frame is compared byte by byte (both runs run the same code: no layout to
 compare), and a saved register's bytes are left out only by the refuter, under A17, as for any frame.
 """

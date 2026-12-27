@@ -1,4 +1,4 @@
-"""Regressions for the MCP red-team findings (spike/patches/burn/mcp-redteam.md): the tool caller is treated
+"""Regressions for the MCP red-team findings: the tool caller is treated
 as hostile, so a call must not make the results on disk or in a report claim more than was checked, or put
 its own text in drdoom's voice."""
 

@@ -1,4 +1,4 @@
-"""Regenerate the certificate sets in examples/ from spike/target.c (examples/backdoor/, examples/deobf/ and
+"""Regenerate the certificate sets in examples/ from examples/target.c (examples/backdoor/, examples/deobf/ and
 examples/patchdiff/ from their source/ folders).
 
     uv run python examples/generate.py              # every example
@@ -8,7 +8,7 @@ examples/patchdiff/ from their source/ folders).
 Needs clang and ld.lld (and, for the arm64 Mach-O example, macOS with Xcode's SDK), but no Ghidra,
 no Java and no model: the "recovered" C below is written by hand, standing in for what the model
 would write. It goes through DrDoom's own pipeline (pipeline.run), with the offline stand-ins that
-`spike/run_spike.py --canned` and the tests use (tests/fakes.py): FakeScribe hands the pipeline the C
+the tests use (tests/fakes.py): FakeScribe hands the pipeline the C
 below as the model's one answer (no repairs), and fake_analyze stands in for Ghidra with the
 unstripped build's symbols. Everything else is the real thing: lint, recompile pinned to the
 original's addresses and for its calling convention, the ABI facts from clang's IR, the proof (policy
@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent))     # for tests.fakes, as spike/run_spike.py --canned
+sys.path.insert(0, str(HERE.parent))     # for tests.fakes
 sys.path.insert(0, str(HERE))            # for patchdiff/cjson.py
 
 from rich.console import Console
@@ -44,7 +44,7 @@ from drdoom.persona import Output
 from patchdiff import cjson
 from tests.fakes import FakeScribe, answer, fake_analyze
 
-TARGET_C = HERE.parent / "spike" / "target.c"
+TARGET_C = HERE / "target.c"
 BACKDOOR = HERE / "backdoor" / "source"
 DEOBF = HERE / "deobf" / "source"
 TARGETS = {"x86_64-elf": (X86_64, "elf"), "aarch64-macho": (AARCH64, "macho")}
@@ -54,7 +54,7 @@ H = "#include <stddef.h>\n#include <stdint.h>\n\n"
 @dataclass
 class Example:
     directory: str
-    function: str          # the function in spike/target.c
+    function: str          # the function in examples/target.c
     target: str            # a key of TARGETS
     prototype: str         # the recovered prototype: the widths the proof is about
     recovered_c: str
@@ -322,11 +322,11 @@ def generate(ex: Example, images: dict[str, binfmt.Image], out_root: Path, work:
 
     what = {".smt2": "unsat", ".original.smt2": "unsat (the query before the rewriting)",
             ".lemmas.smt2": "unsat for every block", ".link.smt2": "the lemma instances tying this query to "
-            "the original (checked by spike/recheck, not by a solver)",
+            "the original (checked by recheck/recheck.py, not by a solver)",
             ".assumptions.smt2": "sat: the assumptions alone allow some input",
             ".feasible.smt2": "unsat for every block", ".pairs.smt2": "unsat for every block",
             ".recursion.smt2": "unsat for every block",
-            ".o": "the compiled C (assumption A16: spike/recheck recomputes the header's \"; A16\" lines from it)",
+            ".o": "the compiled C (assumption A16: recheck/recheck.py recomputes the header's \"; A16\" lines from it)",
             ".own.elf": "the C linked with its sections moved (assumption A16, as for the .o)"}
     if rep.verdict in pipeline.CERTIFIED:
         written = {".smt2": rep.certificate, **rep.certificate_extra}

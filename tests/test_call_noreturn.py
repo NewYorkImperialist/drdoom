@@ -1,4 +1,4 @@
-"""Calls to code in the binary that never returns (red team residuals F1-F4, spike/patches/burn/redteam-residuals.md).
+"""Calls to code in the binary that never returns (red team residuals F1-F4).
 
 At a call that never returns equiv compares no callee-saved register and no return address (A12). The tail-target
 check (borrow_ni, A17) ran only at jumps (red team cert-3 T6), but GCC calls a function it knows never returns, so
@@ -132,7 +132,7 @@ def test_a_caller_frame_of_unknown_size_is_never_exact(fmt):
 
 
 def test_a17_label_for_a_target_reached_by_a_call():
-    """The label and spike/recheck agree on the wording for a target a call reaches."""
+    """The label and recheck/recheck.py agree on the wording for a target a call reaches."""
     from tests.test_certificate_hardening import recheck
     lines = [f"T at 0x1000 (4 bytes, sha256 00{equiv.A17_CALLED}): x", "g at 0x2000 (8 bytes, sha256 11): y"]
     label = equiv.tail_entry_label(lines)

@@ -58,7 +58,7 @@ class Events(enum.StrEnum):
 
 
 # Format fields (e.g. {name}) are filled from persona(**fmt); unknown fields are left as-is.
-# Approved lines are copied character for character from spike/decisions/PERSONA-APPROVED.md.
+# Approved lines are kept character for character as approved.
 LINES: dict[Events, list[str]] = {
     Events.run_start: [
         "{target} arrives stripped. Doom will restore its names.",  # approved

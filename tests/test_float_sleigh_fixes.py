@@ -1,8 +1,8 @@
-"""Float fixes and refusals in sleigh_fixes (spike/floats/PLAN.md section 6, step 1 of its plan).
+"""Float fixes and refusals in sleigh_fixes.
 
 Ghidra describes several arm64 and x86-64 float instructions wrongly. Each fixed instruction is lifted, patched
 and evaluated concretely here with IEEE arithmetic and the architecture's NaN rules (the semantics the symbolic
-executor has to give the float P-code ops, spike/floats/PLAN.md sections 4-5), then compared bit for bit with
+executor has to give the float P-code ops, drdoom.floatsem), then compared bit for bit with
 the real chip on edge inputs (NaN payloads, signalling NaNs, inf*0, signed zeros, subnormals, halves,
 conversion limits):
 
@@ -153,7 +153,7 @@ REFUSED = [
     ("x86_64", "emms", "0f77", "x87"),
 ]
 
-# Checked against the chip in spike/floats (section 6.7) and lifted right: left exactly as Ghidra lifts them.
+# Checked against the chip and lifted right: left exactly as Ghidra lifts them.
 UNCHANGED = [
     ("aarch64", "mrs x0, fpcr", 0xd53b4400),
     ("aarch64", "fadd d0, d1, d2", 0x1e622820), ("aarch64", "fcvt s0, d1", 0x1e624020),
@@ -495,7 +495,7 @@ def fma_inputs(n: int, seed: str) -> list[tuple[int, int, int]]:
     s1, s2 = SNAN[n]
     two, three, m_one = from_f(2.0, n), from_f(3.0, n), from_f(-1.0, n)
     inf, zero, nzero = ((1 << fmt(n)[0]) - 1) << fmt(n)[1], 0, SIGN[n]
-    triples = [  # spike/floats/verify_sleigh.py's 18, in both precisions
+    triples = [  # 18 FMA cases, in both precisions
         (one_p, one_m, m_one), (two, three, from_f(0.1, n)), (third, three, m_one),
         (q1, q2, q3), (two, q2, q3), (q1, two, q3), (q1, q2, two),
         (s1, q2, q3), (q1, s2, q3), (q1, q2, s1), (two, two, s2),
@@ -747,7 +747,7 @@ def test_fma_pcode_is_one_fused_op(text):
 
 @pytest.mark.parametrize("oracle", ORACLES)
 def test_fma_matches_chip(oracle):
-    """One rounding and the FPMulAdd NaN rules: every case agrees with the chip (spike/floats/verify_sleigh)."""
+    """One rounding and the FPMulAdd NaN rules: every case agrees with the chip."""
     bad = compare("aarch64", FMA, oracle, A64_INSNS, inputs_for)
     assert not bad, "\n".join(bad[:20])
 
@@ -788,7 +788,7 @@ def test_fcvt_matches_chip(oracle):
 
 
 def test_fcvt_examples_from_the_plan():
-    """The M1 values in spike/floats/PLAN.md 6.3, which Ghidra's lifting (signed truncation) gets wrong."""
+    """Values measured on an M1, which Ghidra's lifting (signed truncation) gets wrong."""
     def x0(text, v):
         return pcode_result("aarch64", None, text, lifted("aarch64", A64_INSNS[text])[1], v, 0, 0)[2]
     assert x0("fcvtzu x0, d1", dbl(-2.5)) == 0

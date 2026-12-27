@@ -23,7 +23,7 @@ from drdoom import setup as dsetup
 from drdoom.arch import AARCH64, X86_64
 from drdoom.decompile import DecompiledFunction, call_graph_order
 
-TARGET_C = Path(__file__).parent.parent / "spike" / "target.c"
+TARGET_C = Path(__file__).parent.parent / "examples" / "target.c"
 NAMES = ["clamp", "abs_diff", "rotl32", "is_pow2", "sat16", "move_point", "header_sum", "next_state",
          "scaled_clamp", "bump", "str_len", "checksum", "copy_bytes"]
 TARGETS = {"aarch64-macho": (AARCH64, "macho", "target.dylib"), "x86_64-elf": (X86_64, "elf", "target.elf")}
@@ -130,7 +130,7 @@ def test_decompiling_stops_at_the_time_limit(target, project_dir):
         dc.analyze(stripped, GHIDRA, project_dir=project_dir, max_seconds=0)
 
 
-# -- Ghidra keeps its settings in drdoom's folder, not the user's (spike/launch/FRESH-INSTALL.md item 5) -----
+# -- Ghidra keeps its settings in drdoom's folder, not the user's (found on a fresh install) -----
 
 
 def _fake_ghidra(tmp_path: Path) -> Path:

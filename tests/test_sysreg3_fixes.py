@@ -1,5 +1,5 @@
-"""Wrong-PROVEN holes closed on branch sysreg-3 (spike/patches/burn/sysreg3-queue.md): each case here was PROVEN
-before its fix (merge4-redteam.md, sysreg2-review.md, loops-redteam.md)."""
+"""Wrong-PROVEN holes closed in the sysreg-3 round of fixes: each case here was PROVEN
+before its fix (red team merge-4, the sysreg-2 review, the loops red team)."""
 
 from __future__ import annotations
 

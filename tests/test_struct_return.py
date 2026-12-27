@@ -1,4 +1,4 @@
-"""Structs returned through a hidden pointer, "sret" (Part B item 4 of spike/rd-partb/DESIGN.md, item 3 of the port):
+"""Structs returned through a hidden pointer, "sret" (Part B item 4):
 Signature(sret=True).
 
   * The function itself returns one: x86-64 RDI holds the pointer (the first argument register) and RAX must

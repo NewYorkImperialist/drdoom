@@ -1,4 +1,4 @@
-"""Regressions from spike/review/PARTB-REVIEW.md (the independent review of Part B), the wrong-PROVEN routes:
+"""Regressions from the independent review of Part B, the wrong-PROVEN routes:
 
 F1 (R1): arm64, x8 still holding its entry value was left out because the function "is not declared to return a
     struct", a declaration the pipeline never makes: a struct-returning original that passes x8 on, against a

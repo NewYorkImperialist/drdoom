@@ -1,5 +1,5 @@
-"""Regression tests for spike/review/HOLES-FIX-REVIEW.md (the independent review of the prover-holes fix). Each
-test is the review's repro (spike/review/holesfix/) at the prover level; hardware differences are checked with
+"""Regression tests for the independent review of the prover-holes fix. Each
+test is the review's repro at the prover level; hardware differences are checked with
 the real callee code (tests/realrun.py) where the review showed one."""
 
 from __future__ import annotations

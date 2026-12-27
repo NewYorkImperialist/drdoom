@@ -1,4 +1,4 @@
-"""Addresses written as plain numbers in the recovered C (spike/review/BINFMT-REVIEW.md, F5).
+"""Addresses written as plain numbers in the recovered C (binary-format review, F5).
 
 The recompiled function runs against the original at the original's link address, so C that writes an address
 of the original as a number can be proven equal although it is wrong once the loader places the binary

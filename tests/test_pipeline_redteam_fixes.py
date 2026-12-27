@@ -1,4 +1,4 @@
-"""Regressions for the red-team findings fixed in pipeline.py and verify.py (spike/patches/burn/mcp-redteam.md:
+"""Regressions for the red-team findings fixed in pipeline.py and verify.py (MCP red team:
 R1's CLI half, R3, R10, R12)."""
 
 from __future__ import annotations

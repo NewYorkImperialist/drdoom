@@ -2737,7 +2737,7 @@ def _is_nan(bits: int, n: int) -> bool:
 
 def _same_float(a: int, b: int, n: int) -> bool:
     """Bit-equal at n bytes; two NaNs are equal whatever their payloads and signs (C doesn't fix them, and
-    Unicorn picks a different NaN than the CPU when an x86 operation has two; spike/floats/PLAN.md 8)."""
+    Unicorn picks a different NaN than the CPU when an x86 operation has two)."""
     m = (1 << (8 * n)) - 1
     a, b = a & m, b & m
     return a == b or (_is_nan(a, n) and _is_nan(b, n))
@@ -2875,7 +2875,7 @@ def _call_value(seed: int, tag: str, k: int) -> int:
 
 
 # Double and single values for float registers: zeros, signs, halves (rounding), integer-conversion limits,
-# the largest and smallest normals, subnormals, infinities and NaNs (spike/floats/PLAN.md 8).
+# the largest and smallest normals, subnormals, infinities and NaNs.
 _DOUBLE_BITS = [struct.unpack("<Q", struct.pack("<d", v))[0] for v in (
     0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 1.5, 2.0, 3.0, 2.5, -2.5, 1 / 3, 10.0, 100.0, 255.0, 1e10, -1e10,
     2.0**31, 2.0**31 - 0.5, -2.0**31, 2.0**32, 2.0**63, -2.0**63, 2.0**64, 1 + 2.0**-27, 1e300, -1e300, 1e-300,

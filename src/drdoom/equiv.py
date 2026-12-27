@@ -152,7 +152,7 @@ Assumptions (part of the trusted base, recorded in every certificate):
   A15. Recursion. In a function that calls itself, no callee writes the function's own return address (as A7
       says of callees that see the frame). When both versions call themselves directly, each such call is taken to be a call of the
       original: the two must pass equal arguments there, and get one shared result (induction over the calls,
-      spike/recursion/REPORT.md). Checked for each proof: the original's observable behaviour depends on
+      docs/verdicts.md, "Recursive functions"). Checked for each proof: the original's observable behaviour depends on
       nothing but its declared arguments and the memory outside its stack window (not on its stack address,
       stale stack bytes or other registers; that includes, at its calls, the vector argument registers it
       writes or a signature declares, the operands of its floating-point operations (the exception flags), on
@@ -162,8 +162,8 @@ Assumptions (part of the trusted base, recorded in every certificate):
       frame is passed on; at each self-call DF is clear (x86-64), no declared argument is wider than 8 bytes,
       and the function has no floating-point or vector parameter or result. In such a proof A3 is stated only for the declared full-width
       arguments the original reads (_self_a3): a self-call compares nothing else, so the recompiled side may
-      pass anything in the other registers and bits, and the claim must cover that state at depth (rd/recursion
-      review F1). Assumed: the other assumptions also hold at every recursive call
+      pass anything in the other registers and bits, and the claim must cover that state at depth.
+      Assumed: the other assumptions also hold at every recursive call
       (in particular, no pointer that wasn't computed from the stack pointer points into the frame of any
       activation, and no argument's value lies in a recursive call's stack window); what the comparison takes
       for granted without a label when both versions hold the same value (callees read no undeclared stack
@@ -327,14 +327,14 @@ MAX_RECOVERED_BOUND = 127       # the most the recovered C is unrolled to keep a
 
 # Work budgets (z3 rlimit units, see symex.FEASIBLE_RLIMIT; about 5M units per CPU second on an M1), so a
 # verdict does not depend on machine load. Margins over the largest use measured on the prover tests
-# (spike/rd18/PROVER-SPEED.md): final query 5x (x86 copy_bytes, ~186M), cut 400x, the rest 2x-100x.
+# (on an M1): final query 5x (x86 copy_bytes, ~186M), cut 400x, the rest 2x-100x.
 MAIN_RLIMIT = 1_000_000_000     # the equivalence query (~200 CPU s on an idle M1); `rlimit` overrides it
 CUT_RLIMIT = 50_000_000         # can any input reach a cut path (unknown: the verdict stays BOUNDED)
 LAYOUT_RLIMIT = 10_000_000      # does drdoom's own layout satisfy A16 (placement.py): a few linear constraints
 FRIENDLY_RLIMIT = 50_000_000    # a nicer counterexample (used up: the plain model is reported)
 LEMMA_RLIMIT = 10_000_000       # one normaliser lemma in check_lemmas
 # A query with floating-point terms is first given to z3's bit-blasting FP tactic, with at most this much of the
-# query's budget (spike/floats/PLAN.md 9.3: z3's default solver picks its general engine once arrays appear,
+# query's budget (z3's default solver picks its general engine once arrays appear,
 # 10-20x slower on these); unknown or a failed tactic -> the default solver with the whole budget.
 FP_TACTIC_RLIMIT = 200_000_000
 FP_TACTIC = ("simplify", "propagate-values", "solve-eqs", "elim-uncnstr", "qffpbv")
@@ -374,7 +374,7 @@ class Counterexample:
     ret_hi_junk: dict[str, dict[int, int]] = field(default_factory=dict)
     # Vector registers at entry the query mentions ({"XMM0" / "q0": 128-bit value}), and the floating-point
     # results callees left in vector registers ({k: {vector register index: 64 bits, of which the declared
-    # width counts}}): for replay to seed (spike/floats/PLAN.md section 8).
+    # width counts}}): for replay to seed.
     vregs: dict[str, int] = field(default_factory=dict)
     call_fresults: dict[int, dict[int, int]] = field(default_factory=dict)
 
@@ -447,7 +447,7 @@ def assumptions(arch: Arch, inputs: Inputs, images: list[tuple[int, int]] | None
     pointer into the frame returned or left in memory: such a callee may hand back addresses in the frame.
 
     A7, out-parameters and local buffers (symex.Executor._frame_pointers, _frame_address_stored,
-    spike/rd2/CALLEE-MODELS.md, the "frame" policy). The frame model is used for a callee when a frame address
+    the "frame" policy). The frame model is used for a callee when a frame address
     is in any argument register (at full width), the arm64 struct-return register x8, the static-chain register
     (R10 / x18, GCC nested functions), a stack argument its signature declares, or in any byte
     of the live frame (an undeclared stack argument, a field of an object it reaches), or when an earlier
@@ -1041,7 +1041,7 @@ class Differ:
         return []
 
     def _float_arg_parts(self, k: int, ea, eb) -> list[tuple[str, z3.BoolRef]]:
-        """The vector argument registers at call k (spike/floats/PLAN.md section 7, assumption A14). Compared:
+        """The vector argument registers at call k (assumption A14). Compared:
         each float or double argument either version's signature for the callee declares, in the low 4 or 8
         bytes of its register (the rest is junk under both ABIs); for an x86-64 variadic callee, every XMM i
         whole (va_arg of a vector type reads all 16 bytes) when i < AL. The others the callee may still read
@@ -1645,7 +1645,7 @@ def recursion_certificate(strips: list[tuple[int, list[z3.BoolRef]]], sides: lis
         "; compare that path's terms with the test replaced by false, and the second activation's renamed copy of",
         "; them, which the same lemma covers (renaming the symbols of an unsat formula leaves it unsat). A side",
         "; condition's unsat rules out what the comment before it says (A15 in drdoom/equiv.py, and the",
-        "; induction in spike/recursion/REPORT.md).",
+        "; section \"Recursive functions\" of docs/verdicts.md).",
     ]
     strip_q = [_query_smt2(fs, names) for _, fs in strips]
     side_q = [_query_smt2(fs, names) for _, fs in sides]
@@ -1765,7 +1765,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     # search. Path counts only grow with K: a path either finishes within K, and then exists unchanged at
     # every larger K, or is cut and continues there. So a bound above a too-big one is too big as well and
     # this picks the K that trying loop_bound first and halving would pick, without exploring the bounds it
-    # throws away (95% of copy_bytes' symbolic execution, spike/rd18/PROVER-SPEED.md). The choice of K
+    # throws away (top-down spent 95% of copy_bytes' symbolic execution on them). The choice of K
     # never affects soundness: the claim states the K it holds for.
     rungs = [loop_bound]
     while rungs[-1] > 1:
@@ -1926,7 +1926,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             # drdoom_cutB_K<k_b>, the recovered C's cut paths, and drdoom_within_K<K'>, the original's complete
             # paths that enter no instruction more than K'+1 times. Definitions of fresh Bools: no fact added.
             # The feasibility query below asks for exactly this pair, and a re-checker ties the header's K' and
-            # its "Paths past K=" line to these names (spike/recheck bound_problems).
+            # its "Paths past K=" line to these names (recheck/recheck.py, bound_problems).
             cutb, within = z3.Bool(f"drdoom_cutB_K{k_b}"), z3.Bool(f"drdoom_within_K{orig_bound[0]}")
             g_cut, g_within = orig_bound[3]
             named = [*named, (f"assume_cutB_K{k_b}", cutb == g_cut),
@@ -1999,7 +1999,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             else:
                 split_pairs = None
             if res == z3.unknown and not main_backstop and split_pairs is not None:
-                # The whole query ran out of budget: ask it one path pair at a time (spike/rd12/SOLVERS.md), and a pair
+                # The whole query ran out of budget: ask it one path pair at a time (_per_pair), and a pair
                 # that is still too hard one compared part at a time (_pair_parts).
                 split = _per_pair(q[:-1], split_pairs, query, disjuncts, rlimit, timeout_ms)
                 if split.result == z3.unsat:
@@ -2318,7 +2318,7 @@ def _tail_assumed(paths: list[PathResult], tail_assumed) -> list[str]:
 
 def a17_assumes_line(line: str) -> str:
     """The ASSUMES line for one A17 line: "A17: " and the text of the header's A17 line (a17_header_line;
-    spike/recheck/recheck.py pairs the two)."""
+    recheck/recheck.py pairs the two)."""
     return "A17: " + " ".join(line.split())
 
 
@@ -2436,13 +2436,13 @@ def _pair_parts(d: z3.BoolRef) -> list[z3.BoolRef]:
 def _per_pair(assume: list[z3.BoolRef], pairs: list[z3.BoolRef], query: list[z3.BoolRef],
               original_pairs: list[z3.BoolRef], rlimit: int, timeout_ms: int | None) -> _PairSplit:
     """assume AND (pairs[0] OR ...), asked one pair at a time: unsat iff every pair is unsat. Each pair gets a
-    fresh solver (z3's incremental mode can be far slower on hard bit-vector queries, spike/rd18), and all
+    fresh solver (z3's incremental mode can be far slower on hard bit-vector queries), and all
     pairs together get one more budget of rlimit units, spent in order, so the outcome is reproducible.
     A pair with several compared parts (_pair_parts) is first asked whole with at most half its share of what
     is left (left // pairs not yet asked // 2, so its parts keep a real budget: with a single pair, the whole
     ask repeats the main query that just ran out); if that doesn't decide it, it is asked one part at a time,
     with the rest (one disjunction of many large terms can cost z3 far more than its parts asked alone: the x86-64
-    tree walk, 3e9 units whole against 0.17e9 for its parts; spike/patches/burn/recursion-budget.md).
+    tree walk, 3e9 units whole against 0.17e9 for its parts).
     pairs may be normalised; a model is only trusted if it satisfies the original query (else that pair is
     asked again in its original form for a counterexample, and the pair is never counted as proven)."""
     left, undecided, backstop = rlimit, 0, False
@@ -2540,7 +2540,7 @@ def check_pairs(text: str, rlimit: int = MAIN_RLIMIT, timeout_ms: int | None = N
     count equals the number of distinct pairs, numbered 0..n-1; each pair has either one whole block, or part
     blocks numbered 0..m-1 and exactly one cover block, whose (not (or ...)) names m parts.
     This does not tie the blocks to the main query: a file whose blocks are unsat but are not the main
-    query's pairs (or whose part blocks are not the pair's parts) passes here. spike/recheck does tie them,
+    query's pairs (or whose part blocks are not the pair's parts) passes here. recheck/recheck.py does tie them,
     with its link query (main AND NOT (shared AND some block)) and by comparing the prelude with the main
     certificate's declarations and assumptions; that, not this, is what shows the file covers the query."""
     pat = r"^; (pair (\d+)(?: part (\d+)|( covered by its parts))?)\n\(push 1\)\n(.*?)\n\(check-sat\)\n\(pop 1\)$"
@@ -3043,7 +3043,7 @@ def _name_assumptions(smt2: str, names: list[str]) -> str | None:
 # self<k>_... (symex.Inputs, keyed by the call's kind and index); sha256 lines in <name>.feasible.smt2; a placed
 # certificate's build files <stem>.o and <stem>.own.elf next to it (pipeline.BUILD_SUFFIXES); and one
 # "; never returns (A18): <name>: <reason>" header line per library function the proof takes by name to never
-# return (header comments, no label) (spike/patches/burn/cert-redteam.md C3, C4, C6; cert-writer-review.md).
+# return (header comments, no label) (certificate red team, C3, C4 and C6).
 CERT_FORMAT = 3
 
 
@@ -3187,7 +3187,7 @@ def feasible_certificate(blocks: list[tuple[str, list[z3.BoolRef]]], names: list
                          hashes: list[str] = ()) -> str:
     """The feasibility queries a verdict depends on, one (push)/(pop) block each: (title, assumptions + what
     must be unreachable). Every answer must be unsat. hashes: the main certificate's sha256 lines, which tie
-    this file to it (spike/recheck compares them)."""
+    this file to it (recheck/recheck.py compares them)."""
     lines = [
         f"; drdoom feasibility queries for the certificate of {about}",
         f"; drdoom certificate format {CERT_FORMAT}",
@@ -3891,7 +3891,7 @@ def check_lemmas(text: str, timeout_ms: int | None = None, rlimit: int = LEMMA_R
     """Re-check a lemma certificate block by block; returns (lemmas checked, the ones not unsat, each named
     with its answer: "... (sat)" is a refuted lemma, "... (unknown)" one the solver could not decide within
     its work budget of rlimit units; timeout_ms is only a wall-clock backstop). The file's shape is checked
-    as spike/recheck does: the lemma count in its header, the blocks and the (check-sat) commands agree, and
+    as recheck/recheck.py does: the lemma count in its header, the blocks and the (check-sat) commands agree, and
     no command sits outside a block (a block the pattern misses would otherwise go unchecked)."""
     pat = r"^; lemma: (.*?)\n\(push 1\)\n(.*?)\n\(pop 1\)$"
     matches = list(re.finditer(pat, text, re.S | re.M))
@@ -3962,7 +3962,7 @@ def link_certificate(n: _Normaliser, query: list[z3.BoolRef], normalised: list[z
     assertion of the normalised query follows from the original's: a model of the original is a model of the
     normalised query, and the normalised query being unsat shows the original is.
 
-    Not a query: spike/recheck checks it by congruence closure, taking the lemma bodies from
+    Not a query: recheck/recheck.py checks it by congruence closure, taking the lemma bodies from
     <name>.lemmas.smt2 (each block checked unsat there), not from this file, and the assertions from
     <name>.original.smt2 and <name>.smt2. (A solver is no help: z3's rewriting, splitting an OR of
     concatenations for one, breaks the term structure the argument follows, and the combined query is as hard
@@ -4007,7 +4007,7 @@ def _link_text(n: _Normaliser, query: list[z3.BoolRef], normalised: list[z3.Bool
         "; terms of the query (the define-funs name the normaliser's leaves). With them every assertion of the",
         "; normalised query (<name>.smt2) follows from those of the original (<name>.original.smt2) by congruence",
         "; alone. Not a query: a re-checker takes the lemma bodies from <name>.lemmas.smt2 (each checked unsat",
-        "; there), not from here (spike/recheck: link_check).",
+        "; there), not from here (recheck/recheck.py: link_check).",
         "(set-logic ALL)",
         *decls,
     ]

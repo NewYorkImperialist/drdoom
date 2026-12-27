@@ -1,4 +1,4 @@
-"""Float and double functions through the prover (spike/floats/PLAN.md section 11, step 4 of 10.2), on x86-64 ELF
+"""Float and double functions through the prover, on x86-64 ELF
 and arm64 Mach-O.
 
 Each pair is an original (compiled as the real targets are; it may use inline asm to force a machine-code
@@ -14,7 +14,7 @@ C (abi_facts), as in the pipeline. Rules:
     run there too, to show the pair really differs (where an input in the edge set shows it).
 
 The solver gets a smaller work budget than the pipeline's (RLIMIT): a wrong proof is a fast unsat, and a slow
-counterexample may end UNKNOWN, which these rules accept. spike/floats/PLAN.md section 11 lists the pairs.
+counterexample may end UNKNOWN, which these rules accept.
 """
 
 from __future__ import annotations
@@ -85,7 +85,7 @@ PAIRS = {
     "G_fma_same": ({X86: "G", ARM: "G"}, "double f(double a, double b, double c) { return a * b + c; }\n",
                    "double f(double a, double b, double c) { return c + a * b; }\n",
                    "double f(double a, double b, double c)", [], ""),
-    # spike/SOUNDNESS-AUDIT.md F5: PROVEN before (the vector registers were invisible).
+    # Soundness audit F5: PROVEN before (the vector registers were invisible).
     "E4_call_arg": ({X86: "B", ARM: "B"}, NI + "long g(double x) { return (long)OPQ(x) * 2; }\n"
                     "long f(double a, double b) { return g(a) + 1; }\n",
                     "long g(double x);\nlong f(double a, double b) { return g(b) + 1; }\n",

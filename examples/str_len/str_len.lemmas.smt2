@@ -7,33 +7,87 @@
 ; recompiled with: Homebrew clang version 23.1.1, flags: --target=x86_64-linux-gnu -nostdinc -isystem <clang resource dir>/include -O2 -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-exceptions -std=gnu17 -fno-pic -fno-builtin -fno-inline-functions -fno-vectorize -fno-slp-vectorize -ferror-limit=20 -fno-color-diagnostics
 ; drdoom 0.0.1, compiler sandbox: sandbox-exec
 (set-logic ALL)
-; lemma: mask of leaf 1384
+; lemma: mask of leaf 52
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1718 (= (bvand (bvand leaf_0 (_ bv15 64)) (_ bv18446744073709551600 64)) (_ bv0 64))))
-(not $x1718)))
+ (let (($x25102 (= (bvand (bvand leaf_0 (_ bv15 64)) (_ bv18446744073709551600 64)) (_ bv0 64))))
+(not $x25102)))
 (check-sat)
 (pop 1)
-; lemma: mask of leaf 2077
+; lemma: mask of leaf 999
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1718 (= (bvand (bvand leaf_0 (_ bv15 64)) (_ bv18446744073709551600 64)) (_ bv0 64))))
-(not $x1718)))
+ (let (($x25102 (= (bvand (bvand leaf_0 (_ bv15 64)) (_ bv18446744073709551600 64)) (_ bv0 64))))
+(not $x25102)))
 (check-sat)
 (pop 1)
-; lemma: node 110 (bvadd)
+; lemma: node 65 (bvsub)
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let ((?x15913 (bvadd leaf_0 (_ bv8 64))))
-(let ((?x3439 (bvadd (_ bv8 64) leaf_0)))
-(let (($x14659 (= ?x3439 ?x15913)))
-(not $x14659)))))
+ (let (($x16684 (= (bvsub leaf_0 (_ bv65536 64)) (bvadd leaf_0 (_ bv18446744073709486080 64)))))
+(not $x16684)))
+(check-sat)
+(pop 1)
+; lemma: node 192 (bvadd)
+(push 1)
+; benchmark generated from python API
+(declare-fun leaf_0 () (_ BitVec 64))
+(assert
+ (let (($x13386 (= (bvadd (_ bv3 64) leaf_0) (bvadd leaf_0 (_ bv3 64)))))
+(not $x13386)))
+(check-sat)
+(pop 1)
+; lemma: node 438 (bvadd)
+(push 1)
+; benchmark generated from python API
+(declare-fun leaf_0 () (_ BitVec 64))
+(assert
+ (let (($x1814 (= (bvadd (_ bv2 64) leaf_0) (bvadd leaf_0 (_ bv2 64)))))
+(not $x1814)))
+(check-sat)
+(pop 1)
+; lemma: node 478 (bvadd)
+(push 1)
+; benchmark generated from python API
+(declare-fun leaf_0 () (_ BitVec 64))
+(assert
+ (let (($x8155 (= (bvadd (_ bv7 64) leaf_0) (bvadd leaf_0 (_ bv7 64)))))
+(not $x8155)))
+(check-sat)
+(pop 1)
+; lemma: node 679 (bvadd)
+(push 1)
+; benchmark generated from python API
+(declare-fun leaf_0 () (_ BitVec 64))
+(assert
+ (let (($x15200 (= (bvadd (_ bv1 64) leaf_0) (bvadd leaf_0 (_ bv1 64)))))
+(not $x15200)))
+(check-sat)
+(pop 1)
+; lemma: node 764 (bvadd)
+(push 1)
+; benchmark generated from python API
+(declare-fun leaf_0 () (_ BitVec 64))
+(assert
+ (let ((?x15813 (bvadd leaf_0 (_ bv3211264 64))))
+(let ((?x12689 (bvadd (_ bv3211264 64) leaf_0)))
+(let (($x16592 (= ?x12689 ?x15813)))
+(not $x16592)))))
+(check-sat)
+(pop 1)
+; lemma: node 810 (bvadd)
+(push 1)
+; benchmark generated from python API
+(declare-fun leaf_0 () (_ BitVec 64))
+(assert
+ (let (($x34220 (= (bvadd (bvadd leaf_0 (_ bv3211264 64)) (_ bv28 64)) (bvadd leaf_0 (_ bv3211292 64)))))
+(not $x34220)))
 (check-sat)
 (pop 1)
 ; lemma: rule 0 (concat)
@@ -86,1171 +140,1117 @@
 (assert
  (bvult y7 (_ bv256 64)))
 (assert
- (let ((?x8519 (bvadd (bvadd (bvadd (bvmul y0 (_ bv72057594037927936 64)) (bvmul y1 (_ bv281474976710656 64))) (bvmul y2 (_ bv1099511627776 64))) (bvmul y3 (_ bv4294967296 64)))))
-(let ((?x4586 (bvadd (bvadd (bvadd ?x8519 (bvmul y4 (_ bv16777216 64))) (bvmul y5 (_ bv65536 64))) (bvmul y6 (_ bv256 64)))))
-(let ((?x17409 (concat x0 x1 x2 x3 x4 x5 x6 x7)))
-(let (($x6275 (= ?x17409 (bvadd ?x4586 y7))))
-(not $x6275))))))
+ (let ((?x31821 (bvadd (bvadd (bvadd (bvmul y0 (_ bv72057594037927936 64)) (bvmul y1 (_ bv281474976710656 64))) (bvmul y2 (_ bv1099511627776 64))) (bvmul y3 (_ bv4294967296 64)))))
+(let ((?x30870 (bvadd (bvadd (bvadd ?x31821 (bvmul y4 (_ bv16777216 64))) (bvmul y5 (_ bv65536 64))) (bvmul y6 (_ bv256 64)))))
+(let ((?x29108 (concat x0 x1 x2 x3 x4 x5 x6 x7)))
+(let (($x13718 (= ?x29108 (bvadd ?x30870 y7))))
+(not $x13718))))))
 (check-sat)
 (pop 1)
-; lemma: node 639 (concat, rule 0) link 0
+; lemma: node 1764 (concat, rule 0) link 0
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let (($x10581 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 56) leaf_0)))))
-(not $x10581)))
+ (let (($x43671 (= leaf_0 ((_ extract 7 0) ((_ zero_extend 56) leaf_0)))))
+(not $x43671)))
 (check-sat)
 (pop 1)
-; lemma: node 639 (concat, rule 0) link 1
+; lemma: node 1764 (concat, rule 0) link 1
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_1 () (_ BitVec 8))
 (assert
- (let (($x12636 (= leaf_1 ((_ extract 7 0) ((_ zero_extend 56) leaf_1)))))
-(not $x12636)))
+ (let (($x41817 (= leaf_1 ((_ extract 7 0) ((_ zero_extend 56) leaf_1)))))
+(not $x41817)))
 (check-sat)
 (pop 1)
-; lemma: node 639 (concat, rule 0) bound 1
+; lemma: node 1764 (concat, rule 0) bound 1
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_1 () (_ BitVec 8))
 (assert
- (let ((?x9160 ((_ zero_extend 56) leaf_1)))
-(let (($x14116 (bvult ?x9160 (_ bv256 64))))
-(not $x14116))))
+ (let ((?x43672 ((_ zero_extend 56) leaf_1)))
+(let (($x31407 (bvult ?x43672 (_ bv256 64))))
+(not $x31407))))
 (check-sat)
 (pop 1)
-; lemma: node 639 (concat, rule 0) link 2
+; lemma: node 1764 (concat, rule 0) link 2
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_2 () (_ BitVec 8))
 (assert
- (let (($x11463 (= leaf_2 ((_ extract 7 0) ((_ zero_extend 56) leaf_2)))))
-(not $x11463)))
+ (let (($x2216 (= leaf_2 ((_ extract 7 0) ((_ zero_extend 56) leaf_2)))))
+(not $x2216)))
 (check-sat)
 (pop 1)
-; lemma: node 639 (concat, rule 0) bound 2
+; lemma: node 1764 (concat, rule 0) bound 2
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_2 () (_ BitVec 8))
 (assert
- (let ((?x16747 ((_ zero_extend 56) leaf_2)))
-(let (($x16743 (bvult ?x16747 (_ bv256 64))))
-(not $x16743))))
+ (let ((?x31416 ((_ zero_extend 56) leaf_2)))
+(let (($x19160 (bvult ?x31416 (_ bv256 64))))
+(not $x19160))))
 (check-sat)
 (pop 1)
-; lemma: node 639 (concat, rule 0) link 3
+; lemma: node 1764 (concat, rule 0) link 3
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_3 () (_ BitVec 8))
 (assert
- (let (($x3614 (= leaf_3 ((_ extract 7 0) ((_ zero_extend 56) leaf_3)))))
-(not $x3614)))
+ (let (($x43688 (= leaf_3 ((_ extract 7 0) ((_ zero_extend 56) leaf_3)))))
+(not $x43688)))
 (check-sat)
 (pop 1)
-; lemma: node 639 (concat, rule 0) bound 3
+; lemma: node 1764 (concat, rule 0) bound 3
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_3 () (_ BitVec 8))
 (assert
- (let ((?x10997 ((_ zero_extend 56) leaf_3)))
-(let (($x9104 (bvult ?x10997 (_ bv256 64))))
-(not $x9104))))
+ (let ((?x6193 ((_ zero_extend 56) leaf_3)))
+(let (($x18260 (bvult ?x6193 (_ bv256 64))))
+(not $x18260))))
 (check-sat)
 (pop 1)
-; lemma: node 639 (concat, rule 0) link 4
+; lemma: node 1764 (concat, rule 0) link 4
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_4 () (_ BitVec 8))
 (assert
- (let (($x5616 (= leaf_4 ((_ extract 7 0) ((_ zero_extend 56) leaf_4)))))
-(not $x5616)))
+ (let (($x24416 (= leaf_4 ((_ extract 7 0) ((_ zero_extend 56) leaf_4)))))
+(not $x24416)))
 (check-sat)
 (pop 1)
-; lemma: node 639 (concat, rule 0) bound 4
+; lemma: node 1764 (concat, rule 0) bound 4
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_4 () (_ BitVec 8))
 (assert
- (let ((?x10067 ((_ zero_extend 56) leaf_4)))
-(let (($x17397 (bvult ?x10067 (_ bv256 64))))
-(not $x17397))))
+ (let ((?x8289 ((_ zero_extend 56) leaf_4)))
+(let (($x21484 (bvult ?x8289 (_ bv256 64))))
+(not $x21484))))
 (check-sat)
 (pop 1)
-; lemma: node 639 (concat, rule 0) link 5
+; lemma: node 1764 (concat, rule 0) link 5
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_5 () (_ BitVec 8))
 (assert
- (let (($x12875 (= leaf_5 ((_ extract 7 0) ((_ zero_extend 56) leaf_5)))))
-(not $x12875)))
+ (let (($x4181 (= leaf_5 ((_ extract 7 0) ((_ zero_extend 56) leaf_5)))))
+(not $x4181)))
 (check-sat)
 (pop 1)
-; lemma: node 639 (concat, rule 0) bound 5
+; lemma: node 1764 (concat, rule 0) bound 5
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_5 () (_ BitVec 8))
 (assert
- (let ((?x11120 ((_ zero_extend 56) leaf_5)))
-(let (($x2934 (bvult ?x11120 (_ bv256 64))))
-(not $x2934))))
+ (let ((?x16162 ((_ zero_extend 56) leaf_5)))
+(let (($x11731 (bvult ?x16162 (_ bv256 64))))
+(not $x11731))))
 (check-sat)
 (pop 1)
-; lemma: node 639 (concat, rule 0) link 6
+; lemma: node 1764 (concat, rule 0) link 6
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_6 () (_ BitVec 8))
 (assert
- (let (($x12700 (= leaf_6 ((_ extract 7 0) ((_ zero_extend 56) leaf_6)))))
-(not $x12700)))
+ (let (($x10741 (= leaf_6 ((_ extract 7 0) ((_ zero_extend 56) leaf_6)))))
+(not $x10741)))
 (check-sat)
 (pop 1)
-; lemma: node 639 (concat, rule 0) bound 6
+; lemma: node 1764 (concat, rule 0) bound 6
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_6 () (_ BitVec 8))
 (assert
- (let ((?x4675 ((_ zero_extend 56) leaf_6)))
-(let (($x8895 (bvult ?x4675 (_ bv256 64))))
-(not $x8895))))
+ (let ((?x3639 ((_ zero_extend 56) leaf_6)))
+(let (($x15392 (bvult ?x3639 (_ bv256 64))))
+(not $x15392))))
 (check-sat)
 (pop 1)
-; lemma: node 639 (concat, rule 0) link 7
+; lemma: node 1764 (concat, rule 0) link 7
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_7 () (_ BitVec 8))
 (assert
- (let (($x11130 (= leaf_7 ((_ extract 7 0) ((_ zero_extend 56) leaf_7)))))
-(not $x11130)))
+ (let (($x9222 (= leaf_7 ((_ extract 7 0) ((_ zero_extend 56) leaf_7)))))
+(not $x9222)))
 (check-sat)
 (pop 1)
-; lemma: node 639 (concat, rule 0) bound 7
+; lemma: node 1764 (concat, rule 0) bound 7
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_7 () (_ BitVec 8))
 (assert
- (let ((?x17265 ((_ zero_extend 56) leaf_7)))
-(let (($x14246 (bvult ?x17265 (_ bv256 64))))
-(not $x14246))))
+ (let ((?x32962 ((_ zero_extend 56) leaf_7)))
+(let (($x25660 (bvult ?x32962 (_ bv256 64))))
+(not $x25660))))
 (check-sat)
 (pop 1)
-; lemma: node 639 (concat, rule 0) recombine
+; lemma: node 1764 (concat, rule 0) recombine
 (push 1)
 ; benchmark generated from python API
-(declare-fun leaf_6 () (_ BitVec 8))
 (declare-fun leaf_4 () (_ BitVec 8))
 (declare-fun leaf_2 () (_ BitVec 8))
-(declare-fun leaf_1 () (_ BitVec 8))
+(declare-fun leaf_6 () (_ BitVec 8))
 (declare-fun leaf_0 () (_ BitVec 8))
-(declare-fun leaf_3 () (_ BitVec 8))
 (declare-fun leaf_5 () (_ BitVec 8))
+(declare-fun leaf_1 () (_ BitVec 8))
+(declare-fun leaf_3 () (_ BitVec 8))
 (declare-fun leaf_7 () (_ BitVec 8))
 (assert
- (let ((?x5384 (bvadd (bvadd ((_ zero_extend 56) leaf_7) (bvmul (_ bv65536 64) ((_ zero_extend 56) leaf_5))) (bvmul (_ bv4294967296 64) ((_ zero_extend 56) leaf_3)))))
-(let ((?x8811 (bvadd (bvadd ?x5384 (bvmul (_ bv72057594037927936 64) ((_ zero_extend 56) leaf_0))) (bvmul (_ bv281474976710656 64) ((_ zero_extend 56) leaf_1)))))
-(let ((?x4605 (bvadd (bvadd ?x8811 (bvmul (_ bv1099511627776 64) ((_ zero_extend 56) leaf_2))) (bvmul (_ bv16777216 64) ((_ zero_extend 56) leaf_4)))))
-(let ((?x17265 ((_ zero_extend 56) leaf_7)))
-(let ((?x6201 (bvadd (bvmul ((_ zero_extend 56) leaf_0) (_ bv72057594037927936 64)) (bvmul ((_ zero_extend 56) leaf_1) (_ bv281474976710656 64)))))
-(let ((?x15285 (bvadd (bvadd ?x6201 (bvmul ((_ zero_extend 56) leaf_2) (_ bv1099511627776 64))) (bvmul ((_ zero_extend 56) leaf_3) (_ bv4294967296 64)))))
-(let ((?x11553 (bvadd (bvadd ?x15285 (bvmul ((_ zero_extend 56) leaf_4) (_ bv16777216 64))) (bvmul ((_ zero_extend 56) leaf_5) (_ bv65536 64)))))
-(let (($x7373 (= (bvadd (bvadd ?x11553 (bvmul ((_ zero_extend 56) leaf_6) (_ bv256 64))) ?x17265) (bvadd ?x4605 (bvmul (_ bv256 64) ((_ zero_extend 56) leaf_6))))))
-(not $x7373))))))))))
+ (let ((?x21283 (bvadd (bvadd ((_ zero_extend 56) leaf_7) (bvmul (_ bv4294967296 64) ((_ zero_extend 56) leaf_3))) (bvmul (_ bv281474976710656 64) ((_ zero_extend 56) leaf_1)))))
+(let ((?x30217 (bvadd (bvadd ?x21283 (bvmul (_ bv65536 64) ((_ zero_extend 56) leaf_5))) (bvmul (_ bv72057594037927936 64) ((_ zero_extend 56) leaf_0)))))
+(let ((?x8157 (bvadd (bvadd ?x30217 (bvmul (_ bv256 64) ((_ zero_extend 56) leaf_6))) (bvmul (_ bv1099511627776 64) ((_ zero_extend 56) leaf_2)))))
+(let ((?x32962 ((_ zero_extend 56) leaf_7)))
+(let ((?x43725 (bvadd (bvmul ((_ zero_extend 56) leaf_0) (_ bv72057594037927936 64)) (bvmul ((_ zero_extend 56) leaf_1) (_ bv281474976710656 64)))))
+(let ((?x43696 (bvadd (bvadd ?x43725 (bvmul ((_ zero_extend 56) leaf_2) (_ bv1099511627776 64))) (bvmul ((_ zero_extend 56) leaf_3) (_ bv4294967296 64)))))
+(let ((?x43772 (bvadd (bvadd ?x43696 (bvmul ((_ zero_extend 56) leaf_4) (_ bv16777216 64))) (bvmul ((_ zero_extend 56) leaf_5) (_ bv65536 64)))))
+(let (($x43796 (= (bvadd (bvadd ?x43772 (bvmul ((_ zero_extend 56) leaf_6) (_ bv256 64))) ?x32962) (bvadd ?x8157 (bvmul (_ bv16777216 64) ((_ zero_extend 56) leaf_4))))))
+(not $x43796))))))))))
 (check-sat)
 (pop 1)
-; lemma: node 670 (bvadd)
+; lemma: node 2318 (distinct)
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x15575 (= (bvadd (_ bv7 64) leaf_0) (bvadd leaf_0 (_ bv7 64)))))
-(not $x15575)))
+ (let (($x43652 (= (and (distinct (bvadd leaf_0 (_ bv8 64)) (bvadd leaf_0 (_ bv8 64))) true) false)))
+(not $x43652)))
 (check-sat)
 (pop 1)
-; lemma: node 1305 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x1305 (and (distinct (_ bv3 64) (_ bv4 64)) true)))
-(let (($x3563 (= $x1305 true)))
-(not $x3563))))
-(check-sat)
-(pop 1)
-; lemma: node 1353 (bvadd)
+; lemma: node 2572 (bvadd)
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x8776 (= (bvadd (_ bv6 64) leaf_0) (bvadd leaf_0 (_ bv6 64)))))
-(not $x8776)))
+ (let (($x1814 (= (bvadd (_ bv2 64) leaf_0) (bvadd leaf_0 (_ bv2 64)))))
+(not $x1814)))
 (check-sat)
 (pop 1)
-; lemma: node 1356 (bvadd)
+; lemma: node 3283 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x3283 (and (distinct (_ bv0 64) (_ bv8 64)) true)))
+(let (($x34983 (= $x3283 true)))
+(not $x34983))))
+(check-sat)
+(pop 1)
+; lemma: node 3698 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x3698 (and (distinct (_ bv8 64) (_ bv0 64)) true)))
+(let (($x43635 (= $x3698 true)))
+(not $x43635))))
+(check-sat)
+(pop 1)
+; lemma: node 3911 (bvadd)
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x16982 (= (bvadd (bvadd leaf_0 (_ bv3211264 64)) (_ bv28 64)) (bvadd leaf_0 (_ bv3211292 64)))))
-(not $x16982)))
+ (let ((?x43755 (bvadd leaf_0 (_ bv8 64))))
+(let ((?x43628 (bvadd (_ bv8 64) leaf_0)))
+(let (($x43611 (= ?x43628 ?x43755)))
+(not $x43611)))))
 (check-sat)
 (pop 1)
-; lemma: node 1404 (bvadd)
+; lemma: node 4787 (bvadd)
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x3795 (= (bvadd (_ bv3 64) leaf_0) (bvadd leaf_0 (_ bv3 64)))))
-(not $x3795)))
+ (let (($x43552 (= (bvadd (_ bv4 64) leaf_0) (bvadd leaf_0 (_ bv4 64)))))
+(not $x43552)))
 (check-sat)
 (pop 1)
-; lemma: node 1415 (bvadd)
+; lemma: node 4881 (bvadd)
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x3737 (= (bvadd (_ bv1 64) leaf_0) (bvadd leaf_0 (_ bv1 64)))))
-(not $x3737)))
+ (let (($x15200 (= (bvadd (_ bv1 64) leaf_0) (bvadd leaf_0 (_ bv1 64)))))
+(not $x15200)))
 (check-sat)
 (pop 1)
-; lemma: node 2041 (bvadd)
+; lemma: node 4887 (bvadd)
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x10585 (= (bvadd (_ bv2 64) leaf_0) (bvadd leaf_0 (_ bv2 64)))))
-(not $x10585)))
+ (let (($x43153 (= (bvadd (_ bv6 64) leaf_0) (bvadd leaf_0 (_ bv6 64)))))
+(not $x43153)))
 (check-sat)
 (pop 1)
-; lemma: node 2080 (bvadd)
+; lemma: node 4953 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x4953 (and (distinct (_ bv2 64) (_ bv2 64)) true)))
+(let (($x43146 (= $x4953 false)))
+(not $x43146))))
+(check-sat)
+(pop 1)
+; lemma: node 4957 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x4957 (and (distinct (_ bv6 64) (_ bv8 64)) true)))
+(let (($x43131 (= $x4957 true)))
+(not $x43131))))
+(check-sat)
+(pop 1)
+; lemma: node 5275 (bvadd)
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let ((?x3240 (bvadd leaf_0 (_ bv3211264 64))))
-(let ((?x16836 (bvadd (_ bv3211264 64) leaf_0)))
-(let (($x17416 (= ?x16836 ?x3240)))
-(not $x17416)))))
+ (let (($x13386 (= (bvadd (_ bv3 64) leaf_0) (bvadd leaf_0 (_ bv3 64)))))
+(not $x13386)))
 (check-sat)
 (pop 1)
-; lemma: node 2443 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x2443 (and (distinct (_ bv2 64) (_ bv1 64)) true)))
-(let (($x11138 (= $x2443 true)))
-(not $x11138))))
-(check-sat)
-(pop 1)
-; lemma: node 3227 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x3227 (and (distinct (_ bv6 64) (_ bv0 64)) true)))
-(let (($x7392 (= $x3227 true)))
-(not $x7392))))
-(check-sat)
-(pop 1)
-; lemma: node 3241 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x3241 (and (distinct (_ bv7 64) (_ bv1 64)) true)))
-(let (($x17377 (= $x3241 true)))
-(not $x17377))))
-(check-sat)
-(pop 1)
-; lemma: node 3278 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x3278 (and (distinct (_ bv3 64) (_ bv2 64)) true)))
-(let (($x11664 (= $x3278 true)))
-(not $x11664))))
-(check-sat)
-(pop 1)
-; lemma: node 3303 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x3303 (and (distinct (_ bv1 64) (_ bv4 64)) true)))
-(let (($x11109 (= $x3303 true)))
-(not $x11109))))
-(check-sat)
-(pop 1)
-; lemma: node 3321 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x3321 (and (distinct (_ bv7 64) (_ bv7 64)) true)))
-(let (($x9397 (= $x3321 false)))
-(not $x9397))))
-(check-sat)
-(pop 1)
-; lemma: node 3334 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x3334 (and (distinct (_ bv0 64) (_ bv6 64)) true)))
-(let (($x1425 (= $x3334 true)))
-(not $x1425))))
-(check-sat)
-(pop 1)
-; lemma: node 3355 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x3355 (and (distinct (_ bv4 64) (_ bv7 64)) true)))
-(let (($x14521 (= $x3355 true)))
-(not $x14521))))
-(check-sat)
-(pop 1)
-; lemma: node 3358 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x3358 (and (distinct (_ bv8 64) (_ bv2 64)) true)))
-(let (($x13632 (= $x3358 true)))
-(not $x13632))))
-(check-sat)
-(pop 1)
-; lemma: node 3669 (bvsub)
+; lemma: node 5284 (bvadd)
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x17334 (= (bvsub leaf_0 (_ bv65536 64)) (bvadd leaf_0 (_ bv18446744073709486080 64)))))
-(not $x17334)))
+ (let (($x8155 (= (bvadd (_ bv7 64) leaf_0) (bvadd leaf_0 (_ bv7 64)))))
+(not $x8155)))
 (check-sat)
 (pop 1)
-; lemma: node 3681 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x3681 (and (distinct (_ bv2 64) (_ bv7 64)) true)))
-(let (($x9030 (= $x3681 true)))
-(not $x9030))))
-(check-sat)
-(pop 1)
-; lemma: node 3703 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x3703 (and (distinct (_ bv6 64) (_ bv1 64)) true)))
-(let (($x7404 (= $x3703 true)))
-(not $x7404))))
-(check-sat)
-(pop 1)
-; lemma: node 3713 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x3713 (and (distinct (_ bv7 64) (_ bv5 64)) true)))
-(let (($x15523 (= $x3713 true)))
-(not $x15523))))
-(check-sat)
-(pop 1)
-; lemma: node 3860 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x3860 (and (distinct (_ bv1 64) (_ bv3 64)) true)))
-(let (($x8161 (= $x3860 true)))
-(not $x8161))))
-(check-sat)
-(pop 1)
-; lemma: node 3907 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x3907 (and (distinct (_ bv0 64) (_ bv0 64)) true)))
-(let (($x9519 (= $x3907 false)))
-(not $x9519))))
-(check-sat)
-(pop 1)
-; lemma: node 4171 (bvadd)
+; lemma: node 5314 (distinct)
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x10585 (= (bvadd (_ bv2 64) leaf_0) (bvadd leaf_0 (_ bv2 64)))))
-(not $x10585)))
+ (let (($x43107 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x43107)))
 (check-sat)
 (pop 1)
-; lemma: node 4235 (distinct)
+; lemma: node 5402 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x4235 (and (distinct (_ bv5 64) (_ bv5 64)) true)))
-(let (($x2383 (= $x4235 false)))
-(not $x2383))))
+ (let (($x5402 (and (distinct (_ bv1 64) (_ bv5 64)) true)))
+(let (($x21922 (= $x5402 true)))
+(not $x21922))))
 (check-sat)
 (pop 1)
-; lemma: node 4321 (distinct)
+; lemma: node 5594 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x4321 (and (distinct (_ bv3 64) (_ bv3 64)) true)))
-(let (($x12696 (= $x4321 false)))
-(not $x12696))))
+ (let (($x5594 (and (distinct (_ bv7 64) (_ bv7 64)) true)))
+(let (($x28728 (= $x5594 false)))
+(not $x28728))))
 (check-sat)
 (pop 1)
-; lemma: node 4341 (distinct)
+; lemma: node 6025 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x4341 (and (distinct (_ bv8 64) (_ bv3 64)) true)))
-(let (($x17403 (= $x4341 true)))
-(not $x17403))))
+ (let (($x6025 (and (distinct (_ bv0 64) (_ bv4 64)) true)))
+(let (($x8760 (= $x6025 true)))
+(not $x8760))))
 (check-sat)
 (pop 1)
-; lemma: node 4358 (distinct)
+; lemma: node 6218 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x4358 (and (distinct (_ bv5 64) (_ bv7 64)) true)))
-(let (($x5734 (= $x4358 true)))
-(not $x5734))))
+ (let (($x6218 (and (distinct (_ bv7 64) (_ bv3 64)) true)))
+(let (($x38091 (= $x6218 true)))
+(not $x38091))))
 (check-sat)
 (pop 1)
-; lemma: node 4374 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x4374 (and (distinct (_ bv6 64) (_ bv5 64)) true)))
-(let (($x6733 (= $x4374 true)))
-(not $x6733))))
-(check-sat)
-(pop 1)
-; lemma: node 4385 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x4385 (and (distinct (_ bv3 64) (_ bv1 64)) true)))
-(let (($x7411 (= $x4385 true)))
-(not $x7411))))
-(check-sat)
-(pop 1)
-; lemma: node 4415 (bvadd)
+; lemma: node 6473 (bvadd)
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1573 (= (bvadd (_ bv4 64) leaf_0) (bvadd leaf_0 (_ bv4 64)))))
-(not $x1573)))
+ (let ((?x43755 (bvadd leaf_0 (_ bv8 64))))
+(let ((?x43628 (bvadd (_ bv8 64) leaf_0)))
+(let (($x43611 (= ?x43628 ?x43755)))
+(not $x43611)))))
 (check-sat)
 (pop 1)
-; lemma: node 4696 (bvadd)
+; lemma: node 6520 (bvadd)
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x3795 (= (bvadd (_ bv3 64) leaf_0) (bvadd leaf_0 (_ bv3 64)))))
-(not $x3795)))
+ (let (($x14035 (= (bvadd (_ bv5 64) leaf_0) (bvadd leaf_0 (_ bv5 64)))))
+(not $x14035)))
 (check-sat)
 (pop 1)
-; lemma: node 4788 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x4788 (and (distinct (_ bv7 64) (_ bv3 64)) true)))
-(let (($x12702 (= $x4788 true)))
-(not $x12702))))
-(check-sat)
-(pop 1)
-; lemma: node 4819 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x4819 (and (distinct (_ bv2 64) (_ bv0 64)) true)))
-(let (($x17134 (= $x4819 true)))
-(not $x17134))))
-(check-sat)
-(pop 1)
-; lemma: node 4972 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x4972 (and (distinct (_ bv0 64) (_ bv5 64)) true)))
-(let (($x17372 (= $x4972 true)))
-(not $x17372))))
-(check-sat)
-(pop 1)
-; lemma: node 5201 (bvadd)
+; lemma: node 6524 (bvadd)
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1573 (= (bvadd (_ bv4 64) leaf_0) (bvadd leaf_0 (_ bv4 64)))))
-(not $x1573)))
+ (let (($x43552 (= (bvadd (_ bv4 64) leaf_0) (bvadd leaf_0 (_ bv4 64)))))
+(not $x43552)))
 (check-sat)
 (pop 1)
-; lemma: node 5288 (distinct)
+; lemma: node 6808 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x5288 (and (distinct (_ bv0 64) (_ bv3 64)) true)))
-(let (($x8997 (= $x5288 true)))
-(not $x8997))))
+ (let (($x6808 (and (distinct (_ bv3 64) (_ bv2 64)) true)))
+(let (($x20015 (= $x6808 true)))
+(not $x20015))))
 (check-sat)
 (pop 1)
-; lemma: node 5314 (bvadd)
-(push 1)
-; benchmark generated from python API
-(declare-fun leaf_0 () (_ BitVec 64))
-(assert
- (let (($x8776 (= (bvadd (_ bv6 64) leaf_0) (bvadd leaf_0 (_ bv6 64)))))
-(not $x8776)))
-(check-sat)
-(pop 1)
-; lemma: node 5359 (distinct)
-(push 1)
-; benchmark generated from python API
-(declare-fun leaf_0 () (_ BitVec 64))
-(assert
- (let (($x1418 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1418)))
-(check-sat)
-(pop 1)
-; lemma: node 5792 (bvadd)
-(push 1)
-; benchmark generated from python API
-(declare-fun leaf_0 () (_ BitVec 64))
-(assert
- (let (($x4274 (= (bvadd (_ bv5 64) leaf_0) (bvadd leaf_0 (_ bv5 64)))))
-(not $x4274)))
-(check-sat)
-(pop 1)
-; lemma: node 5975 (distinct)
+; lemma: node 7144 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x5975 (and (distinct (_ bv4 64) (_ bv5 64)) true)))
-(let (($x4762 (= $x5975 true)))
-(not $x4762))))
+ (let (($x7144 (and (distinct (_ bv2 64) (_ bv0 64)) true)))
+(let (($x9909 (= $x7144 true)))
+(not $x9909))))
 (check-sat)
 (pop 1)
-; lemma: node 6008 (distinct)
+; lemma: node 7198 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x6008 (and (distinct (_ bv2 64) (_ bv5 64)) true)))
-(let (($x11275 (= $x6008 true)))
-(not $x11275))))
+ (let (($x7198 (and (distinct (_ bv4 64) (_ bv5 64)) true)))
+(let (($x4259 (= $x7198 true)))
+(not $x4259))))
 (check-sat)
 (pop 1)
-; lemma: node 6047 (distinct)
+; lemma: node 7230 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x6047 (and (distinct (_ bv8 64) (_ bv0 64)) true)))
-(let (($x16729 (= $x6047 true)))
-(not $x16729))))
+ (let (($x7230 (and (distinct (_ bv6 64) (_ bv0 64)) true)))
+(let (($x9448 (= $x7230 true)))
+(not $x9448))))
 (check-sat)
 (pop 1)
-; lemma: node 6748 (distinct)
+; lemma: node 7237 (distinct)
+(push 1)
+; benchmark generated from python API
+(declare-fun leaf_3 () (_ BitVec 8))
+(declare-fun leaf_5 () (_ BitVec 8))
+(declare-fun leaf_1 () (_ BitVec 8))
+(declare-fun leaf_7 () (_ BitVec 8))
+(declare-fun leaf_2 () (_ BitVec 8))
+(declare-fun leaf_6 () (_ BitVec 8))
+(declare-fun leaf_4 () (_ BitVec 8))
+(declare-fun leaf_0 () (_ BitVec 8))
+(assert
+ (let ((?x20349 (bvadd (bvadd ((_ zero_extend 56) leaf_0) (bvmul (_ bv4294967296 64) ((_ zero_extend 56) leaf_4))) (bvmul (_ bv281474976710656 64) ((_ zero_extend 56) leaf_6)))))
+(let ((?x20997 (bvadd (bvadd ?x20349 (bvmul (_ bv65536 64) ((_ zero_extend 56) leaf_2))) (bvmul (_ bv72057594037927936 64) ((_ zero_extend 56) leaf_7)))))
+(let ((?x15154 (bvadd (bvadd ?x20997 (bvmul (_ bv256 64) ((_ zero_extend 56) leaf_1))) (bvmul (_ bv1099511627776 64) ((_ zero_extend 56) leaf_5)))))
+(let ((?x4605 (bvadd ?x15154 (bvmul (_ bv16777216 64) ((_ zero_extend 56) leaf_3)))))
+(let (($x27233 (= (and (distinct ?x4605 ?x4605) true) false)))
+(not $x27233)))))))
+(check-sat)
+(pop 1)
+; lemma: node 7241 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x6748 (and (distinct (_ bv7 64) (_ bv6 64)) true)))
-(let (($x12334 (= $x6748 true)))
-(not $x12334))))
+ (let (($x7241 (and (distinct (_ bv0 64) (_ bv0 64)) true)))
+(let (($x5761 (= $x7241 false)))
+(not $x5761))))
 (check-sat)
 (pop 1)
-; lemma: node 6780 (distinct)
+; lemma: node 7246 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x6780 (and (distinct (_ bv1 64) (_ bv0 64)) true)))
-(let (($x9718 (= $x6780 true)))
-(not $x9718))))
+ (let (($x7246 (and (distinct (_ bv2 64) (_ bv4 64)) true)))
+(let (($x18440 (= $x7246 true)))
+(not $x18440))))
 (check-sat)
 (pop 1)
-; lemma: node 6791 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x6791 (and (distinct (_ bv1 64) (_ bv8 64)) true)))
-(let (($x13937 (= $x6791 true)))
-(not $x13937))))
-(check-sat)
-(pop 1)
-; lemma: node 6820 (bvadd)
+; lemma: node 7255 (distinct)
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x3737 (= (bvadd (_ bv1 64) leaf_0) (bvadd leaf_0 (_ bv1 64)))))
-(not $x3737)))
+ (let (($x43107 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x43107)))
 (check-sat)
 (pop 1)
-; lemma: node 7004 (distinct)
+; lemma: node 7281 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x7004 (and (distinct (_ bv5 64) (_ bv6 64)) true)))
-(let (($x2883 (= $x7004 true)))
-(not $x2883))))
+ (let (($x7281 (and (distinct (_ bv0 64) (_ bv2 64)) true)))
+(let (($x20342 (= $x7281 true)))
+(not $x20342))))
 (check-sat)
 (pop 1)
-; lemma: node 7148 (distinct)
+; lemma: node 7621 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x7148 (and (distinct (_ bv2 64) (_ bv3 64)) true)))
-(let (($x3879 (= $x7148 true)))
-(not $x3879))))
-(check-sat)
-(pop 1)
-; lemma: node 7252 (distinct)
-(push 1)
-; benchmark generated from python API
-(declare-fun leaf_0 () (_ BitVec 64))
-(assert
- (let (($x5385 (= (and (distinct (bvadd leaf_0 (_ bv8 64)) (bvadd leaf_0 (_ bv8 64))) true) false)))
-(not $x5385)))
-(check-sat)
-(pop 1)
-; lemma: node 7310 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x7310 (and (distinct (_ bv5 64) (_ bv1 64)) true)))
-(let (($x4899 (= $x7310 true)))
-(not $x4899))))
-(check-sat)
-(pop 1)
-; lemma: node 7340 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x7340 (and (distinct (_ bv2 64) (_ bv2 64)) true)))
-(let (($x1748 (= $x7340 false)))
-(not $x1748))))
-(check-sat)
-(pop 1)
-; lemma: node 7707 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x7707 (and (distinct (_ bv0 64) (_ bv7 64)) true)))
-(let (($x9089 (= $x7707 true)))
-(not $x9089))))
-(check-sat)
-(pop 1)
-; lemma: node 7758 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x7758 (and (distinct (_ bv3 64) (_ bv6 64)) true)))
-(let (($x7409 (= $x7758 true)))
-(not $x7409))))
+ (let (($x7621 (and (distinct (_ bv7 64) (_ bv6 64)) true)))
+(let (($x4211 (= $x7621 true)))
+(not $x4211))))
 (check-sat)
 (pop 1)
 ; lemma: node 7795 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x7795 (and (distinct (_ bv4 64) (_ bv1 64)) true)))
-(let (($x17335 (= $x7795 true)))
-(not $x17335))))
+ (let (($x7795 (and (distinct (_ bv1 64) (_ bv2 64)) true)))
+(let (($x6753 (= $x7795 true)))
+(not $x6753))))
 (check-sat)
 (pop 1)
-; lemma: node 7811 (distinct)
+; lemma: node 7913 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x7811 (and (distinct (_ bv2 64) (_ bv4 64)) true)))
-(let (($x5663 (= $x7811 true)))
-(not $x5663))))
+ (let (($x7913 (and (distinct (_ bv0 64) (_ bv5 64)) true)))
+(let (($x16436 (= $x7913 true)))
+(not $x16436))))
 (check-sat)
 (pop 1)
-; lemma: node 8136 (distinct)
+; lemma: node 8032 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x8136 (and (distinct (_ bv4 64) (_ bv2 64)) true)))
-(let (($x1675 (= $x8136 true)))
-(not $x1675))))
+ (let (($x8032 (and (distinct (_ bv6 64) (_ bv5 64)) true)))
+(let (($x31188 (= $x8032 true)))
+(not $x31188))))
 (check-sat)
 (pop 1)
-; lemma: node 8144 (distinct)
+; lemma: node 8387 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x8144 (and (distinct (_ bv4 64) (_ bv4 64)) true)))
-(let (($x16816 (= $x8144 false)))
-(not $x16816))))
+ (let (($x8387 (and (distinct (_ bv5 64) (_ bv2 64)) true)))
+(let (($x18412 (= $x8387 true)))
+(not $x18412))))
 (check-sat)
 (pop 1)
-; lemma: node 8391 (distinct)
-(push 1)
-; benchmark generated from python API
-(declare-fun leaf_0 () (_ BitVec 64))
-(assert
- (let (($x1418 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1418)))
-(check-sat)
-(pop 1)
-; lemma: node 8401 (distinct)
-(push 1)
-; benchmark generated from python API
-(declare-fun leaf_0 () (_ BitVec 64))
-(assert
- (let (($x1418 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1418)))
-(check-sat)
-(pop 1)
-; lemma: node 8404 (distinct)
-(push 1)
-; benchmark generated from python API
-(declare-fun leaf_1 () (_ BitVec 8))
-(declare-fun leaf_3 () (_ BitVec 8))
-(declare-fun leaf_5 () (_ BitVec 8))
-(declare-fun leaf_6 () (_ BitVec 8))
-(declare-fun leaf_7 () (_ BitVec 8))
-(declare-fun leaf_4 () (_ BitVec 8))
-(declare-fun leaf_2 () (_ BitVec 8))
-(declare-fun leaf_0 () (_ BitVec 8))
-(assert
- (let ((?x14650 (bvadd (bvadd ((_ zero_extend 56) leaf_0) (bvmul (_ bv65536 64) ((_ zero_extend 56) leaf_2))) (bvmul (_ bv4294967296 64) ((_ zero_extend 56) leaf_4)))))
-(let ((?x10986 (bvadd (bvadd ?x14650 (bvmul (_ bv72057594037927936 64) ((_ zero_extend 56) leaf_7))) (bvmul (_ bv281474976710656 64) ((_ zero_extend 56) leaf_6)))))
-(let ((?x16824 (bvadd (bvadd ?x10986 (bvmul (_ bv1099511627776 64) ((_ zero_extend 56) leaf_5))) (bvmul (_ bv16777216 64) ((_ zero_extend 56) leaf_3)))))
-(let ((?x8764 (bvadd ?x16824 (bvmul (_ bv256 64) ((_ zero_extend 56) leaf_1)))))
-(let (($x4716 (= (and (distinct ?x8764 ?x8764) true) false)))
-(not $x4716)))))))
-(check-sat)
-(pop 1)
-; lemma: node 8423 (distinct)
+; lemma: node 8390 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x8423 (and (distinct (_ bv8 64) (_ bv5 64)) true)))
-(let (($x16692 (= $x8423 true)))
-(not $x16692))))
+ (let (($x8390 (and (distinct (_ bv1 64) (_ bv3 64)) true)))
+(let (($x31382 (= $x8390 true)))
+(not $x31382))))
 (check-sat)
 (pop 1)
-; lemma: node 8444 (distinct)
+; lemma: node 8466 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x8444 (and (distinct (_ bv6 64) (_ bv6 64)) true)))
-(let (($x15652 (= $x8444 false)))
-(not $x15652))))
+ (let (($x8466 (and (distinct (_ bv1 64) (_ bv1 64)) true)))
+(let (($x8488 (= $x8466 false)))
+(not $x8488))))
 (check-sat)
 (pop 1)
-; lemma: node 8460 (distinct)
+; lemma: node 8470 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x8460 (and (distinct (_ bv8 64) (_ bv4 64)) true)))
-(let (($x6303 (= $x8460 true)))
-(not $x6303))))
+ (let (($x8470 (and (distinct (_ bv5 64) (_ bv6 64)) true)))
+(let (($x12959 (= $x8470 true)))
+(not $x12959))))
 (check-sat)
 (pop 1)
-; lemma: node 9067 (distinct)
+; lemma: node 8901 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x9067 (and (distinct (_ bv5 64) (_ bv3 64)) true)))
-(let (($x16689 (= $x9067 true)))
-(not $x16689))))
+ (let (($x8901 (and (distinct (_ bv7 64) (_ bv5 64)) true)))
+(let (($x38605 (= $x8901 true)))
+(not $x38605))))
 (check-sat)
 (pop 1)
-; lemma: node 9108 (distinct)
+; lemma: node 9506 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x9108 (and (distinct (_ bv5 64) (_ bv4 64)) true)))
-(let (($x6769 (= $x9108 true)))
-(not $x6769))))
+ (let (($x9506 (and (distinct (_ bv5 64) (_ bv5 64)) true)))
+(let (($x43767 (= $x9506 false)))
+(not $x43767))))
 (check-sat)
 (pop 1)
-; lemma: node 9116 (distinct)
-(push 1)
-; benchmark generated from python API
-(declare-fun leaf_0 () (_ BitVec 64))
-(assert
- (let (($x1418 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1418)))
-(check-sat)
-(pop 1)
-; lemma: node 9119 (distinct)
+; lemma: node 9653 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x9119 (and (distinct (_ bv1 64) (_ bv1 64)) true)))
-(let (($x10194 (= $x9119 false)))
-(not $x10194))))
+ (let (($x9653 (and (distinct (_ bv3 64) (_ bv7 64)) true)))
+(let (($x43385 (= $x9653 true)))
+(not $x43385))))
 (check-sat)
 (pop 1)
-; lemma: node 9903 (distinct)
+; lemma: node 9687 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x9903 (and (distinct (_ bv1 64) (_ bv2 64)) true)))
-(let (($x15709 (= $x9903 true)))
-(not $x15709))))
+ (let (($x9687 (and (distinct (_ bv6 64) (_ bv4 64)) true)))
+(let (($x43393 (= $x9687 true)))
+(not $x43393))))
 (check-sat)
 (pop 1)
-; lemma: node 9912 (distinct)
+; lemma: node 9696 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x9912 (and (distinct (_ bv6 64) (_ bv7 64)) true)))
-(let (($x7383 (= $x9912 true)))
-(not $x7383))))
+ (let (($x9696 (and (distinct (_ bv8 64) (_ bv2 64)) true)))
+(let (($x21843 (= $x9696 true)))
+(not $x21843))))
 (check-sat)
 (pop 1)
-; lemma: node 10092 (distinct)
+; lemma: node 9697 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x10092 (and (distinct (_ bv5 64) (_ bv2 64)) true)))
-(let (($x17325 (= $x10092 true)))
-(not $x17325))))
+ (let (($x9697 (and (distinct (_ bv4 64) (_ bv1 64)) true)))
+(let (($x28860 (= $x9697 true)))
+(not $x28860))))
 (check-sat)
 (pop 1)
-; lemma: node 10163 (distinct)
+; lemma: node 9758 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x10163 (and (distinct (_ bv5 64) (_ bv0 64)) true)))
-(let (($x15659 (= $x10163 true)))
-(not $x15659))))
+ (let (($x9758 (and (distinct (_ bv5 64) (_ bv7 64)) true)))
+(let (($x28856 (= $x9758 true)))
+(not $x28856))))
 (check-sat)
 (pop 1)
-; lemma: node 10166 (distinct)
+; lemma: node 9766 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x10166 (and (distinct (_ bv4 64) (_ bv6 64)) true)))
-(let (($x7416 (= $x10166 true)))
-(not $x7416))))
+ (let (($x9766 (and (distinct (_ bv4 64) (_ bv2 64)) true)))
+(let (($x43400 (= $x9766 true)))
+(not $x43400))))
 (check-sat)
 (pop 1)
-; lemma: node 10792 (distinct)
+; lemma: node 9771 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x10792 (and (distinct (_ bv4 64) (_ bv0 64)) true)))
-(let (($x1971 (= $x10792 true)))
-(not $x1971))))
+ (let (($x9771 (and (distinct (_ bv3 64) (_ bv3 64)) true)))
+(let (($x27301 (= $x9771 false)))
+(not $x27301))))
 (check-sat)
 (pop 1)
-; lemma: node 10818 (bvadd)
-(push 1)
-; benchmark generated from python API
-(declare-fun leaf_0 () (_ BitVec 64))
-(assert
- (let (($x15575 (= (bvadd (_ bv7 64) leaf_0) (bvadd leaf_0 (_ bv7 64)))))
-(not $x15575)))
-(check-sat)
-(pop 1)
-; lemma: node 10831 (bvadd)
-(push 1)
-; benchmark generated from python API
-(declare-fun leaf_0 () (_ BitVec 64))
-(assert
- (let (($x4274 (= (bvadd (_ bv5 64) leaf_0) (bvadd leaf_0 (_ bv5 64)))))
-(not $x4274)))
-(check-sat)
-(pop 1)
-; lemma: node 10836 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x10836 (and (distinct (_ bv6 64) (_ bv3 64)) true)))
-(let (($x14975 (= $x10836 true)))
-(not $x14975))))
-(check-sat)
-(pop 1)
-; lemma: node 11328 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x11328 (and (distinct (_ bv0 64) (_ bv4 64)) true)))
-(let (($x12301 (= $x11328 true)))
-(not $x12301))))
-(check-sat)
-(pop 1)
-; lemma: node 11333 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x11333 (and (distinct (_ bv0 64) (_ bv2 64)) true)))
-(let (($x16521 (= $x11333 true)))
-(not $x16521))))
-(check-sat)
-(pop 1)
-; lemma: node 11410 (bvadd)
-(push 1)
-; benchmark generated from python API
-(declare-fun leaf_0 () (_ BitVec 64))
-(assert
- (let ((?x15913 (bvadd leaf_0 (_ bv8 64))))
-(let ((?x3439 (bvadd (_ bv8 64) leaf_0)))
-(let (($x14659 (= ?x3439 ?x15913)))
-(not $x14659)))))
-(check-sat)
-(pop 1)
-; lemma: node 11685 (distinct)
-(push 1)
-; benchmark generated from python API
-(declare-fun leaf_0 () (_ BitVec 64))
-(assert
- (let (($x1418 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1418)))
-(check-sat)
-(pop 1)
-; lemma: node 11686 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x11686 (and (distinct (_ bv4 64) (_ bv8 64)) true)))
-(let (($x4065 (= $x11686 true)))
-(not $x4065))))
-(check-sat)
-(pop 1)
-; lemma: node 11878 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x11878 (and (distinct (_ bv0 64) (_ bv1 64)) true)))
-(let (($x8958 (= $x11878 true)))
-(not $x8958))))
-(check-sat)
-(pop 1)
-; lemma: node 11945 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x11945 (and (distinct (_ bv5 64) (_ bv8 64)) true)))
-(let (($x12336 (= $x11945 true)))
-(not $x12336))))
-(check-sat)
-(pop 1)
-; lemma: node 11972 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x11972 (and (distinct (_ bv1 64) (_ bv6 64)) true)))
-(let (($x1463 (= $x11972 true)))
-(not $x1463))))
-(check-sat)
-(pop 1)
-; lemma: node 12421 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x12421 (and (distinct (_ bv1 64) (_ bv5 64)) true)))
-(let (($x16899 (= $x12421 true)))
-(not $x16899))))
-(check-sat)
-(pop 1)
-; lemma: node 13490 (distinct)
+; lemma: node 9775 (distinct)
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 8))
 (assert
- (let (($x14126 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x14126)))
+ (let (($x28878 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x28878)))
 (check-sat)
 (pop 1)
-; lemma: node 13508 (distinct)
+; lemma: node 10164 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x13508 (and (distinct (_ bv3 64) (_ bv0 64)) true)))
-(let (($x6209 (= $x13508 true)))
-(not $x6209))))
+ (let (($x10164 (and (distinct (_ bv3 64) (_ bv1 64)) true)))
+(let (($x4429 (= $x10164 true)))
+(not $x4429))))
 (check-sat)
 (pop 1)
-; lemma: node 13510 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x13510 (and (distinct (_ bv8 64) (_ bv7 64)) true)))
-(let (($x5393 (= $x13510 true)))
-(not $x5393))))
-(check-sat)
-(pop 1)
-; lemma: node 14380 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x14380 (and (distinct (_ bv4 64) (_ bv3 64)) true)))
-(let (($x2728 (= $x14380 true)))
-(not $x2728))))
-(check-sat)
-(pop 1)
-; lemma: node 14401 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x14401 (and (distinct (_ bv8 64) (_ bv1 64)) true)))
-(let (($x9467 (= $x14401 true)))
-(not $x9467))))
-(check-sat)
-(pop 1)
-; lemma: node 14405 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x14405 (and (distinct (_ bv6 64) (_ bv8 64)) true)))
-(let (($x3634 (= $x14405 true)))
-(not $x3634))))
-(check-sat)
-(pop 1)
-; lemma: node 14413 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x14413 (and (distinct (_ bv3 64) (_ bv5 64)) true)))
-(let (($x9237 (= $x14413 true)))
-(not $x9237))))
-(check-sat)
-(pop 1)
-; lemma: node 14445 (distinct)
-(push 1)
-; benchmark generated from python API
-(assert
- (let (($x14445 (and (distinct (_ bv6 64) (_ bv4 64)) true)))
-(let (($x10285 (= $x14445 true)))
-(not $x10285))))
-(check-sat)
-(pop 1)
-; lemma: node 14464 (distinct)
-(push 1)
-; benchmark generated from python API
-(declare-fun leaf_0 () (_ BitVec 8))
-(assert
- (let (($x14126 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x14126)))
-(check-sat)
-(pop 1)
-; lemma: node 14583 (distinct)
+; lemma: node 10172 (distinct)
 (push 1)
 ; benchmark generated from python API
 (declare-fun leaf_0 () (_ BitVec 64))
 (assert
- (let (($x1418 (= (and (distinct leaf_0 leaf_0) true) false)))
-(not $x1418)))
+ (let (($x43107 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x43107)))
 (check-sat)
 (pop 1)
-; lemma: node 14707 (distinct)
+; lemma: node 10855 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x14707 (and (distinct (_ bv8 64) (_ bv6 64)) true)))
-(let (($x11393 (= $x14707 true)))
-(not $x11393))))
+ (let (($x10855 (and (distinct (_ bv3 64) (_ bv0 64)) true)))
+(let (($x21379 (= $x10855 true)))
+(not $x21379))))
 (check-sat)
 (pop 1)
-; lemma: node 15614 (distinct)
+; lemma: node 10952 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x15614 (and (distinct (_ bv8 64) (_ bv8 64)) true)))
-(let (($x8901 (= $x15614 false)))
-(not $x8901))))
+ (let (($x10952 (and (distinct (_ bv2 64) (_ bv5 64)) true)))
+(let (($x4647 (= $x10952 true)))
+(not $x4647))))
 (check-sat)
 (pop 1)
-; lemma: node 15697 (distinct)
+; lemma: node 10970 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x15697 (and (distinct (_ bv7 64) (_ bv4 64)) true)))
-(let (($x3234 (= $x15697 true)))
-(not $x3234))))
+ (let (($x10970 (and (distinct (_ bv0 64) (_ bv6 64)) true)))
+(let (($x4458 (= $x10970 true)))
+(not $x4458))))
 (check-sat)
 (pop 1)
-; lemma: node 15833 (distinct)
+; lemma: node 11080 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x15833 (and (distinct (_ bv2 64) (_ bv6 64)) true)))
-(let (($x8799 (= $x15833 true)))
-(not $x8799))))
+ (let (($x11080 (and (distinct (_ bv4 64) (_ bv6 64)) true)))
+(let (($x4740 (= $x11080 true)))
+(not $x4740))))
 (check-sat)
 (pop 1)
-; lemma: node 16290 (distinct)
+; lemma: node 11566 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x16290 (and (distinct (_ bv2 64) (_ bv8 64)) true)))
-(let (($x4154 (= $x16290 true)))
-(not $x4154))))
+ (let (($x11566 (and (distinct (_ bv4 64) (_ bv0 64)) true)))
+(let (($x39146 (= $x11566 true)))
+(not $x39146))))
 (check-sat)
 (pop 1)
-; lemma: node 16350 (distinct)
+; lemma: node 11998 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x16350 (and (distinct (_ bv7 64) (_ bv2 64)) true)))
-(let (($x3861 (= $x16350 true)))
-(not $x3861))))
+ (let (($x11998 (and (distinct (_ bv7 64) (_ bv2 64)) true)))
+(let (($x12793 (= $x11998 true)))
+(not $x12793))))
 (check-sat)
 (pop 1)
-; lemma: node 16554 (distinct)
+; lemma: node 12007 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x16554 (and (distinct (_ bv7 64) (_ bv0 64)) true)))
-(let (($x12306 (= $x16554 true)))
-(not $x12306))))
+ (let (($x12007 (and (distinct (_ bv8 64) (_ bv3 64)) true)))
+(let (($x10673 (= $x12007 true)))
+(not $x10673))))
 (check-sat)
 (pop 1)
-; lemma: node 16567 (distinct)
+; lemma: node 12079 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x16567 (and (distinct (_ bv1 64) (_ bv7 64)) true)))
-(let (($x15811 (= $x16567 true)))
-(not $x15811))))
+ (let (($x12079 (and (distinct (_ bv6 64) (_ bv3 64)) true)))
+(let (($x3929 (= $x12079 true)))
+(not $x3929))))
 (check-sat)
 (pop 1)
-; lemma: node 16573 (distinct)
+; lemma: node 12088 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x16573 (and (distinct (_ bv7 64) (_ bv8 64)) true)))
-(let (($x3266 (= $x16573 true)))
-(not $x3266))))
+ (let (($x12088 (and (distinct (_ bv8 64) (_ bv5 64)) true)))
+(let (($x27512 (= $x12088 true)))
+(not $x27512))))
 (check-sat)
 (pop 1)
-; lemma: node 16826 (distinct)
+; lemma: node 12151 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x16826 (and (distinct (_ bv0 64) (_ bv8 64)) true)))
-(let (($x13369 (= $x16826 true)))
-(not $x13369))))
+ (let (($x12151 (and (distinct (_ bv7 64) (_ bv8 64)) true)))
+(let (($x6922 (= $x12151 true)))
+(not $x6922))))
 (check-sat)
 (pop 1)
-; lemma: node 16835 (distinct)
+; lemma: node 12291 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x16835 (and (distinct (_ bv6 64) (_ bv2 64)) true)))
-(let (($x14496 (= $x16835 true)))
-(not $x14496))))
+ (let (($x12291 (and (distinct (_ bv3 64) (_ bv5 64)) true)))
+(let (($x12848 (= $x12291 true)))
+(not $x12848))))
 (check-sat)
 (pop 1)
-; lemma: node 16883 (distinct)
+; lemma: node 12302 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x16883 (and (distinct (_ bv3 64) (_ bv7 64)) true)))
-(let (($x4994 (= $x16883 true)))
-(not $x4994))))
+ (let (($x12302 (and (distinct (_ bv2 64) (_ bv7 64)) true)))
+(let (($x11593 (= $x12302 true)))
+(not $x11593))))
 (check-sat)
 (pop 1)
-; lemma: node 17271 (distinct)
+; lemma: node 12308 (distinct)
 (push 1)
 ; benchmark generated from python API
 (assert
- (let (($x17271 (and (distinct (_ bv3 64) (_ bv8 64)) true)))
-(let (($x8048 (= $x17271 true)))
-(not $x8048))))
+ (let (($x12308 (and (distinct (_ bv3 64) (_ bv6 64)) true)))
+(let (($x14709 (= $x12308 true)))
+(not $x14709))))
+(check-sat)
+(pop 1)
+; lemma: node 12602 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x12602 (and (distinct (_ bv5 64) (_ bv0 64)) true)))
+(let (($x12818 (= $x12602 true)))
+(not $x12818))))
+(check-sat)
+(pop 1)
+; lemma: node 12999 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x12999 (and (distinct (_ bv8 64) (_ bv6 64)) true)))
+(let (($x18906 (= $x12999 true)))
+(not $x18906))))
+(check-sat)
+(pop 1)
+; lemma: node 13126 (bvadd)
+(push 1)
+; benchmark generated from python API
+(declare-fun leaf_0 () (_ BitVec 64))
+(assert
+ (let (($x43153 (= (bvadd (_ bv6 64) leaf_0) (bvadd leaf_0 (_ bv6 64)))))
+(not $x43153)))
+(check-sat)
+(pop 1)
+; lemma: node 13599 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x13599 (and (distinct (_ bv4 64) (_ bv8 64)) true)))
+(let (($x19796 (= $x13599 true)))
+(not $x19796))))
+(check-sat)
+(pop 1)
+; lemma: node 14037 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x14037 (and (distinct (_ bv1 64) (_ bv0 64)) true)))
+(let (($x13333 (= $x14037 true)))
+(not $x13333))))
+(check-sat)
+(pop 1)
+; lemma: node 14149 (distinct)
+(push 1)
+; benchmark generated from python API
+(declare-fun leaf_0 () (_ BitVec 8))
+(assert
+ (let (($x28878 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x28878)))
+(check-sat)
+(pop 1)
+; lemma: node 14297 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x14297 (and (distinct (_ bv0 64) (_ bv7 64)) true)))
+(let (($x8924 (= $x14297 true)))
+(not $x8924))))
+(check-sat)
+(pop 1)
+; lemma: node 14486 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x14486 (and (distinct (_ bv7 64) (_ bv4 64)) true)))
+(let (($x8641 (= $x14486 true)))
+(not $x8641))))
+(check-sat)
+(pop 1)
+; lemma: node 14499 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x14499 (and (distinct (_ bv6 64) (_ bv6 64)) true)))
+(let (($x7470 (= $x14499 false)))
+(not $x7470))))
+(check-sat)
+(pop 1)
+; lemma: node 14514 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x14514 (and (distinct (_ bv8 64) (_ bv8 64)) true)))
+(let (($x21601 (= $x14514 false)))
+(not $x21601))))
+(check-sat)
+(pop 1)
+; lemma: node 14541 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x14541 (and (distinct (_ bv5 64) (_ bv3 64)) true)))
+(let (($x9180 (= $x14541 true)))
+(not $x9180))))
+(check-sat)
+(pop 1)
+; lemma: node 14545 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x14545 (and (distinct (_ bv2 64) (_ bv8 64)) true)))
+(let (($x7853 (= $x14545 true)))
+(not $x7853))))
+(check-sat)
+(pop 1)
+; lemma: node 14559 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x14559 (and (distinct (_ bv2 64) (_ bv1 64)) true)))
+(let (($x12473 (= $x14559 true)))
+(not $x12473))))
+(check-sat)
+(pop 1)
+; lemma: node 14601 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x14601 (and (distinct (_ bv8 64) (_ bv4 64)) true)))
+(let (($x21600 (= $x14601 true)))
+(not $x21600))))
+(check-sat)
+(pop 1)
+; lemma: node 14660 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x14660 (and (distinct (_ bv6 64) (_ bv7 64)) true)))
+(let (($x5439 (= $x14660 true)))
+(not $x5439))))
+(check-sat)
+(pop 1)
+; lemma: node 14804 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x14804 (and (distinct (_ bv5 64) (_ bv4 64)) true)))
+(let (($x8637 (= $x14804 true)))
+(not $x8637))))
+(check-sat)
+(pop 1)
+; lemma: node 14806 (bvadd)
+(push 1)
+; benchmark generated from python API
+(declare-fun leaf_0 () (_ BitVec 64))
+(assert
+ (let (($x14035 (= (bvadd (_ bv5 64) leaf_0) (bvadd leaf_0 (_ bv5 64)))))
+(not $x14035)))
+(check-sat)
+(pop 1)
+; lemma: node 14809 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x14809 (and (distinct (_ bv3 64) (_ bv8 64)) true)))
+(let (($x31135 (= $x14809 true)))
+(not $x31135))))
+(check-sat)
+(pop 1)
+; lemma: node 14841 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x14841 (and (distinct (_ bv1 64) (_ bv4 64)) true)))
+(let (($x23164 (= $x14841 true)))
+(not $x23164))))
+(check-sat)
+(pop 1)
+; lemma: node 14853 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x14853 (and (distinct (_ bv1 64) (_ bv6 64)) true)))
+(let (($x9211 (= $x14853 true)))
+(not $x9211))))
+(check-sat)
+(pop 1)
+; lemma: node 14894 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x14894 (and (distinct (_ bv0 64) (_ bv1 64)) true)))
+(let (($x6010 (= $x14894 true)))
+(not $x6010))))
+(check-sat)
+(pop 1)
+; lemma: node 14904 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x14904 (and (distinct (_ bv7 64) (_ bv1 64)) true)))
+(let (($x15686 (= $x14904 true)))
+(not $x15686))))
+(check-sat)
+(pop 1)
+; lemma: node 14910 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x14910 (and (distinct (_ bv1 64) (_ bv7 64)) true)))
+(let (($x18937 (= $x14910 true)))
+(not $x18937))))
+(check-sat)
+(pop 1)
+; lemma: node 14943 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x14943 (and (distinct (_ bv7 64) (_ bv0 64)) true)))
+(let (($x19800 (= $x14943 true)))
+(not $x19800))))
+(check-sat)
+(pop 1)
+; lemma: node 15581 (distinct)
+(push 1)
+; benchmark generated from python API
+(declare-fun leaf_0 () (_ BitVec 64))
+(assert
+ (let (($x43107 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x43107)))
+(check-sat)
+(pop 1)
+; lemma: node 15604 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x15604 (and (distinct (_ bv5 64) (_ bv8 64)) true)))
+(let (($x12781 (= $x15604 true)))
+(not $x12781))))
+(check-sat)
+(pop 1)
+; lemma: node 15610 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x15610 (and (distinct (_ bv2 64) (_ bv3 64)) true)))
+(let (($x18931 (= $x15610 true)))
+(not $x18931))))
+(check-sat)
+(pop 1)
+; lemma: node 15612 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x15612 (and (distinct (_ bv0 64) (_ bv3 64)) true)))
+(let (($x18899 (= $x15612 true)))
+(not $x18899))))
+(check-sat)
+(pop 1)
+; lemma: node 15720 (distinct)
+(push 1)
+; benchmark generated from python API
+(declare-fun leaf_0 () (_ BitVec 64))
+(assert
+ (let (($x43107 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x43107)))
+(check-sat)
+(pop 1)
+; lemma: node 15969 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x15969 (and (distinct (_ bv8 64) (_ bv1 64)) true)))
+(let (($x17446 (= $x15969 true)))
+(not $x17446))))
+(check-sat)
+(pop 1)
+; lemma: node 15980 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x15980 (and (distinct (_ bv4 64) (_ bv3 64)) true)))
+(let (($x5802 (= $x15980 true)))
+(not $x5802))))
+(check-sat)
+(pop 1)
+; lemma: node 16018 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x16018 (and (distinct (_ bv2 64) (_ bv6 64)) true)))
+(let (($x1271 (= $x16018 true)))
+(not $x1271))))
+(check-sat)
+(pop 1)
+; lemma: node 16223 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x16223 (and (distinct (_ bv8 64) (_ bv7 64)) true)))
+(let (($x11532 (= $x16223 true)))
+(not $x11532))))
+(check-sat)
+(pop 1)
+; lemma: node 16263 (distinct)
+(push 1)
+; benchmark generated from python API
+(declare-fun leaf_0 () (_ BitVec 64))
+(assert
+ (let (($x43107 (= (and (distinct leaf_0 leaf_0) true) false)))
+(not $x43107)))
+(check-sat)
+(pop 1)
+; lemma: node 16332 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x16332 (and (distinct (_ bv6 64) (_ bv1 64)) true)))
+(let (($x29410 (= $x16332 true)))
+(not $x29410))))
+(check-sat)
+(pop 1)
+; lemma: node 16415 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x16415 (and (distinct (_ bv4 64) (_ bv7 64)) true)))
+(let (($x29406 (= $x16415 true)))
+(not $x29406))))
+(check-sat)
+(pop 1)
+; lemma: node 16783 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x16783 (and (distinct (_ bv3 64) (_ bv4 64)) true)))
+(let (($x29409 (= $x16783 true)))
+(not $x29409))))
+(check-sat)
+(pop 1)
+; lemma: node 16844 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x16844 (and (distinct (_ bv1 64) (_ bv8 64)) true)))
+(let (($x29414 (= $x16844 true)))
+(not $x29414))))
+(check-sat)
+(pop 1)
+; lemma: node 16870 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x16870 (and (distinct (_ bv4 64) (_ bv4 64)) true)))
+(let (($x29421 (= $x16870 false)))
+(not $x29421))))
+(check-sat)
+(pop 1)
+; lemma: node 17055 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x17055 (and (distinct (_ bv5 64) (_ bv1 64)) true)))
+(let (($x29417 (= $x17055 true)))
+(not $x29417))))
+(check-sat)
+(pop 1)
+; lemma: node 17107 (distinct)
+(push 1)
+; benchmark generated from python API
+(assert
+ (let (($x17107 (and (distinct (_ bv6 64) (_ bv2 64)) true)))
+(let (($x1560 (= $x17107 true)))
+(not $x1560))))
 (check-sat)
 (pop 1)

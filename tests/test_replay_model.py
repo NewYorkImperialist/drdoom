@@ -1,8 +1,8 @@
-"""The emulator's model of a call matches the prover's (spike/review/REPLAY-REVIEW.md, F1-F14).
+"""The emulator's model of a call matches the prover's (replay review, F1-F14).
 
 Hand-written x86-64 for both versions (assembled with llvm-mc), run through the real verify.Pair with
 stand-in images: original at 0x400000, recovered at 0x6000_0000_0000. Each case is one of the review's
-repros in spike/review/replay/.
+repros.
 """
 
 from __future__ import annotations

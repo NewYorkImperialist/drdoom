@@ -1,6 +1,6 @@
-"""Wrong PROVEN verdicts queued for sysreg-3 (spike/patches/burn/sysreg3-queue.md), written test-first.
+"""Wrong PROVEN verdicts queued for the sysreg-3 round of fixes, written test-first.
 
-From the merge-4 red team (spike/patches/burn/merge4-redteam.md):
+From the merge-4 red team:
 - F1: arm64 x18 is kept across calls and self-calls, though no ABI preserves it (Apple's kernel zeroes it; on
   Linux it is a temporary any callee may use).
 - F2: a tail-jump target that reads an AVX-512 mask register (or an SVE predicate) its jumper set is accepted:
@@ -11,12 +11,12 @@ From the merge-4 red team (spike/patches/burn/merge4-redteam.md):
 - F6: the tail-target check looked only at the first 8 bytes of the result, and never the float result register.
 - F7: a target that spills a leftover into its own frame and hands a callee a pointer to it, pushes it as an
   outgoing stack argument, or divides by it.
-From the sysreg-2 review (spike/patches/burn/sysreg2-review.md):
+From the sysreg-2 review:
 - A: after a frame-visible call the saved signed slot is no longer tracked as signed.
 - B: arm64 tail calls never compare x30.
 - C: xpaclri on a value that isn't signed (and isn't canonical) is a no-op in the model.
 - E: `_holds_signed` answers "not signed" when its 64-node walk gives up (PROVEN today only through B).
-From the loops and recursion red team (spike/patches/burn/loops-redteam.md):
+From the loops and recursion red team :
 - loops R1: a self-call through a constant function pointer escapes A15 (`equiv._calls_itself` sees only direct
   calls) and is PROVEN by the naive "same arguments, same result" rule.
 - loops F1, F1b: BOUNDED(K) drops every input on which either version passes K, so a loop only the recovered C
@@ -367,7 +367,7 @@ def test_e_signed_value_past_the_walk_limit_reaches_a_tail_call():
     assert_not_proven(check_a64(a, b, S(8, [8, 8, 8, 8]), {0x200000: S(4, [])}))
 
 
-# ----------------------------------- loops red team (spike/patches/burn/loops-redteam.md): bounds and recursion
+# ----------------------------------- loops red team: bounds and recursion
 
 LOOP_H = "#include <stdint.h>\n"
 SUM = ("int f(const int *p, unsigned n, unsigned m) { int s = 0; for (unsigned i = 0; i < n; i++) s += p[i];"

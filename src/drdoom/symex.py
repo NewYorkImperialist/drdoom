@@ -11,8 +11,8 @@ Soundness notes (the trusted base, see equiv.py for the assumptions):
   * A callee overwrites the bytes below the stack pointer at the call (its own frame): fresh per version.
   * A callee given a pointer into this function's frame (in any argument register, a declared stack argument,
     or stored anywhere in the live frame) can read and write the whole live frame, from the stack pointer at
-    the call up to the entry stack pointer, saved-register slots included (the "frame" model of
-    spike/rd2/CALLEE-MODELS.md): the bytes it can see are compared, and what it leaves there is shared by
+    the call up to the entry stack pointer, saved-register slots included (the "frame" model):
+    the bytes it can see are compared, and what it leaves there is shared by
     both versions. That needs the two frames laid out alike where the callee looks.
 """
 
@@ -558,7 +558,7 @@ def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
 
 
 # --------------------------------------------------------------------------- term caches
-# Most of symbolic execution is z3's Python wrapper creating objects (spike/rd18/PROVER-SPEED.md), so the
+# Most of symbolic execution is z3's Python wrapper creating objects, so the
 # hottest pure functions are memoised. Each cache keeps its inputs alive, so an id is never reused while its
 # entry exists; z3 hash-conses terms, so equal terms share an id. They only skip work: every term is the one
 # the plain call would build. equiv.check clears them per proof, so a proof builds its terms in the same
@@ -930,7 +930,7 @@ class CallEvent:
     # this call, that result variable). A callee that returns nothing may leave the register unchanged instead
     # (interprocedural register allocation): equiv.Differ's "result" label.
     ret_pre: tuple = ()
-    # Vector argument registers (Arch.vector_arg_regs) at the call (spike/floats/PLAN.md section 7): their whole
+    # Vector argument registers (Arch.vector_arg_regs) at the call: their whole
     # values, their origins (as reg_origin, ENTRY / CLOBBER / SET) and clobbered_by entries; the float and
     # double arguments the callee's signature (or call-site type) declares, as Signature.float_args; whether
     # there is such a signature; and whether the callee is an x86-64 variadic one (it may read XMM i when
@@ -1103,7 +1103,7 @@ class Signature:
     # passes it in x8 (not an argument register: not in arg_bytes) and leaves x0 undefined. No second result
     # register.
     sret: bool = False
-    # The floating-point values in vector registers (spike/floats/PLAN.md section 7), as ((vector register index,
+    # The floating-point values in vector registers, as ((vector register index,
     # width in bytes), ...): index i is Arch.vector_arg_regs[i] (XMM i, v i). float_args: the float and double
     # arguments; float_ret: the result's float parts (one, or several: an arm64 homogeneous aggregate in v0-v3,
     # an x86-64 struct of two doubles in XMM0 and XMM1; a struct of a long and a double has an integer part in
@@ -1186,7 +1186,7 @@ def callee_result(v: z3.BitVecRef, nbytes: int, sig: Signature, junk: z3.BitVecR
 # Solver budgets are counted in z3 resource units ("rlimit"), not seconds, so the same function explores
 # the same paths, and gets the same verdict, on a fast or a busy machine. (With a 2 s timeout, load turned
 # answers into "unknown", both sides of a branch were kept, and loop proofs could blow up.) Measured on the
-# x86-64 prover tests (spike/rd18/PROVER-SPEED.md, about 5M units per CPU second on an M1): the hardest
+# x86-64 prover tests (about 5M units per CPU second on an M1): the hardest
 # feasibility check used ~110k units, the hardest jump-table enumeration ~108k. Counts are reproducible for a
 # fixed z3 build in a fresh process; other z3 versions can need several times more or less.
 # The wall-clock limit is only a far-off backstop for a solver that stops counting; when it fires the answer
@@ -2309,7 +2309,7 @@ class Executor:
     def _ends_here(self, t: z3.BitVecRef, jump: bool) -> bool:
         """Whether a call (or a jump out of the function) to `t` ends the path: the callee never returns, on
         the original's evidence. Refuses the targets for which neither "it returns" nor "it ends the path" can
-        be trusted (spike/noreturn-jumps/DESIGN.md)."""
+        be trusted."""
         if self.ends is None or not z3.is_bv_value(t):
             return False
         addr = t.as_long()

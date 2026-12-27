@@ -74,8 +74,7 @@ Nine ways PROVEN can still be wrong are known and open, as of December 2026:
 - Every proof checks Ghidra's decoding of the machine code against LLVM's disassembler.
 - A prototype check of Ghidra's instruction semantics against real hardware (December 2026: 358
   AArch64 and 220 x86-64 instruction forms, about 115,000 cases) found five SLEIGH bugs and one
-  DrDoom bug ([`spike/SEMANTICS-VALIDATION.md`](../spike/SEMANTICS-VALIDATION.md)).
+  DrDoom bug; each fix has a regression test (`tests/test_semantics_regressions.py`).
 - The test suite attacks every compiler sandbox the machine has ([Security](security.md)).
 
-Details: [`spike/SOUNDNESS-AUDIT.md`](../spike/SOUNDNESS-AUDIT.md), [`spike/review/`](../spike/review/)
-and the status table in [`spike/launch/READINESS.md`](../spike/launch/READINESS.md).
+Each finding is a regression test in `tests/` whose docstring names the finding (for example `tests/test_soundness.py` and `tests/test_review_regressions.py`).

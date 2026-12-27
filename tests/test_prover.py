@@ -14,7 +14,7 @@ from tests.helpers import original, prove
 
 pytestmark = pytest.mark.slow  # CI runs this file nightly, in shards (.github/workflows/slow.yml)
 
-TARGET = (Path(__file__).parent.parent / "spike" / "target.c").read_text()
+TARGET = (Path(__file__).parent.parent / "examples" / "target.c").read_text()
 S = Signature
 
 HDR = "#include <stdint.h>\nstruct point { int x, y; short flags; };\nextern int g_counter;\n"

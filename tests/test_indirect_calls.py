@@ -1,6 +1,5 @@
 """Calls whose callee has no known signature (calls through a function pointer, and direct calls to a function
-nobody has a prototype for): which argument registers the prover compares (Part B item 1,
-spike/rd-partb/DESIGN.md).
+nobody has a prototype for): which argument registers the prover compares (Part B item 1).
 
 Such a call used to be compared on every argument register. Registers the callee never reads then hold
 different junk in the two versions, which made correct rewrites fail (zlib deflateEnd: "call 3 argument 3").

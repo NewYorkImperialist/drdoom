@@ -261,6 +261,6 @@ the same answers under other names. `tests/test_examples.py` re-checks these cer
 with z3, and `tests/test_deobf_example.py` checks what this page says about them (Claude's C is the blind
 run's C unchanged, the opaque counterexample is one of the four values, random testing missed it); it also
 runs the pipeline again on the wrong `add_or_magic` rewrite against a freshly built x86-64 original, which
-has to land on one of the four values. `uv run python spike/recheck/recheck.py examples/deobf` re-checks
+has to land on one of the four values. `uv run python recheck/recheck.py examples/deobf` re-checks
 the certificates, lemmas, assumptions and queries here with z3 and cvc5; it skips the four
 `.original.smt2` files (the queries before rewriting) unless you add `--originals`.

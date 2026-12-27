@@ -1,4 +1,4 @@
-"""Paths that end in a call that never returns (spike/noreturn-jumps/DESIGN.md).
+"""Paths that end in a call that never returns.
 
 Originals are dynamically linked ELF executables, so abort and exit are imports bound by name; `die` and
 friends are the program's own code, judged by their instructions. The wrong pairs must never be PROVEN.

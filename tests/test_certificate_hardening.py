@@ -1,6 +1,6 @@
 """Certificates that check out (unsat) only if they answer the real question.
 
-The holes closed here (spike/recheck/README.md, "What it checks"): a normalised certificate accepted without
+The holes closed here (recheck/README.md, "What it checks"): a normalised certificate accepted without
 its original or without anything tying the two together; assumptions that contradict each other, so that
 every query is unsat; a header that says nothing of the code it is about; the feasibility queries that turn
 a cut loop into PROVEN; and drdoom's own lemma re-check missing blocks that recheck counts.
@@ -25,7 +25,7 @@ from drdoom.symex import Signature as S
 from tests.helpers import _pair, original
 
 ROOT = Path(__file__).resolve().parent.parent
-_spec = importlib.util.spec_from_file_location("recheck", ROOT / "spike" / "recheck" / "recheck.py")
+_spec = importlib.util.spec_from_file_location("recheck", ROOT / "recheck" / "recheck.py")
 recheck = importlib.util.module_from_spec(_spec)
 sys.modules["recheck"] = recheck            # dataclasses look their module up there
 _spec.loader.exec_module(recheck)
@@ -35,7 +35,7 @@ DOUBLE_A = bytes.fromhex("8d043f" "c3")
 DOUBLE_B = bytes.fromhex("01ff" "89f8" "c3")
 H = "#include <stdint.h>\n#include <stddef.h>\n"
 STR_LEN = "size_t str_len(const char *s) { const char *p = s; while (*p) p++; return (size_t)(p - s); }"
-TARGET = (ROOT / "spike" / "target.c").read_text()
+TARGET = (ROOT / "examples" / "target.c").read_text()
 
 
 def _double(**kw) -> equiv.Result:
@@ -636,7 +636,7 @@ def test_toy_split_certificate_rechecks(tmp_path, parted):
     assert pairs.ok, pairs.problems
 
 
-# The review's tricks (spike/patches/burn/pair-parts-review.md, F1b): each makes the z3 command line answer
+# The review's tricks (pair-parts review, F1b): each makes the z3 command line answer
 # unsat for a block whose assertion the link reads as `true`, or makes the link read a different formula.
 TRICKS = {
     "echo then exit": ('(assert true)\n(echo "unsat")\n(exit)\n(check-sat)', "a echo command"),
@@ -729,7 +729,7 @@ def test_link_rejects_part_or_cover_terms_that_are_not_the_pairs(tmp_path):
 
 
 # -- the placement of the C's own sections (A16): rebuilt from the header, so a narrowed one is caught --------
-# (red team of A16, F3 and F4: spike/patches/burn/a16-redteam.md)
+# (red team of A16, F3 and F4)
 
 A16_SWITCH = ("int f(unsigned x, int a) { switch (x) { case 0: return a + 1; case 1: return a * 3; case 2: return "
               "a - 7; case 3: return a ^ 5; case 4: return a << 2; case 5: return a >> 1; case 6: return ~a; "

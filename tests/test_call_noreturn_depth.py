@@ -3,8 +3,8 @@
 The target check (borrow_ni.check's depth) runs such a target twice from entry states that agree on what equiv
 compares at the call. N1: a caller frame deeper than the 64 KiB stack window put the target's entry, and the
 caller's frame bytes above it, below the window, where both runs share memory, so a hand-written target reading
-that frame came out a plain PROVEN; on hardware the two versions exit with different codes (spike/patches/burn/
-review-call-noreturn.md). N2: the two versions call the target at different stack pointers (their frames differ),
+that frame came out a plain PROVEN; on hardware the two versions exit with different codes.
+N2: the two versions call the target at different stack pointers (their frames differ),
 but the check entered it at one and shared memory from the caller's entry stack pointer up, so a target reading
 its stack there (past its stack arguments) came out PROVEN too, while it reads different bytes in each version.
 Now what a call-entered target reads through its stack pointer above its entry is fresh in the check's second
@@ -151,7 +151,7 @@ def test_compiled_c_reading_a_declared_stack_argument_is_checked_exactly(fmt):
 def test_compiled_c_reading_an_undeclared_stack_argument_is_refused():
     """The same T with no signature: its stack argument is a slot the check can't tie to what the call compares
     (equiv compares undeclared stack arguments only as far as the original stores a run of them, A11), so it is
-    refused, not accepted under A17 (review-call-noreturn L1: the owner's choice to make)."""
+    refused, not accepted under A17 (review-call-noreturn L1: a deliberate choice)."""
     p, t = _stack_c("x86_64-elf", declared=False)
     res = p.prove()
     assert res.verdict == equiv.UNSUPPORTED and "stack" in res.reason, (res.verdict, res.reason)

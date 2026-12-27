@@ -1,4 +1,4 @@
-"""Regressions from the independent review of the soundness fixes (spike/review/PROVER-REVIEW.md).
+"""Regressions from the independent review of the soundness fixes.
 
 W* pairs differ in behaviour and must not be PROVEN; L* pairs are identical C and must stay PROVEN
 (a soundness fix that throws away correct proofs is a regression too).

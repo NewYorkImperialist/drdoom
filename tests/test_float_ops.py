@@ -1,4 +1,4 @@
-"""Float semantics in the executor (spike/floats/PLAN.md sections 4-5, step 3 of 10.2): every float P-code op,
+"""Float semantics in the executor: every float P-code op,
 strict NaN rules per architecture, checked instruction by instruction against the real chip and Unicorn.
 
 Each case runs one instruction (or a short sequence) through the symbolic executor, fixes the inputs, and asks
@@ -8,7 +8,7 @@ and equal to what the CPU gives:
   * arm64: Unicorn (it matched the M1 on every arm64 float case in the plan) and the M1 itself (a harness that
     runs the very instruction words, tests/test_float_sleigh_fixes.Chip);
   * x86-64: the CPU (natively or under Rosetta 2) on every input; Unicorn only on inputs with at most one NaN
-    (QEMU picks the NaN with the larger payload, the CPU the first operand: spike/floats/PLAN.md section 8).
+    (QEMU picks the NaN with the larger payload, the CPU the first operand).
 """
 
 from __future__ import annotations

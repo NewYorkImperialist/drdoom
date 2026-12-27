@@ -1,4 +1,4 @@
-"""decode_check wired into the prover and the pipeline (spike/patches/burn/decode-check.diff): code SLEIGH reads
+"""decode_check wired into the prover and the pipeline: code SLEIGH reads
 otherwise than the CPU (red team F6/F7, decode-check-review.md F1-F3) gives no proof and no test.
 
 The end-to-end cases are the red team's p/vex.py, p/ff7.py, p/a64res.py and the review's p/e66g.py, eborrow.py,

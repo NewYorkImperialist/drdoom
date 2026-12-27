@@ -1,4 +1,4 @@
-"""retuse after calls that never return (spike/noreturn/DESIGN.md, "Related fixes").
+"""retuse after calls that never return.
 
 The compiler puts nothing after a call to a function that never returns: the bytes after it are the next
 function's, or unreachable. retuse must not read them as the caller using the callee's result, and must not

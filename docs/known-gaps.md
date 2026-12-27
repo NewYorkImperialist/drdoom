@@ -63,5 +63,4 @@ The ways a PROVEN verdict can still be wrong that are known and not yet closed, 
 >   lld's default, and not DrDoom's) may fold it into identical code elsewhere, so that its
 >   address equals another function's.
 >
-> Details: `spike/SOUNDNESS-AUDIT.md`, `spike/SEMANTICS-VALIDATION.md`, `spike/review/`
-> and the status table in `spike/launch/READINESS.md`.
+> How these were found, and how the fixed ones are tested: [How it was tested](trust.md#how-it-was-tested).

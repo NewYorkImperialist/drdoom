@@ -12,7 +12,7 @@ Each level checks more for you, and leaves less to trust:
 |---|---|---|
 | Nothing: read the verdict | Nothing on its own | All of DrDoom, Z3 and the [trusted base](trusted-base.md) |
 | `z3 <name>.smt2`, expecting `unsat` | A wrong answer from DrDoom's own solver run on this query | That the query asks whether the two versions behave the same (DrDoom's lifting and symbolic execution), the normalisation step unless you also run `<name>.original.smt2` or the lemmas, Ghidra's instruction semantics, the assumptions A1-A18 |
-| [`recheck.py`](../spike/recheck/README.md) on the whole set | Every query and lemma block answered, files that don't belong together, a normalisation step that doesn't follow, a `report.json` that disagrees with the certificates, and (with `--code-a`, `--code-b`, `--source`) certificates that aren't about the code you have | That the files hold the question DrDoom asked about this code (an edited set can still pass, as below), Ghidra's instruction semantics, the assumptions A1-A18 |
+| [`recheck.py`](../recheck/README.md) on the whole set | Every query and lemma block answered, files that don't belong together, a normalisation step that doesn't follow, a `report.json` that disagrees with the certificates, and (with `--code-a`, `--code-b`, `--source`) certificates that aren't about the code you have | That the files hold the question DrDoom asked about this code (an edited set can still pass, as below), Ghidra's instruction semantics, the assumptions A1-A18 |
 | A second solver (`recheck.py` uses cvc5 when it is installed) | A bug in z3 itself | The same as the row above |
 
 ## The certificate files and the re-check
@@ -24,7 +24,7 @@ to trust DrDoom's own solver run: re-check any certificate with the
 re-check confirms the solver's answer to the query; that the query encodes "these two
 behave the same" still rests on DrDoom's lifting and symbolic execution.
 
-[`spike/recheck/recheck.py`](../spike/recheck/README.md) re-checks a whole certificate set
+[`recheck/recheck.py`](../recheck/README.md) re-checks a whole certificate set
 without DrDoom's code (it needs Python's standard library and z3, and uses cvc5 too if it
 is installed): it runs every query and block, checks each file's shape and that the files
 belong together, and for a DrDoom output folder checks that `report.json` agrees with the
@@ -75,7 +75,7 @@ sit next to it, and the rewriting is checked rather than taken on trust:
 ```bash
 z3 clamp.smt2                         # unsat
 z3 clamp.lemmas.smt2 | sort | uniq -c # "49 unsat", and nothing else
-uv run python spike/recheck/recheck.py examples/   # every file of every example
+uv run python recheck/recheck.py examples/   # every file of every example
 ```
 
 [`examples/`](../examples/) has real certificate sets to try this on.

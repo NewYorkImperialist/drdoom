@@ -1,4 +1,4 @@
-"""Small pieces of the symbolic executor, each found missing by the zlib coverage survey (spike/zlib)."""
+"""Small pieces of the symbolic executor, each found missing by a zlib coverage survey."""
 
 import pytest
 

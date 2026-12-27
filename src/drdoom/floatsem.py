@@ -1,11 +1,10 @@
-"""IEEE 754 semantics of the P-code float ops, on the raw bits of registers and memory (spike/floats/PLAN.md
-sections 3-5, strict mode).
+"""IEEE 754 semantics of the P-code float ops, on the raw bits of registers and memory (strict mode).
 
 Registers and memory stay bit-vectors; a float op converts its operands with z3's IEEE theory
 (fpBVToFP), computes with round to nearest, ties to even (assumption A13: the control register is at its
 default), and converts back. z3 leaves the bits of a NaN result unspecified (fpToIEEEBV of a NaN is one
 solver-chosen pattern), so every op that can produce a NaN picks the result bits itself, by the
-architecture's rules, measured on the M1 and under Rosetta 2 (spike/floats/verify_sleigh.out):
+architecture's rules, measured on the M1 and under Rosetta 2 (tests/test_float_sleigh_fixes.py compares them with the chip):
 
   * x86-64 SSE: if an operand is a NaN, the result is the first NaN operand (the destination comes first in
     Ghidra's P-code), quieted; an invalid operation (inf*0, 0/0, inf-inf, sqrt(-1)) gives the default NaN

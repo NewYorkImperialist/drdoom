@@ -1,4 +1,4 @@
-"""Per-call-site signatures (Part B item 2, spike/rd-partb/DESIGN.md): the function-pointer type the recovered
+"""Per-call-site signatures (Part B item 2): the function-pointer type the recovered
 C gives an indirect call, handed to the prover as equiv.check(site_sigs={call instruction in the recovered
 code: Signature}).
 

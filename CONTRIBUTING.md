@@ -37,6 +37,22 @@ Shards are whole files, balanced by the seconds per file in `tests/durations.jso
 needs an entry there (`tests/test_tiers.py` checks this). Each nightly shard uploads the seconds it
 measured (`--write-durations`), so the table can be refreshed when the shards drift apart.
 
+## Adding an LLVM version
+
+`decode_check` refuses to run with an LLVM major version not in `LLVM_TESTED`
+(`src/drdoom/decode_check.py`). To add version N: put LLVM N's `llvm-objdump` and `llvm-mc` first
+on the path, run `tests/test_decode_check.py` and `tests/test_decode_check_hook.py`, and run
+`uv run python scripts/decode_check_survey.py`. The survey compiles the tracked C at the pipeline's
+flag sets and should refuse nothing, then runs a random sweep of encodings, running each refused one
+and 1,000 accepted ones on the CPU where the host can. The `decode-check-survey` workflow runs it on
+ubuntu-latest for pushes to `decode-check*` branches. Change the constant only when both are clean.
+
+## Finding labels
+
+Comments and tests name the review that found a bug, for example "red team cert-3 T6" or
+"review-borrow-f B4". The review notes themselves are not published. Each regression test's
+docstring says what the bug was.
+
 ## Stack
 
 - **Runtime**: Python 3.12, managed with [uv](https://docs.astral.sh/uv/)

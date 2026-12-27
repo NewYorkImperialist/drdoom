@@ -3,7 +3,7 @@
 The dependence query of a recursive proof compares each path's terms with the stack-pointer tests that the
 path's own condition refutes replaced by false (equiv._without_stack_tests). Each such test is a lemma the
 proof rests on; the certificate carries one block per lemma next to the side conditions, and
-spike/recheck/recheck.py checks every block unsat and ties the file to its main certificate. (Its own file:
+recheck/recheck.py checks every block unsat and ties the file to its main certificate. (Its own file:
 tests/test_certificate_hardening.py is close to the fast tier's time budget per file.)
 """
 

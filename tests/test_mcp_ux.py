@@ -1,4 +1,4 @@
-"""What the agent is told (spike/review/PLUGIN-UX.md): Claude Code passes the model a tool's structured JSON,
+"""What the agent is told: Claude Code passes the model a tool's structured JSON,
 not its text, so everything that matters is in both; setup problems are SETUP_ERROR, never the C's fault;
 verdicts keep their loop bound and assumptions wherever they are shown; `next` skips functions given up on."""
 
@@ -714,7 +714,7 @@ def test_a_short_function_is_one_part_with_no_part_note(x86, tmp_path):
     assert "part 1 of" not in t and "<disassembly>" in t
 
 
-# -- fresh-install fixes (spike/launch/FRESH-INSTALL.md) -------------------------------------------------
+# -- fresh-install fixes (found on a fresh install) -------------------------------------------------
 
 
 def test_sandbox_setup_problem_says_sandbox_exec_failed_when_it_is_there(monkeypatch):

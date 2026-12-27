@@ -1,4 +1,4 @@
-"""The second replay review (spike/review/REPLAY-FIX-REVIEW.md): each repro in spike/review/replayfix/ as a test.
+"""The second replay review: each of its repros as a test.
 
 Hand-written x86-64 through the real verify.Pair (the stand-in images of tests/test_replay_model.py), and
 replay.execute on hand-made scenarios.
@@ -240,7 +240,7 @@ def test_wrong_double_result_is_a_counterexample_not_tested():
     orig = "double f(double x) { return x / 2; }\n"
     rep, _ = check("x86_64-elf", orig, "double f(double x) { return x * 7 + 1; }\n", "double f(double x)")
     assert rep.verdict == pipeline.COUNTEREXAMPLE, (rep.verdict, rep.detail)
-    # The prover models doubles now (spike/floats/PLAN.md step 4): its counterexample, and a proof for the twin.
+    # The prover models doubles now: its counterexample, and a proof for the twin.
     assert "floating-point return value" in rep.counterexample["differs"], rep.counterexample
     twin, _ = check("x86_64-elf", orig, "double f(double x) { return x * 0.5; }\n", "double f(double x)")
     assert twin.verdict == pipeline.PROVEN, (twin.verdict, twin.detail)
@@ -465,7 +465,7 @@ def test_vector_copy_across_pages_runs_to_the_end():
 
 # ------------------------------------------------------------------------------------------ tail call result
 
-# zlib compress: `mov r8d, -1; jmp compress2` in both versions (spike/measure-2026-12-23/repro_tailcall_fuzz.py).
+# zlib compress: `mov r8d, -1; jmp compress2` in both versions (found re-measuring zlib).
 COMPRESS = f"  mov r8d, -1\n  movabs rax, {H:#x}\n  jmp rax\n"
 
 
@@ -599,7 +599,7 @@ def test_arm64_load_in_the_last_kib_reads_its_own_address():
     """Unicorn 2.1 gives the read hook address 0xFFFF_FFFF_FFFF_FFFF for a load in the last KiB of the address
     space whose page the unmapped-memory hook maps during the load. on_read then seeded page 0, raised there,
     and the access restart ran the load again: `ldr w0, [x0]` loaded from the value it had loaded, a false
-    difference from fuzzing a PROVEN pair (spike/patches/fuzzwrap/min_repro.py)."""
+    difference from fuzzing a PROVEN pair."""
     def mem(a):
         return (a * 0x9E3779B1 >> 13) & 0xFF
     for x0 in (0xFFFF_FFFF_FFFF_FEDD, 0xFFFF_FFFF_FFFF_FC00, 0xFFFF_FFFF_FFFF_FFF0, 0xFFFF_FFFF_FFFF_FFFC):

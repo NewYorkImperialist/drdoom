@@ -1,5 +1,5 @@
-"""Wrong TESTED verdicts from state random testing did not compare (TESTED red team, spike/patches/burn/
-tested-redteam.md). Each original differs from the recovered C on hardware; the prover says so (COUNTEREXAMPLE)
+"""Wrong TESTED verdicts from state random testing did not compare (TESTED red team).
+Each original differs from the recovered C on hardware; the prover says so (COUNTEREXAMPLE)
 or refuses, but an instruction it leaves UNSUPPORTED (pmaddwd, a NEON op) let random testing stand in, and
 random testing agreed on every run.
 
@@ -230,7 +230,7 @@ def test_t4_a_local_above_the_stack_pointer_is_left_out_with_a_label():
     assert any("callees read no stack argument" in a for a in rep.assumes), rep.assumes
 
 
-# =========================================================== red team 2 (spike/patches/burn/tested-redteam2.md)
+# =========================================================== red team 2
 # ------------------------------------------------------------------------------------------- R1
 # Return-address signing with a signed copy: execute tracked a signature by x30's value, so a check (or strip)
 # of x30 used it up while a signed copy was still live on the stack or in another register, and the return to

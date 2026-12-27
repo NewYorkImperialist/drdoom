@@ -27,7 +27,7 @@ class Arch:
     # Vector/FP registers a call may change (each gets a fresh per-version value after a call).
     vector_caller_saved: tuple[str, ...] = field(default_factory=tuple)
     ret_reg2: str = ""               # second half of a 9-16 byte return value
-    # Floating-point ABI (spike/floats/PLAN.md section 7). vector_regs: the 128-bit vector registers, each a
+    # Floating-point ABI. vector_regs: the 128-bit vector registers, each a
     # named symbolic input at entry (in_XMM0, in_q0). vector_arg_regs: vector register i carries the i-th
     # float/double argument (Signature.float_args) and, for i < len(vector_ret_regs), part of a float result.
     # vector_callee_saved: what a callee preserves of them (arm64: the low 8 bytes of v8-v15, d8-d15).

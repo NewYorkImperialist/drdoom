@@ -1,0 +1,6 @@
+● drdoom - drdoom_prove (MCP)(binary: "~/demo/dot8", function: "0x201120", name: "dot_product_8x16",
+    prototype: "int32_t dot_product_8x16(const int16_t *a, const int16_t *b)", c_source: …)
+  ⎿  TESTED (no proof; 336/500 random runs completed and agree): dot_product_8x16 for entry @ 0x201120 (attempt 1)
+     No proof: prover UNSUPPORTED (CALLOTHER pmaddwd at 0x201124 (PMADDWD XMM0, xmmword ptr [RSI])); 336 of 500 random runs ran to completion and agree. Accepted as TESTED (random testing found no difference). Wrote dot_product_8x16.c.
+     Callers now get: int32_t dot_product_8x16(const int16_t *a, const int16_t *b)
+     Done, as TESTED: not a proof; never call it proven or verified. Every function is done; call drdoom_status for the report.

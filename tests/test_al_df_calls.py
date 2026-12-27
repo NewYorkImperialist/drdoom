@@ -69,7 +69,7 @@ def test_al_passed_on_by_a_variadic_function_differs():
 
 
 def test_al_at_a_variadic_callee_through_a_pointer_in_c_differs():
-    """The NIGHT-LOG case: the rewrite drops the double that is already in XMM0 (f's own parameter), so XMM0 is
+    """The rewrite drops the double that is already in XMM0 (f's own parameter), so XMM0 is
     the same in both, and only AL (1 vs 0) shows that the callee reads it as a variadic argument."""
     hdr = "typedef long (*vf)(void *, ...);\nstruct S { vf v; };\n"
     a = hdr + "long f(struct S *s, double d) { return s->v(s, d) + 1; }\n"

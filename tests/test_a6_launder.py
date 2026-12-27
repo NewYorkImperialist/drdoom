@@ -1,8 +1,7 @@
 """Red team 2 X1: an original that rebuilds a stack address byte by byte through a read-only identity table, so
 the stack pointer occurs only in the index of a read of read-only memory. The frame-pointer walk took every read of
 memory for a leaf, so A6 put "outside the stack window" on that address, its own slot: the original's only path
-became impossible and any rewrite was PROVEN, a planted trigger included (spike/patches/burn/rt-gaps2/
-x1_a6_launder.py). Now a read of read-only bytes at an address computed from the stack pointer, other than the
+became impossible and any rewrite was PROVEN, a planted trigger included. Now a read of read-only bytes at an address computed from the stack pointer, other than the
 stack pointer plus an offset, counts as computed from it (symex.Executor._launders), and a proof is refused when
 A6 alone makes a path of the original impossible (equiv._a6_vacuous), whatever the laundering.
 """
@@ -46,7 +45,7 @@ HEAD = ENTRY + _steps() + " mov rax, [rcx]\\n"
 PLAIN = HEAD + RETURN
 BACKDOOR = HEAD + TRIGGER + RETURN
 
-# The design analysis's V1 (spike/patches/burn/x1-fix-design.md): the address rebuilt by a cmov per bit, so the
+# The design analysis's V1: the address rebuilt by a cmov per bit, so the
 # stack pointer occurs only in if-then-else conditions. cmov-mul: bit j selects c * 2^j or 0, summed, then
 # multiplied by c^-1 (z3 doesn't fold it back). cmov-add: the same with the cmov choosing between rcx and
 # rcx + c * 2^j (branches that aren't constants). cmov-xor: masks 2^(j+1) - 1 decoded by v ^ v >> 1.

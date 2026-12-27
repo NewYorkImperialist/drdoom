@@ -547,7 +547,7 @@ def test_sandbox_check_names_bubblewrap(monkeypatch, platform_name, pm, hint):
     assert dsetup.check_sandbox().ok
 
 
-# -- fresh-install fixes (spike/launch/FRESH-INSTALL.md) -------------------------------------------------
+# -- fresh-install fixes (found on a fresh install) -------------------------------------------------
 
 CHECKOUT = Path(dsetup.__file__).resolve().parents[2]
 

@@ -76,7 +76,7 @@ def test_small_memory_differs_by_address_and_has_top_bit_bytes():
     assert replay._small_block(8, 0) != replay._small_block(7, 0)  # and per run
 
 
-# The red team's reproducer (spike/patches/burn/rt-gaps/g15_periodic.py): the prover gives up on the original
+# The red team's reproducer: the prover gives up on the original
 # (pmaddwd), its ordinary runs complete only when the loop runs zero times, and the rewrite reads p->b (offset 16)
 # instead of p->a (offset 8), or a byte signed instead of unsigned. On hardware: 0xa0 vs 0xe0.
 R1_ORIG = r"""

@@ -1,4 +1,4 @@
-"""Offline stand-ins for the LLM and Ghidra steps of the pipeline (tests and `spike/run_spike.py --canned`)."""
+"""Offline stand-ins for the LLM and Ghidra steps of the pipeline (tests and examples/generate.py)."""
 
 from __future__ import annotations
 

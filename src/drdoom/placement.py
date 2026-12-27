@@ -3,8 +3,7 @@
 The recovered C's own objects (a static buffer, a const table, a string literal, its jump tables, the function
 itself) are placed by whatever linker builds the final program, not where drdoom links them. A proof that
 holds only at drdoom's layout can rest on a coincidence: `(long)buf + k[i]`, with k[i] chosen so the sum is an
-address of the original at drdoom's layout, or a pointer `buf + K` stored in the C's own read-only data
-(spike/patches/burn/x86-literal-gaps-design.md, cases (a) and (b2)).
+address of the original at drdoom's layout, or a pointer `buf + K` stored in the C's own read-only data.
 
 So every own output section s gets a variable D_s, its distance from drdoom's address for it, and the proof
 holds for every D_s a linker could pick (aligned as the section requires, in user address space, where every
@@ -87,7 +86,7 @@ class OwnLayout:
     moved_code: bytes
     relocs: list[OwnReloc] = field(default_factory=list)
     # the files these come from, kept in the build's folder, and their sha256 (the certificate header names
-    # them: spike/recheck/recheck.py --object recomputes the A16 lines from them)
+    # them: recheck/recheck.py --object recomputes the A16 lines from them)
     object_name: str = ""
     object_sha256: str = ""
     link_name: str = ""
@@ -556,7 +555,7 @@ class Placement:
 
     def header(self) -> str:
         """The certificate header lines naming the variables, then what the A16 assertions are built from
-        (`assumptions`), one "; A16 ..." line each, which spike/recheck/recheck.py rebuilds them from: each
+        (`assumptions`), one "; A16 ..." line each, which recheck/recheck.py rebuilds them from: each
         section's address, size and alignment, each relocation fit (its type, the sections, the range of c),
         the original's segments and the stack window. The user address range and each type's limits are
         recheck's own (the architecture's)."""
@@ -564,7 +563,7 @@ class Placement:
                          for k, s in enumerate(self.layout.sections))
         out = [f"; The recompiled C's own sections are placed symbolically (assumption A16): {secs}. The "
                "assertions assume_A16_* say where a linker may put them, as the \"; A16\" lines below say "
-               "(spike/recheck/recheck.py rebuilds them from these lines)."]
+               "(recheck/recheck.py rebuilds them from these lines)."]
         lay = self.layout
         if lay.object_sha256:
             out.append(f"; A16 object sha256: {lay.object_sha256} ({_printable(lay.object_name)}, the compiled C)")

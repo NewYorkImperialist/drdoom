@@ -1,4 +1,4 @@
-"""Stack arguments that no signature declares (Part B item 5 of spike/rd-partb/DESIGN.md, "item 4" of the port):
+"""Stack arguments that no signature declares (Part B item 5):
 the extra arguments of a variadic call, every stack argument of a call through a pointer, and those past the
 ones a function-pointer type declares. They used to be compared nowhere (review R4/R5, W3/W4: wrong PROVEN).
 

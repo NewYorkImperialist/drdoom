@@ -1,5 +1,5 @@
-"""Floating-point arguments at a call with no signature (round-2 review N7, spike/review/round2/
-n7_float_arg_through_pointer.py): the original passes a double in XMM0 / d0 to a function pointer, the
+"""Floating-point arguments at a call with no signature (round-2 review N7):
+the original passes a double in XMM0 / d0 to a function pointer, the
 recovered C passes something else (no float anywhere in it, so its signature has nothing to object to).
 These were plain PROVEN while the prover compared no vector register at a call; on hardware the callback gets
 a different argument. Now a vector argument register the original writes before such a call is compared

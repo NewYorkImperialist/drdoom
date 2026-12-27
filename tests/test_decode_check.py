@@ -1,7 +1,7 @@
 """decode_check: every instruction the prover lifts is cross-checked against LLVM's disassembler.
 
-The refused encodings are the red team's (spike/patches/burn/merge3-redteam.md F6, F7) and ones the random
-sweep of spike/rd/decode-check.md found; each traps on an Apple M-series CPU or under Rosetta 2. The accepted
+The refused encodings are the red team's (red team merge-3, F6 and F7) and ones the random
+sweep of scripts/decode_check_survey.py found; each traps on an Apple M-series CPU or under Rosetta 2. The accepted
 ones are what clang emits, where SLEIGH and LLVM spell the same instruction differently.
 """
 

@@ -1,4 +1,4 @@
-"""The hand-made float queries Q1-Q11 (spike/floats/PLAN.md 9.1) built with the prover's own op table
+"""The hand-made float queries Q1-Q11 built with the prover's own op table
 (drdoom.floatsem, strict NaN rules, both architectures) and asked the way equiv asks them (the FP tactic,
 then the default solver), plus the float certificate: its logic, and that z3 re-parses and re-checks it.
 

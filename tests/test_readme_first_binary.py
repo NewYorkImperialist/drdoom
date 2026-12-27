@@ -30,12 +30,12 @@ def test_the_first_binary_step_is_in_the_quick_start():
     quick = README.split("### Quick start", 1)[1].split("\n## ", 1)[0]
     assert "**Your first binary.**" in quick
     assert set(first_binary_commands()) == {"macOS", "Linux"}
-    assert (CHECKOUT / "spike" / "target.c").is_file()
+    assert (CHECKOUT / "examples" / "target.c").is_file()
 
 
 def _run_in(tmp_path: Path, cmd: str) -> None:
-    (tmp_path / "spike").mkdir(exist_ok=True)
-    shutil.copy(CHECKOUT / "spike" / "target.c", tmp_path / "spike" / "target.c")
+    (tmp_path / "examples").mkdir(exist_ok=True)
+    shutil.copy(CHECKOUT / "examples" / "target.c", tmp_path / "examples" / "target.c")
     r = subprocess.run(cmd, shell=True, cwd=tmp_path, capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stderr
 
