@@ -47,7 +47,8 @@ def _timeout_message(what: str, limit: float) -> str:
             "environment of drdoom or its MCP server) to allow longer.")
 
 # Bump when the analysis recipe changes in a way that makes old cached projects wrong.
-ANALYSIS_VERSION = 1
+# 2: jump tables Ghidra's switch analyzer skipped are recovered with the decompiler (_recover_jump_tables).
+ANALYSIS_VERSION = 2
 PROJECT_NAME = "drdoom"
 _DONE_OPTION = "drdoom.analysis"          # program-info option written once analysis has been saved
 _MASK64 = (1 << 64) - 1
@@ -227,10 +228,11 @@ def _is_padding(ins) -> bool:
     return all(b == 0 for b in ins.getBytes())
 
 
-def _fill_gaps(program, monitor, mgr) -> int:
+def _fill_gaps(program, monitor, mgr) -> list:
     """Create functions in executable bytes nothing reaches (stripped binaries with no entry point, or
     unreferenced functions): skip padding at the start of each undefined run, then make a function at the
     first instruction if it starts a plausible subroutine. Repeats until no run yields a new function.
+    Returns the entries of the functions it created that are still functions at the end.
 
     Jump-table case blocks look like unreferenced code until their switch is found, so:
       - auto-analysis runs after every round, resolving new functions' jump tables (claiming their blocks);
@@ -293,7 +295,7 @@ def _fill_gaps(program, monitor, mgr) -> int:
     if merged:
         program.flushEvents()
         mgr.startAnalysis(monitor, True)
-    return len(created) - merged
+    return [a for a in created if fm.getFunctionAt(a) is not None]
 
 
 def _fold_jump_only_functions(program, entries, monitor) -> int:
@@ -322,6 +324,129 @@ def _fold_jump_only_functions(program, entries, monitor) -> int:
         CreateFunctionCmd.fixupFunctionBody(program, owner, monitor)
         removed += 1
     return removed
+
+
+def _switch_labelled(program, ins) -> bool:
+    """Whether Ghidra's switch analysis already handled this jump: it labels each case it recovers
+    `switchD_<jump>::caseD_<n>`, which constant propagation never does."""
+    st = program.getSymbolTable()
+    for r in ins.getReferencesFrom():
+        rt = r.getReferenceType()
+        if not (rt.isFlow() and rt.isComputed()):
+            continue
+        for s in st.getSymbols(r.getToAddress()):
+            ns = s.getParentNamespace()
+            if ns is not None and str(ns.getName()).startswith("switchD_"):
+                return True
+    return False
+
+
+def _jumps_outside(program, ins, f) -> list[int]:
+    """Targets of the jump's computed-jump references that are code outside f's body and not a function."""
+    body = f.getBody()
+    fm = program.getFunctionManager()
+    listing = program.getListing()
+    out = []
+    for r in ins.getReferencesFrom():
+        rt = r.getReferenceType()
+        to = r.getToAddress()
+        if rt.isFlow() and rt.isComputed() and not rt.isCall() and not body.contains(to) \
+                and fm.getFunctionAt(to) is None and listing.getInstructionAt(to) is not None:
+            out.append(_u(to))
+    return out
+
+
+def _recover_jump_tables(program, monitor, mgr, created, timeout: int = 60) -> int:
+    """Recover jump tables Ghidra's switch analyzer skipped, with the decompiler (gap G18).
+
+    In a stripped binary, constant propagation can reach a jump-table `jmp` before switch analysis does, follow
+    only the first trip through a loop (a flattened state machine's first state) and leave one or two computed
+    references on it. The switch analyzer skips any jump that already has a computed reference, so the
+    function's body stops short and its case blocks are left as code no function owns. drdoom then took the
+    jump into them for a tail call, and judged a correct C wrong.
+
+    For each computed jump in a function that switch analysis has not labelled, decompile the function once; if
+    the decompiler recovers a table whose cases are not all referenced and in the body, apply Ghidra's own
+    DecompilerSwitchAnalysisCmd (it replaces the jump's references with the cases, disassembles them and regrows
+    the body), fold back functions `_fill_gaps` made from case blocks, and re-run auto-analysis. A computed jump
+    whose existing reference already goes to code outside the body (one constant propagation added after the
+    body was computed; when clang copies the dispatch jump into every block, most copies have one target and
+    no table) gets its function's body regrown the same way. Repeats while the new code has computed jumps not
+    tried yet. Returns how many tables were completed plus how many bodies were regrown.
+
+    This only decides which of the original's bytes count as the function. The prover still reads the table
+    from the image and follows each target under the path condition, so a wrong table costs completeness, not
+    soundness."""
+    from ghidra.app.cmd.function import CreateFunctionCmd, DecompilerSwitchAnalysisCmd
+
+    listing = program.getListing()
+    fm = program.getFunctionManager()
+    tried: set[int] = set()
+    grown: set[int] = set()
+    total = 0
+    ifc = None
+    try:
+        while not monitor.isCancelled():
+            todo: dict[int, object] = {}
+            regrow: dict[int, object] = {}
+            for ins in listing.getInstructions(_executable_set(program), True):
+                ft = ins.getFlowType()
+                if not (ft.isJump() and ft.isComputed()) or ft.isCall():
+                    continue
+                f = fm.getFunctionContaining(ins.getAddress())
+                if f is None:               # orphan code: tried once a function's body takes it in
+                    continue
+                for t in _jumps_outside(program, ins, f):
+                    if t not in grown:
+                        grown.add(t)
+                        regrow.setdefault(_u(f.getEntryPoint()), f)
+                if _u(ins.getAddress()) in tried:
+                    continue
+                tried.add(_u(ins.getAddress()))
+                if not _switch_labelled(program, ins):
+                    todo.setdefault(_u(f.getEntryPoint()), f)
+            # A computed jump whose target is outside the body: constant propagation added the reference after
+            # the body was last computed. Regrow it over the code the function's own jumps reach.
+            for f in regrow.values():
+                CreateFunctionCmd.fixupFunctionBody(program, f, monitor)
+                log.info("regrew the body of %s over code its computed jumps reach", f.getName())
+            fixed = 0
+            for f in todo.values():
+                if monitor.isCancelled():
+                    break
+                if ifc is None:
+                    ifc = _decompiler(program)
+                res = ifc.decompileFunction(f, timeout, monitor)
+                hf = res.getHighFunction() if res is not None and res.decompileCompleted() else None
+                if hf is None:
+                    continue
+                cmd = DecompilerSwitchAnalysisCmd(res)
+                missing = []
+                for table in hf.getJumpTables():
+                    # The tables the command will complete: in f, or in code no function owns yet (the
+                    # decompiler follows the jumps past where f's body stops).
+                    ins = listing.getInstructionAt(table.getSwitchAddress())
+                    owner = fm.getFunctionContaining(table.getSwitchAddress())
+                    if ins is not None and (owner is None or owner.equals(f)) \
+                            and not cmd.hasAllReferences(monitor, table, ins, owner):
+                        missing.append(table)
+                if not missing:
+                    continue
+                cmd.applyTo(program, monitor)
+                fixed += len(missing)
+                for table in missing:
+                    log.info("recovered the jump table at %#x in %s (%d cases)", _u(table.getSwitchAddress()),
+                             f.getName(), len({str(c) for c in table.getCases()}))
+            if not fixed and not regrow:
+                break
+            total += fixed + len(regrow)
+            _fold_jump_only_functions(program, created, monitor)
+            program.flushEvents()
+            mgr.startAnalysis(monitor, True)
+    finally:
+        if ifc is not None:
+            ifc.dispose()
+    return total
 
 
 def _section_addresses(binary: Path) -> dict[str, int]:
@@ -382,10 +507,12 @@ def _run_analysis(program, find_unreferenced: bool, param_id: bool, done_tag: st
             _set_analysis_options(program, find_unreferenced, param_id)
             mgr.reAnalyzeAll(None)
             mgr.startAnalysis(monitor, True)
+            created = []
             if find_unreferenced:
-                n = _fill_gaps(program, monitor, mgr)
-                if n:
-                    log.info("created %d functions nothing references", n)
+                created = _fill_gaps(program, monitor, mgr)
+                if created:
+                    log.info("created %d functions nothing references", len(created))
+            _recover_jump_tables(program, monitor, mgr, created)
             if monitor.isCancelled():
                 # Raising rolls the transaction back and skips the save: the analysis is not marked done,
                 # so a partial result is never cached as complete.
