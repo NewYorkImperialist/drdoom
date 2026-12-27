@@ -796,7 +796,7 @@ _C_TOKENS = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\
 def address_literals(c_source: str, image: Image) -> list[tuple[str, int, str]]:
     """Integer literals in C that look like addresses in `image`: [(literal, value, what it points at)].
 
-    A proof runs the original at its link address (README: trusted base), so C that writes such an address
+    A proof runs the original at its link address (docs/trusted-base.md), so C that writes such an address
     as a number can be PROVEN although it is wrong once the loader slides the image (ASLR). Flagged: a value
     equal to a symbol's address, or one of at least 0x1000 inside a loaded segment (smaller values are
     ordinary constants far too often; arm64 dylibs start at address 0). A detector, not a proof: an address
