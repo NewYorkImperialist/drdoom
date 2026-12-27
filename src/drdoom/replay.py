@@ -2783,6 +2783,8 @@ def _sampled_mem(seed: int, fill: list[bytes | None]) -> Callable[[int], int]:
         word = fill[0]
         if word is None:
             return _mem_block(seed, addr >> 6)[addr & 63]
+        if len(fill) > 1:           # Sampler.small: every word
+            return word[addr & 7]
         return _filled_block(seed, addr >> 6, word)[addr & 63]
     return f
 
@@ -2865,6 +2867,10 @@ class Sampler:
     """
     seed: int
     fill: list[bytes | None]                  # read by the scenario's memory (_sampled_mem)
+    # Small memory (random_scenario's `small`, coverage gap G15): every word of memory nobody wrote holds two
+    # small 4-byte values, so size and count fields read through argument pointers are small and loops over
+    # them finish. verify.Pair.fuzz retries with it when too few runs complete.
+    small: bool = False
     regs: dict[str, int] = field(default_factory=dict)      # random_scenario's registers and first callee
     results: list[int] = field(default_factory=list)        # results, which the modes start from
 
@@ -2890,7 +2896,10 @@ def _draw_from_code(arch: Arch, sc: Scenario, segments: list[tuple[int, bytes]],
                                  rng.random() < P_FILL)
     regs, results = dict(s.regs), list(s.results)
     args = [r for r in arch.arg_regs if r in regs]
-    if fill:
+    if s.small:
+        s.fill[0] = rng.randrange(1, 65).to_bytes(4, "little") + rng.randrange(1, 65).to_bytes(4, "little")
+        s.fill.append(b"every word")
+    elif fill:
         if consts and rng.random() < 0.5:
             value, size = rng.choice(consts)
             v = _variant(rng, value, size, (0, 0, 0, 0, 1, -1)) & ((1 << (8 * size)) - 1)
@@ -3073,9 +3082,10 @@ def _fold(name: str, vals: list, ins: list, out) -> int | None:
     return None if f is None else f()
 
 
-def random_scenario(arch: Arch, rng: random.Random, ncalls: int = 4) -> Scenario:
+def random_scenario(arch: Arch, rng: random.Random, ncalls: int = 4, small: bool = False) -> Scenario:
     """Random inputs for one run: registers, memory, callee results. Part of it is drawn later, from the code
-    (Scenario.sampler): random_scenario's draws from `rng` are the same with or without it."""
+    (Scenario.sampler): random_scenario's draws from `rng` are the same with or without it. small: memory
+    nobody wrote holds small values (Sampler.small)."""
     sp0 = rng.randrange(STACK_LO + STACK_MAX, STACK_HI - PAGE * 4) & ~0xF
     sp0 += arch.sp_mod_at_entry
     regs = {}
@@ -3098,7 +3108,7 @@ def random_scenario(arch: Arch, rng: random.Random, ncalls: int = 4) -> Scenario
     if arch.link_reg:
         regs[arch.link_reg] = 0x5000_0000_0000 + rng.randrange(0, 1 << 16) * 4
     seed = rng.getrandbits(32)
-    sampler = Sampler(seed, [None])
+    sampler = Sampler(seed, [None], small=small)
     mem = _sampled_mem(seed, sampler.fill)
     if arch.link_reg is None:                     # x86: return address lives on the stack
         ret = (0x5000_0000_0000 + rng.randrange(0, 1 << 16)).to_bytes(8, "little")

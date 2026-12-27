@@ -22,6 +22,12 @@ Every finished function has exactly one verdict:
 
 TESTED is weaker evidence than PROVEN, and DrDoom reports it as such; UNKNOWN is no evidence at all.
 
+When fewer than 50 of the random runs complete because runs ran out of steps, faulted, or reached memory the
+emulator can't serve, random testing runs up to half as many again with small values in the memory it makes up
+(every 8 bytes nobody wrote hold two small 4-byte numbers), so that sizes and counts read through a pointer
+argument are small and loops over them end, until 50 complete. They are ordinary runs on valid inputs, counted
+in the totals the verdict gives: a difference in one is a real difference.
+
 Random testing leaves out what the prover leaves out, and a little more: at a call through a function
 pointer, argument registers that hold only what an earlier call left there or, past the function's declared
 parameters, what they held at entry; the stack slots above the stack pointer at a call through a function

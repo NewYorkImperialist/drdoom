@@ -32,6 +32,11 @@ from drdoom.symex import UNKNOWN_DEPTH, Signature, apple_stack_args_differ, nore
 # Differential testing alone (no proof) gives TESTED only with at least this many conclusive runs; fewer is
 # UNKNOWN with the count. One constant so the threshold is chosen in one place.
 MIN_CONCLUSIVE = 50
+# When fewer than MIN_CONCLUSIVE of fuzz's runs complete, for reasons small values can change
+# (Pair._small_may_help), up to this share of `runs` more are run with small values in memory nobody wrote
+# (replay.Sampler.small; coverage gap G15: slide_hash's size fields, random, made its loops run billions of
+# steps), until MIN_CONCLUSIVE complete.
+SMALL_RETRY_SHARE = 0.5
 
 # Label texts for what random testing leaves out that the prover has no label for (replay.SKIP_UNSET,
 # SKIP_NAN); left-out argument registers ("clobber", "ret2", "entry", "varargs") use the prover's own texts
@@ -1111,6 +1116,18 @@ class Pair:
                                         replay.SKIP_X8_ENTRY, replay.SKIP_FPFLAGS, replay.SKIP_SITE)},
                 **SKIP_LABELS}
 
+    @staticmethod
+    def _small_may_help(rep: FuzzReport) -> bool:
+        """Whether fuzz retries with small memory (SMALL_RETRY_SHARE): fewer than MIN_CONCLUSIVE runs completed,
+        some ran out of steps, faulted, or reached memory above the emulator's addresses (what huge sizes and
+        wild pointers read from made-up memory cause), and the rest did that or reached the top page (where a
+        wild pointer can land too). Not for a system instruction or code the prover refuses, nor when every run
+        reached the top page (an address the code names itself): small values change none of those."""
+        why = set(rep.inconclusive)
+        return rep.conclusive < MIN_CONCLUSIVE and not rep.refused and not rep.machine and \
+            bool(why & {replay.BOTH_FAILED, replay.LIMIT_HIGH}) and \
+            why <= {replay.BOTH_FAILED, replay.LIMIT_HIGH, replay.LIMIT_TOP_PAGE}
+
     def fuzz(self, runs: int = 200, seed: str | None = None) -> FuzzReport:
         rng = random.Random(seed or f"{self.arch.name}:{self.entry:#x}")
         rep = FuzzReport(float_blind=self.float_blind)
@@ -1121,8 +1138,14 @@ class Pair:
         # the first dropped vector argument seen there (replay.dropped_vector_args, review-stack-fix S3).
         als: dict[int, set[int]] = {}
         dropped: dict[int, str] = {}
-        for i in range(runs):
-            sc = replay.random_scenario(self.arch, rng)
+        i, total = 0, runs
+        while True:
+            if i == runs and total == runs and self._small_may_help(rep):
+                total = runs + int(runs * SMALL_RETRY_SHARE)
+            if i >= total or (i > runs and rep.conclusive >= MIN_CONCLUSIVE):
+                break
+            sc = replay.random_scenario(self.arch, rng, small=i >= runs)
+            i += 1
             diffs, ra, rb, used = self._run_u3(sc)
             why = replay.inconclusive_reason(ra, rb) or replay.refused_reason(ra, rb, diffs)
             rep.runs += 1
@@ -1155,7 +1178,7 @@ class Pair:
                     tuple((r, 8) for r in range(8)) if self.sig.has_float else ()
                 if regs:            # what the agent needs to see the difference: the float inputs too
                     diffs = diffs + [replay.describe_floats(self.arch, sc, regs)]
-                rep.failure, rep.failing_run, rep.scenario = diffs, i, sc
+                rep.failure, rep.failing_run, rep.scenario = diffs, i - 1, sc
                 # Run it again counting instruction visits, to place it against a loop bound (within_bound).
                 _, ca, cb, _ = self._run_u3(sc, count_visits=True)
                 if ca.max_visits is not None and cb.max_visits is not None:
