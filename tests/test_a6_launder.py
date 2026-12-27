@@ -19,6 +19,9 @@ from drdoom.arch import X86_64
 from drdoom.symex import Inputs, Signature as S
 from tests.helpers import _pair, original
 
+pytestmark = pytest.mark.slow  # ~2.5 min here, near the fast tier's 3-minute file budget on CI
+
+
 def _table(section: str, width: int, code: int = 0) -> str:
     """A 256-entry identity table (entry i is i ^ code) of width-byte entries in `section`."""
     d = {1: ".byte", 2: ".short"}[width]

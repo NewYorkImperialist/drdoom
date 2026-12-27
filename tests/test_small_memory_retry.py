@@ -17,9 +17,13 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from drdoom import pipeline, replay, verify
 from drdoom.symex import Signature as S
 from tests.helpers import _pair, original
+
+pytestmark = pytest.mark.slow  # ~9 min (random testing of loops); CI runs it nightly (.github/workflows/slow.yml)
 
 SLIDE = """typedef struct { unsigned short *head; unsigned hash_size, w_size; } st;
 void slide(st *s) {
