@@ -48,7 +48,9 @@ def _timeout_message(what: str, limit: float) -> str:
 
 # Bump when the analysis recipe changes in a way that makes old cached projects wrong.
 # 2: jump tables Ghidra's switch analyzer skipped are recovered with the decompiler (_recover_jump_tables).
-ANALYSIS_VERSION = 2
+# 3: _fill_gaps also finds tiny functions at the end or start of a code section, and tries later function starts
+#    in a run whose first candidate failed (gap G19).
+ANALYSIS_VERSION = 3
 PROJECT_NAME = "drdoom"
 _DONE_OPTION = "drdoom.analysis"          # program-info option written once analysis has been saved
 _MASK64 = (1 << 64) - 1
@@ -228,11 +230,159 @@ def _is_padding(ins) -> bool:
     return all(b == 0 for b in ins.getBytes())
 
 
+def _skip_padding(pd, a, end):
+    """The first address in [a, end] that disassembles to something other than padding, or None (padding to the
+    end, bytes that don't disassemble, or the end of the address space)."""
+    while a is not None and a.compareTo(end) <= 0:
+        try:
+            ins = pd.disassemble(a)
+        except Exception:
+            return None
+        if ins is None:
+            return None
+        if not _is_padding(ins):
+            return a
+        try:
+            a = a.add(ins.getLength())
+        except Exception:       # ran off the end of the address space
+            return None
+    return None
+
+
+def _next_start(program, pd, a, end):
+    """Where the next function could start in the undefined run [a, end], after the code at `a` (which did not
+    pass as a function): sweep the instructions from `a`, and stop just past a return or unconditional jump that
+    no jump seen so far goes beyond, and past any padding after it. The place must follow padding or be aligned
+    the way compilers align functions (16 bytes on x86). None if the sweep meets bytes that don't disassemble, or
+    a computed jump: a switch's case blocks can follow one, and nothing here says where they end."""
+    align = int(program.getLanguage().getInstructionAlignment())
+    align = 16 if align <= 1 else align
+    reach = _u(a)                       # furthest jump target inside the run seen so far
+    lo, hi = _u(a), _u(end)
+    cur = a
+    while cur is not None and cur.compareTo(end) <= 0:
+        try:
+            ins = pd.disassemble(cur)
+        except Exception:
+            return None
+        if ins is None:
+            return None
+        ft = ins.getFlowType()
+        if ft.isJump() and ft.isComputed():
+            return None
+        for t in ins.getFlows() or []:
+            if lo <= _u(t) <= hi:
+                reach = max(reach, _u(t))
+        try:
+            nxt = ins.getMaxAddress().next()
+        except Exception:
+            return None
+        if nxt is not None and not ins.hasFallthrough() and not ft.isCall():
+            b = _skip_padding(pd, nxt, end)
+            if b is None:
+                return None
+            if _u(b) > reach and (not b.equals(nxt) or _u(b) % align == 0):
+                return b
+        cur = nxt
+    return None
+
+
+def _really_returns(ins) -> bool:
+    from ghidra.program.model.pcode import PcodeOp
+    return any(op.getOpcode() == PcodeOp.RETURN for op in ins.getPcode())
+
+
+def _short_leaf(program, pd, a) -> bool:
+    """Whether `a` starts a leaf of at least two straight-line instructions ending in a return, in fewer than 8
+    bytes before the end of its memory block.
+
+    PseudoDisassembler.checkValidSubroutine first reads the 8 bytes at the entry (`memory.getLong`, to reject
+    zero fill) and returns false when that read fails, before it disassembles anything. So a function within 8
+    bytes of the end of a block, such as `lea rax,[rdi+1]; ret` as the last function of `.text`, never passes
+    it. This is the rest of that check for the only kind of function that fits there: the bytes are not all
+    zero, every instruction disassembles inside the block, is not padding and falls through to the next (no
+    jump or call), the last one returns, nothing else in the program already occupies those bytes (instructions
+    Ghidra made at `a` itself are allowed), and nothing refers inside it."""
+    memory = program.getMemory()
+    try:
+        memory.getLong(a)
+        return False                    # Ghidra's own check could read the entry: its answer stands
+    except Exception:
+        pass
+    block = memory.getBlock(a)
+    if block is None or not block.isExecute() or not block.isInitialized():
+        return False
+    listing = program.getListing()
+    fm = program.getFunctionManager()
+    refs = program.getReferenceManager()
+    last = block.getEnd()
+    cur, count, nonzero = a, 0, False
+    while cur is not None and cur.compareTo(last) <= 0:
+        try:
+            ins = pd.disassemble(cur)
+        except Exception:
+            return False
+        if ins is None or ins.getMaxAddress().compareTo(last) > 0 or _is_padding(ins):
+            return False
+        nonzero |= any(b != 0 for b in ins.getBytes())
+        for k in range(ins.getLength()):
+            here = cur.add(k)
+            # Defined data, or an instruction other than this one as Ghidra already disassembled it.
+            old = listing.getInstructionContaining(here)
+            if listing.getDefinedDataContaining(here) is not None or (old is not None and not (
+                    old.getAddress().equals(cur) and old.getLength() == ins.getLength())) \
+                    or fm.getFunctionContaining(here) is not None:
+                return False
+            # A reference to anything but the entry: into the middle of an instruction, or to a later one.
+            if not here.equals(a) and refs.hasReferencesTo(here):
+                return False
+        count += 1
+        ft = ins.getFlowType()
+        if not ins.hasFallthrough():
+            return count >= 2 and nonzero and ft.isTerminal() and not ft.isJump() and _really_returns(ins)
+        if ft.isJump() or ft.isCall():
+            return False
+        try:
+            cur = ins.getMaxAddress().next()
+        except Exception:
+            return False
+    return False
+
+
+def _orphan_section_starts(program) -> list:
+    """The first address of each executable block where Ghidra made instructions but no function, and nothing
+    jumps to or calls it. ELF program and section headers name the first byte of each code segment and section;
+    Ghidra's operand-reference analyzer follows that reference and disassembles there, but no longer makes a
+    function ("this no longer makes a function", its option says). The undefined runs `_fill_gaps` looks at
+    skip such code, so a function there that nothing calls was never found."""
+    listing = program.getListing()
+    fm = program.getFunctionManager()
+    refs = program.getReferenceManager()
+    out = []
+    for b in program.getMemory().getBlocks():
+        if not (b.isExecute() and b.isInitialized() and b.isLoaded()):
+            continue
+        s = b.getStart()
+        if listing.getInstructionAt(s) is None or fm.getFunctionContaining(s) is not None:
+            continue
+        if any(r.getReferenceType().isFlow() for r in refs.getReferencesTo(s)):
+            continue
+        out.append(s)
+    return out
+
+
 def _fill_gaps(program, monitor, mgr) -> list:
     """Create functions in executable bytes nothing reaches (stripped binaries with no entry point, or
-    unreferenced functions): skip padding at the start of each undefined run, then make a function at the
-    first instruction if it starts a plausible subroutine. Repeats until no run yields a new function.
-    Returns the entries of the functions it created that are still functions at the end.
+    unreferenced functions). Candidates:
+      - the first instruction of each undefined run, after any padding;
+      - in a run whose first candidate failed, the next place a function could start after it (`_next_start`),
+        and so on along the run;
+      - the first instruction of an executable block that Ghidra disassembled without making a function
+        (`_orphan_section_starts`).
+    A candidate becomes a function if it starts a plausible subroutine (PseudoDisassembler.isValidSubroutine, or
+    `_short_leaf` for a tiny function at the end of a block, where that check cannot read). Repeats until no run
+    yields a new function; then, if functions were created since, tries the failed candidates once more (and so
+    on). Returns the entries of the functions it created that are still functions at the end.
 
     Jump-table case blocks look like unreferenced code until their switch is found, so:
       - auto-analysis runs after every round, resolving new functions' jump tables (claiming their blocks);
@@ -251,36 +401,37 @@ def _fill_gaps(program, monitor, mgr) -> list:
     exec_set = _executable_set(program)
     created: list = []
     tried: set[int] = set()
+    failed: set[int] = set()
+    retried_at = 0                                  # len(created) when the failed candidates were last retried
+    after: dict[tuple[int, int], object] = {}      # (failed candidate, end of its run) -> _next_start
     while True:
         good, deferred = [], []
         for rng in list(listing.getUndefinedRanges(exec_set, False, monitor).getAddressRanges()):
             start, end = rng.getMinAddress(), rng.getMaxAddress()
-            a, ins = start, None
-            while a is not None and a.compareTo(end) <= 0:
-                try:
-                    ins = pd.disassemble(a)
-                except Exception:
-                    ins = None
-                if ins is None or not _is_padding(ins):
-                    break
-                try:
-                    a = a.add(ins.getLength())
-                except Exception:       # ran off the end of the address space
-                    a = None
-            if a is None or a.compareTo(end) > 0 or ins is None or _u(a) in tried:
+            a = _skip_padding(pd, start, end)
+            while a is not None and _u(a) in tried:
+                key = (_u(a), _u(end))
+                if key not in after:
+                    after[key] = _next_start(program, pd, a, end)
+                a = after[key]
+            if a is None:
                 continue
             prev = listing.getInstructionBefore(start)
             orphan_before = (a.equals(start) and prev is not None
                              and _u(prev.getMaxAddress()) + 1 == _u(start)
                              and fm.getFunctionContaining(prev.getAddress()) is None)
             (deferred if orphan_before else good).append(a)
+        good += [a for a in _orphan_section_starts(program) if _u(a) not in tried]
         batch = good or deferred[:1]
         new = 0
         for a in batch:
             tried.add(_u(a))
-            if not pd.isValidSubroutine(a, False):
+            existing = listing.getInstructionAt(a) is not None
+            if not (pd.isValidSubroutine(a, existing) or _short_leaf(program, pd, a)):
+                failed.add(_u(a))
                 continue
-            DisassembleCommand(a, None, True).applyTo(program, monitor)
+            if not existing:
+                DisassembleCommand(a, None, True).applyTo(program, monitor)
             if fm.getFunctionContaining(a) is None:
                 CreateFunctionCmd(a).applyTo(program, monitor)
             if fm.getFunctionAt(a) is not None:
@@ -290,6 +441,16 @@ def _fill_gaps(program, monitor, mgr) -> list:
             program.flushEvents()
             mgr.startAnalysis(monitor, True)
         elif not good and not deferred:
+            # A candidate can fail because of what was not a function yet when it was tried: its tail jump went
+            # into code another candidate's body still held (the jump target became a function later). So once
+            # functions were created since, try the failed ones again; each retry needs a new function, so this
+            # ends.
+            if failed and len(created) > retried_at:
+                tried -= failed
+                failed.clear()
+                after.clear()
+                retried_at = len(created)
+                continue
             break
     merged = _fold_jump_only_functions(program, created, monitor)
     if merged:
