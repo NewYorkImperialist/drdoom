@@ -132,7 +132,7 @@ def test_body_range_merges_and_puts_the_entrys_range_first():
 def test_misread_code_in_any_range_makes_the_answers_safe():
     """decode_check's problems (decode-check-review.md F2: a read of the result hidden in a doubled-0x66
     immediate) count in every range of every caller. The asking function's own code is left out only where the
-    proof and the testing read it: from its entry to the end of its last range above it, not below the entry."""
+    proof and the testing read it: its ranges at or above its entry, not below the entry nor the gaps between."""
     bad = b"\x66\x66\xb8\x00\x00\x89\x03\xc3"
     own = retuse.CodeRange(0x1000, b"\xc3")
     for more, skipped in (((0x2000, bad),), True), (((0x0f00, bad),), False):
@@ -141,6 +141,10 @@ def test_misread_code_in_any_range_makes_the_answers_safe():
         assert (retuse.unreadable(X86_64, fs, skip=0x1000) == "") is skipped
     other = {0x1000: own, 0x3000: retuse.CodeRange(0x3000, b"\xc3", (retuse.CodeRange(0x2000, bad),))}
     assert retuse.unreadable(X86_64, other, skip=0x1000) != ""
+    # A gap between the asking function's ranges can hold another function: misread bytes there still count.
+    gap = {0x1000: retuse.CodeRange(0x1000, b"\xc3", (retuse.CodeRange(0x3000, b"\xc3"),)),
+           0x2000: retuse.CodeRange(0x2000, bad)}
+    assert retuse.unreadable(X86_64, gap, skip=0x1000) != ""
 
 
 # ------------------------------------------------------------------------------------------- end to end

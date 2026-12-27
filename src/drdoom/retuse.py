@@ -78,14 +78,16 @@ def unreadable(arch: Arch, functions: dict[int, CodeRange], skip: int | None = N
     other function counts, as a call can hide in bytes SLEIGH misreads (decode-check-review.md F2:
     `66 66 b8 00 00 89 03` is a mov of an immediate to SLEIGH and `mov ax, 0; mov [rbx], eax` to the CPU,
     which reads the callee's result). Each answer here is then the safe one: every byte is read. The whole
-    binary goes to LLVM once (decode_check.check_functions remembers the answer). `skip`'s own code is what the
-    proof and the testing read (pipeline.function_code): from its entry to the end of its last range above it.
-    Its ranges below the entry are not, so they count like any other function's."""
+    binary goes to LLVM once (decode_check.check_functions remembers the answer). Only `skip`'s own ranges at
+    or above its entry are left out: those are what the proof and the testing read as its code
+    (pipeline.function_code). Its ranges below the entry count like any other function's, and so do the gaps
+    between its ranges, which can hold another function (a caller whose misread bytes could hide a call)."""
     probs = decode_check.check_functions(arch, [(p.start, p.code) for r in functions.values() for p in r.pieces])
     own = functions.get(skip) if skip is not None else None
     if own is not None:
-        end = max((p.start + len(p.code) for p in own.pieces if p.start + len(p.code) > skip), default=skip)
-        probs = [p for p in probs if p.why.startswith(decode_check.UNAVAILABLE) or not skip <= p.addr < end]
+        mine = [(max(p.start, skip), p.start + len(p.code)) for p in own.pieces if p.start + len(p.code) > skip]
+        probs = [p for p in probs if p.why.startswith(decode_check.UNAVAILABLE)
+                 or not any(lo <= p.addr < hi for lo, hi in mine)]
     return decode_check.reason(probs, "the binary's code") if probs else ""
 
 
