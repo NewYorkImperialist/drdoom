@@ -21,7 +21,7 @@ one you would ask about any program you didn't build yourself: is the binary rea
   numbers, and constants taken from the code. All 2,000 runs gave the same answer from both versions.
   The password is one 64-bit value out of 2^64 (about 18 billion billion), so random inputs
   practically never hit it.
-- **DrDoom found the password in 2 to 3 seconds.** Given the published source as the C to check,
+- **DrDoom found the password in about 2 to 3 seconds.** Given the published source as the C to check,
   DrDoom asked the solver whether any input makes the shipped binary and the source disagree. The
   answer was COUNTEREXAMPLE, and the input it found was the token `0x216e69656d74656c`: the eight
   bytes of `letmein!`. DrDoom then ran both versions on that input in its emulator: the shipped
@@ -51,24 +51,25 @@ the files in this folder instead, with nothing but z3 (or `uv run z3` in a check
 
 ```sh
 z3 examples/backdoor/honest-x86_64/check_token.smt2                                    # unsat: proven equal
-z3 -model examples/backdoor/shipped-x86_64/check_token.query.smt2 | grep -A1 'in_RSI '  # sat, and the password
+z3 -model examples/backdoor/shipped-x86_64/check_token.query.smt2 | grep -A1 'define-fun in_RSI '  # the password
 ```
 
-The second command prints `#x216e69656d74656c`. Read as little-endian bytes, that is `letmein!`
+The second command prints the model's value of `in_RSI`, `#x216e69656d74656c`. Read as
+little-endian bytes, that is `letmein!`
 (`python3 -c "print(bytes.fromhex('216e69656d74656c')[::-1])"`).
 
 ### Times measured on this machine
 
-An M1 MacBook Pro with 8 GB of RAM, macOS 15.6, with other jobs running. The ranges are over five
+An M1 MacBook Pro with 8 GB of RAM, macOS 15.6, with other jobs running. The ranges are over six
 runs of `demo.py`:
 
 | | x86-64 ELF | arm64 Mach-O |
 |---|---|---|
-| Finding the password (the proof step, which ends in COUNTEREXAMPLE) | 2.1 to 3.0 s | 2.0 to 3.3 s |
-| DrDoom's whole check of the shipped binary (recompiling the C, proof, replay) | 3.4 to 4.9 s | 8.4 to 11.3 s |
-| Random testing alone, 2,000 runs: no difference in any run | 10.7 to 16.5 s | 7.1 to 9.4 s |
-| Proving the honest build (the proof step) | 0.8 to 1.7 s | 0.7 to 1.0 s |
-| DrDoom's whole check of the honest build (with its 200-run cross-check) | 5.4 to 10.1 s | 7.7 to 9.9 s |
+| Finding the password (the proof step, which ends in COUNTEREXAMPLE) | 1.8 to 3.0 s | 1.8 to 3.3 s |
+| DrDoom's whole check of the shipped binary (recompiling the C, proof, replay) | 3.1 to 4.9 s | 6.8 to 11.3 s |
+| Random testing alone, 2,000 runs: no difference in any run | 9.5 to 16.5 s | 5.2 to 9.4 s |
+| Proving the honest build (the proof step) | 0.8 to 1.7 s | 0.6 to 1.0 s |
+| DrDoom's whole check of the honest build (with its 200-run cross-check) | 5.0 to 10.1 s | 4.7 to 9.9 s |
 
 ### What this shows, and what it doesn't
 
