@@ -526,7 +526,8 @@ class Pair:
     def _listed_size(self, addr: int) -> int:
         """Bytes of a listed function's code from its entry (_listed_entry): to the end of the last of its body
         ranges that starts at or after the entry and before the next function's entry (Ghidra splits a body at
-        alignment padding; a range past another function is reached by a jump out, checked as a target itself)."""
+        alignment padding). What the A17 line hashes and the decoder cross-checks; the refuter runs the code to
+        the end of its segment, as code with no symbol (_borrow_refusal: red team 2 E1)."""
         _, body = self.listed[addr]
         starts = [e for e in self.listed if e > addr]
         starts += [f.addr for f in getattr(self.original, "functions", {}).values() if f.addr > addr]
@@ -574,8 +575,15 @@ class Pair:
         declared = self.self_sig or self.sig
         kept_ok = (self.arch.name == "x86_64" and declared is not None and not declared.sret
                    and declared.ret_bytes == 0 and bool(sig.ret_bytes))
+        shown = None
         if listed:
-            code, parts = self.original.read(addr, self._listed_size(addr)), ()
+            # Ghidra's body can end too early (a call it takes for one that never returns), or another listed
+            # entry can sit inside the code: with the run's code cut there, falling through past it stopped the
+            # run ("jump outside the function"), the refuter had no answer, and a use of the jumper's leftover
+            # just past it was taken under A17 (red team 2 E1). The run gets the code to the segment's end, as the
+            # processor does; the listed bytes are what the A17 line names and the decoder cross-checks.
+            shown = self.original.read(addr, self._listed_size(addr))
+            code, parts = seg.data[addr - seg.addr:], ()
         elif entry:
             fn = self.original.function_at(addr)
             code = self.original.read(addr, fn.size)
@@ -602,7 +610,8 @@ class Pair:
             # A function entry is trusted under A17 where the refuter can't decide, which may be before its runs
             # lift all of it: its whole code (cold parts too) is cross-checked with LLVM's decoder first, in a
             # linear sweep (borrow_ni.check checks what its runs lifted, which is all a non-entry is accepted on).
-            misread = decode_check.check(self.arch, code, addr, parts=parts) if entry else []
+            misread = decode_check.check(self.arch, code if shown is None else shown, addr, parts=parts) \
+                if entry else []
             if misread:
                 out, kept = borrow_ni.Outcome(borrow_ni.DEPENDS, decode_check.reason(misread)), False
             else:
@@ -621,8 +630,9 @@ class Pair:
                     why = out.why or "the check left paths or frame bytes out"
                     who = shown_name(entry, addr) if entry else f"FUN_{addr:x}"
                     how = (equiv.A17_CALLED if called else "") + (equiv.A17_LISTED if listed else "")
-                    lines.append(f"{who} at {addr:#x} ({len(code)} bytes, sha256 "
-                                 f"{borrow_ni.code_hash(code, parts)}{how}): the check of its leftovers was not "
+                    named = code if shown is None else shown
+                    lines.append(f"{who} at {addr:#x} ({len(named)} bytes, sha256 "
+                                 f"{borrow_ni.code_hash(named, parts)}{how}): the check of its leftovers was not "
                                  f"conclusive ({why})")
                 via = shown_name(entry, addr) if entry else f"{addr:#x}"
                 lines += [ln if " (reached through " in ln else
