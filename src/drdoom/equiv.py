@@ -424,7 +424,7 @@ class Result:
 
 def assumptions(arch: Arch, inputs: Inputs, images: list[tuple[int, int]] | None = None,
                 reads: frozenset[str] | tuple = ()) -> list[z3.BoolRef]:
-    """Facts about the inputs every proof rests on (README, "Trusted base and assumptions"); named_assumptions
+    """Facts about the inputs every proof rests on (docs/trusted-base.md); named_assumptions
     gives each its name in the certificates.
 
     A3 is stated only for the argument registers in `reads`, the ones the original reads (original_reads):
@@ -720,7 +720,7 @@ class Differ:
         # A store into read-only data or code crashes on hardware. Neither crashes: compare as usual. One
         # crashes: a difference. Both crash: compare what escaped before the crash, the calls made and what
         # each callee saw. Memory is not compared: nothing reads a crashed program's memory afterwards
-        # (README), and a vectorised original crashes before its wide store lands while a byte loop has
+        # (docs/equivalence.md), and a vectorised original crashes before its wide store lands while a byte loop has
         # already written the bytes below the read-only one.
         ha, hb = _any(pa.ro_faults), _any(pb.ro_faults)
         neither = z3.Not(z3.Or(ha, hb))
