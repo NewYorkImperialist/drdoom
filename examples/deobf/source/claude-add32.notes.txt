@@ -1,0 +1,1 @@
+Simplified: the machine code computes t=(a&b)<<1, x=a^b, (t^x)+((t&x)<<1), a mixed boolean-arithmetic encoding of a+b (since a+b = (a^b)+2(a&b), applied twice). Written as plain 32-bit wrapping addition; CDQE sign-extends the 32-bit sum into RAX, so the return type is int64_t.

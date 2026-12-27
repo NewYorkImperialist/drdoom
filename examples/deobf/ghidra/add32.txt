@@ -1,0 +1,42 @@
+# What the blind Claude run was shown for the function at 0x201180 of the stripped binary: the part of
+# drdoom_function's answer that comes from the binary (Ghidra 12.1.4's decompilation and disassembly),
+# regenerated from that run's saved Ghidra analysis. This is data from a binary we built, not C to run.
+
+original symbol: FUN_00201180
+
+<callees>
+None: this function calls no other functions.
+</callees>
+
+<data_refs>
+None.
+</data_refs>
+
+<strings>
+None.
+</strings>
+
+<ghidra_decompilation>
+
+long FUN_00201180(uint param_1,uint param_2)
+
+{
+  uint uVar1;
+  
+  uVar1 = (param_2 & param_1) * 2;
+  return (long)(int)((uVar1 ^ param_2 ^ param_1) + (uVar1 & (param_2 ^ param_1)) * 2);
+}
+</ghidra_decompilation>
+
+<disassembly>
+00201180: MOV EAX,ESI
+00201182: AND EAX,EDI
+00201184: XOR ESI,EDI
+00201186: ADD EAX,EAX
+00201188: MOV ECX,EAX
+0020118a: XOR ECX,ESI
+0020118c: AND EAX,ESI
+0020118e: LEA EAX,[RCX + RAX*0x2]
+00201191: CDQE
+00201193: RET
+</disassembly>
