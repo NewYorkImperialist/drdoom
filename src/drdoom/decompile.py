@@ -1188,6 +1188,55 @@ def _string_at(program, target) -> str | None:
     return out.decode() if len(out) >= 4 else None
 
 
+def _immediate_operands(ins) -> set[int]:
+    """The instruction's constant operands and the targets of its non-flow references, as unsigned addresses
+    (candidates for a short string's address: decompile_function)."""
+    out = set()
+    for i in range(ins.getNumOperands()):
+        for o in ins.getOpObjects(i) or ():
+            if hasattr(o, "getUnsignedValue"):          # ghidra.program.model.scalar.Scalar
+                out.add(int(o.getUnsignedValue()))
+    for ref in ins.getReferencesFrom():
+        to = ref.getToAddress()
+        if to.isMemoryAddress() and not to.isExternalAddress() and not ref.getReferenceType().isFlow():
+            out.add(_u(to))
+    return out
+
+
+def _short_string_at(program, a: int) -> str | None:
+    """A NUL-terminated printable ASCII string of 1 to 255 characters at address a in initialized read-only
+    memory that Ghidra has no data type for; else None."""
+    try:
+        to = program.getAddressFactory().getDefaultAddressSpace().getAddress(a)
+    except Exception:
+        return None
+    block = program.getMemory().getBlock(to)
+    if block is None or not block.isInitialized() or block.isWrite() or block.isExecute():
+        return None
+    if _is_typed(program.getListing().getDataContaining(to)):
+        return None
+    out = bytearray()
+    try:
+        for i in range(256):
+            b = program.getMemory().getByte(to.add(i)) & 0xFF
+            if b == 0:
+                break
+            if not (32 <= b < 127 or b in (9, 10, 13)):
+                return None
+            out.append(b)
+        else:
+            return None
+    except Exception:
+        return None
+    return out.decode() if out else None
+
+
+def _c_literal(text: str) -> str:
+    """text as Ghidra's decompiler writes a string literal: in double quotes, with C escapes."""
+    esc = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\t": "\\t", "\r": "\\r"}
+    return '"' + "".join(esc.get(ch, ch) for ch in text) + '"'
+
+
 def _describe_ref(d: dict) -> str:
     """e.g. 'int (4 bytes), read+write', '4 bytes, read+write' (untyped), 'address' (address taken only)."""
     what = d["typed"] or ("/".join(str(n) for n in sorted(d["sizes"])) + " bytes" if d["sizes"] else "")
@@ -1213,8 +1262,11 @@ def _function_info(program, ifc, f, timeout: int, monitor) -> DecompiledFunction
         if s is not None:
             strings.setdefault(_u(target), s)
 
+    immediates: set[int] = set()       # constant operands that may be addresses (short strings, below)
+
     for ins in listing.getInstructions(body, True):
         lines.append(f"{_u(ins.getAddress()):08x}: {ins}")
+        immediates |= _immediate_operands(ins)
         for ref in ins.getReferencesFrom():
             to = ref.getToAddress()
             if not to.isMemoryAddress() or to.isExternalAddress():
@@ -1285,6 +1337,17 @@ def _function_info(program, ifc, f, timeout: int, monitor) -> DecompiledFunction
                   and not d["named"] and d["label"] not in c_code]:
             del data_refs[a]
             strings.pop(a, None)
+        # A string shorter than Ghidra's own string search finds ("%s", "none") is often left undefined: its
+        # reference, if any, is untyped and dropped above, and the decompiled C shows it as a literal. List it
+        # when the C shows exactly its text, so the C can name it (coverage gap G25). Only which addresses
+        # the C may name changes here: the proof still compares the two versions' addresses.
+        for a in sorted(immediates - data_refs.keys()):
+            text = _short_string_at(program, a)
+            if text is not None and _c_literal(text) in c_code:
+                to = program.getAddressFactory().getDefaultAddressSpace().getAddress(a)
+                data_refs[a] = {"label": str(_label(program, to)), "typed": f"string ({len(text) + 1} bytes)",
+                                "named": False, "sizes": set(), "kinds": {"address"}}
+                strings[a] = text
 
     return DecompiledFunction(
         name=str(f.getName()),
