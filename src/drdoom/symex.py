@@ -2697,7 +2697,9 @@ class Executor:
         chains[self.arch.ret_reg] = self._chain(st, self.arch.ret_reg, k, direct)
         for name in self.arch.vector_arg_regs:
             chains[name] = self._chain(st, name, k, direct)
-        fret = self._float_results(rsig)
+        # Not the call-site type's: it would make the recovered code's vector result registers its own junk where
+        # the original's (no signature) hold the shared result, a false difference at the next call (G16).
+        fret = self._float_results(sig)
         if direct:
             # What a callee that returns nothing would leave in the result registers: their values before the
             # call, if it doesn't touch them (CallEvent.ret_pre). Not for a callee whose own proof shows it
