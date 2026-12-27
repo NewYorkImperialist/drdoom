@@ -48,3 +48,42 @@ def test_more_laundering_shapes_are_not_proven(name):
     body, data = CASES[name]
     r = _prove(body, PLUS_ONE, data)
     assert r.verdict not in NOT_PROVED, (r.verdict, r.relaxed, r.reason)
+
+
+def test_an_undecided_path_with_a6_is_asked_without_it(monkeypatch):
+    """The solver not deciding a path with A6 (out of work or time) must not let it drop out unseen: it is asked
+    without A6, and possible there, the proof is refused (it was let through as 'possible')."""
+    from types import SimpleNamespace
+
+    import z3
+
+    from drdoom import equiv
+    from drdoom.arch import X86_64
+    from drdoom.symex import Inputs
+
+    x = z3.BitVec("x", 64)
+    fact = x != 5
+    real = equiv.budget
+
+    class Undecided:
+        def __init__(self, s):
+            self.s, self.has_fact = s, False
+
+        def add(self, *fs):
+            self.has_fact = self.has_fact or any(f.eq(fact) for f in fs)
+            self.s.add(*fs)
+
+        def check(self, *a):
+            return z3.unknown if self.has_fact else self.s.check(*a)
+
+        def __getattr__(self, name):
+            return getattr(self.s, name)
+
+    monkeypatch.setattr(equiv, "budget", lambda s, *a, **k: Undecided(real(s, *a, **k)))
+    ex = SimpleNamespace(a6_conds={fact.get_id(): fact}, cuts=[])
+    why, _ = equiv._a6_vacuous(ex, [SimpleNamespace(cond=[x == 5, fact])], [], Inputs(X86_64, []), None)
+    assert "A6 alone" in why
+    # Undecided with A6 but impossible without it too: a path no input takes, no refusal.
+    why, _ = equiv._a6_vacuous(ex, [SimpleNamespace(cond=[z3.UGT(x, 5), z3.ULT(x, 3), fact])], [],
+                               Inputs(X86_64, []), None)
+    assert why == ""

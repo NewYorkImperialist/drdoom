@@ -2783,8 +2783,8 @@ def _a6_vacuous(ex_a, paths_a: list[PathResult], assume: list[z3.BoolRef], input
     impossible, else "": (reason, backstop). A6 is put on addresses the executor finds not computed from the
     entry stack pointer; an original that launders a frame address past that test (red team 2 X1: through a
     read-only table, or by bits) gets "outside the stack window" on its own slot, and its path drops out of the
-    query unseen, so any rewrite would be proven there. A path with A6 conditions that is unsat with them
-    (assumptions and read-only facts included) is asked again without them: possible then, or undecided, is a
+    query unseen, so any rewrite would be proven there. A path with A6 conditions that is unsat or undecided with
+    them (assumptions and read-only facts included) is asked again without them: possible then, or undecided, is a
     refusal. Unsat both ways is a path no input takes. Unsat with fewer facts is unsat with all; a sat answer
     without A6 is checked against the image (_rodata_mismatch) and asked again with every byte when it reads
     one against it."""
@@ -2812,8 +2812,10 @@ def _a6_vacuous(ex_a, paths_a: list[PathResult], assume: list[z3.BoolRef], input
         rest = [c for c in cond if c.get_id() not in ex_a.a6_conds]
         if len(rest) == len(cond):
             continue
-        if ask(cond) != z3.unsat:
-            continue                    # possible with A6 (or undecided: not shown impossible by it)
+        if ask(cond) == z3.sat:
+            continue                    # possible with A6
+        # Impossible with A6, or undecided (the solver ran out of work or time: it may be impossible, and an
+        # undecided answer must not let a path drop out unseen): asked again without A6.
         r = ask(rest)
         if r != z3.unsat:
             return ("assumption A6 alone makes a path of the original impossible: it reaches an address the prover "
