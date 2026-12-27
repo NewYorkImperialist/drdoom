@@ -344,7 +344,9 @@ them, numbered A1-A18, in the prover's own terms (A17 and A18 are listed only wh
 uses them). Those that apply to an architecture are the ones a proof for it rests on: arm64
 proofs leave out A5 and the x86-64 parts of the others, and x86-64 proofs the arm64 parts. The
 certificate file names only some of them. It asserts some as named assertions: `assume_A2_*`,
-`assume_A3_*`, `assume_A5_DF`, `assume_A16_*`, the read-only data (`assume_rodata_*`) and, from
+`assume_A3_*`, `assume_A5_DF`, `assume_A16_*`, the read-only data (`assume_rodata_*`: the bytes the
+two versions may read, not the whole image, as a byte left out only weakens what the unsat answer
+assumes) and, from
 format 3, the loop bound (`assume_cut_K*`, and a guard's `assume_cutB_K*` and `assume_within_K*`).
 Its header names the uses of A12, A17 and A18 (one line per callee or target), A13 (floating
 point), A15 (recursion), A16 (placement) and each labelled relaxation (`; ASSUMES` lines). The

@@ -230,7 +230,8 @@ def _executor(second: bool, deadline: float, path_work: int, left: dict[int, str
                 t = simplify(self._addr64(target))
                 if not z3.is_bv_value(t):
                     s = budget(z3.Solver(), 2_000_000, max(1, int((deadline - time.monotonic()) * 1000)))
-                    s.add(*st.cond, *self.assume, z3.Or(z3.ULT(t, self.p.base), z3.UGE(t, code_end)))
+                    s.add(*st.cond, *self.assume, *self.inputs.facts,     # (read-only bytes stated so far: G12)
+                          z3.Or(z3.ULT(t, self.p.base), z3.UGE(t, code_end)))
                     if s.check() == z3.sat:
                         self.opaque += 1
                         return ("exit", self._leave(st, t))
@@ -628,6 +629,8 @@ def _check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict
         return Outcome(UNDECIDED, str(e), stats)
     stats["paths"] = (len(paths_a), len(paths_b))
     stats["cuts"] = (len(ex_a.cuts), len(ex_b.cuts))
+    stated = set(map(id, assume))
+    assume = assume + [f for f in inputs.facts if id(f) not in stated]    # read-only bytes the runs read (G12)
     if (ex_a.cuts or ex_b.cuts) and not limits.cuts_ok:
         stats["secs"] = round(time.monotonic() - t0, 2)
         return Outcome(UNDECIDED, f"a path runs past the check's loop bound (K={limits.loop_bound})", stats)

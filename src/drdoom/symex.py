@@ -61,6 +61,84 @@ class ReservedRead(Unsupported):
     """A read of Apple's reserved x18 (Executor._step): borrow_ni counts it as a read of a leftover."""
 
 
+# Read-only data stated lazily (Inputs.note_read; coverage gap G12). False: every byte, as before (tests).
+LAZY_RODATA = True
+# Most read-only bytes one read whose range is wide or unknown gets stated, from its lowest address (or its
+# constant part) on.
+RO_WINDOW = 0x10000
+# Most subterms _bv_range looks at for one address.
+RANGE_BUDGET = 4000
+
+
+def _bv_range(e: z3.ExprRef, memo: dict, budget: list) -> tuple[int, int]:
+    """(lo, hi), unsigned: every value the bit-vector term e can take lies in [lo, hi]. The whole range when it
+    can't tell (a wrap-around, an input, anything it doesn't know)."""
+    top = (1 << e.size()) - 1
+    k = e.get_id()
+    hit = memo.get(k)
+    if hit is not None:
+        return hit
+    budget[0] -= 1
+    r = (0, top)
+    if budget[0] < 0:
+        return r
+    if z3.is_bv_value(e):
+        r = (e.as_long(), e.as_long())
+    elif z3.is_app(e):
+        kind, kids = e.decl().kind(), e.children()
+
+        def R(x):
+            return _bv_range(x, memo, budget)
+        if kind == z3.Z3_OP_BADD:
+            rs = [R(x) for x in kids]
+            lo, hi = sum(x[0] for x in rs), sum(x[1] for x in rs)
+            if hi <= top:
+                r = (lo, hi)
+        elif kind == z3.Z3_OP_BMUL:
+            lo = hi = 1
+            for x in kids:
+                a, b = R(x)
+                lo, hi = lo * a, hi * b
+            if hi <= top:
+                r = (lo, hi)
+        elif kind in (z3.Z3_OP_BSHL, z3.Z3_OP_BLSHR) and z3.is_bv_value(kids[1]):
+            s = kids[1].as_long()
+            a, b = R(kids[0])
+            if kind == z3.Z3_OP_BLSHR:
+                r = (a >> s, b >> s)
+            elif s < e.size() and (b << s) <= top:
+                r = (a << s, b << s)
+        elif kind == z3.Z3_OP_BAND:
+            r = (0, min(R(x)[1] for x in kids))
+        elif kind in (z3.Z3_OP_BOR, z3.Z3_OP_BXOR):
+            r = (0, (1 << max(R(x)[1] for x in kids).bit_length()) - 1)
+        elif kind == z3.Z3_OP_ZERO_EXT:
+            r = R(kids[0])
+        elif kind == z3.Z3_OP_CONCAT:
+            lo = hi = 0
+            for x in kids:              # most significant first: concatenation is monotone in each part
+                a, b = R(x)
+                lo, hi = (lo << x.size()) | a, (hi << x.size()) | b
+            r = (lo, hi)
+        elif kind == z3.Z3_OP_EXTRACT:
+            h, l = e.params()
+            a, b = R(kids[0])
+            if b >> (h + 1) == 0:
+                r = (a >> l, b >> l)
+        elif kind == z3.Z3_OP_ITE:
+            a, b = R(kids[1])
+            c, d = R(kids[2])
+            r = (min(a, c), max(b, d))
+        elif kind in (z3.Z3_OP_BUREM, z3.Z3_OP_BUREM_I) and z3.is_bv_value(kids[1]) and kids[1].as_long():
+            r = (0, kids[1].as_long() - 1)
+        elif kind in (z3.Z3_OP_BUDIV, z3.Z3_OP_BUDIV_I) and z3.is_bv_value(kids[1]) and kids[1].as_long():
+            a, b = R(kids[0])
+            c = kids[1].as_long()
+            r = (a // c, b // c)
+    memo[k] = r
+    return r
+
+
 # How many times a path may enter one instruction in a loop whose trip count it already fixes (no symbolic
 # decision between two entries): past the loop bound, up to this many (Executor._goto). The step limit still holds.
 CONCRETE_TRIPS = 257
@@ -308,9 +386,28 @@ class Inputs:
         self.mem0_raw = z3.Array("mem0", BV64, z3.BitVecSort(8))
         self.mem0 = self.mem0_raw
         # Read-only data is stated as facts about initial memory rather than built in as a chain of stores:
-        # same meaning, but symbolic loads stay small instead of expanding into nested if-then-elses.
-        self.facts = [z3.Select(self.mem0_raw, z3.BitVecVal(addr + i, 64)) == z3.BitVecVal(byte, 8)
-                      for addr, data in rodata for i, byte in enumerate(data)]
+        # same meaning, but symbolic loads stay small instead of expanding into nested if-then-elses. One fact
+        # per byte, stated only for the bytes some read of initial memory may land on (note_read; coverage gap
+        # G12: OpenSSL's 712,918 read-only bytes made every solver call carry 712,918 facts, 7-9 GB). A fact
+        # left out only leaves initial memory less constrained: every unsat answer stands, so no proof rests
+        # on a fact it doesn't state. equiv.check states more where a counterexample's model reads a byte that
+        # contradicts the image (_rodata_refinement).
+        self.facts: list[z3.BoolRef] = []           # in the order stated (Executor._path_solver adds them so)
+        self.fact_addrs: list[int] = []
+        self._stated: set[int] = set()
+        self._ro = sorted((a, a + len(d), d) for a, d in rodata if d)
+        self.rounds = 0                             # equiv._rodata_refinement's rounds so far
+        self._noted: dict[int, z3.ExprRef] = {}     # the addresses note_read has seen
+        if not LAZY_RODATA:
+            self.state_all()
+        else:
+            # Two images disagreeing about a byte: stated at once, so the contradiction is in every query (a proof
+            # resting on assumptions no input satisfies is caught: equiv._assumptions_hold).
+            seen: dict[int, int] = {}
+            for a, d in rodata:
+                for i, byte in enumerate(d):
+                    if seen.setdefault(a + i, byte) != byte:
+                        self._state_byte_all(a + i)
         # What call k leaves, keyed by (myself, k): myself is True for a call of the function to itself (A15,
         # Executor._call, CallEvent.myself), whose symbols are named self<k>_... instead of call<k>_..., so a
         # certificate shows which calls the induction covers (certificate format 3, cert-redteam.md C4). Keyed
@@ -383,6 +480,48 @@ class Inputs:
             if a <= addr < a + len(data):
                 return data[addr - a]
         return None
+
+    def _state_byte_all(self, addr: int) -> None:
+        """The fact of every image's byte at addr (more than one when images overlap)."""
+        for a, data in self.rodata:
+            if a <= addr < a + len(data):
+                self.facts.append(z3.Select(self.mem0_raw, z3.BitVecVal(addr, 64)) == z3.BitVecVal(data[addr - a], 8))
+                self.fact_addrs.append(addr)
+        self._stated.add(addr)
+
+    def state(self, lo: int, hi: int) -> None:
+        """State the read-only bytes in [lo, hi) not stated yet."""
+        for a, b, _ in self._ro:
+            for addr in range(max(a, lo), min(b, hi)):
+                if addr not in self._stated:
+                    self._state_byte_all(addr)
+
+    def state_all(self) -> None:
+        for a, b, _ in self._ro:
+            self.state(a, b)
+
+    def note_read(self, a: z3.BitVecRef) -> None:
+        """A read of initial memory at `a` was built: state the read-only bytes it may land on. Its range by
+        _bv_range; one it can't bound (an address computed from a pointer) lands on read-only data only through
+        that pointer, and gets the bytes from its constant part on, if that is in read-only data (a table at a
+        computed index), at most RO_WINDOW of them, as does a bounded range wider than that."""
+        if not self._ro:
+            return
+        k = a.get_id()
+        if k in self._noted:
+            return
+        self._noted[k] = a          # (kept alive, so the id stays its own)
+        if z3.is_bv_value(a):
+            v = a.as_long()
+            self.state(v, v + 1)
+            return
+        lo, hi = _bv_range(a, {}, [RANGE_BUDGET])
+        if hi - lo >= 2**64 - 1:
+            _, off = _split(simplify(a))
+            if not any(x <= off < y for x, y, _ in self._ro):
+                return
+            lo, hi = off, off
+        self.state(lo, min(hi + 1, lo + RO_WINDOW))
 
 
 
@@ -574,6 +713,7 @@ class Memory:
                 v = self.inputs.rodata_value(concrete)
                 if v is not None:
                     return z3.BitVecVal(v, 8)
+            self.inputs.note_read(a)
             pl = self.inputs.placement
             if pl is not None and concrete is None and pl.mentions_own(a):
                 v = pl.view(a, self.base)
@@ -605,6 +745,7 @@ class Memory:
                 return self.prev.byte(a)
             if self.argout is None:
                 return self.prev.byte(a)
+        inp.note_read(a)
         expr = z3.If(inp.in_stack_window(a), self.prev.byte(a), z3.Select(self.base, a))
         if self.frame is not None:
             d = simplify(a - inp.sp0)
@@ -1835,6 +1976,11 @@ class Executor:
         if self._solver is None:
             self._solver = budget(z3.Solver(), FEASIBLE_RLIMIT)
             self._solver.add(*self.assume)
+            self._facts_added = 0
+        facts = self.inputs.facts
+        if len(facts) > self._facts_added:      # read-only bytes stated since (Inputs.note_read)
+            self._solver.add(*facts[self._facts_added:])
+            self._facts_added = len(facts)
         return self._solver
 
     def _path_check(self, s: z3.Solver):
@@ -1967,7 +2113,8 @@ class Executor:
         return seen
 
     def _assumptions_for_enum(self):
-        return z3.And(*self.assume) if self.assume else z3.BoolVal(True)
+        both = [*self.assume, *self.inputs.facts]
+        return z3.And(*both) if both else z3.BoolVal(True)
 
     # ---- calls and exits
 
@@ -2209,6 +2356,7 @@ class Executor:
                 _, off = _split(simplify(a))
                 r = None
                 if arr.get_id() in mems and any(lo <= off < hi for lo, hi in ranges):
+                    inp.note_read(a)
                     r = (in_ro(a), z3.Select(inp.mem0_raw, a))
             elif z3.is_app_of(e, z3.Z3_OP_ITE):
                 stack_byte = e.arg(1).size() == 8 and frame_alias(e.arg(0))

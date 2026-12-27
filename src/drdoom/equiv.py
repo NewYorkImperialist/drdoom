@@ -485,10 +485,8 @@ def named_assumptions(arch: Arch, inputs: Inputs, images: list[tuple[int, int]] 
     if "DF" in inputs.named:
         a.append(("A5_DF", inputs.named["DF"] == 0))
     # initial memory holds both binaries' read-only data
-    addrs = [f"{addr + i:#x}" for addr, data in inputs.rodata for i in range(len(data))]     # Inputs.facts' order
-    if len(addrs) != len(inputs.facts):
-        addrs = [str(i) for i in range(len(inputs.facts))]
-    a += [(f"rodata_{x}", f) for x, f in zip(addrs, inputs.facts)]
+    # (the bytes stated so far: those some read may land on, Inputs.note_read; coverage gap G12)
+    a += [(f"rodata_{x:#x}", f) for x, f in zip(inputs.fact_addrs, inputs.facts)]
     if inputs.placement is not None:
         # A16: the C's own sections may be anywhere a linker can put them (their read-only data is read through
         # the placement, not stated as facts).
@@ -1858,52 +1856,60 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             if differ.twins:
                 twins.append((pa.cond + pb.cond, differ.twins))
 
-    query = [*assume, z3.Or(*disjuncts) if len(disjuncts) > 1 else disjuncts[0]]
     floats = bool(ex_a.float_ops or ex_b.float_ops)
-    norm, normalised = _normalise(query)
-    s = budget(z3.Solver(), rlimit, timeout_ms)
-    s.add(*(normalised or query))
     note = k if cuts else None
-    smt2 = _certificate(s, arch, a, b, normalised is not None, note, rlimit, facts=code_facts,
-                        library=library, names=names, floats=floats, placement=placement, tails=tails)
-    t1 = time.monotonic()
-    res, s = _solve(s, normalised or query, query, floats, rlimit, timeout_ms)
-    main_secs = time.monotonic() - t1
-    used_norm = normalised is not None
-    if res == z3.sat and normalised is not None and not _satisfies(s.model(), query):
-        # Can't happen if the normaliser is right (its rewrites are identities); never trust it over the
-        # original query.
-        s = budget(z3.Solver(), rlimit, timeout_ms)
-        s.add(*query)
-        smt2 = _certificate(s, arch, a, b, False, note, rlimit, facts=code_facts,
-                            library=library, names=names, floats=floats, placement=placement, tails=tails)
-        used_norm = False
-        t1 = time.monotonic()
-        res, s = _solve(s, query, query, floats, rlimit, timeout_ms)
-        main_secs = time.monotonic() - t1
+    goal = z3.Or(*disjuncts) if len(disjuncts) > 1 else disjuncts[0]
     backstop = rung_backstop
-    pairs_smt2, split_why = None, ""
-    q = normalised if used_norm else query
-    main_backstop = res == z3.unknown and hit_backstop(s, main_secs, timeout_ms)
-    if len(disjuncts) > 1 and z3.is_or(q[-1]) and q[-1].num_args() == len(disjuncts):
-        split_pairs = list(q[-1].children())
-    elif len(disjuncts) == 1 and len(_pair_parts(q[-1])) > 1:
-        split_pairs = [q[-1]]           # one path pair, several compared parts: split into those
-    else:
-        split_pairs = None
-    if res == z3.unknown and not main_backstop and split_pairs is not None:
-        # The whole query ran out of budget: ask it one path pair at a time (spike/rd12/SOLVERS.md), and a pair
-        # that is still too hard one compared part at a time (_pair_parts).
-        split = _per_pair(q[:-1], split_pairs, query, disjuncts, rlimit, timeout_ms)
-        if split.result == z3.unsat:
-            res = z3.unsat
-            pairs_smt2 = pairs_certificate(smt2, q[:-1], split_pairs, f"{a.label} vs {b.label} ({arch.name})",
-                                           parted=split.parted)
-        elif split.result == z3.sat:
-            res, s = z3.sat, split.solver
+    for _round in range(RODATA_ROUNDS + 1):
+        # With the read-only bytes stated so far (B's reads and the comparison's included: Inputs.note_read), and
+        # again with more when a difference's model reads one against the image (coverage gap G12).
+        named = _with_rodata(named, inputs)
+        assume, names = [f for _, f in named], [n for n, _ in named]
+        query = [*assume, goal]
+        norm, normalised = _normalise(query)
+        s = budget(z3.Solver(), rlimit, timeout_ms)
+        s.add(*(normalised or query))
+        smt2 = _certificate(s, arch, a, b, normalised is not None, note, rlimit, facts=code_facts,
+                            library=library, names=names, floats=floats, placement=placement, tails=tails)
+        t1 = time.monotonic()
+        res, s = _solve(s, normalised or query, query, floats, rlimit, timeout_ms)
+        main_secs = time.monotonic() - t1
+        used_norm = normalised is not None
+        if res == z3.sat and normalised is not None and not _satisfies(s.model(), query):
+            # Can't happen if the normaliser is right (its rewrites are identities); never trust it over the
+            # original query.
+            s = budget(z3.Solver(), rlimit, timeout_ms)
+            s.add(*query)
+            smt2 = _certificate(s, arch, a, b, False, note, rlimit, facts=code_facts,
+                                library=library, names=names, floats=floats, placement=placement, tails=tails)
+            used_norm = False
+            t1 = time.monotonic()
+            res, s = _solve(s, query, query, floats, rlimit, timeout_ms)
+            main_secs = time.monotonic() - t1
+        pairs_smt2, split_why = None, ""
+        q = normalised if used_norm else query
+        main_backstop = res == z3.unknown and hit_backstop(s, main_secs, timeout_ms)
+        if len(disjuncts) > 1 and z3.is_or(q[-1]) and q[-1].num_args() == len(disjuncts):
+            split_pairs = list(q[-1].children())
+        elif len(disjuncts) == 1 and len(_pair_parts(q[-1])) > 1:
+            split_pairs = [q[-1]]           # one path pair, several compared parts: split into those
         else:
-            split_why = split.why
-            backstop = backstop or split.backstop
+            split_pairs = None
+        if res == z3.unknown and not main_backstop and split_pairs is not None:
+            # The whole query ran out of budget: ask it one path pair at a time (spike/rd12/SOLVERS.md), and a pair
+            # that is still too hard one compared part at a time (_pair_parts).
+            split = _per_pair(q[:-1], split_pairs, query, disjuncts, rlimit, timeout_ms)
+            if split.result == z3.unsat:
+                res = z3.unsat
+                pairs_smt2 = pairs_certificate(smt2, q[:-1], split_pairs, f"{a.label} vs {b.label} ({arch.name})",
+                                               parted=split.parted)
+            elif split.result == z3.sat:
+                res, s = z3.sat, split.solver
+            else:
+                split_why = split.why
+                backstop = backstop or split.backstop
+        if res != z3.sat or not _rodata_refinement(inputs, s.model(), query):
+            break
     secs = time.monotonic() - t0
     paths = (len(paths_a), len(paths_b))
     if res == z3.unsat:
@@ -1911,7 +1917,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         about = f"{a.label} vs {b.label} ({arch.name})"
         # An unsat answer means nothing if the assumptions alone already rule out every input: check that some
         # entry state satisfies them all, and export the query (it must answer sat).
-        consistent, why, cons_backstop = _assumptions_hold(assume, timeout_ms)
+        consistent, why, cons_backstop = _assumptions_hold(assume, timeout_ms, inputs)
         backstop = backstop or cons_backstop
         if not consistent:
             return Result(UNKNOWN, why, paths=paths, seconds=time.monotonic() - t0, smt2=smt2,
@@ -2014,6 +2020,14 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         where = placement.describe(s.model())
         r0, s0, why0, bs0 = _at_link_layout(s, placement, inputs, query, q, split_pairs, disjuncts, rlimit,
                                             timeout_ms)
+        if r0 == z3.sat and _rodata_mismatch(inputs, s0.model(), query):
+            # Its model reads read-only bytes not stated against the image (G12): asked again with all of them.
+            stated = set(map(id, query))
+            inputs.state_all()
+            more = [f for f in inputs.facts if id(f) not in stated]
+            query, q = [*more, *query], [*more, *q]     # (the goal stays last: split_pairs still apply)
+            r0, s0, why0, bs0 = _at_link_layout(s, placement, inputs, query, q, split_pairs, disjuncts, rlimit,
+                                                timeout_ms)
         backstop = backstop or bs0
         if r0 == z3.sat:
             s = s0
@@ -2597,6 +2611,60 @@ def _most_visits(p: PathResult) -> int:
     return max(counts.values(), default=1)
 
 
+# Rounds of stating more read-only bytes when a difference's model reads ones against the image
+# (_rodata_refinement); after them every byte is stated.
+RODATA_ROUNDS = 3
+
+
+def _with_rodata(named: list[tuple[str, z3.BoolRef]], inputs: Inputs) -> list[tuple[str, z3.BoolRef]]:
+    """named with the read-only facts stated since it was made (Inputs.facts) added at the end, named as
+    named_assumptions names them."""
+    have = {n for n, _ in named}
+    out = list(named)
+    count: dict[int, int] = {}
+    for x, f in zip(inputs.fact_addrs, inputs.facts):
+        count[x] = count.get(x, 0) + 1
+        name = f"assume_rodata_{x:#x}" + (f"_{count[x]}" if count[x] > 1 else "")
+        if name not in have:
+            have.add(name)
+            out.append((name, f))
+    return out
+
+
+def _rodata_mismatch(inputs: Inputs, m: z3.ModelRef, fs: list[z3.BoolRef]) -> list[int]:
+    """The read-only addresses not stated (Inputs.note_read) where the model of fs reads initial memory with
+    another value than the image's. Empty: setting initial memory to the image at every byte not read keeps the
+    model, so it is a model with every fact stated (fs read initial memory only through these selects)."""
+    bad = []
+    for addr in _mem_reads(fs, inputs.mem0_raw):
+        a = m.eval(addr, model_completion=True)
+        if not z3.is_bv_value(a):
+            continue
+        v = a.as_long()
+        real = inputs.rodata_value(v)
+        if real is None or v in inputs._stated:
+            continue
+        got = m.eval(z3.Select(inputs.mem0_raw, a), model_completion=True)
+        if not z3.is_bv_value(got) or got.as_long() != real:
+            bad.append(v)
+    return bad
+
+
+def _rodata_refinement(inputs: Inputs, m: z3.ModelRef, query: list[z3.BoolRef]) -> bool:
+    """True (ask again) when the model of the query reads read-only bytes not stated against the image: the
+    pages around them are stated (Inputs.state), and after RODATA_ROUNDS - 1 such rounds every byte. False when
+    the model agrees with the image wherever it reads it (a real difference, as far as read-only data goes)."""
+    bad = _rodata_mismatch(inputs, m, query)
+    if not bad:
+        return False
+    inputs.rounds += 1
+    if inputs.rounds >= RODATA_ROUNDS:
+        inputs.state_all()
+    for v in bad:
+        inputs.state(v & ~0xFFF, (v & ~0xFFF) + 0x1000)     # the page around it: fewer rounds
+    return True
+
+
 def _original_bound(assume: list[z3.BoolRef], paths_a: list[PathResult], cuts_b: list[list[z3.BoolRef]], k: int,
                     timeout_ms: int | None = None) -> tuple[int | None, str, bool, list[z3.BoolRef] | None]:
     """(K', why none, backstop, the unsat query): the largest K' <= k such that no input on which the original
@@ -2698,13 +2766,21 @@ def _link_layout_refused(arch: Arch, inputs: Inputs, images, timeout_ms: int | N
             "would cover no real link")
 
 
-def _assumptions_hold(assume: list[z3.BoolRef], timeout_ms: int | None = None) -> tuple[bool, str, bool]:
+def _assumptions_hold(assume: list[z3.BoolRef], timeout_ms: int | None = None,
+                      inputs: Inputs | None = None) -> tuple[bool, str, bool]:
     """(some entry state satisfies every assumption, why not, the answer came from the wall-clock backstop).
-    Unknown counts as no: a proof is only as good as the assumptions it rests on being possible at all."""
+    Unknown counts as no: a proof is only as good as the assumptions it rests on being possible at all.
+    With `inputs`: the read-only bytes not stated (Inputs.note_read) count too: a model that reads one of them
+    with another value than the image's is no witness, and the question is asked again with every byte."""
     s = budget(z3.Solver(), CUT_RLIMIT, timeout_ms)
     s.add(*assume)
     t0 = time.monotonic()
     r = _assumption_check(s)
+    if r == z3.sat and inputs is not None and _rodata_mismatch(inputs, s.model(), assume):
+        stated = set(map(id, assume))
+        inputs.state_all()
+        s.add(*[f for f in inputs.facts if id(f) not in stated])
+        r = _assumption_check(s)
     if r == z3.sat:
         return True, "", False
     if r == z3.unsat:
