@@ -322,7 +322,7 @@ z3 (`uvx --from z3-solver z3 ...`, or `uv run z3 ...` in a checkout). Details:
 | [`str_len`](examples/str_len/) (x86-64) | Is this strlen-like loop equal, for strings of up to 8 characters? | BOUNDED (K=8) | `z3 examples/str_len/str_len.smt2` prints `unsat` |
 | [`clamp-counterexample`](examples/clamp-counterexample/) (x86-64) | Does `<=` in place of `<` change anything? | COUNTEREXAMPLE | `z3 examples/clamp-counterexample/clamp.query.smt2` prints `sat` |
 | [`backdoor`](examples/backdoor/) (x86-64, arm64) | Does a binary match its published source? (We planted a master password in one build.) | PROVEN for the honest build; COUNTEREXAMPLE for the other, and the input is the password | `z3 examples/backdoor/shipped-x86_64/check_token.query.smt2` prints `sat` |
-| [`patchdiff`](examples/patchdiff/) (x86-64, arm64) | Which functions did a security fix change? (cJSON 1.7.17's source against 1.7.18's machine code; the fix is for CVE-2024-31755.) | PROVEN for three unchanged functions; COUNTEREXAMPLE for `cJSON_SetValuestring`, and the input is `valuestring = NULL`, the case the fix is about | `z3 examples/patchdiff/x86_64/cJSON_SetValuestring/cJSON_SetValuestring.query.smt2` prints `sat` |
+| [`patchdiff`](examples/patchdiff/) (x86-64, arm64) | Did a security fix (cJSON 1.7.18, CVE-2024-31755) change these 4 chosen functions? Each is 1.7.17's source against 1.7.18's machine code: three whose source didn't change, then `cJSON_SetValuestring`, where the counterexample's input is `valuestring = NULL`, the case the fix is about. | PROVEN, PROVEN, PROVEN; COUNTEREXAMPLE | `z3 examples/patchdiff/x86_64/cJSON_SetValuestring/cJSON_SetValuestring.query.smt2` prints `sat` |
 
 ## Benchmarks
 

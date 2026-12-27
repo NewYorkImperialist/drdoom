@@ -12,12 +12,14 @@ called `strlen` on the null pointer. The fix is one line in `cJSON_SetValuestrin
 ```
 
 When all you have is the machine code, the questions are: which functions did the update change,
-and what input shows each change? Comparing bytes is a rough first answer. We built both releases:
-on x86-64, 54 of cJSON's 103 functions have different bytes (on arm64, 10), mostly because code
-moved and the addresses in it changed (`demo.py` prints these counts). Comparing the compiled
-x86-64 object files with the targets of jumps and calls left out (a one-off check, not part of the
-demo) narrows it to 4 functions: `cJSON_Delete`, `cJSON_SetValuestring`,
-`cJSON_Version` and `parse_object`. That still doesn't say whether a difference in the code changes
+and what input shows each change? Comparing bytes is a rough first answer. We built both releases (each build has 103 functions:
+cJSON's 89 and 14 stand-ins for C library functions, see below). On x86-64, 54 of cJSON's 89
+functions have different bytes, and on arm64, 10 (`demo.py` prints these counts, as "of 103").
+On x86-64 that is mostly because code moved and the addresses in it changed: comparing the
+compiled x86-64 object files with the targets of jumps and calls left out (a one-off check, not
+part of the demo) narrows it to 4 functions: `cJSON_Delete`, `cJSON_SetValuestring`,
+`cJSON_Version` and `parse_object`. On arm64, a similar one-off check with addresses left out
+still leaves 5 of the 10. That still doesn't say whether a difference in the code changes
 what a function does, or on which input.
 
 This demo asks DrDoom about behaviour instead. For each function, DrDoom gets the 1.7.18 machine
@@ -38,7 +40,8 @@ In a real use, the C would be what DrDoom recovered from the old binary. Here it
 
 On an arm64 Mac the demo also calls `cJSON_SetValuestring` in the two arm64 builds directly, on a
 string item holding `"apple"`. With `"pie"`, both return `"pie"`. With NULL, the 1.7.17 build
-crashes (SIGSEGV, in `strlen`, reading address 0) and the 1.7.18 build returns NULL.
+crashes (SIGSEGV, reading address 0 in the build's stand-in `strlen`, see "The C library"
+below) and the 1.7.18 build returns NULL.
 
 ## Reproduce it
 
@@ -49,8 +52,7 @@ uv run python examples/patchdiff/demo.py      # the whole demo, live
 ```
 
 It builds both releases for both targets, runs everything above and prints the times: 80 to
-145 seconds in all here (see below). `--target x86_64-elf` runs one target (40 seconds in
-one run here). It needs clang and ld.lld, plus macOS with Xcode for the arm64 half (on Linux it
+145 seconds in all here (see below). `--target x86_64-elf` runs one target only. It needs clang and ld.lld, plus macOS with Xcode for the arm64 half (on Linux it
 runs the x86-64 half). To check the files in this folder instead, with nothing but z3 (or `uv run z3` in a checkout):
 
 ```sh
@@ -137,9 +139,10 @@ the first difference.
   testing doesn't know what a function pointer's target reads, so it compares every argument
   register there. (The 1.7.18 code happens to leave the item's address in RCX; the 1.7.17 C
   leaves something else.) The prover doesn't count this: at a call through a pointer it compares
-  the arguments the C's pointer type declares, and a difference only outside them is not a
-  COUNTEREXAMPLE (the pipeline asks again with that relaxation, and labels any proof that needs
-  it). The COUNTEREXAMPLE above differs in the number of calls, which no relaxation excuses. `valuestring` was 0xf in that run, so it isn't the fix's case. Because it stops
+  the arguments the C's pointer type declares (here one), and leaves the other argument
+  registers out of the question from the start, recording that as a labelled assumption of any
+  proof ("site"). So an RCX-only difference there is not a COUNTEREXAMPLE. The COUNTEREXAMPLE
+  above differs in the number of calls. `valuestring` was 0xf in that run, so it isn't the fix's case. Because it stops
   at the first difference, it didn't get to the NULL input on this target.
 
 What random testing can't give is the other half: a proof that the three unchanged functions
@@ -154,8 +157,8 @@ Checked on 2026-12-26 against these primary sources:
   second parameter of function cJSON_SetValuestring at cJSON.c." It lists cJSON 1.7.17 as affected
   and points to issue [#839](https://github.com/DaveGamble/cJSON/issues/839). The GitHub advisory
   [GHSA-5g69-hr8r-x577](https://github.com/advisories/GHSA-5g69-hr8r-x577) says the same.
-- Issue #839 reports that `cJSON_SetValuestring(item, NULL)` crashes in `strlen`, with that two-line
-  proof of concept.
+- Issue #839 reports that `cJSON_SetValuestring(item, NULL)` crashes in `strlen`, with a two-line
+  proof of concept: `cJSON *item = cJSON_CreateString("apple"); cJSON_SetValuestring(item, NULL);`.
 - Pull request [#840](https://github.com/DaveGamble/cJSON/pull/840), "Add NULL check to
   cJSON_SetValuestring()", fixes #839. It was merged as commit
   [`7e4d5dab`](https://github.com/DaveGamble/cJSON/commit/7e4d5dabe7a9b754c601f214e65b544e67ba9f59),
@@ -165,20 +168,24 @@ Checked on 2026-12-26 against these primary sources:
 
 So it is confirmed that the change DrDoom found in `cJSON_SetValuestring` is the fix for
 CVE-2024-31755. Not confirmed: we didn't check that the CVE can be reached through cJSON's own
-parsing of JSON text. The report calls the function directly, and the NVD's severity score (7.6)
-is its own assessment, which we didn't evaluate.
+parsing of JSON text. The report calls the function directly. The NVD page shows a severity score of
+7.6 (CVSS 3.1); it is CISA-ADP's score, not NVD's own (NVD gives none), and we didn't evaluate
+it.
 
 ## What this shows, and what it doesn't
 
 - It shows DrDoom separating the functions an update left alone (PROVEN, with a certificate
   anyone can re-check) from one it changed, and handing back the input that shows the change.
 - We picked four functions, knowing which one the fix touched. 1.7.18 also changed the source of
-  `cJSON_Delete`, `cJSON_free`, `cJSON_Version`, `parse_string`, `print`, `cJSON_PrintBuffered`
-  and `parse_object` (where it fixed a heap buffer overflow, pull request
-  [#852](https://github.com/DaveGamble/cJSON/pull/852)), and we didn't run DrDoom on those. Checking every function of a library is a different job:
+  `cJSON_Delete`, `cJSON_free`, `parse_string`, `print`, `cJSON_PrintBuffered` and `parse_object`
+  (where it fixed a heap buffer overflow, pull request
+  [#852](https://github.com/DaveGamble/cJSON/pull/852)), and `cJSON_Version` returns a different
+  string (its own text is the same; `CJSON_VERSION_PATCH` in `cJSON.h` went from 17 to 18). We
+  didn't run DrDoom on those. Checking every function of a library is a different job:
   DrDoom's limits apply to each (loops are proven up to a bound, some code is not supported; see
-  [Known gaps](../../docs/known-gaps.md)). We tried `cJSON_free`: its call through a function
-  pointer as its last instruction is not supported, and the verdict was UNKNOWN.
+  [Known gaps](../../docs/known-gaps.md)). We tried `cJSON_free` on arm64 while building the
+  demo: its call through a function pointer as its last instruction is not supported, and the
+  verdict was UNKNOWN.
 - A COUNTEREXAMPLE says the C and the machine code differ. If the C were a bad transcription of
   the old version, it would say that too. Here the C is the 1.7.17 source itself, and the
   difference is exactly the line the fix changed. We also tried to rule that out formally, on x86-64:
@@ -222,7 +229,7 @@ is its own assessment, which we didn't evaluate.
 | `x86_64/<function>/`, `arm64/<function>/` | The pipeline's files for each check: for a PROVEN one, the certificate `<function>.smt2` and its companions, as in [`clamp`](../clamp/); for `cJSON_SetValuestring`, the prover's query `cJSON_SetValuestring.query.smt2` (`sat`), as in [`clamp-counterexample`](../clamp-counterexample/). `verdict.json` holds the verdict, the input and its replay. |
 | [`source/`](source/) | Both releases' `cJSON.c`, `cJSON.h` and `LICENSE`, and the stand-in [`libc.h`](source/libc.h). |
 | [`cjson.py`](cjson.py) | How the originals are built and the C is cut out of `cJSON.c`. |
-| [`demo.py`](demo.py) | The live demo. It writes only to a temporary folder. |
+| [`demo.py`](demo.py) | The live demo. Its builds and the pipeline's files go to a temporary folder (Python may still leave a `__pycache__` folder next to the scripts it imports). |
 
 `uv run python examples/generate.py patchdiff` rebuilds the eight folders.
 `tests/test_examples.py` re-checks their certificates and queries with z3, and
