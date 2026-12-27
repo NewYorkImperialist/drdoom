@@ -151,8 +151,8 @@ def _labelled_fuzz(monkeypatch, conclusive=60):
                         lambda self, timeout_ms=0, loop_bound=0, rlimit=0: equiv.Result(equiv.UNKNOWN, "timeout"))
     real = verify.Pair.fuzz
 
-    def fuzz(self, runs=200, seed=None):
-        rep = real(self, runs, seed)
+    def fuzz(self, runs=200, seed=None, **k):
+        rep = real(self, runs, seed, **k)
         rep.conclusive = min(rep.conclusive, conclusive)
         rep.skipped, rep.assumes = ["entry"], ["callees read nothing past the parameters"]
         return rep

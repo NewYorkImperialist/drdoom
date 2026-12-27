@@ -229,25 +229,32 @@ NINE_T = "long (*g)(long,long,long,long,long,long,long,long,long)"
 @pytest.mark.parametrize("target", BOTH)
 def test_indirect_call_with_a_float_argument_is_compared(target):
     """The double the call-site type gives is compared in XMM0 / v0 (it was UNSUPPORTED before floats were
-    modelled). arm64's proof carries the "stack" label (the original leaves x7 unset)."""
+    modelled). Any label is the "stack" one or, since the C's function-pointer type is used at registers too
+    (G16), the function-pointer one (arm64: the original leaves x7 unset)."""
     orig = U + "long f(long (*g)(double), long x, long y) { union U u; u.l = x; return g(u.d) + y; }\n"
     wrong, _ = check(target, orig, U + "long f(long (*g)(double), long x, long y) "
                      "{ union U u; u.l = y; return g(u.d) + y; }\n", "long f(long (*g)(double), long x, long y)")
     assert wrong.verdict == pipeline.COUNTEREXAMPLE, (wrong.verdict, wrong.prover)
     twin, _ = check(target, orig, orig, "long f(long (*g)(double), long x, long y)")
     assert twin.verdict in (pipeline.PROVEN, pipeline.PROVEN_ASSUMING), (twin.verdict, twin.prover, twin.detail)
-    assert all(a.startswith("callees read no stack argument") for a in twin.assumes), twin.assumes
+    assert all(a.startswith(("callees read no stack argument", "callees reached through a function pointer read "
+                             "only the arguments its function-pointer type")) for a in twin.assumes), twin.assumes
     assert [c["indirect"] for c in twin.abi["calls"]] == [True]
 
 
 @pytest.mark.parametrize("target", BOTH)
-def test_indirect_call_with_stack_arguments_is_unsupported(target):
+def test_indirect_call_with_stack_arguments(target):
+    """x86-64: the stack arguments are read by the C's function-pointer type (G13) and compared, so the twin is
+    proven and a wrong 9th argument is not. Apple arm64 packs stack arguments by type: still refused."""
     orig = f"long f({NINE_T}, long x) {{ return g(x,x,x,x,x,x,x,x,x) + 1; }}\n"
     wrong, _ = check(target, orig, f"long f({NINE_T}, long x) {{ return g(x,x,x,x,x,x,x,x,x + 1) + 1; }}\n",
                      f"long f({NINE_T}, long x)")
     assert_not_proven(wrong)
     twin, _ = check(target, orig, orig, f"long f({NINE_T}, long x)")
-    assert_tested_not_proven(twin, "stack" if target.startswith("x86") else "Apple", unknown_ok=True)
+    if target.startswith("x86"):
+        assert twin.verdict in (pipeline.PROVEN, pipeline.PROVEN_ASSUMING), (twin.verdict, twin.prover)
+    else:
+        assert_tested_not_proven(twin, "Apple", unknown_ok=True)
 
 
 @pytest.mark.parametrize("target", BOTH)
@@ -369,7 +376,9 @@ def test_junk_in_the_upper_argument_bits_gives_a_labelled_proof():
     assert all(a.startswith(("callees write their result to x0", "this function returns no struct"))
                for a in rep.assumes[1:]), rep.assumes
     assert rep.label.startswith("PROVEN (assumes argument types of g"), rep.label
-    assert rep.prover["full_width"] == {"verdict": "COUNTEREXAMPLE", "reason": "call 0 argument 0"}
+    fw = rep.prover["full_width"]
+    assert (fw["verdict"], fw["reason"]) == ("COUNTEREXAMPLE", "call 0 argument 0"), fw
+    assert "the first pass" in fw["note"], fw          # coverage gap G9: says what the first pass compares
     assert any("g uses only bits 0..7 of argument 0 (x0)" in ln for ln in rep.certificate.splitlines())
 
 

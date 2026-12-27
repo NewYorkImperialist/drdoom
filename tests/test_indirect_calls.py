@@ -214,7 +214,10 @@ def test_pipeline_untouched_register_past_own_parameters_is_labelled():
                    "long f(struct S *s, long a, long b)")
     assert_not_plain_proven(rep)
     assert rep.verdict == pipeline.PROVEN_ASSUMING, (rep.verdict, rep.prover, rep.detail)
-    assert any("declared parameter" in a for a in rep.assumes), rep.assumes
+    # r8 is past the callback's two parameters too: since the C's function-pointer type is used at registers
+    # (G16), that is the label, else the one for registers past f's own parameters.
+    assert any("declared parameter" in a or a.startswith("callees reached through a function pointer read only")
+               for a in rep.assumes), rep.assumes
     assert "ASSUMES" in rep.certificate
 
 

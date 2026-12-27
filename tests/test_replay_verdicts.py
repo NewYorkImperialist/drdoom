@@ -30,7 +30,7 @@ def no_proof(monkeypatch):
 
 
 def fuzz_gives(monkeypatch, **fields):
-    monkeypatch.setattr(verify.Pair, "fuzz", lambda self, runs=200, seed=None: verify.FuzzReport(**fields))
+    monkeypatch.setattr(verify.Pair, "fuzz", lambda self, runs=200, seed=None, **k: verify.FuzzReport(**fields))
 
 
 # -- TESTED needs enough conclusive runs ------------------------------------------------------------------

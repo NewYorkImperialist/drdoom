@@ -115,7 +115,7 @@ def test_f1_a_guarded_system_instruction_is_not_tested(tmp_path):
 
 def no_proof(monkeypatch, reason: str):
     monkeypatch.setattr(verify.Pair, "prove", lambda self, *a, **k: equiv.Result(equiv.UNSUPPORTED, reason))
-    monkeypatch.setattr(verify.Pair, "fuzz", lambda self, runs=200, seed=None: verify.FuzzReport(runs=60,
+    monkeypatch.setattr(verify.Pair, "fuzz", lambda self, runs=200, seed=None, **k: verify.FuzzReport(runs=60,
                                                                                                  conclusive=60))
 
 
@@ -151,7 +151,7 @@ def test_f1_no_tested_fallback_when_the_prover_refused_machine_state(x86, tmp_pa
 
 def test_f1_machine_runs_in_the_fuzz_report_rule_out_tested(x86, tmp_path, monkeypatch):
     monkeypatch.setattr(verify.Pair, "prove", lambda self, *a, **k: equiv.Result(equiv.UNKNOWN, "timeout"))
-    monkeypatch.setattr(verify.Pair, "fuzz", lambda self, runs=200, seed=None: verify.FuzzReport(
+    monkeypatch.setattr(verify.Pair, "fuzz", lambda self, runs=200, seed=None, **k: verify.FuzzReport(
         runs=200, conclusive=190, inconclusive={replay.LIMIT_MACHINE: 10}, machine=10,
         machine_detail="the original version ran SYSCALL at 0x10: a system call"))
     report, _, _ = run_pipeline(x86, ["rotl32"], {"rotl32": [good("rotl32")]}, tmp_path)
