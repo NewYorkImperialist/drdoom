@@ -244,6 +244,10 @@ class Run:
     # Of each call to a callee with a variadic Signature: its named parameter count. Only the argument registers
     # past it are left out by origin (equiv.Differ._vararg_twin, "varargs").
     var_fixed: dict[int, int] = field(default_factory=dict)
+    # Of such a call to a printf-family callee whose format string is a constant in read-only data: how many
+    # integer argument registers it reads, its named parameters included (execute's format_reads, G26). The
+    # registers past that are left out (SKIP_VARARGS), as the prover leaves them out (equiv.Differ).
+    var_used: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -517,8 +521,12 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             floats: FloatLayout | None = None, side: str = "original",
             never_returns: Callable[[int], bool] | None = None, max_calls: int | None = None,
             refused: Callable[..., str | None] | None = None, stack_layout: str = SLOTS,
-            stack_need: dict[int, tuple[int, ...]] | None = None) -> Run:
+            stack_need: dict[int, tuple[int, ...]] | None = None,
+            format_reads: Callable[[int, list[int], Signature], int | None] | None = None) -> Run:
     """Run one function on a scenario.
+
+    format_reads(address, argument registers, signature): for a call to a variadic callee, how many integer
+    argument registers it reads by its format string (verify.Pair._format_reads), or None (Run.var_used).
 
     stack_layout: how Run.stack_args is read (SLOTS, PACKED, NOT_READ). PACKED only when the rewrite passes
     nothing on the stack itself (verify.Pair): its build may lay its own stack arguments out another way.
@@ -1212,6 +1220,9 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 run.al_calls[kk] = mu_.reg_read(X86.UC_X86_REG_AL)
             if sig is not None:
                 run.var_fixed[kk] = len(sig.arg_bytes)
+                used = format_reads(address, full, sig) if format_reads is not None else None
+                if used is not None:
+                    run.var_used[kk] = used
         run.events.append((address, args))
         if not x86:
             v8 = mu_.reg_read(ids["x8"])
@@ -2563,6 +2574,7 @@ def _events_skipped(sig: Signature, a: Run, b: Run, ea: list, eb: list,
             continue
         ob = b.origins.get(k)
         fixed = a.var_fixed.get(k)
+        used = a.var_used.get(k) if fixed is not None else None
         site = b.site_regs.get(k) if fixed is None else None
         xa, xb = list(ea[k][1]), list(eb[k][1])
         for i, o in enumerate(oa[:len(xa)]):
@@ -2573,6 +2585,8 @@ def _events_skipped(sig: Signature, a: Run, b: Run, ea: list, eb: list,
             why = _skip_reason(sig, i, o, ob[i] if ob is not None and i < len(ob) else None)
             if why is None and site is not None and i >= site:
                 why = SKIP_SITE     # past the parameters of the C's pointer type, as the prover reads the call
+            if why is None and used is not None and i >= used:
+                why = SKIP_VARARGS  # past what the original's constant format string reads (G26)
             if why is not None:
                 if differed is not None and xa[i] != xb[i]:
                     differed.add(why)

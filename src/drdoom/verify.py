@@ -24,7 +24,8 @@ from dataclasses import dataclass, field
 
 import pypcode
 
-from drdoom import abi_facts, binfmt, build, checkbudget, contract, decode_check, equiv, noreturn, placement, replay, symex
+from drdoom import (abi_facts, binfmt, build, checkbudget, contract, decode_check, equiv, formats, noreturn, placement,
+                    replay, symex)
 from drdoom.arch import Arch
 from drdoom.scribe import shown_name
 from drdoom.symex import UNKNOWN_DEPTH, Signature, apple_stack_args_differ, noreturn_jump_leftovers
@@ -959,7 +960,7 @@ class Pair:
         targets = self.callees | set(callees)
         kw = dict(protect=self.code_ranges, fixed=self.fixed, readonly=self.readonly, count_visits=count_visits,
                   floats=self.floats, never_returns=self.ends.stops_at if self.ends else None,
-                  refused=self.target_refusal, stack_layout=self.stack_layout)
+                  refused=self.target_refusal, stack_layout=self.stack_layout, format_reads=self._format_reads)
         if any(self.recursive):
             kw.update(max_insns=RECURSIVE_STEPS, max_calls=RECURSIVE_CALLS)
         ra = replay.execute(self.arch, self.segments, self.entry, sc, callees, targets, **kw)
@@ -996,6 +997,26 @@ class Pair:
             for r in (ra, rb):
                 r.emulator_limit, r.limit_kind = LIMIT_RECURSION, LIMIT_RECURSION
         return ra, rb
+
+    def _format_reads(self, address: int, regs: list[int], sig: Signature) -> int | None:
+        """replay.execute's format_reads: the integer argument registers a call to the printf-family callee at
+        `address` reads by its constant format string (formats.registers_read, from the original's read-only
+        bytes), under exactly the conditions equiv.Differ._format_unread leaves the rest out; else None."""
+        if self.ends is None or getattr(self.original, "fmt", "elf") == "macho" or not sig.variadic \
+                or sig.has_float or sig.sret:
+            return None
+        name = self.ends.name_of(address)
+        idx = formats.PRINTF_FORMAT.get(name.split("@")[0]) if name else None
+        if idx is None or idx >= len(sig.arg_bytes) or idx >= len(regs):
+            return None
+        got = formats.registers_read(name, len(sig.arg_bytes), regs[idx], self._ro_byte)
+        return got[0] if got is not None else None
+
+    def _ro_byte(self, addr: int) -> int | None:
+        for a, d in self.original.rodata:
+            if a <= addr < a + len(d):
+                return d[addr - a]
+        return None
 
     def _mark_calls(self, ra: replay.Run, rb: replay.Run) -> None:
         """ra.indirect_calls: the original's calls through a pointer (each returned to the address after one of

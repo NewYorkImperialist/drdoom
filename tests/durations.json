@@ -11,6 +11,7 @@
  "tests/test_decode_check_hook.py": 175,
  "tests/test_float_pairs.py": 160,
  "tests/test_float_sleigh_fixes.py": 188,
+ "tests/test_format_args.py": 30,
  "tests/test_holes_f2.py": 314,
  "tests/test_holes_fix_pipeline.py": 266,
  "tests/test_holes_fix_review.py": 354,

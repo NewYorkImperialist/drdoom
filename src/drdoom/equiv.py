@@ -272,7 +272,9 @@ Relaxations (only with a label: Result.relaxed names them, the certificate heade
       the caller's value past this function's parameters, "entry"), when the versions can differ there: the
       callee is assumed to read no more variadic arguments than the original passes (its arguments, such as a
       format string or a count, decide that at run time, and no signature bounds it). Likewise (x86-64) XMM i at
-      a variadic call where AL <= i.
+      a variadic call where AL <= i. And (not on Apple arm64) at a call to a printf-family function by name whose
+      format string the original passes as a constant in read-only data: every integer argument register past
+      what that format's conversions read, whatever the original left there (drdoom/formats.py, G26).
   "result": a direct callee's result register is taken to hold its result after the call, and the versions held
       different values there before it (A10).
   "fargs": at a call, a vector argument register the callee's signature declares no float or double in (or,
@@ -302,7 +304,7 @@ from dataclasses import dataclass, field
 
 import z3
 
-from drdoom import contract, decode_check, replayable
+from drdoom import contract, decode_check, formats, replayable
 from drdoom.arch import Arch
 from drdoom import checkbudget
 from drdoom.symex import OutOfTime
@@ -635,11 +637,15 @@ class Differ:
     After parts(pa, pb), `twins` holds the comparisons of that pair left out on the strength of a declaration
     (check() asks whether the proof needs them, and labels it if so)."""
 
-    def __init__(self, inputs: Inputs, arch: Arch, sig: Signature, tail_rax=None):
+    def __init__(self, inputs: Inputs, arch: Arch, sig: Signature, tail_rax=None, name_of=None, apple=False):
         self.inputs = inputs
         self.arch = arch
         self.sig = sig
         self.tail_rax = tail_rax
+        # A callee's import or symbol name from its address (noreturn.PathEnds.name_of; None: unknown), and whether
+        # the code runs on Apple arm64: for the format strings of printf-family calls (_format_reads, G26).
+        self.name_of = name_of
+        self.apple = apple
         self.probe = z3.BitVec("probe_mem", 64)
         self._event_probes: dict[int, z3.BitVecRef] = {}
         self.twins: list[Twin] = []
@@ -871,6 +877,8 @@ class Differ:
                 continue
             varargs = ea.reg_origin is None and self._past_named(ea.sig, i)
             skip, why = self._skip(k, ea, i, eb, y, varargs)
+            if not skip and varargs and self._format_unread(k, ea, i, x, y):
+                continue
             if not skip:
                 out.append((f"call {k} argument {i}", x != y))
             self._skip_twins(why, x, y)
@@ -932,6 +940,34 @@ class Differ:
         """Whether argument register i is past the named parameters of `view`, a variadic signature or call-site
         type."""
         return view is not None and view.variadic and len(view.arg_bytes) <= i < len(self.arch.arg_regs)
+
+    def _format_unread(self, k: int, ea, i: int, x, y) -> bool:
+        """Whether argument register i of the original's call k, past the named parameters of a variadic
+        printf-family callee, is past what the call's format string reads (coverage gap G26): the format is a
+        constant string in read-only data (formats.registers_read), so the callee reads no more of its variadic
+        arguments than the format asks for. Left out then, with the label "varargs" where the versions can pass
+        different values there. Not on Apple arm64 (variadic arguments go on the stack there), nor for a
+        signature with float or struct-return parameters (the register count would not be the parameter count)."""
+        sig = ea.sig
+        if self.name_of is None or self.apple or sig is None or not sig.variadic or sig.has_float or sig.sret \
+                or i >= len(self.arch.arg_regs) or not z3.is_bv_value(ea.target):
+            return False
+        name = self.name_of(ea.target.as_long())
+        idx = formats.PRINTF_FORMAT.get(name.split("@")[0]) if name else None
+        if idx is None or idx >= len(sig.arg_bytes) or idx >= len(ea.raw):
+            return False
+        f = z3.simplify(ea.raw[idx])
+        got = formats.registers_read(name, len(sig.arg_bytes), f.as_long() if z3.is_bv_value(f) else None,
+                                     self.inputs.rodata_value)
+        if got is None or i < got[0]:
+            return False
+        if not x.eq(y):
+            t = ea.target.as_long()
+            self.twins.append(Twin("varargs", f"call {k} (to {name} at {t:#x}): {self.arch.arg_regs[i]} is not "
+                                   f"compared (its format string {got[1][:80]!r} reads {got[0]} integer argument "
+                                   "register(s) in all), so the callee is assumed not to read it as a variadic "
+                                   "argument", x != y))
+        return True
 
     def _vararg_twin(self, k: int, ea, view: Signature, i: int, x, y) -> None:
         """Argument register i of call k, past the named parameters of a variadic callee (`view`), left out by
@@ -1908,7 +1944,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     # judged by their names (noreturn.PathEnds.assumed). `facts` (every reason) is Result.noreturn_facts.
     code_facts, library = ends.assumed(ex_a.noreturn_targets | ex_b.noreturn_targets) if facts else ([], [])
 
-    differ = Differ(inputs, arch, sig, tail_rax)
+    differ = Differ(inputs, arch, sig, tail_rax, name_of=ends.name_of if ends is not None else None, apple=apple)
     disjuncts, explain, twins = [], [], []
     for pa in paths_a:
         for pb in paths_b:
