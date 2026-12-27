@@ -3,8 +3,8 @@
     uv run python examples/deobf/demo.py                    # both targets, 2,000 random runs per wrong rewrite
     uv run python examples/deobf/demo.py --runs 500 --target x86_64-elf
 
-We scrambled five small functions by hand (source/obfuscated.c; examples/deobf/README.md). One Claude run that never
-saw that source wrote C for them from the stripped binary (source/claude-<name>.c: below a header comment, the C
+We scrambled five small functions by hand (source/obfuscated.c; examples/deobf/README.md). One Claude run, told never to
+read that source, wrote C for them from the stripped binary (source/claude-<name>.c: below a header comment, the C
 exactly as that run submitted it).
 For four of them, and each target, this builds the original from source/obfuscated.c the way examples/generate.py does
 and runs:
@@ -136,6 +136,9 @@ def run_case(name: str, target: str, runs: int, images, work: Path) -> dict:
               f"compiles to {out['claude_bytes']}")
     con.print(f"    Claude's C ... [bold green]{pipeline.verdict_text(rep)}[/bold green]   "
               f"(proof {prove_s:.1f} s, whole check {total:.1f} s)")
+    if name == "clamp_i32":
+        con.print("      (before the G18 fix, DrDoom wrongly rejected this correct C on the stripped binary, in the "
+                  "blind run; README)")
     fz = rep.fuzz or {}
     answer = z3_cli(Path(rep.certificate)) if rep.certificate else None
     out.update(cross_check=f"{fz.get('conclusive')}/{fz.get('runs')}", z3=answer)
@@ -175,8 +178,8 @@ def main() -> int:
         con.print("arm64 Mach-O needs macOS (Xcode's SDK); running x86-64 only")
         targets = [t for t in targets if t != "aarch64-macho"]
 
-    con.print("[bold]examples/deobf[/bold]: small functions we scrambled by hand. A Claude run that never saw the "
-              "source wrote\nreadable C for them from the stripped binary; DrDoom checks that C, and a believable "
+    con.print("[bold]examples/deobf[/bold]: small functions we scrambled by hand. A Claude run told not to read "
+              "the source wrote\nreadable C for them from the stripped binary; DrDoom checks that C, and a believable "
               "wrong rewrite of each.")
     work = Path(tempfile.mkdtemp(prefix="drdoom-deobf-"))
     os.environ["DRDOOM_HOME"] = str(work / "home")
