@@ -325,6 +325,7 @@ z3 (`uvx --from z3-solver z3 ...`, or `uv run z3 ...` in a checkout). Details:
 | [`clamp-counterexample`](examples/clamp-counterexample/) (x86-64) | Does `<=` in place of `<` change anything? | COUNTEREXAMPLE | `z3 examples/clamp-counterexample/clamp.query.smt2` prints `sat` |
 | [`backdoor`](examples/backdoor/) (x86-64, arm64) | Does a binary match its published source? (We planted a master password in one build.) | PROVEN for the honest build; COUNTEREXAMPLE for the other, and the input is the password | `z3 examples/backdoor/shipped-x86_64/check_token.query.smt2` prints `sat` |
 | [`patchdiff`](examples/patchdiff/) (x86-64, arm64) | Which functions did a security fix change? (cJSON 1.7.17's source against 1.7.18's machine code; the fix is for CVE-2024-31755.) | PROVEN for three unchanged functions; COUNTEREXAMPLE for `cJSON_SetValuestring`, and the input is `valuestring = NULL`, the case the fix is about | `z3 examples/patchdiff/x86_64/cJSON_SetValuestring/cJSON_SetValuestring.query.smt2` prints `sat` |
+| [`deobf`](examples/deobf/) (x86-64) | Is a short, readable rewrite equal to a scrambled function? (We scrambled four functions by hand; a Claude run that never saw the source wrote the C.) | PROVEN for Claude's C; COUNTEREXAMPLE for a believable wrong rewrite of each, including one 2,000 random test runs miss | `z3 examples/deobf/add_or_magic-wrong-x86_64/add_or_magic.query.smt2` prints `sat` |
 
 ## Benchmarks
 
