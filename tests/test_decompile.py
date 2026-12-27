@@ -216,3 +216,37 @@ def test_a_real_decompile_leaves_the_users_ghidra_settings_alone(tmp_path):
         assert str(projects) not in p.read_text(errors="replace"), p
     for p in user_dir.glob("*/application.log"):
         assert str(tmp_path) not in p.read_text(errors="replace")[-200_000:], p
+
+
+SHORT_STRINGS_C = r'''
+__attribute__((noinline)) int show(const char *fmt, const char *x) { return fmt[0] + x[0]; }
+int report(const char *x) { return show("%s", x); }
+const char *pick(int p) { return p == 1 ? "Kitty graphics" : p == 2 ? "iTerm2 inline images" : "none"; }
+const char *escaped(int p) { return p ? "a\n\"b\"" : "ok"; }
+'''
+
+
+def test_c_literal_writes_ghidras_escapes():
+    assert dc._c_literal("%s") == '"%s"'
+    assert dc._c_literal('a\n"b"\\') == '"a\\n\\"b\\"\\\\"'
+
+
+@needs_ghidra
+def test_short_strings_the_c_shows_are_listed(tmp_path):
+    """Coverage gap G25 (fresh-code pilot): strings shorter than Ghidra's string search ("%s", "none") are
+    left undefined, so they were missing from data_refs and the C could not name them."""
+    src = tmp_path / "short.c"
+    src.write_text(SHORT_STRINGS_C)
+    orig = build.build_original(src, X86_64, tmp_path / "short.elf", "elf")
+    stripped = build.strip(orig, tmp_path / "stripped-short.elf")
+    funcs = dc.analyze(stripped, GHIDRA, project_dir=tmp_path / "proj")
+    img = binfmt.load(orig)
+    found = {}
+    for name in ("report", "pick", "escaped"):
+        f = funcs[img.symbols[name]]
+        found[name] = {s for _, s in f.strings}
+        listed = {a for a, _, _ in f.data_refs}
+        assert {a for a, _ in f.strings} <= listed, (name, f.strings, f.data_refs)
+    assert "%s" in found["report"]
+    assert {"none", "Kitty graphics", "iTerm2 inline images"} <= found["pick"]
+    assert {"ok", 'a\n"b"'} <= found["escaped"]
