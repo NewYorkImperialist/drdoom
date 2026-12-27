@@ -319,3 +319,10 @@ def test_a_stop_signal_to_a_limited_submit_stops_its_check_and_says_so(tmp_path,
     assert rec["record_status"] == pr.REC_SIGNAL and rec["signal"] == "SIGTERM" and not rec["counted"]
     assert capsys.readouterr().out.startswith("STOPPED: this check was stopped (SIGTERM)")
     assert run.load_state()["claims"]["0x20"]["counted"] == 0
+
+
+def test_report_labels_say_which_stratum_and_binary_a_run_is():
+    """The fresh-code pilot's rows said "legacy" and "zlib" (hard-coded); fresh and legacy must be told apart."""
+    assert pr.run_labels({"corpus": "zlib"}) == ("legacy", "zlib")
+    assert pr.run_labels({"corpus": "rd11-fresh (dev split)"}) == ("fresh", "rd11-fresh-dev-split")
+    assert pr.run_labels({"corpus": "x", "stratum": "fresh", "binary_label": "h3c"}) == ("fresh", "h3c")
