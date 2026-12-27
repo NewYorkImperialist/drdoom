@@ -1,4 +1,5 @@
 {
+ "tests/test_a6_launder_more.py": 40,
  "tests/test_a6_wraparound.py": 124,
  "tests/test_apple_abi.py": 217,
  "tests/test_binfmt_elf.py": 197,
@@ -15,6 +16,7 @@
  "tests/test_indirect_calls.py": 213,
  "tests/test_ipra.py": 154,
  "tests/test_lint_header.py": 60,
+ "tests/test_listed_entries.py": 23,
  "tests/test_loops.py": 422,
  "tests/test_main_review5.py": 69,
  "tests/test_mcp_ux.py": 225,
