@@ -144,6 +144,9 @@ def _bv_range(e: z3.ExprRef, memo: dict, budget: list) -> tuple[int, int]:
 CONCRETE_TRIPS = 257
 
 
+_byte_misses = 0                # Memory.byte lookups not in a cache (how often the budget is looked at)
+
+
 class OutOfTime(Unsupported):
     """The check's time budget (checkbudget.Clock), or the slice of it this pass had, ran out during an executor
     run (G17). An Unsupported, so every caller treats it as a refusal; equiv's rung search stops at the bound
@@ -702,6 +705,12 @@ class Memory:
         hit = self._bytes.get(a.get_id())    # a Memory never changes: same address, same byte
         if hit is not None:
             return hit[1]
+        global _byte_misses
+        _byte_misses += 1
+        if not _byte_misses & 255 and checkbudget.current().expired():
+            # One load through a long chain of symbolic stores can take minutes (the fresh pilot's st_scan_dir
+            # ran an hour past its budget inside one): the executor's own check every 64 steps is too coarse.
+            raise OutOfTime(checkbudget.current().text())
         concrete = a.as_long() if z3.is_bv_value(a) else None
         base, off = _split(a)
         # Store-chain lookup: nest Ifs oldest -> newest so the newest store is outermost. Two addresses
@@ -2095,6 +2104,10 @@ class Executor:
         if optional and self.feasible_units >= FEASIBLE_TOTAL_RLIMIT:
             self.feasible_capped = True
             return True
+        if checkbudget.current().expired():
+            # This run's solver was given its work budget before the budget ran out, and z3 neither counts nor
+            # stops for the time it takes to take in a large path condition.
+            raise OutOfTime(checkbudget.current().text())
         s = self._path_solver()
         s.push()
         s.add(*st.cond, extra)

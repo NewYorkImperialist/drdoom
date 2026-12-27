@@ -1737,6 +1737,10 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
             res = Result(UNKNOWN, f"the proof's side checks were not finished: {text}", paths=res.paths,
                          seconds=res.seconds, smt2=res.smt2, backstop=res.backstop, budget_note=text)
         return res
+    except OutOfTime as e:
+        # Out of time outside a pass that handles it (a memory read while comparing the two versions' paths).
+        text = str(e) or checkbudget.current().text()
+        return Result(UNKNOWN, text, seconds=0.0, budget_note=text)
     except z3.Z3Exception:
         # The budget's interrupt reached a solver push, pop or model between solver calls (z3 raises "canceled"
         # there instead of answering unknown): the check is out of time, not broken.

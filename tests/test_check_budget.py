@@ -273,3 +273,36 @@ def test_a_z3_error_with_time_left_is_not_hidden(orig, monkeypatch):
     with checkbudget.active(Clock(3600.0)):
         with pytest.raises(z3.Z3Exception):
             pair.prove()
+
+
+def test_memory_reads_look_at_the_budget():
+    """One load through a long chain of symbolic stores can outlast the budget by an hour (the fresh pilot's
+    st_scan_dir): Memory.byte itself stops once the budget has run out, not only the executor every 64 steps."""
+    import z3
+    from drdoom.arch import X86_64
+    inputs = symex.Inputs(X86_64, [])
+    mem = symex.Memory(inputs)
+    p = z3.BitVec("p", 64)
+    for i in range(8):
+        mem = mem.store(p + i, z3.BitVec(f"v{i}", 8), 1)
+    with checkbudget.active(spent()):
+        with pytest.raises(symex.OutOfTime):
+            for i in range(600):
+                mem.byte(z3.BitVec(f"q{i}", 64))
+    for i in range(600):                # with time left nothing stops
+        mem.byte(z3.BitVec(f"r{i}", 64))
+
+
+def test_branch_feasibility_checks_look_at_the_budget(orig, monkeypatch):
+    pair = _pair(orig, "str_len", STR_LEN, S(8, [8]), {}, [])
+    real, calls = symex.Executor._feasible, []
+
+    def late(self, *a, **k):
+        calls.append(1)
+        expire(checkbudget.current())
+        return real(self, *a, **k)
+    monkeypatch.setattr(symex.Executor, "_feasible", late)
+    with checkbudget.active(Clock(3600.0)):
+        r = pair.prove()
+    assert calls, "the loop has branches to check"
+    assert r.verdict == UNKNOWN and "time budget" in r.reason, (r.verdict, r.reason)
