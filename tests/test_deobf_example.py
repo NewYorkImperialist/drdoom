@@ -60,7 +60,7 @@ def test_claudes_opaque_c_lists_exactly_the_four_values():
 
 
 def test_the_blind_run_records():
-    # What the README says the blind run gave: four PROVEN, a false COUNTEREXAMPLE for the clamp (G18), TESTED for
+    # What the README says the blind run gave: three PROVEN, a false COUNTEREXAMPLE for the clamp (G18), TESTED for
     # the hidden multiply.
     got = {e: record(e)["verdict"] for e in ("0x201180", "0x2011a0", "0x2011e0", "0x201250", "0x201290")}
     assert got == {"0x201180": "PROVEN", "0x2011a0": "PROVEN", "0x2011e0": "COUNTEREXAMPLE", "0x201250": "PROVEN",
