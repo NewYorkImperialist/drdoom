@@ -274,7 +274,9 @@ Relaxations (only with a label: Result.relaxed names them, the certificate heade
       format string or a count, decide that at run time, and no signature bounds it). Likewise (x86-64) XMM i at
       a variadic call where AL <= i. And (not on Apple arm64) at a call to a printf-family function by name whose
       format string the original passes as a constant in read-only data: every integer argument register past
-      what that format's conversions read, whatever the original left there (drdoom/formats.py, G26).
+      what that format's conversions read, whatever the original left there (drdoom/formats.py, G26); and at a
+      call by name to a C library function whose variadic part has a fixed most (open, openat, fcntl, ioctl,
+      sem_open, mq_open: formats.FIXED_VARARGS), every integer argument register past that most.
   "result": a direct callee's result register is taken to hold its result after the call, and the versions held
       different values there before it (A10).
   "fargs": at a call, a vector argument register the callee's signature declares no float or double in (or,
@@ -953,19 +955,21 @@ class Differ:
                 or i >= len(self.arch.arg_regs) or not z3.is_bv_value(ea.target):
             return False
         name = self.name_of(ea.target.as_long())
-        idx = formats.PRINTF_FORMAT.get(name.split("@")[0]) if name else None
-        if idx is None or idx >= len(sig.arg_bytes) or idx >= len(ea.raw):
+        if not name:
             return False
-        f = z3.simplify(ea.raw[idx])
-        got = formats.registers_read(name, len(sig.arg_bytes), f.as_long() if z3.is_bv_value(f) else None,
-                                     self.inputs.rodata_value)
+
+        def arg(j: int) -> int | None:
+            if j >= len(ea.raw):
+                return None
+            f = z3.simplify(ea.raw[j])
+            return f.as_long() if z3.is_bv_value(f) else None
+        got = formats.call_reads(name, len(sig.arg_bytes), arg, self.inputs.rodata_value)
         if got is None or i < got[0]:
             return False
         if not x.eq(y):
             t = ea.target.as_long()
             self.twins.append(Twin("varargs", f"call {k} (to {name} at {t:#x}): {self.arch.arg_regs[i]} is not "
-                                   f"compared (its format string {got[1][:80]!r} reads {got[0]} integer argument "
-                                   "register(s) in all), so the callee is assumed not to read it as a variadic "
+                                   f"compared ({got[1]}), so the callee is assumed not to read it as a variadic "
                                    "argument", x != y))
         return True
 

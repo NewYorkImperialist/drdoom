@@ -1006,10 +1006,10 @@ class Pair:
                 or sig.has_float or sig.sret:
             return None
         name = self.ends.name_of(address)
-        idx = formats.PRINTF_FORMAT.get(name.split("@")[0]) if name else None
-        if idx is None or idx >= len(sig.arg_bytes) or idx >= len(regs):
+        if not name:
             return None
-        got = formats.registers_read(name, len(sig.arg_bytes), regs[idx], self._ro_byte)
+        got = formats.call_reads(name, len(sig.arg_bytes), lambda j: regs[j] if j < len(regs) else None,
+                                 self._ro_byte)
         return got[0] if got is not None else None
 
     def _ro_byte(self, addr: int) -> int | None:

@@ -7,6 +7,9 @@ registers past those hold nothing it reads, whatever the original left there (eq
 them out with the label "varargs", whose assumption already states that variadic callees read no more
 variadic arguments than the original passes them).
 
+C library functions whose variadic part has a fixed most (open's mode, fcntl's and ioctl's one argument:
+FIXED_VARARGS) are treated the same way, without a format (call_reads).
+
 Only formats read with certainty count: a positional argument (`%1$d`), a conversion this module does not know,
 an unterminated string, or a callee name not in PRINTF_FORMAT gives None, and every register stays compared.
 Floating-point conversions read vector registers (or, for long double on x86-64, the stack), never an integer
@@ -103,3 +106,34 @@ def registers_read(name: str, named: int, fmt_addr: int | None, byte_at: Callabl
         return None
     n = integer_args(fmt)
     return None if n is None else (named + n, fmt)
+
+
+# Variadic C library functions whose variadic part has a fixed most: callee name -> integer argument registers
+# read at most, named parameters included, as the C library defines them (not as the recovered C declares
+# them, so a declaration with fewer named parameters can't leave one out). open/openat read the mode only with
+# O_CREAT or O_TMPFILE, fcntl and ioctl one argument for some commands, sem_open/mq_open the mode and a value or
+# attributes only with O_CREAT.
+FIXED_VARARGS = {
+    "open": 3, "open64": 3, "openat": 4, "openat64": 4, "fcntl": 3, "fcntl64": 3, "ioctl": 3,
+    "sem_open": 4, "mq_open": 4,
+}
+
+
+def call_reads(name: str, named: int, arg: Callable[[int], int | None], byte_at: Callable[[int], int | None]
+               ) -> tuple[int, str] | None:
+    """(how many integer argument registers a call to the variadic C library function `name` reads, why) when
+    that is certain: a FIXED_VARARGS function, or a printf-family one whose format is a constant string in
+    read-only data (registers_read); None otherwise. named: the parameters the call's signature names; arg(i):
+    argument i's value at the call when constant, else None."""
+    base = name.split("@")[0]       # an ELF import may carry its symbol version
+    most = FIXED_VARARGS.get(base)
+    if most is not None:
+        n = max(most, named)
+        return n, f"{base} reads at most {n} integer argument register(s) in all"
+    idx = PRINTF_FORMAT.get(base)
+    if idx is None or idx >= named:
+        return None
+    got = registers_read(name, named, arg(idx), byte_at)
+    if got is None:
+        return None
+    return got[0], f"its format string {got[1][:80]!r} reads {got[0]} integer argument register(s) in all"

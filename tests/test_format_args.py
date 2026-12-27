@@ -89,3 +89,52 @@ def test_registers_read():
     assert formats.registers_read("snprintf", 2, 0x1000, data.get) is None      # format past the named ones
     assert formats.registers_read("snprintf", 3, None, data.get) is None        # not a constant
     assert formats.registers_read("snprintf", 3, 0x1001, {0x1001: 0x41}.get) is None   # not terminated
+
+
+# ------------------------------------------------------------------- fixed-most variadic functions (open, ...)
+
+OPEN = S(4, [8, 4], variadic=True)
+G = S(4, [8, 8])
+
+
+def open_src(reg: str) -> str:
+    """g(p, x): open(p, 0) with x + 7 in `reg` (a value it computed, kept in EBX and returned)."""
+    low = {"rcx": "ecx", "rdx": "edx"}[reg]
+    return ("__attribute__((noinline)) int open(const char *p, int flags, ...) { return p[0] + flags; }\n"
+            "__attribute__((naked)) int g(const char *p, long x) { __asm__(\n"
+            f"  \".intel_syntax noprefix\\n push rbx\\n lea {reg}, [rsi + 7]\\n mov ebx, {low}\\n"
+            " xor esi, esi\\n xor eax, eax\\n call open\\n mov eax, ebx\\n pop rbx\\n ret\\n"
+            " .att_syntax\\n\"); }\n")
+
+
+def prove_g(reg: str, decl: str = "int open(const char *p, int flags, ...);\n"):
+    img = original(open_src(reg), "x86_64-elf")
+    return prove_and_replay(img, "g", decl + "int g(const char *p, long x) { open(p, 0); return (int)(x + 7); }\n",
+                            G, {img.symbols["open"]: OPEN}, ["open"], fuzz=100)
+
+
+def test_a_register_past_what_open_can_read_is_not_compared():
+    """The fresh pilot's tensor_read_data again: its first call is open(path, O_RDONLY), with what the original
+    computed left in RCX. open reads at most a mode past its two named parameters."""
+    r, replay_diffs, fuzz_fail = prove_g("rcx")
+    assert r.verdict == PROVEN and r.relaxed == [VARARGS], (r.verdict, r.reason, r.relaxed)
+    assert any("open reads at most 3 integer argument register(s)" in d for d in r.relaxed_detail), r.relaxed_detail
+    assert not replay_diffs and not fuzz_fail, (replay_diffs, fuzz_fail)
+
+
+def test_opens_mode_register_is_still_compared():
+    r, replay_diffs, _ = prove_g("rdx")
+    assert r.verdict == COUNTEREXAMPLE and "call 0 argument 2" in r.reason, (r.verdict, r.reason)
+    assert replay_diffs, "the counterexample must replay"
+
+
+def test_call_reads():
+    data = {0x1000 + i: b for i, b in enumerate(b"x=%d\0")}
+    arg = {2: 0x1000}.get
+    assert formats.call_reads("snprintf", 3, arg, data.get)[0] == 4
+    assert formats.call_reads("open", 2, arg, data.get)[0] == 3
+    assert formats.call_reads("open@GLIBC_2.2.5", 2, arg, data.get)[0] == 3
+    assert formats.call_reads("open", 1, arg, data.get)[0] == 3       # the library's count, not the declaration's
+    assert formats.call_reads("openat", 3, arg, data.get)[0] == 4
+    assert formats.call_reads("prctl", 1, arg, data.get) is None     # reads as many as its option says
+    assert formats.call_reads("logv", 3, arg, data.get) is None
