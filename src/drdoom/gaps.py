@@ -39,7 +39,9 @@ class Gap:
 
 def exec_sections(path: Path) -> list[tuple[int, int]]:
     """[start, end) of every section that holds instructions (ELF SHF_EXECINSTR, Mach-O instruction
-    sections), from the file's own section table."""
+    sections), from the file's own section table. An ELF file with no section table (`llvm-objcopy
+    --strip-sections`, sstrip) gives its executable PT_LOAD segments instead, so code no function covers is still
+    reported."""
     import lief
     b = lief.parse(str(path))
     out: list[tuple[int, int]] = []
@@ -47,6 +49,11 @@ def exec_sections(path: Path) -> list[tuple[int, int]]:
         for s in b.sections:
             if s.has(lief.ELF.Section.FLAGS.EXECINSTR) and s.type != lief.ELF.Section.TYPE.NOBITS and s.size:
                 out.append((s.virtual_address, s.virtual_address + s.size))
+        if not any(s.type != lief.ELF.Section.TYPE.SHT_NULL_ for s in b.sections):
+            for seg in b.segments:
+                if seg.type == lief.ELF.Segment.TYPE.LOAD and seg.has(lief.ELF.Segment.FLAGS.X) \
+                        and seg.physical_size:
+                    out.append((seg.virtual_address, seg.virtual_address + seg.physical_size))
     elif isinstance(b, lief.MachO.Binary):
         instr = (lief.MachO.Section.FLAGS.PURE_INSTRUCTIONS, lief.MachO.Section.FLAGS.SOME_INSTRUCTIONS)
         for s in b.sections:

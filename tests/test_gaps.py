@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import subprocess
+
 import pytest
 
-from drdoom import gaps, mcp_server
+from drdoom import build, gaps, mcp_server
 from tests.fakes import fake_analyze
 from tests.helpers import original
 from tests.test_mcp import call
@@ -92,3 +94,19 @@ def test_open_reports_functions_ghidra_did_not_list_as_unlisted_code(x86, tmp_pa
     assert hit and hit[0]["size"] == int(hit[0]["end"], 16) - int(hit[0]["start"], 16)
     assert "of unlisted code" in opened.structured_content["message"]
     assert f"{hit[0]['start']}-{hit[0]['end']}: unlisted code" in opened.structured_content["message"]
+
+
+def test_an_elf_without_a_section_table_reports_its_executable_segments(x86, tmp_path):
+    # llvm-objcopy --strip-sections drops the section table. The gap report then had no code range at all, so
+    # drdoom_open said nothing about code no function covers (G19). lld puts .text alone in its R+X segment.
+    bare = tmp_path / "no-sections.elf"
+    subprocess.run([build.tool("llvm-objcopy"), "--strip-sections", str(x86.path), str(bare)], check=True)
+    assert gaps.exec_sections(bare) == gaps.exec_sections(x86.path) != []
+    store = mcp_server.Store(analyze=fake_analyze(x86, ALL), options=FAST, out_root=tmp_path)
+
+    async def steps(c):
+        return await c.call_tool("drdoom_open", {"binary": str(bare), "out_dir": "o"})
+    opened = call(mcp_server.create_server(store), steps)
+    pow2 = x86.functions["is_pow2"].addr
+    assert any(int(r["start"], 16) <= pow2 < int(r["end"], 16) for r in opened.structured_content["gaps"])
+    assert "of unlisted code" in opened.structured_content["message"]
