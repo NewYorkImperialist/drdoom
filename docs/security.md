@@ -25,7 +25,8 @@ DrDoom reads untrusted binaries and compiles C written by a language model, so:
   spelled, existence probes, `/dev/stdin`, a FIFO, devices and home-directory files all fail with
   the text checks switched off). On Linux it adds attacks from inside the sandbox (reading `/proc`,
   SSH keys, writing outside the work folder, the network, signalling DrDoom). Both Linux sandboxes
-  passed it on Ubuntu 24.04 (`spike/rd16/LINUX-E2E.md`, `spike/linux-e2e2/REPORT.md`); on macOS the
+  passed it in a Linux VM without AppArmor (`spike/rd16/LINUX-E2E.md`), and DrDoom ran end to end
+  under both on Ubuntu 24.04 (`spike/linux-e2e2/REPORT.md`); on macOS the
   Linux-only tests skip themselves. The tools also run with no stdin,
   a time limit and file-size limits, in a process group that is killed when the tool exits or
   times out, and a watchdog kills a tool whose memory passes 4 GiB (macOS ignores memory

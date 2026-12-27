@@ -45,11 +45,12 @@ The plugin also shows these while a function isn't done:
 | **COUNTEREXAMPLE**, **BUILD ERROR**, **REJECTED** | The last attempt failed in that way; fix the C from the feedback and submit again (at most 4 attempts per function in a session). |
 | **BLOCKED (a callee is not listed)** | The machine code calls an address that DrDoom's callee list doesn't include, so no C can pass yet. Not a problem with the C. |
 | **FAILED**, **PROVER_BUG** | As in the table above: a DrDoom problem, not a problem with the C. |
-| **SETUP_ERROR** | This machine can't do the check (no compiler sandbox, no clang, Ghidra or Java missing). Not counted against the C and not counted as an attempt; the message names the fix. |
+| **STALE (was …)** | The function was done, but a callee it calls has since been proven under another name or prototype; submit its C again. |
+| **SETUP_ERROR** | Not a status of its own: the `verdict` of a `drdoom_prove` result when this machine can't compile (no compiler sandbox, no clang). The function keeps its status, nothing is counted against the C or as an attempt, and the message names the fix. A missing Ghidra or Java stops `drdoom_open` with a SETUP ERROR instead. |
 
 `report.json` and the plugin's result also carry the prover's own answer, `prover.verdict`. Besides
 PROVEN, BOUNDED, COUNTEREXAMPLE and UNKNOWN it can be UNSUPPORTED (the function uses something the prover
-doesn't model, such as floating-point values in its prototype) or LOOP (the code loops and the loop bound
+doesn't model, such as a `long double` or vector value in its prototype) or LOOP (the code loops and the loop bound
 was set to 0). In both cases the function goes on to random testing and ends as TESTED or UNKNOWN.
 
 ## How BOUNDED works
