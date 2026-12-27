@@ -2147,6 +2147,8 @@ def _prove_result(s: Session, e: int, rep: FunctionReport, check: pipeline.Check
         "verdict": rep.verdict if check.done else _LABEL_OF_KIND.get(check.kind, "FAILED"),
         "status": st.status, "detail": rep.detail, "prover": rep.prover,
         "signature": rep.signature, "fuzz": rep.fuzz}
+    if rep.budget is not None:
+        data["budget"] = rep.budget     # G17: CPU seconds the check had, spent, and the pass it ran out in
     if check.done:
         # Only report.json needs the widths and the prover's path count and time once a function is done.
         del data["signature"]

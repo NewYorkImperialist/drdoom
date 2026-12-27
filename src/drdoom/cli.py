@@ -273,10 +273,13 @@ def _check_credentials(out: Output) -> None:
 @click.option("--max-functions", "max_functions", type=click.IntRange(min=0), metavar="N",
               help="Refuse to start when more than N functions would be proved (default 200; 0 = no "
                    "limit). Each function can take up to 4 API calls.")
+@click.option("--check-budget", "check_budget", type=click.FloatRange(min=0), metavar="SECONDS",
+              help="CPU seconds for checking one answer (proving and random testing together); 0 = no limit. "
+                   "Default 900, or $DRDOOM_CHECK_BUDGET.")
 @click.pass_context
 def prove(ctx: click.Context, binary: Path, functions: tuple[str, ...],
           out_dir: Path | None, model: str | None, loop_bound: int | None,
-          max_functions: int | None) -> None:
+          max_functions: int | None, check_budget: float | None) -> None:
     """Recover C for BINARY and prove each function equivalent (needs Claude API credentials)."""
     from drdoom import binfmt, pipeline
 
@@ -288,6 +291,8 @@ def prove(ctx: click.Context, binary: Path, functions: tuple[str, ...],
         options.loop_bound = loop_bound
     if max_functions is not None:
         options.max_functions = max_functions
+    if check_budget is not None:
+        options.check_budget_s = check_budget or None
     from drdoom.outdir import OutDir, OutputError
     out_dir = OutDir.trusted(out_dir) if out_dir else _default_out_dir(binary)
     out.run_header(str(binary), str(out_dir), model)

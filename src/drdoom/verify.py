@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 
 import pypcode
 
-from drdoom import abi_facts, binfmt, build, contract, decode_check, equiv, noreturn, placement, replay, symex
+from drdoom import abi_facts, binfmt, build, checkbudget, contract, decode_check, equiv, noreturn, placement, replay, symex
 from drdoom.arch import Arch
 from drdoom.scribe import shown_name
 from drdoom.symex import UNKNOWN_DEPTH, Signature, apple_stack_args_differ, noreturn_jump_leftovers
@@ -96,6 +96,9 @@ class FuzzReport:
     # not run) just the same, so the verdict rests on A17 and its label comes last in `assumes` (red team cert-3
     # T1: TESTED with no label for a target that reads a register its jumper left).
     tail_assumed: list[str] = field(default_factory=list)
+    # G17: the runs planned, when the check's time budget stopped random testing before all of them ran (0: it
+    # did not). The runs made still count; a run the budget cut in the middle is inconclusive, never a difference.
+    planned: int = 0
 
     @property
     def ok(self) -> bool:
@@ -133,6 +136,8 @@ class FuzzReport:
             d["relaxed"] = list(self.relaxed)
         if self.tail_assumed:
             d["tail_assumed"] = list(self.tail_assumed)
+        if self.planned:
+            d["planned"] = self.planned
         if self.skipped or self.relaxed or self.tail_assumed:
             d["assumes"] = list(self.assumes)
         return d
@@ -254,6 +259,7 @@ def float_layout(facts, arch: Arch, pinned: dict[str, int], reasons=()) -> repla
 RECURSIVE_STEPS = 3_000
 RECURSIVE_CALLS = 64
 LIMIT_RECURSION = "recursion deeper than the emulator runs it"
+LIMIT_BUDGET = "the check's time budget ran out before the slower version's longer run"
 RETRY_STEPS = 64 * 200_000      # steps for the slower version when only one returned in the normal budget
 # The retry of a recursive version when the other returned. Its hooked calls stay capped (each copies the
 # stack the function owns, which grows with the depth), less tightly than in the first run.
@@ -640,7 +646,8 @@ class Pair:
                           for ln in frame["lines"]]
             hit = (out, kept, tuple(dict.fromkeys(lines)))
             self._borrow_uncached = frame["cond"]
-            if not frame["cond"]:
+            # G17: an answer the check's time budget cut short is not kept for later checks, which may have more.
+            if not frame["cond"] and not checkbudget.current().expired():
                 _BORROW_CACHE[key] = hit
         out, kept, lines = hit
         if kept:
@@ -965,7 +972,12 @@ class Pair:
         # may never terminate, or recurse until the stack overflows). A version that doesn't call itself
         # gets main's budget and call limit, as in a pair with no recursion: the recursive caps would
         # report a correct loop that makes more than RECURSIVE_CALLS calls.
-        if ra.out_of_steps != rb.out_of_steps and (ra.error is None or rb.error is None):
+        if ra.out_of_steps != rb.out_of_steps and (ra.error is None or rb.error is None) \
+                and checkbudget.current().whole_expired():
+            # G17: no time left for the slow version's longer run: this run says nothing (never a difference).
+            for r in (ra, rb):
+                r.emulator_limit, r.limit_kind = LIMIT_BUDGET, LIMIT_BUDGET
+        elif ra.out_of_steps != rb.out_of_steps and (ra.error is None or rb.error is None):
             mine = self.recursive[0 if ra.out_of_steps else 1]
             budget = dict(kw, max_insns=RECURSIVE_RETRY_STEPS, max_calls=RECURSIVE_RETRY_CALLS) if mine \
                 else dict(kw, max_insns=RETRY_STEPS, max_calls=None)
@@ -1172,7 +1184,11 @@ class Pair:
         als: dict[int, set[int]] = {}
         dropped: dict[int, str] = {}
         i, total = 0, runs
+        clock = checkbudget.current()
         while True:
+            if clock.whole_expired():
+                rep.planned = total         # G17: the runs made so far are what the verdict rests on
+                break
             if i == runs and total == runs and self._small_may_help(rep):
                 total = runs + int(runs * SMALL_RETRY_SHARE)
             if i >= total or (i > runs and rep.conclusive >= MIN_CONCLUSIVE):

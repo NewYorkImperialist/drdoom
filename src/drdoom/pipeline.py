@@ -43,7 +43,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
-from drdoom import abi_facts, binfmt, build, contract, cproto, decode_check, equiv, noreturn, outdir, placement, replay, retuse, symex, verify
+from drdoom import checkbudget, abi_facts, binfmt, build, contract, cproto, decode_check, equiv, noreturn, outdir, placement, replay, retuse, symex, verify
 from drdoom import decompile as _decompile
 from drdoom import gaps as _gaps
 from drdoom import scribe as _scribe
@@ -94,6 +94,9 @@ class Options:
     fuzz_tested: int = 500            # random runs of differential testing when there is no proof
     loop_bound: int = equiv.DEFAULT_LOOP_BOUND   # K for BOUNDED proofs of loops (0: loop-free only)
     max_functions: int = 200          # a CLI run refuses more (each can take 4 API calls); 0 = no limit
+    # G17: CPU seconds for one check (prove and random testing together; checkbudget). None: no limit. The default
+    # comes from $DRDOOM_CHECK_BUDGET, else checkbudget.DEFAULT_S.
+    check_budget_s: float | None = field(default_factory=checkbudget.budget_from_env)
 
 
 @dataclass
@@ -134,6 +137,7 @@ class FunctionReport:
     notes: str = ""
     abi: dict | None = None           # ABI facts of the C: the function and every call, indirect ones too
     rounds: list[Round] = field(default_factory=list)
+    budget: dict | None = None        # G17: the last check's time budget (checkbudget.Clock.summary)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -556,6 +560,8 @@ def _prover_dict(res: equiv.Result) -> dict:
          "seconds": round(res.seconds, 3)}
     if res.bound is not None:
         d["bound"] = res.bound
+    if res.budget_note:
+        d["budget"] = res.budget_note
     return d
 
 
@@ -1153,8 +1159,8 @@ def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Rec
         if r.verdict in (equiv.PROVEN, equiv.BOUNDED):
             # Drop what the proof turns out not to need, so the label names only real assumptions.
             for c in sorted(relaxed):
-                if len(relaxed) == 1:
-                    break
+                if len(relaxed) == 1 or checkbudget.current().expired():
+                    break               # G17: a label naming one assumption too many is the safe side
                 p2, r2 = attempt(relaxed - {c})
                 if r2.verdict == r.verdict:
                     relaxed, p, r = relaxed - {c}, p2, r2
@@ -1452,6 +1458,31 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
                     result: ScribeResult, code: bytes, callee_sigs: dict[int, Signature],
                     event: Callable[[str], Any] = lambda _e: None, original_prototype: str = "",
                     phase: Callable[[str], Any] = lambda _p: None) -> Check:
+    """_check_candidate within one time budget for the whole check (G17, checkbudget): rep.budget says what it
+    spent and whether it ran out."""
+    clock = checkbudget.Clock(ctx.options.check_budget_s)
+    with checkbudget.active(clock):
+        chk = _check_candidate(ctx, rep, rnd, request, result, code, callee_sigs, event, original_prototype, phase)
+    rep.budget = clock.summary() if clock.limit is not None else None
+    if clock.ran_out or clock.cut:
+        note = clock.text() if clock.ran_out else f"{', '.join(clock.cut)} stopped to keep time for the rest " \
+            f"of the check ({checkbudget.ENV})"
+        if rep.detail and note not in rep.detail:
+            rep.detail += f"; {note}"
+    return chk
+
+
+def test_reserve(limit: float | None) -> float:
+    """CPU seconds of a check's budget the prover may not spend: random testing's (checkbudget.TEST_SHARE)."""
+    if limit is None:
+        return 0.0
+    return max(checkbudget.TEST_SHARE * limit, min(checkbudget.MIN_TEST_S, limit / 2))
+
+
+def _check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: ScribeRequest,
+                     result: ScribeResult, code: bytes, callee_sigs: dict[int, Signature],
+                     event: Callable[[str], Any] = lambda _e: None, original_prototype: str = "",
+                     phase: Callable[[str], Any] = lambda _p: None) -> Check:
     """Lint, recompile, read the C's ABI facts from clang's IR, prove (policy U3), then replay the
     counterexample or fuzz, for one candidate `result`. Fills in `rep` (signature, abi, prover,
     counterexample, fuzz, rounds, and on success verdict, label, assumes, detail and the certificate text).
@@ -1554,7 +1585,9 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
             # watches the integer result register Ghidra names too.
             proof.pair.watch_ret = _ghidra_int_ret(original_prototype)
     else:
-        proof = prove_u3(ctx, rep, code, rec, plan, result.name)
+        clock = checkbudget.current()
+        with clock.keep(test_reserve(clock.limit), "the prover"):
+            proof = prove_u3(ctx, rep, code, rec, plan, result.name)
         if proof.res.placed:            # right only where drdoom links the C's own objects (A16): a mistake
             return _reject(rep, rnd, [proof.res.placed], "accepting the proof")
         refuted = _refuted_return_label(ctx, rep.entry, plan, proof)
@@ -1764,8 +1797,10 @@ def runs_agree_text(fz: verify.FuzzReport, cross_check: bool = False) -> str:
     conclusive (red team residuals F4: a PROVEN read "0 of 200 random runs ran to completion and agree" when every
     run was refused). cross_check (a PROVEN or BOUNDED's cross-check, where nothing else gives the reason): then
     that random testing could not cross-check it, and why."""
+    cut = f" (the check's time budget stopped random testing after {fz.runs} of {fz.planned} runs)" \
+        if fz.planned else ""
     if fz.conclusive == 0:
-        none = f"0 of {fz.runs} random runs ran to completion"
+        none = f"0 of {fz.runs} random runs ran to completion{cut}"
         if not cross_check:
             return none
         if fz.refused and fz.refused_detail:
@@ -1775,7 +1810,7 @@ def runs_agree_text(fz: verify.FuzzReport, cross_check: bool = False) -> str:
             why = inconclusive_text(fz.inconclusive).removeprefix("; the other runs said nothing: ") or "no run"
         return f"random testing could not cross-check it: {none} ({why})"
     small = f" ({fz.small} of them with small values in memory)" if fz.small else ""
-    return f"{fz.conclusive} of {fz.runs} random runs ran to completion and agree{small}"
+    return f"{fz.conclusive} of {fz.runs} random runs ran to completion and agree{small}{cut}"
 
 
 # ------------------------------------------------------------------------------------- the run

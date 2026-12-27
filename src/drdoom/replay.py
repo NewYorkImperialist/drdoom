@@ -42,6 +42,7 @@ import unicorn as uc
 from unicorn import arm64_const as A64
 from unicorn import x86_const as X86
 
+from drdoom import checkbudget
 from drdoom.arch import Arch
 from drdoom.equiv import STACK_HI, STACK_LO
 from drdoom.symex import CLOBBER, CLOBBER2, ENTRY, RESULT2, SET, Signature
@@ -83,6 +84,7 @@ MAX_ACCESS_RESTARTS = 4096
 LIMIT_TOP_PAGE = "top page of memory the emulator can't serve"
 LIMIT_HIGH = "memory above the emulator's 52-bit addresses"
 LIMIT_MAP = "emulator could not use a page it mapped"
+LIMIT_BUDGET = "the check's time budget ran out"     # G17: a run the budget stopped (inconclusive)
 LIMIT_EXCEPTION = "memory access raised a CPU exception in the emulator"
 LIMIT_FRAME = "callee views of the two frames the emulator could not match"
 # A run reached code the prover refuses to take for a callee (execute's `refused`): a fragment of a function
@@ -680,6 +682,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     # arm64: pages of a load or store at TOP_PAGE, which on_unmapped declines to map: the restart loop maps them
     # outside the emulator and runs the faulting instruction again.
     top_pending: set[int] = set()
+    clock = checkbudget.current()
 
     def on_unmapped(mu_, access, address, size, value, user):
         # An access may wrap around the top of the address space: its last byte is then on page 0.
@@ -699,6 +702,14 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                                           "can't serve")
                 else:
                     top_pending.update(pages)
+            return False
+        if clock.whole_expired():
+            # G17: the check's time budget ran out in the middle of this run (mapping a page is the slow part of a
+            # run that touches thousands of them; fetches too: a run that jumps out of the code thousands of times
+            # maps a page for each, measured on inflate_table): the run stops and says nothing, never a difference.
+            # The restart loop below does not restart a run stopped here.
+            limit(LIMIT_BUDGET, "the check's time budget ran out during this run")
+            mu_.emu_stop()
             return False
         try:
             for p in pages:
@@ -1492,7 +1503,18 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     for restart in range(MAX_FETCH_RESTARTS + MAX_ACCESS_RESTARTS + 1):
         try:
             exception[0] = None
-            mu.emu_start(start, ret_target, count=max_insns if steps_left[0] is None else max(steps_left[0], 1))
+            # G17: a run that maps no pages never reaches on_unmapped's budget test: the budget's watcher thread
+            # stops the emulator registered here (emu_stop) once the check's budget is gone. (Unicorn's own
+            # `timeout=` would do it too, but its timer thread costs a third more CPU for the whole run.)
+            if clock.limit is not None:
+                clock.emulator = mu
+            try:
+                mu.emu_start(start, ret_target, count=max_insns if steps_left[0] is None else max(steps_left[0], 1))
+            finally:
+                clock.emulator = None
+            if clock.whole_expired() and mu.reg_read(pc_id) != ret_target and run.error is None \
+                    and not run.noreturn:
+                limit(LIMIT_BUDGET, "the check's time budget ran out during this run")
             if exception[0] is not None:        # stopped by on_intr: the exception, as with no hook
                 raise uc.UcError(uc.UC_ERR_EXCEPTION)
             e = None
@@ -1500,6 +1522,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         except uc.UcError as err:
             e = err
             pc = mu.reg_read(pc_id)
+            if run.limit_kind == LIMIT_BUDGET:
+                break                           # G17: stopped by the budget (on_unmapped): no restart
             if err.errno in _UNMAPPED_ERRORS and run.error is None and restart - access_restarts < MAX_FETCH_RESTARTS \
                     and fetch_failed[0] is not None and pc != ret_target \
                     and not any(lo <= pc < hi for lo, hi in code):
@@ -1559,7 +1583,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     pc = mu.reg_read(ids["pc" if arch.name == "aarch64" else "RIP"])
     if run.error is None and pc != ret_target and not run.noreturn:
         run.error = f"did not return within {max_insns} instructions (stopped at {pc:#x})"
-        run.out_of_steps = True
+        run.out_of_steps = run.limit_kind != LIMIT_BUDGET     # a run the budget stopped did not run out of steps
     run.regs = {n: mu.reg_read(ids[n]) for n in set(arch.callee_saved) | {arch.ret_reg, arch.ret_reg2} if n in ids}
     run.flags_exit = exc_flags(arch, mu)
     run.fsegs = tuple(frozenset((m, v, tuple(ld)) for m, v, ld in fsegs.get(i, ())) for i in range(k[0] + 1)) \

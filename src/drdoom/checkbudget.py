@@ -1,0 +1,214 @@
+"""One processor-time budget per check (coverage gap G17).
+
+A check (pipeline.check_candidate: prove under policy U3, then random testing) gets `seconds` of this process's
+CPU time in all, shared by every pass: each rung of loop unrolling, the recovered C unrolled further, the main
+query and its per-pair split, the side checks, every prove_u3 pass, the tail-call target checks (borrow_ni) and
+random testing. Process CPU time, not the wall clock, so another program loading the machine does not shorten
+it (the pilot's runaways were measured on a starved machine).
+
+Running out never makes a verdict: it only turns the pass it stops into what that pass already does when its
+own limit is reached. A solver call becomes `unknown` (z3 is interrupted, or a solver made after the budget ran
+out gets a work budget of 1 unit), an executor run raises symex.OutOfTime (an Unsupported), a random-testing run
+not yet made is not made. Every caller already handles those conservatively: unknown never proves, an
+unfinished unrolling falls back to the bound below it (BOUNDED states the K it holds for), and a fuzz run that
+did not happen is not counted. So the budget can only weaken a verdict, never strengthen one.
+
+The budget is split so the cheap and likely useful passes come first and are not starved by speculative ones:
+random testing keeps a reserve (TEST_SHARE of the budget) that the prover cannot spend; inside the prover a
+higher loop bound is only explored with what is left after keeping QUERY_SHARE for the query of the bound
+already reached (Clock.slice).
+
+DRDOOM_CHECK_BUDGET: CPU seconds per check (default DEFAULT_S); 0 or "off": no limit.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import threading
+import time
+from dataclasses import dataclass, field
+
+ENV = "DRDOOM_CHECK_BUDGET"
+DEFAULT_S = 900.0               # CPU seconds per check
+TEST_SHARE = 0.25               # of the budget, kept for random testing
+MIN_TEST_S = 60.0               # but at least this much (when the budget allows)
+QUERY_SHARE = 0.5               # of what is left, kept for the query when a higher loop bound is explored
+POLL_S = 0.2                    # how often the watcher looks at the clock during a long solver call
+
+
+def budget_from_env(default: float = DEFAULT_S) -> float | None:
+    """CPU seconds from $DRDOOM_CHECK_BUDGET (None: no limit)."""
+    raw = os.environ.get(ENV, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("0", "off", "none", "unlimited"):
+        return None
+    try:
+        v = float(raw)
+    except ValueError:
+        raise ValueError(f"{ENV}={raw!r} is not a number of CPU seconds (or 'off')") from None
+    return None if v <= 0 else v
+
+
+@dataclass
+class Clock:
+    """The budget of one check. `limit` in CPU seconds (None: unlimited, a clock that never runs out)."""
+    limit: float | None
+    t0: float = field(default_factory=time.process_time)
+    _deadlines: list = field(default_factory=list)     # stack: [(deadline, what)], innermost last
+    ran_out: str = ""               # the pass the budget ran out in (first time), "" if it never did
+    cut: list = field(default_factory=list)            # passes a slice stopped (the check went on with less)
+    spent: dict = field(default_factory=dict)          # pass -> CPU seconds
+    emulator: object = None         # the Unicorn engine running for this check now (replay.execute), or None
+
+    def __post_init__(self):
+        self._deadlines = [(self.t0 + self.limit, "check")] if self.limit is not None else []
+
+    # -- reading
+    def used(self) -> float:
+        return time.process_time() - self.t0
+
+    def deadline(self) -> float | None:
+        return min(d for d, _ in self._deadlines) if self._deadlines else None
+
+    def left(self) -> float:
+        d = self.deadline()
+        return float("inf") if d is None else d - time.process_time()
+
+    def expired(self) -> bool:
+        d = self.deadline()
+        if d is None or time.process_time() < d:
+            return False
+        if not self.ran_out and self.whole_expired():
+            self.ran_out = self._what()
+        return True
+
+    def whole_expired(self) -> bool:
+        """The whole check's budget (not just a slice) is used up (and then `ran_out` says so: the watcher may
+        not have seen it yet when a check ends right after its deadline)."""
+        if self.limit is None or self.used() < self.limit:
+            return False
+        if not self.ran_out:
+            self.ran_out = self._what()
+        return True
+
+    def _what(self) -> str:
+        d = self.deadline()
+        return next((w for dd, w in reversed(self._deadlines) if dd == d), "check")
+
+    def text(self) -> str:
+        """Why a pass stopped, for verdict reasons."""
+        what = self.ran_out or self._what()
+        if self.whole_expired():
+            where = "" if what == "check" else f", during {what}"
+            return (f"the check's time budget ran out ({self.limit:g} CPU seconds{where}; {ENV} raises it); "
+                    "this depends on the machine's speed")
+        return (f"{what} stopped to keep time for the rest of the check (budget {self.limit:g} CPU seconds; "
+                f"{ENV} raises it)")
+
+    # -- slicing
+    @contextlib.contextmanager
+    def until(self, deadline: float, what: str):
+        """Run a pass with a deadline of its own (absolute process time), never past the enclosing one."""
+        if self.limit is None:
+            yield self
+            return
+        self._deadlines.append((deadline, what))
+        t = time.process_time()
+        try:
+            yield self
+        finally:
+            self._deadlines.pop()
+            self.spent[what] = round(self.spent.get(what, 0.0) + time.process_time() - t, 2)
+            if time.process_time() >= deadline and what not in self.cut:
+                self.cut.append(what)
+
+    def slice(self, share: float, what: str):
+        """A pass that may use `share` of what is left now."""
+        left = self.left()
+        if left == float("inf"):
+            return self.until(float("inf"), what)
+        return self.until(time.process_time() + max(0.0, left) * share, what)
+
+    def keep(self, reserve: float, what: str):
+        """A pass that may use all that is left now except `reserve` seconds."""
+        left = self.left()
+        if left == float("inf"):
+            return self.until(float("inf"), what)
+        return self.until(time.process_time() + max(0.0, left - reserve), what)
+
+    def summary(self) -> dict:
+        return {"limit_s": self.limit, "used_s": round(self.used(), 1), "ran_out": self.ran_out or None,
+                "cut": list(self.cut), "spent_s": dict(self.spent)}
+
+
+_UNLIMITED = Clock(None)
+_local = threading.local()
+
+
+def current() -> Clock:
+    return getattr(_local, "clock", None) or _UNLIMITED
+
+
+@contextlib.contextmanager
+def active(clock: Clock):
+    """Make `clock` the current check's clock on this thread (and start the watcher that interrupts z3)."""
+    prev = getattr(_local, "clock", None)
+    _local.clock = clock
+    if clock.limit is not None:
+        _Watcher.ensure()
+        _Watcher.clocks[threading.get_ident()] = clock
+    try:
+        yield clock
+    finally:
+        _Watcher.clocks.pop(threading.get_ident(), None)
+        _local.clock = prev
+        if prev is not None and prev.limit is not None:
+            _Watcher.clocks[threading.get_ident()] = prev
+
+
+def rlimit(requested: int) -> int:
+    """A solver's work budget: `requested`, or 1 unit once the current check's budget is used up (the check
+    then answers unknown at once instead of running until the watcher interrupts it)."""
+    return 1 if current().expired() else requested
+
+
+class _Watcher:
+    """Interrupts z3 (the main context) when a running check's clock passes its deadline: the solver call in
+    progress then returns unknown ("interrupted"). Process CPU time is read from this thread; z3 releases the
+    GIL while it works, so the check thread's time keeps counting."""
+    clocks: dict[int, Clock] = {}
+    _thread: threading.Thread | None = None
+    _lock = threading.Lock()
+    interrupts = 0
+
+    @classmethod
+    def ensure(cls) -> None:
+        with cls._lock:
+            if cls._thread is None or not cls._thread.is_alive():
+                cls._thread = threading.Thread(target=cls._run, name="drdoom-check-budget", daemon=True)
+                cls._thread.start()
+
+    @classmethod
+    def _run(cls) -> None:
+        import z3
+        while True:
+            time.sleep(POLL_S)
+            now = time.process_time()
+            for c in list(cls.clocks.values()):
+                d = c.deadline()
+                if d is not None and now >= d:
+                    if not c.ran_out and c.whole_expired():
+                        c.ran_out = c._what()
+                    try:
+                        z3.main_ctx().interrupt()
+                        cls.interrupts += 1
+                    except Exception:  # noqa: BLE001 - nothing running, or z3 not loaded
+                        pass
+                    mu = c.emulator
+                    if mu is not None and c.whole_expired():
+                        try:
+                            mu.emu_stop()       # replay.execute marks the run LIMIT_BUDGET (inconclusive)
+                        except Exception:  # noqa: BLE001 - the run just ended
+                            pass

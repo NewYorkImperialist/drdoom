@@ -26,7 +26,7 @@ import pypcode
 import z3
 from z3 import z3core as _z3c
 
-from drdoom import floatsem, sleigh_fixes
+from drdoom import checkbudget, floatsem, sleigh_fixes
 from drdoom.arch import Arch
 
 # With Ghidra's JVM in the process (`drdoom mcp`, `drdoom prove`), JPype runs Python's garbage collector on JVM
@@ -142,6 +142,12 @@ def _bv_range(e: z3.ExprRef, memo: dict, budget: list) -> tuple[int, int]:
 # How many times a path may enter one instruction in a loop whose trip count it already fixes (no symbolic
 # decision between two entries): past the loop bound, up to this many (Executor._goto). The step limit still holds.
 CONCRETE_TRIPS = 257
+
+
+class OutOfTime(Unsupported):
+    """The check's time budget (checkbudget.Clock), or the slice of it this pass had, ran out during an executor
+    run (G17). An Unsupported, so every caller treats it as a refusal; equiv's rung search stops at the bound
+    below instead."""
 
 
 class LoopFound(Exception):
@@ -1197,7 +1203,7 @@ BACKSTOP_MS = 30 * 60_000
 def budget(s: z3.Solver, rlimit: int, backstop_ms: int | None = None) -> z3.Solver:
     """Give solver s a work budget of `rlimit` units per check (z3 counts it from the start of each check)
     and the wall-clock backstop. z3 takes both as unsigned 32-bit numbers."""
-    s.set("rlimit", max(1, min(int(rlimit), 2**32 - 1)))
+    s.set("rlimit", max(1, min(int(checkbudget.rlimit(rlimit)), 2**32 - 1)))
     s.set("timeout", max(1, min(int(backstop_ms or BACKSTOP_MS), 2**32 - 1)))
     return s
 
@@ -1584,6 +1590,7 @@ class Executor:
         work = [st0]
         done: list[PathResult] = []
         steps = 0
+        clock = checkbudget.current()
         while work:
             st = work.pop()
             while True:
@@ -1595,6 +1602,8 @@ class Executor:
                 steps += 1
                 if steps > self.max_steps:
                     raise self._too_big("step limit reached")
+                if not steps & 63 and clock.expired():
+                    raise OutOfTime(clock.text())
                 insn = self.p.insn(st.addr)
                 if st.idx == 0 and self.arch.name == "aarch64":
                     self._return_address_auth(st, insn)

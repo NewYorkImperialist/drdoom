@@ -7,6 +7,7 @@
  "tests/test_budgets.py": 123,
  "tests/test_call_noreturn_varargs.py": 106,
  "tests/test_call_site_signatures.py": 154,
+ "tests/test_check_budget.py": 12,
  "tests/test_decode_check_hook.py": 175,
  "tests/test_float_pairs.py": 160,
  "tests/test_float_sleigh_fixes.py": 188,

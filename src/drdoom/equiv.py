@@ -292,6 +292,7 @@ sret callee, arm64 compares x8, and x86-64 compares RDI as the first argument.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hashlib
 import re
@@ -303,6 +304,8 @@ import z3
 
 from drdoom import contract, decode_check, replayable
 from drdoom.arch import Arch
+from drdoom import checkbudget
+from drdoom.symex import OutOfTime
 from drdoom.symex import (BACKSTOP_MS, CLOBBER, CLOBBER2, ENTRY, FRESULT, OP, RESULT2, SET, SRET_PTR, STACK_ABOVE,
                           STACK_FLOOR, STATIC_CHAIN, STATIC_CHAIN_REG, Executor, Inputs, LoopFound, PathResult,
                           Program, Signature, Unsupported, _merge_ranges, _work, args_by_signature, budget,
@@ -317,6 +320,7 @@ PROVEN, BOUNDED, COUNTEREXAMPLE, UNKNOWN, UNSUPPORTED, LOOP = (
 
 DEFAULT_LOOP_BOUND = 8
 MAX_LOOP_PAIRS = 1024           # path pairs (A x B) allowed before a loop proof retries with a smaller bound
+QUERY_FIRST_SHARE = 0.6        # G17: of the prover's time left, for the query at a bound K > 1 (rest: at K/2)
 MAX_RECOVERED_BOUND = 127       # the most the recovered C is unrolled to keep a bound for the original (_check)
 
 # Work budgets (z3 rlimit units, see symex.FEASIBLE_RLIMIT; about 5M units per CPU second on an M1), so a
@@ -420,6 +424,11 @@ class Result:
     # than drdoom links them (A16): the repair text for the C (placement.send_back). A mistake in the C, which
     # the pipeline sends back.
     placed: str = ""
+    # The check's time budget (checkbudget, G17) stopped a pass: what it cost the verdict ("K=8 not explored: ..."),
+    # or the reason itself says so (UNKNOWN). "" when the budget changed nothing.
+    budget_note: str = ""
+    # G17: the bound K whose main query the time budget stopped (check() then asks at K/2); None otherwise.
+    query_timed_out: int | None = None
 
 
 def assumptions(arch: Arch, inputs: Inputs, images: list[tuple[int, int]] | None = None,
@@ -1666,8 +1675,28 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     The verdict names K'."""
     clear_caches()              # each proof builds its terms in the same order, whatever came before
     try:
-        return _check(arch, a, b, sig, callee_sigs, rodata, timeout_ms, loop_bound, readonly, rlimit, site_sigs,
-                      call_refusal, images, ends, self_sig, placement, apple, tail_rax, tail_assumed)
+        res = _check(arch, a, b, sig, callee_sigs, rodata, timeout_ms, loop_bound, readonly, rlimit, site_sigs,
+                     call_refusal, images, ends, self_sig, placement, apple, tail_rax, tail_assumed)
+        # G17: the query at bound K ran out of its share of the check's time: ask again at K/2, whose bounds are
+        # explored again (cheap: each bound costs a fraction of the next) and whose query is smaller. Sound: a
+        # check at a smaller bound, whose verdict states that bound.
+        notes = []
+        while res.query_timed_out and res.query_timed_out > 1 and not checkbudget.current().expired():
+            k = res.query_timed_out // 2
+            notes.append(f"the query at K={res.query_timed_out} ran out of time, asked at K={k}")
+            clear_caches()
+            res = _check(arch, a, b, sig, callee_sigs, rodata, timeout_ms, k, readonly, rlimit, site_sigs,
+                         call_refusal, images, ends, self_sig, placement, apple, tail_rax, tail_assumed)
+        if notes:
+            res.budget_note = "; ".join(notes + ([res.budget_note] if res.budget_note else []))
+        if res.verdict in (PROVEN, BOUNDED) and checkbudget.current().expired():
+            # G17: the checks after the main query (consistent assumptions, A6 not vacuous, the original's bound,
+            # the relaxations) ran into the end of the time budget, and a stopped solver call answers unknown,
+            # which not every one of them reads as a refusal. No proof rests on them.
+            text = checkbudget.current().text()
+            res = Result(UNKNOWN, f"the proof's side checks were not finished: {text}", paths=res.paths,
+                         seconds=res.seconds, smt2=res.smt2, backstop=res.backstop, budget_note=text)
+        return res
     finally:
         clear_caches()
 
@@ -1688,6 +1717,12 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     base = assumptions(arch, inputs, images)
     if placement is not None:
         why = _link_layout_refused(arch, inputs, images, timeout_ms)
+        if why and checkbudget.current().expired():
+            # G17: the layout question went unanswered because the time ran out (an unknown reads as a refusal
+            # there): say that, not that the layout is wrong.
+            text = checkbudget.current().text()
+            return Result(UNKNOWN, f"the layout check was not finished: {text}", seconds=time.monotonic() - t0,
+                          budget_note=text)
         if why:
             return Result(UNSUPPORTED, why, seconds=time.monotonic() - t0)
     # The bounds are tried bottom-up (1, 2, 4, ..., loop_bound) and the first one that is too big ends the
@@ -1709,41 +1744,60 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     if not (calls_a or calls_b):
         me = None               # not recursive: nothing below changes how it is proven
     chosen, rung_backstop = None, False
+    clock, budget_note = checkbudget.current(), ""
     for k in reversed(rungs):
         two = sig.ret_bytes > 8 and not sig.sret
         # Loops whose trip count a path fixes are followed past the bound (symex CONCRETE_TRIPS, coverage gap G3);
         # if that makes the run end UNSUPPORTED (too big, or code the cut never reached), the bound is run
         # again cutting them, as before: following them can only add verdicts.
-        for trips in (_Executor.concrete_trips, 0):
-            ex_a = _Executor(Program(arch, a.code, a.base, a.parts), inputs, "A", callee_sigs, assume=base,
-                             loop_bound=k, ret_two_regs=two, call_refusal=call_refusal, ends=ends,
-                             self_sig=me, self_target=a.base, self_mode=self_mode, apple=apple)
-            ex_a.concrete_trips = trips
-            ex_b = None
-            failed = None
-            try:
+        # G17: a bound above one already explored is optional: it may use only part of what is left, so the query
+        # at the bound below keeps time (checkbudget.QUERY_SHARE). The first bound may use everything.
+        piece = clock.slice(1 - checkbudget.QUERY_SHARE, f"unrolling at K={k}") if chosen is not None \
+            else contextlib.nullcontext()
+        out_of_time = None
+        with piece:
+            for trips in (_Executor.concrete_trips, 0):
+                ex_a = _Executor(Program(arch, a.code, a.base, a.parts), inputs, "A", callee_sigs, assume=base,
+                                 loop_bound=k, ret_two_regs=two, call_refusal=call_refusal, ends=ends,
+                                 self_sig=me, self_target=a.base, self_mode=self_mode, apple=apple)
+                ex_a.concrete_trips = trips
+                ex_b = None
+                failed = None
                 try:
-                    paths_a = ex_a.run()
-                    reads = original_reads(arch, inputs, paths_a, ex_a.cuts, a.base)
-                    if me is not None and self_mode == "call":
-                        reads = reads & _self_a3(arch, me)
-                    named = named_assumptions(arch, inputs, images, reads)
-                    assume = [f for _, f in named]
-                    ex_b = _Executor(Program(arch, b.code, b.base, b.parts), inputs, "B", callee_sigs,
-                                     assume=assume, loop_bound=k, ret_two_regs=two, site_sigs=site_sigs,
-                                     call_refusal=call_refusal, ends=ends, self_sig=me, self_target=a.base,
-                                     self_mode=self_mode, placement=placement, apple=apple)
-                    ex_b.concrete_trips = trips
-                    paths_b = ex_b.run()
-                finally:
-                    rung_backstop = rung_backstop or ex_a.backstop or (ex_b is not None and ex_b.backstop)
-            except LoopFound as e:
-                return Result(LOOP, str(e), seconds=time.monotonic() - t0)
-            except Unsupported as e:
-                if trips and (ex_a.extended or (ex_b is not None and ex_b.extended)):
-                    continue
-                failed = e
-            break
+                    try:
+                        paths_a = ex_a.run()
+                        reads = original_reads(arch, inputs, paths_a, ex_a.cuts, a.base)
+                        if me is not None and self_mode == "call":
+                            reads = reads & _self_a3(arch, me)
+                        named = named_assumptions(arch, inputs, images, reads)
+                        assume = [f for _, f in named]
+                        ex_b = _Executor(Program(arch, b.code, b.base, b.parts), inputs, "B", callee_sigs,
+                                         assume=assume, loop_bound=k, ret_two_regs=two, site_sigs=site_sigs,
+                                         call_refusal=call_refusal, ends=ends, self_sig=me, self_target=a.base,
+                                         self_mode=self_mode, placement=placement, apple=apple)
+                        ex_b.concrete_trips = trips
+                        paths_b = ex_b.run()
+                    finally:
+                        rung_backstop = rung_backstop or ex_a.backstop or (ex_b is not None and ex_b.backstop)
+                except LoopFound as e:
+                    return Result(LOOP, str(e), seconds=time.monotonic() - t0)
+                except OutOfTime as e:      # before Unsupported (its base): time is not retried without trips
+                    out_of_time = e
+                except Unsupported as e:
+                    if trips and (ex_a.extended or (ex_b is not None and ex_b.extended)):
+                        continue
+                    failed = e
+                break
+            if out_of_time is None and failed is None and clock.expired():
+                # Finished after its time ran out: a solver call near the end may have been stopped (unknown),
+                # so the run is treated as one the budget stopped.
+                out_of_time = OutOfTime(clock.text())
+        if out_of_time is not None:
+            if chosen is None:          # not even the smallest bound: no proof (testing decides)
+                return Result(UNKNOWN, str(out_of_time), seconds=time.monotonic() - t0, backstop=rung_backstop,
+                              budget_note=str(out_of_time))
+            budget_note = f"K={k} not explored: {out_of_time}"
+            break                       # the previous bound is the answer, as when K is too big
         if failed is not None:
             looped = ex_a.looped or (ex_b is not None and ex_b.looped)
             if chosen is not None and looped and ("paths" in str(failed) or "step limit" in str(failed)):
@@ -1803,7 +1857,8 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                               self_mode=self_mode, placement=placement, apple=apple)
             ex_b2.concrete_trips = ex_b.concrete_trips
             try:
-                paths_b2 = ex_b2.run()
+                with clock.slice(1 - checkbudget.QUERY_SHARE, f"unrolling the recovered C at K={kb2}"):
+                    paths_b2 = ex_b2.run()
             except (Unsupported, LoopFound):
                 rung_backstop = rung_backstop or ex_b2.backstop
                 break
@@ -1868,56 +1923,61 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     note = k if cuts else None
     goal = z3.Or(*disjuncts) if len(disjuncts) > 1 else disjuncts[0]
     backstop = rung_backstop
-    for _round in range(RODATA_ROUNDS + 1):
-        # With the read-only bytes stated so far (B's reads and the comparison's included: Inputs.note_read), and
-        # again with more when a difference's model reads one against the image (coverage gap G12).
-        named = _with_rodata(named, inputs)
-        assume, names = [f for _, f in named], [n for n, _ in named]
-        query = [*assume, goal]
-        norm, normalised = _normalise(query)
-        s = budget(z3.Solver(), rlimit, timeout_ms)
-        s.add(*(normalised or query))
-        smt2 = _certificate(s, arch, a, b, normalised is not None, note, rlimit, facts=code_facts,
-                            library=library, names=names, floats=floats, placement=placement, tails=tails)
-        t1 = time.monotonic()
-        res, s = _solve(s, normalised or query, query, floats, rlimit, timeout_ms)
-        main_secs = time.monotonic() - t1
-        used_norm = normalised is not None
-        if res == z3.sat and normalised is not None and not _satisfies(s.model(), query):
-            # Can't happen if the normaliser is right (its rewrites are identities); never trust it over the
-            # original query.
+    # G17: at a bound above 1 the query keeps part of what is left for asking again at half the bound.
+    qslice = clock.slice(QUERY_FIRST_SHARE, f"the query at K={k}") if cuts and k > 1 \
+        else contextlib.nullcontext()
+    with qslice:
+        for _round in range(RODATA_ROUNDS + 1):
+            # With the read-only bytes stated so far (B's reads and the comparison's included: Inputs.note_read), and
+            # again with more when a difference's model reads one against the image (coverage gap G12).
+            named = _with_rodata(named, inputs)
+            assume, names = [f for _, f in named], [n for n, _ in named]
+            query = [*assume, goal]
+            norm, normalised = _normalise(query)
             s = budget(z3.Solver(), rlimit, timeout_ms)
-            s.add(*query)
-            smt2 = _certificate(s, arch, a, b, False, note, rlimit, facts=code_facts,
+            s.add(*(normalised or query))
+            smt2 = _certificate(s, arch, a, b, normalised is not None, note, rlimit, facts=code_facts,
                                 library=library, names=names, floats=floats, placement=placement, tails=tails)
-            used_norm = False
             t1 = time.monotonic()
-            res, s = _solve(s, query, query, floats, rlimit, timeout_ms)
+            res, s = _solve(s, normalised or query, query, floats, rlimit, timeout_ms)
             main_secs = time.monotonic() - t1
-        pairs_smt2, split_why = None, ""
-        q = normalised if used_norm else query
-        main_backstop = res == z3.unknown and hit_backstop(s, main_secs, timeout_ms)
-        if len(disjuncts) > 1 and z3.is_or(q[-1]) and q[-1].num_args() == len(disjuncts):
-            split_pairs = list(q[-1].children())
-        elif len(disjuncts) == 1 and len(_pair_parts(q[-1])) > 1:
-            split_pairs = [q[-1]]           # one path pair, several compared parts: split into those
-        else:
-            split_pairs = None
-        if res == z3.unknown and not main_backstop and split_pairs is not None:
-            # The whole query ran out of budget: ask it one path pair at a time (spike/rd12/SOLVERS.md), and a pair
-            # that is still too hard one compared part at a time (_pair_parts).
-            split = _per_pair(q[:-1], split_pairs, query, disjuncts, rlimit, timeout_ms)
-            if split.result == z3.unsat:
-                res = z3.unsat
-                pairs_smt2 = pairs_certificate(smt2, q[:-1], split_pairs, f"{a.label} vs {b.label} ({arch.name})",
-                                               parted=split.parted)
-            elif split.result == z3.sat:
-                res, s = z3.sat, split.solver
+            used_norm = normalised is not None
+            if res == z3.sat and normalised is not None and not _satisfies(s.model(), query):
+                # Can't happen if the normaliser is right (its rewrites are identities); never trust it over the
+                # original query.
+                s = budget(z3.Solver(), rlimit, timeout_ms)
+                s.add(*query)
+                smt2 = _certificate(s, arch, a, b, False, note, rlimit, facts=code_facts,
+                                    library=library, names=names, floats=floats, placement=placement, tails=tails)
+                used_norm = False
+                t1 = time.monotonic()
+                res, s = _solve(s, query, query, floats, rlimit, timeout_ms)
+                main_secs = time.monotonic() - t1
+            pairs_smt2, split_why = None, ""
+            q = normalised if used_norm else query
+            main_backstop = res == z3.unknown and hit_backstop(s, main_secs, timeout_ms)
+            if len(disjuncts) > 1 and z3.is_or(q[-1]) and q[-1].num_args() == len(disjuncts):
+                split_pairs = list(q[-1].children())
+            elif len(disjuncts) == 1 and len(_pair_parts(q[-1])) > 1:
+                split_pairs = [q[-1]]           # one path pair, several compared parts: split into those
             else:
-                split_why = split.why
-                backstop = backstop or split.backstop
-        if res != z3.sat or not _rodata_refinement(inputs, s.model(), query):
-            break
+                split_pairs = None
+            if res == z3.unknown and not main_backstop and split_pairs is not None:
+                # The whole query ran out of budget: ask it one path pair at a time (spike/rd12/SOLVERS.md), and a pair
+                # that is still too hard one compared part at a time (_pair_parts).
+                split = _per_pair(q[:-1], split_pairs, query, disjuncts, rlimit, timeout_ms)
+                if split.result == z3.unsat:
+                    res = z3.unsat
+                    pairs_smt2 = pairs_certificate(smt2, q[:-1], split_pairs, f"{a.label} vs {b.label} ({arch.name})",
+                                                   parted=split.parted)
+                elif split.result == z3.sat:
+                    res, s = z3.sat, split.solver
+                else:
+                    split_why = split.why
+                    backstop = backstop or split.backstop
+            if res != z3.sat or not _rodata_refinement(inputs, s.model(), query):
+                break
+        query_out_of_time = res == z3.unknown and clock.expired()
     if res == z3.sat and _rodata_mismatch(inputs, s.model(), query):
         # Can't happen: the last round states every byte. Never a counterexample against the image.
         return Result(UNKNOWN, "the difference found reads read-only data with values the binary doesn't have",
@@ -1933,6 +1993,8 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         consistent, why, cons_backstop = _assumptions_hold(assume, timeout_ms, inputs)
         backstop = backstop or cons_backstop
         if not consistent:
+            if clock.expired():
+                why += f" ({clock.text()})"
             return Result(UNKNOWN, why, paths=paths, seconds=time.monotonic() - t0, smt2=smt2,
                           assumptions_smt2=assumptions_certificate(named, about), backstop=backstop)
         vacuous, a6_backstop = _a6_vacuous(ex_a, paths_a, assume, inputs, timeout_ms)
@@ -2020,9 +2082,13 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                       pairs_smt2=pairs_smt2, assumptions=_assumption_text(arch, used),
                       bound=bound, backstop=backstop, relaxed=relaxed, relaxed_detail=detail, noreturn_facts=facts,
                       noreturn_library=[name for name, _ in library],
-                      tail_assumed=tails,
+                      tail_assumed=tails, budget_note=budget_note,
                       assumptions_smt2=assumptions_certificate(named, about), **extra)
     if res == z3.unknown:
+        if query_out_of_time or clock.expired() or (clock.limit is not None and s.reason_unknown() == "interrupted"):
+            return Result(UNKNOWN, f"the equivalence query at K={k} was not decided: {clock.text()}", paths=paths,
+                          seconds=secs, smt2=smt2, backstop=backstop, budget_note=clock.text(),
+                          query_timed_out=k if cuts else None)
         if main_backstop:
             return Result(UNKNOWN, backstop_text(timeout_ms), paths=paths, seconds=secs, smt2=smt2, backstop=True)
         why = s.reason_unknown()
