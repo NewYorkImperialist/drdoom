@@ -188,3 +188,47 @@ def test_options_take_the_budget_from_the_environment(monkeypatch):
     assert pipeline.test_reserve(None) == 0.0
     assert pipeline.test_reserve(900.0) == 225.0
     assert pipeline.test_reserve(40.0) == 20.0
+
+
+# ------------------------------------------------------------------------------------------- stray interrupts
+
+def _wait_for_an_interrupt() -> None:
+    n, t = checkbudget._Watcher.interrupts, time.monotonic()
+    while checkbudget._Watcher.interrupts == n and time.monotonic() - t < 10:
+        time.sleep(0.05)
+    assert checkbudget._Watcher.interrupts > n, "the watcher never interrupted"
+
+
+def test_an_interrupt_no_solver_call_took_does_not_outlive_the_check():
+    """z3 keeps an interrupt no solver call took until the next solver call (simplify meanwhile returns its input
+    unchanged, and the solver call it reaches can give models outside its assertions): the next check must not
+    start with one (seen on CI: a counterexample after this file's budget tests did not replay)."""
+    import z3
+    with checkbudget.active(spent()):
+        _wait_for_an_interrupt()
+    assert z3.is_bv_value(z3.simplify(z3.BitVecVal(2, 32) + 3))
+
+
+def test_an_interrupt_for_a_pass_that_ended_does_not_reach_the_rest_of_the_check():
+    import z3
+    clock = Clock(3600.0)
+    with checkbudget.active(clock):
+        with clock.until(0.0, "a pass out of time"):
+            _wait_for_an_interrupt()
+        assert not clock.expired()
+        assert z3.is_bv_value(z3.simplify(z3.BitVecVal(2, 32) + 3))
+
+
+def test_a_stray_interrupt_never_gives_a_counterexample_without_a_difference():
+    """Whatever an interrupt left in the solver, the counterexample shown is a model of the query: the difference
+    it names is there in it."""
+    import z3
+    from tests.test_replay_model import CALL_H, G, H as H_ADDR, pair
+    a = f"  push rbx\n{CALL_H}  mov eax, dword ptr [{G:#x}]\n  pop rbx\n  ret\n"
+    b = f"  push rbx\n  mov ebx, dword ptr [{G:#x}]\n{CALL_H}  mov eax, ebx\n  pop rbx\n  ret\n"
+    p = pair(a, b, S(4, []), {H_ADDR: S(0, [])})
+    z3.main_ctx().interrupt()           # as if the watcher had sent one just before
+    res = p.prove()
+    assert res.verdict in (equiv.COUNTEREXAMPLE, UNKNOWN), (res.verdict, res.reason)
+    if res.verdict == equiv.COUNTEREXAMPLE:
+        assert res.counterexample.differs == ["return value"], res.counterexample.differs

@@ -2161,7 +2161,15 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                           backstop=backstop)
     keep = _keep_saved(inputs, paths_a)
     m0 = s.model()
+    if not _satisfies(m0, query):
+        # A solver left unreliable (an interrupt from the check's time budget reaching it between calls gives
+        # models that miss its assertions, checkbudget.clear_pending): no counterexample to show, so none claimed.
+        return Result(UNKNOWN, "the solver found a difference but its model does not satisfy the query, so there is "
+                      "no counterexample to show", paths=paths, seconds=time.monotonic() - t0, smt2=smt2,
+                      backstop=backstop)
     m = _image_checked(inputs, _friendly_model(s, arch, inputs, sig, rlimit, keep), m0, query)
+    if m is not m0 and not _satisfies(m, query):
+        m = m0                  # the nicer model must be a model of the query too, as prefer()'s is below
     differs, events, original = _explain(m, explain)
     layout = [name[len(LAYOUT):] for name in differs if name.startswith(LAYOUT)]
     if layout:

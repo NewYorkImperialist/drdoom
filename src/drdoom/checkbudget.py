@@ -115,14 +115,17 @@ class Clock:
             yield self
             return
         self._deadlines.append((deadline, what))
-        t = time.process_time()
+        t, fired = time.process_time(), _Watcher.interrupts
         try:
             yield self
         finally:
-            self._deadlines.pop()
+            with _Watcher.firing:
+                self._deadlines.pop()
             self.spent[what] = round(self.spent.get(what, 0.0) + time.process_time() - t, 2)
             if time.process_time() >= deadline and what not in self.cut:
                 self.cut.append(what)
+            if _Watcher.interrupts != fired:
+                clear_pending()         # the rest of the check runs with time left: no interrupt meant for this pass
 
     def slice(self, share: float, what: str):
         """A pass that may use `share` of what is left now."""
@@ -155,6 +158,7 @@ def current() -> Clock:
 def active(clock: Clock):
     """Make `clock` the current check's clock on this thread (and start the watcher that interrupts z3)."""
     prev = getattr(_local, "clock", None)
+    clear_pending()
     _local.clock = clock
     if clock.limit is not None:
         _Watcher.ensure()
@@ -162,10 +166,26 @@ def active(clock: Clock):
     try:
         yield clock
     finally:
-        _Watcher.clocks.pop(threading.get_ident(), None)
-        _local.clock = prev
-        if prev is not None and prev.limit is not None:
-            _Watcher.clocks[threading.get_ident()] = prev
+        with _Watcher.firing:
+            _Watcher.clocks.pop(threading.get_ident(), None)
+            _local.clock = prev
+            if prev is not None and prev.limit is not None:
+                _Watcher.clocks[threading.get_ident()] = prev
+        clear_pending()
+
+
+def clear_pending() -> None:
+    """Clear an interrupt the watcher sent that no solver call took. z3 keeps it in the main context until the
+    next solver call, and until then simplify returns its input unchanged; the solver call it then reaches can be
+    left giving models that do not satisfy its assertions (a counterexample's model, ruined for a later check:
+    seen on CI after a test whose budget ran out). A throwaway solver call takes it instead. Only when the watcher
+    has interrupted since the last clearing, so z3 is loaded."""
+    with _Watcher.firing:
+        if _Watcher.interrupts == _Watcher.cleared:
+            return
+        import z3
+        z3.Solver().check()
+        _Watcher.cleared = _Watcher.interrupts
 
 
 def rlimit(requested: int) -> int:
@@ -181,7 +201,11 @@ class _Watcher:
     clocks: dict[int, Clock] = {}
     _thread: threading.Thread | None = None
     _lock = threading.Lock()
+    # Held while interrupting and while a check or a pass ends (active, Clock.until): an interrupt is only sent for
+    # a deadline still in force, never for one that ended a moment ago.
+    firing = threading.Lock()
     interrupts = 0
+    cleared = 0                     # `interrupts` when clear_pending last cleared
 
     @classmethod
     def ensure(cls) -> None:
@@ -195,10 +219,11 @@ class _Watcher:
         import z3
         while True:
             time.sleep(POLL_S)
-            now = time.process_time()
-            for c in list(cls.clocks.values()):
-                d = c.deadline()
-                if d is not None and now >= d:
+            with cls.firing:
+                for c in list(cls.clocks.values()):
+                    d = c.deadline()
+                    if d is None or time.process_time() < d:
+                        continue
                     if not c.ran_out and c.whole_expired():
                         c.ran_out = c._what()
                     try:
