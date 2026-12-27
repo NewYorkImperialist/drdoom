@@ -45,6 +45,7 @@ from typing import Any, Callable, Protocol, Sequence
 
 from drdoom import abi_facts, binfmt, build, contract, cproto, decode_check, equiv, noreturn, outdir, placement, replay, retuse, symex, verify
 from drdoom import decompile as _decompile
+from drdoom import gaps as _gaps
 from drdoom import scribe as _scribe
 from drdoom.decompile import DecompiledFunction
 from drdoom.outdir import OutDir, OutputError
@@ -343,11 +344,15 @@ class RunReport:
         return t
 
     build: dict[str, Any] = field(default_factory=dict)   # build_record(): compiler, flags, sandbox, loop bound
+    # Runs of code-section bytes outside every function Ghidra found (not padding): no result covers them.
+    unlisted_code: list[_gaps.Gap] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {"binary": self.binary, "arch": self.arch, "model": self.model, "effort": self.effort,
                 "out_dir": self.out_dir, "seconds": round(self.seconds, 2), "counts": self.counts,
                 "cost_usd": self.cost_usd, "tokens": self.tokens, **self.build,
+                "unlisted_code": [{"start": f"{g.start:#x}", "end": f"{g.end:#x}", "size": g.size}
+                                  for g in self.unlisted_code],
                 "functions": [f.to_dict() for f in self.functions]}
 
 
@@ -1727,6 +1732,7 @@ class Pipeline:
                            getattr(self.scribe, "effort", None), str(self.out_dir))
         self.record = build_record(image.arch, contract.abi_of(image))
         report.build = {**self.record, "loop_bound": self.opt.loop_bound}
+        report.unlisted_code = _gaps.unlisted(self.binary, image, self.funcs)
         self.out.plan_rare(self.funcs[e].name for e in order)
         with tempfile.TemporaryDirectory(prefix="drdoom-work-") as work:
             self.work = Path(work)
@@ -1893,4 +1899,5 @@ def run(binary: Path, out_dir: Path | OutDir, scribe: ScribeLike, output: Output
     p = Pipeline(binary, out_dir, scribe, output, analyze=analyze, options=options)
     report = p.run(functions)
     output.summary(report.counts, cost_usd=report.cost_usd, tokens=report.tokens)
+    output.warning(_gaps.warning(report.unlisted_code))
     return report

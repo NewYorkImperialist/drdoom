@@ -721,6 +721,8 @@ class Session:
         rr = RunReport(str(self.binary), self.image.arch.name, "mcp", None, str(self.out_dir))
         rr.functions = [self.states[e].rep for e in self.order if self.states[e].rep is not None]
         rr.seconds = time.monotonic() - self.started
+        rr.unlisted_code = [gaps.Gap(int(g["start"], 16), int(g["end"], 16), False)
+                            for g in self.coverage()[1] if g["kind"] != "padding"]
         return rr
 
     def report_dict(self) -> dict[str, Any]:

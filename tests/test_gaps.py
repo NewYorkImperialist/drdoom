@@ -110,3 +110,25 @@ def test_an_elf_without_a_section_table_reports_its_executable_segments(x86, tmp
     pow2 = x86.functions["is_pow2"].addr
     assert any(int(r["start"], 16) <= pow2 < int(r["end"], 16) for r in opened.structured_content["gaps"])
     assert "of unlisted code" in opened.structured_content["message"]
+
+
+def test_the_cli_warning_line_names_the_first_runs_of_unlisted_code():
+    pad = gaps.Gap(0x10, 0x20, True, ("nop",))
+    code = [gaps.Gap(0x100 * i, 0x100 * i + 0x10, False) for i in range(1, 6)]
+    assert gaps.warning([]) == gaps.warning([pad]) == ""
+    one = gaps.warning([pad, code[0]])
+    assert one == ("the code sections hold 1 run of unlisted code (16 bytes in all, at 0x100-0x110). Ghidra found "
+                   "no function there, so the results don't cover that code.")
+    many = gaps.warning([pad, *code])
+    assert "5 runs of unlisted code (80 bytes in all, at 0x100-0x110, 0x200-0x210, 0x300-0x310, ...)" in many
+
+
+def test_unlisted_runs_skip_padding_and_need_a_section_table(x86, tmp_path):
+    funcs = fake_analyze(x86, ALL)(x86.path)
+    runs = gaps.unlisted(x86.path, x86, funcs)
+    pow2 = x86.functions["is_pow2"].addr
+    assert runs and all(not g.padding for g in runs) and any(g.start <= pow2 < g.end for g in runs)
+    assert gaps.unlisted(x86.path, x86, fake_analyze(x86, sorted(x86.functions))(x86.path)) == []
+    junk = tmp_path / "junk.bin"
+    junk.write_bytes(b"not an executable")
+    assert gaps.unlisted(junk, x86, funcs) == []

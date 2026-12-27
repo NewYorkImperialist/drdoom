@@ -784,6 +784,8 @@ def test_open_with_no_functions_says_none_were_found_and_keeps_the_unlisted_code
     assert "Ghidra found no function there" in note
     clamp = x86.functions["clamp"].addr
     assert any(int(g["start"], 16) <= clamp < int(g["end"], 16) for g in opened.structured_content["gaps"])
+    report = json.loads((tmp_path / "o" / "report.json").read_text())
+    assert any(int(g["start"], 16) <= clamp < int(g["end"], 16) for g in report["unlisted_code"])
 
 
 def test_every_function_done_is_still_said_when_there_are_functions(x86, tmp_path):
