@@ -13,7 +13,8 @@ import pytest
 import z3
 
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
-DIRS = sorted(p for p in EXAMPLES.iterdir() if p.is_dir() and (p / "verdict.json").is_file())
+# Every folder with a verdict.json, nested ones too (examples/backdoor/honest-x86_64 and the like).
+DIRS = sorted(p.parent for p in EXAMPLES.rglob("verdict.json"))
 
 
 def z3_answers(path: Path, timeout_ms: int | None = None) -> list[str]:
@@ -32,7 +33,7 @@ def test_examples_exist():
     assert {"PROVEN", "BOUNDED", "COUNTEREXAMPLE"} <= verdicts
 
 
-@pytest.mark.parametrize("d", DIRS, ids=[d.name for d in DIRS])
+@pytest.mark.parametrize("d", DIRS, ids=[d.relative_to(EXAMPLES).as_posix() for d in DIRS])
 def test_example_rechecks(d: Path):
     doc = json.loads((d / "verdict.json").read_text())
     for name in doc["files"]:

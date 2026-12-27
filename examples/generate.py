@@ -1,6 +1,7 @@
-"""Regenerate the certificate sets in examples/ from spike/target.c.
+"""Regenerate the certificate sets in examples/ from spike/target.c (and examples/backdoor/ from its source/).
 
-    uv run python examples/generate.py
+    uv run python examples/generate.py              # every example
+    uv run python examples/generate.py backdoor     # only the folders whose path starts with "backdoor"
 
 Needs clang and ld.lld (and, for the arm64 Mach-O example, macOS with Xcode's SDK), but no Ghidra,
 no Java and no model: the "recovered" C below is written by hand, standing in for what the model
@@ -39,6 +40,7 @@ from drdoom.persona import Output
 from tests.fakes import FakeScribe, answer, fake_analyze
 
 TARGET_C = HERE.parent / "spike" / "target.c"
+BACKDOOR = HERE / "backdoor" / "source"
 TARGETS = {"x86_64-elf": (X86_64, "elf"), "aarch64-macho": (AARCH64, "macho")}
 H = "#include <stddef.h>\n#include <stdint.h>\n\n"
 
@@ -52,6 +54,8 @@ class Example:
     recovered_c: str
     expect: str            # the pipeline's verdict this example demonstrates
     about: str             # one line for verdict.json
+    source: Path = TARGET_C    # the C the original is built from
+    random_runs: int = 0   # > 0: also DrDoom's random testing alone, this many runs (verdict.json "random_testing")
 
 
 EXAMPLES = [
@@ -98,6 +102,26 @@ EXAMPLES = [
         "A planted off-by-one: z3 finds an input where the two versions differ, and replaying "
         "that input on both versions in the emulator shows the difference."),
 ]
+
+# examples/backdoor: the published source (source/login.c) is the recovered C, checked against two builds of the
+# original: the honest one, from that same source, and the "shipped" one, from source/login-shipped.c, which is the
+# published source plus a master password we planted (only its hash is in the code). See examples/backdoor/README.md.
+BACKDOOR_PROTOTYPE = "int check_token(uint32_t user_id, uint64_t token)"
+BACKDOOR_C = (BACKDOOR / "login.c").read_text()
+for _target, _arch in (("x86_64-elf", "x86_64"), ("aarch64-macho", "arm64")):
+    EXAMPLES += [
+        Example(
+            f"backdoor/honest-{_arch}", "check_token", _target, BACKDOOR_PROTOTYPE, BACKDOOR_C, pipeline.PROVEN,
+            "The honest build: the published source, proven equal to the machine code built from it.",
+            source=BACKDOOR / "login.c"),
+        Example(
+            f"backdoor/shipped-{_arch}", "check_token", _target, BACKDOOR_PROTOTYPE, BACKDOOR_C,
+            pipeline.COUNTEREXAMPLE,
+            "The shipped build carries a master password we planted (not in the published source): z3 finds it "
+            "as the input where the two versions differ, the emulator replay confirms it, and random testing "
+            "alone (random_testing) finds no difference.",
+            source=BACKDOOR / "login-shipped.c", random_runs=2000),
+    ]
 
 
 def _hexify(d: dict[int, int]) -> dict[str, str]:
@@ -178,7 +202,7 @@ def _run_pipeline(ex: Example, image: binfmt.Image, out: Path) -> tuple[pipeline
 
 
 def generate(ex: Example, images: dict[str, binfmt.Image], out_root: Path, work: Path) -> pipeline.FunctionReport:
-    orig = images[ex.target]
+    orig = images[(ex.source, ex.target)]
     arch = orig.arch
     abi = contract.abi_of(orig)
     record = _build_record(arch, abi)
@@ -230,7 +254,8 @@ def generate(ex: Example, images: dict[str, binfmt.Image], out_root: Path, work:
     sig = proof.pair.sig
     doc = {
         "example": ex.directory, "about": ex.about,
-        "function": ex.function, "source": "spike/target.c", "target": ex.target, "arch": arch.name,
+        "function": ex.function, "source": ex.source.relative_to(HERE.parent).as_posix(), "target": ex.target,
+        "arch": arch.name,
         "entry": f"{entry:#x}", "original_bytes": code.hex(),
         "prototype": rep.prototype or ex.prototype,
         # the declared widths (from clang's IR of the C), and the widths the proof compared (policy U3: the
@@ -254,6 +279,10 @@ def generate(ex: Example, images: dict[str, binfmt.Image], out_root: Path, work:
         doc["replay_conclusive"] = rep.counterexample.get("replay_conclusive")
     if rep.fuzz is not None:
         doc["fuzz"] = rep.fuzz
+    if ex.random_runs:
+        # DrDoom's random testing alone (verify.Pair.fuzz, the differential testing the pipeline runs when it has no
+        # proof), on the same pair, with its default seed: what testing would have said without the prover.
+        doc["random_testing"] = proof.pair.fuzz(ex.random_runs).to_dict()
     (d / "verdict.json").write_text(_unlocal(json.dumps(doc, indent=2), local) + "\n")
     return rep
 
@@ -263,20 +292,29 @@ def rep_source(c_file: Path) -> str:
     return c_file.read_text().split("\n", 1)[1]
 
 
-def main() -> int:
+def build_originals(examples: list[Example], work: Path) -> dict[tuple[Path, str], binfmt.Image]:
+    """Each (source, target) the examples need, built the way real targets are (build.build_original)."""
+    images = {}
+    for i, (source, name) in enumerate(sorted({(ex.source, ex.target) for ex in examples})):
+        arch, fmt = TARGETS[name]
+        out = work / f"orig{i}" / (f"{source.stem}.dylib" if fmt == "macho" else f"{source.stem}.elf")
+        images[(source, name)] = binfmt.load(build.build_original(source, arch, out, fmt))
+    return images
+
+
+def main(argv: list[str]) -> int:
+    chosen = [ex for ex in EXAMPLES if not argv or any(ex.directory.startswith(a.rstrip("/")) for a in argv)]
+    if not chosen:
+        raise SystemExit(f"no example folder starts with {' or '.join(argv)}")
     work = Path(tempfile.mkdtemp(prefix="drdoom-examples-"))
     os.environ["DRDOOM_HOME"] = str(work / "home")      # a fresh config, not this machine's settings
-    images = {}
-    for name in sorted({ex.target for ex in EXAMPLES}):
-        arch, fmt = TARGETS[name]
-        out = work / ("target.dylib" if fmt == "macho" else "target.elf")
-        images[name] = binfmt.load(build.build_original(TARGET_C, arch, out, fmt))
-    for ex in EXAMPLES:
+    images = build_originals(chosen, work)
+    for ex in chosen:
         rep = generate(ex, images, HERE, work)
-        print(f"{ex.directory:<22} {pipeline.verdict_text(rep)}  {rep.detail}")
+        print(f"{ex.directory:<24} {pipeline.verdict_text(rep)}  {rep.detail}")
     shutil.rmtree(work, ignore_errors=True)
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

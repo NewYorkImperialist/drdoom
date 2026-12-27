@@ -321,6 +321,7 @@ z3 (`uvx --from z3-solver z3 ...`, or `uv run z3 ...` in a checkout). Details:
 | [`header_sum`](examples/header_sum/) (arm64) | Is a weighted byte sum, computed in another order, equal? | PROVEN (assumes callers read no floating-point value from this function's vector result registers (v0-v3): its declared return type has no floating-point part (wrong if the original returns a float or double, which its callers read in d0)) | `z3 examples/header_sum/header_sum.smt2` prints `unsat` |
 | [`str_len`](examples/str_len/) (x86-64) | Is this strlen-like loop equal, for strings of up to 8 characters? | BOUNDED (K=8) | `z3 examples/str_len/str_len.smt2` prints `unsat` |
 | [`clamp-counterexample`](examples/clamp-counterexample/) (x86-64) | Does `<=` in place of `<` change anything? | COUNTEREXAMPLE | `z3 examples/clamp-counterexample/clamp.query.smt2` prints `sat` |
+| [`backdoor`](examples/backdoor/) (x86-64, arm64) | Does a binary match its published source? (We planted a master password in one build.) | PROVEN for the honest build; COUNTEREXAMPLE for the other, and the input is the password | `z3 examples/backdoor/shipped-x86_64/check_token.query.smt2` prints `sat` |
 
 ## Benchmarks
 
