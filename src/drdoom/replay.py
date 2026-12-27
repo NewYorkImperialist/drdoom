@@ -98,6 +98,12 @@ LIMIT_MACHINE = "ran a system instruction, which the emulator does not run as a 
 # it are not compared, and the prover refuses such a call (symex.MAX_STACK_RUN), so the run says nothing.
 LIMIT_STACK_RUN = "a run of undeclared stack-argument slots too long to compare"
 BOTH_FAILED = "both versions faulted or ran out of steps"
+# compare's exit-kind line (one version leaves by a tail call, the other by a call and a return), and the reason
+# verify.Pair.fuzz gives a run whose only difference that is when random testing is blind to the call's stack
+# arguments (Pair.site_blind; red team R3).
+EXIT_KIND = "exit kind ("
+LIMIT_EXIT_KIND = ("one version left by a tail call, the other by a call and a return, at a call through a function "
+                   "pointer whose stack arguments random testing doesn't compare")
 
 # Faults the prover models, so two runs that both stop with one are still compared (review F5).
 FAULT_DIV = "div"              # x86 divide trap (#DE), symex._division_fault
@@ -2307,7 +2313,7 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
     # The rest is still compared, for the agent to see.
     if not faulted and not ended and a.tail != b.tail:
         kind = {True: "tail call", False: "return"}
-        diffs.append(f"exit kind ({kind[a.tail]} vs {kind[b.tail]}): the "
+        diffs.append(f"{EXIT_KIND}{kind[a.tail]} vs {kind[b.tail]}): the "
                      f"{'original' if a.tail else 'recovered'} version leaves by a tail call, the "
                      f"{'recovered' if a.tail else 'original'} version by a call and a return")
     # After a tail call in both versions the result is the callee's, which the prover leaves uncompared (equiv

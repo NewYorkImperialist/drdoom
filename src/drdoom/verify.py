@@ -19,6 +19,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import random
+import re
 from dataclasses import dataclass, field
 
 import pypcode
@@ -777,7 +778,7 @@ class Pair:
         placed = placement.for_pair(self)
         if isinstance(placed, equiv.Result):
             return placed
-        return equiv.check(
+        res = equiv.check(
             self.arch,
             equiv.Version(self.code, self.entry, f"original {self.name}", self.parts),
             equiv.Version(self.rec.code, self.rec.base, f"recovered {self.name}"),
@@ -795,6 +796,20 @@ class Pair:
             tail_rax=self._rax_kept.__contains__,
             tail_assumed=self._a17.get,
         )
+        if res.verdict == equiv.COUNTEREXAMPLE and re.fullmatch(r"exit kind \((return vs tailcall|tailcall vs "
+                                                                r"return)\)", res.reason) and \
+                self.site_sig is not None and len(self.site_sig.arg_bytes) > len(self.arch.arg_regs):
+            # The C calls through a function pointer that passes stack arguments (Plan.site) and one version
+            # leaves by a tail call, the other by a call and a return: the compiler chooses a tail call when the
+            # stack arguments can stay in place, and no C the agent writes changes that, so as a counterexample
+            # it would only use up the agent's attempts (red team R3). Refused as before Plan.site took such
+            # calls (POINTER_STACK); random testing is blind to them (site_blind), so the verdict ends UNKNOWN.
+            return dataclasses.replace(
+                res, verdict=equiv.UNSUPPORTED, counterexample=None,
+                reason=f"{res.reason}: one version leaves by a tail call and the other by a call and a return, at "
+                       "a call through a function pointer that passes stack arguments; the compiler, not the C, "
+                       "chooses whether such a call is a tail call, and the prover can't compare the two ways out")
+        return res
 
     # Set by the caller when known (pipeline.check_candidate): the declared return type as C text and the
     # callees' names in the C, for the label texts of the declared types testing falls back to (relax_labels).
@@ -1131,7 +1146,12 @@ class Pair:
             bool(why & {replay.BOTH_FAILED, replay.LIMIT_HIGH}) and \
             why <= {replay.BOTH_FAILED, replay.LIMIT_HIGH, replay.LIMIT_TOP_PAGE}
 
-    def fuzz(self, runs: int = 200, seed: str | None = None) -> FuzzReport:
+    def fuzz(self, runs: int = 200, seed: str | None = None, exit_kind_blind: bool = False) -> FuzzReport:
+        """exit_kind_blind (no proof to cross-check, pipeline): with site_blind, a run whose only difference is
+        the exit kind (replay.EXIT_KIND) says nothing (replay.LIMIT_EXIT_KIND) instead of being the failure: the
+        compiler turns the C's call through a pointer into a tail call when its stack arguments can stay in
+        place, which no C changes, and whether the callee then sees the same stack arguments is what random
+        testing can't compare there (red team R3). Never TESTED either way (site_blind)."""
         rng = random.Random(seed or f"{self.arch.name}:{self.entry:#x}")
         rep = FuzzReport(float_blind=self.float_blind)
         skipped: set[str] = set()
@@ -1152,6 +1172,9 @@ class Pair:
             i += 1
             diffs, ra, rb, used = self._run_u3(sc)
             why = replay.inconclusive_reason(ra, rb) or replay.refused_reason(ra, rb, diffs)
+            if why is None and exit_kind_blind and self.site_blind and diffs and \
+                    all(d.startswith(replay.EXIT_KIND) for d in diffs):
+                why, diffs = (replay.LIMIT_EXIT_KIND, diffs[0]), []
             rep.runs += 1
             if why is None:
                 rep.conclusive += 1
