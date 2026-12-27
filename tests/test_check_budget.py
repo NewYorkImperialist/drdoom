@@ -232,3 +232,44 @@ def test_a_stray_interrupt_never_gives_a_counterexample_without_a_difference():
     assert res.verdict in (equiv.COUNTEREXAMPLE, UNKNOWN), (res.verdict, res.reason)
     if res.verdict == equiv.COUNTEREXAMPLE:
         assert res.counterexample.differs == ["return value"], res.counterexample.differs
+
+
+# ------------------------------------------------------------------------------------------- canceled z3 calls
+
+def _canceled(*_a, **_k):
+    import z3
+    expire(checkbudget.current())
+    raise z3.Z3Exception(b"push canceled")
+
+
+def test_a_canceled_solver_push_in_the_executor_is_out_of_time(orig, monkeypatch):
+    """The budget's interrupt reaching a push between solver calls (the fresh pilot's buf_table_destroy: an
+    internal error, FAILED) is the budget running out: UNKNOWN, saying so."""
+    pair = _pair(orig, "clamp", CLAMP, S(4, [4, 4, 4]), {}, [])
+    monkeypatch.setattr(symex.Executor, "step", _canceled)
+    with checkbudget.active(Clock(3600.0)):
+        r = pair.prove()
+    assert r.verdict == UNKNOWN and "time budget" in r.reason, (r.verdict, r.reason)
+
+
+def test_a_canceled_z3_call_anywhere_in_the_check_is_out_of_time(orig, monkeypatch):
+    """After the executor too (here: choosing the counterexample to show, for a wrong C)."""
+    wrong = H + "int clamp(int x, int lo, int hi) { return x; }"
+    pair = _pair(orig, "clamp", wrong, S(4, [4, 4, 4]), {}, [])
+    assert pair.prove().verdict == equiv.COUNTEREXAMPLE
+    monkeypatch.setattr(equiv, "_friendly_model", _canceled)
+    with checkbudget.active(Clock(3600.0)):
+        r = pair.prove()
+    assert r.verdict == UNKNOWN and "time budget" in r.reason, (r.verdict, r.reason)
+
+
+def test_a_z3_error_with_time_left_is_not_hidden(orig, monkeypatch):
+    import z3
+    pair = _pair(orig, "clamp", CLAMP, S(4, [4, 4, 4]), {}, [])
+
+    def broken(*_a, **_k):
+        raise z3.Z3Exception(b"something else")
+    monkeypatch.setattr(symex.Executor, "step", broken)
+    with checkbudget.active(Clock(3600.0)):
+        with pytest.raises(z3.Z3Exception):
+            pair.prove()

@@ -1615,7 +1615,14 @@ class Executor:
                 op = insn.ops[st.idx]
                 if self._signed:
                     self._pac_escape(st, insn, op)
-                outcome = self.step(st, insn, op)
+                try:
+                    outcome = self.step(st, insn, op)
+                except z3.Z3Exception as e:
+                    # The budget's interrupt reached a solver push or call between checks (z3 raises "canceled"
+                    # there instead of answering unknown): out of time, as at the step count above.
+                    if clock.expired():
+                        raise OutOfTime(clock.text()) from e
+                    raise
                 if outcome is None:
                     st.idx += 1
                     continue
