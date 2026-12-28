@@ -603,10 +603,16 @@ def _calls_where_drdoom_links_the_helper(target: str) -> binfmt.Image:
 
 
 @pytest.mark.parametrize("target", ["x86_64-elf", "aarch64-elf"])
-def test_call_to_an_own_helper_outside_the_function_is_not_certified(target):
+def test_call_to_an_own_helper_outside_the_function_is_not_certified(target, monkeypatch):
     """F5: the call to the C's own helper was compared at drdoom's address for it, so an original calling
-    that fixed address matched for every placement."""
-    rep, c = check(_calls_where_drdoom_links_the_helper(target), HELPER, "long f(long x)")
+    that fixed address matched for every placement. The helper lint (G24) now turns such C away first; with
+    the lint off, the call check behind it must still refuse it."""
+    img = _calls_where_drdoom_links_the_helper(target)
+    rep, c = check(img, HELPER, "long f(long x)")
+    not_certified(rep, c)
+    assert "defines another function besides f (helper)" in str(rep), (rep.verdict, rep.detail)
+    monkeypatch.setattr(pipeline, "helper_functions", lambda rec, name: [])
+    rep, c = check(img, HELPER, "long f(long x)")
     not_certified(rep, c)
     assert "outside the function" in rep.detail, (rep.verdict, rep.detail)
 

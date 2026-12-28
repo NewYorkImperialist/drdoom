@@ -54,3 +54,4 @@ def test_the_pipeline_rejects_c_with_a_helper_before_proving():
     assert fn["verdict"] != "PROVEN", fn
     text = json.dumps(fn)
     assert "defines another function besides f (h)" in text and "one function" in text, text
+    assert "declare that function" in text, text

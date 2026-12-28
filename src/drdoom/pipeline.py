@@ -1442,9 +1442,10 @@ _IR_DEFINE = re.compile(r'^define\b[^@\n]*@"?([^"(\s]+)"?\(', re.M)
 
 def helper_functions(rec: build.Recompiled, name: str) -> list[str]:
     """Functions the C defines besides `name` that its build keeps as code of their own (G24). Recovered C is
-    compiled with -fno-inline-functions, so a helper is not folded into the function: the function calls it
-    where the original, one function, makes no such call, and the check can only end in a counterexample
-    about a call the user's model can't place. Read from the frontend's IR (the C's own definitions, not a
+    compiled with -fno-inline-functions, so a helper is not folded into the function: the function calls it.
+    Where the original is one function there is no such call, and the check can only end in a counterexample
+    about a call the user's model can't place; where the original calls a separate function, the C must
+    declare it (a callee) rather than define it, since drdoom links its own copy elsewhere. Read from the frontend's IR (the C's own definitions, not a
     linker's thunks) and kept only if the linked image still has the code."""
     defined = set(_IR_DEFINE.findall(rec.ir or ""))
     return sorted(n for n in defined - {name} if n in rec.image.functions and rec.image.functions[n].size)
@@ -1454,8 +1455,10 @@ def helper_text(helpers: list[str], name: str) -> str:
     which = ", ".join(helpers)
     return (f"the C defines {'another function' if len(helpers) == 1 else 'other functions'} besides {name} "
             f"({which}), which the build keeps as separate code: recovered C is compiled without automatic "
-            f"inlining, so {name} would call {'it' if len(helpers) == 1 else 'them'} where the original makes "
-            f"no such call. Write {name} as one function: put the helper's code into it.")
+            f"inlining, so {name} calls {'it' if len(helpers) == 1 else 'them'}. If the original's code is one "
+            f"function, write {name} as one function: put the helper's code into it. If the original really "
+            f"calls a separate function there, declare that function (extern, with its prototype) instead of "
+            f"defining it.")
 
 
 def _reject(rep: FunctionReport, rnd: int, problems: list[str], when: str = "compiling") -> Check:
