@@ -95,9 +95,13 @@ def read_format(addr: int, byte_at: Callable[[int], int | None]) -> bytes | None
 
 def registers_read(name: str, named: int, fmt_addr: int | None, byte_at: Callable[[int], int | None]
                    ) -> tuple[int, bytes] | None:
-    """(how many integer argument registers a call to the printf-family callee `name` reads: its `named`
-    parameters plus what its format asks for, the format) when the format is a constant string in read-only data
-    and certain; None otherwise. fmt_addr: the format argument's value at the call (None if not constant)."""
+    """(how many integer argument registers a call to the printf-family callee `name` reads: its named
+    parameters as the C library defines them (the format is the last of them in every function here) plus what
+    its format asks for, the format) when the format is a constant string in read-only data and certain; None
+    otherwise, and when the call's signature (`named` parameters) doesn't reach the format. Not the signature's
+    count: a callee's signature merges every call of it (abi_facts.merge), so one call passing more arguments
+    makes them look named (the fresh pilot's tensor_read_data). fmt_addr: the format argument's value at the
+    call (None if not constant)."""
     idx = PRINTF_FORMAT.get(name.split("@")[0])     # an ELF import may carry its symbol version
     if idx is None or idx >= named or fmt_addr is None:
         return None
@@ -105,7 +109,7 @@ def registers_read(name: str, named: int, fmt_addr: int | None, byte_at: Callabl
     if fmt is None:
         return None
     n = integer_args(fmt)
-    return None if n is None else (named + n, fmt)
+    return None if n is None else (idx + 1 + n, fmt)
 
 
 # Variadic C library functions whose variadic part has a fixed most: callee name -> integer argument registers

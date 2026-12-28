@@ -89,6 +89,37 @@ def test_registers_read():
     assert formats.registers_read("snprintf", 2, 0x1000, data.get) is None      # format past the named ones
     assert formats.registers_read("snprintf", 3, None, data.get) is None        # not a constant
     assert formats.registers_read("snprintf", 3, 0x1001, {0x1001: 0x41}.get) is None   # not terminated
+    # The library's named parameters, not the signature's: a signature merged from a call passing six
+    assert formats.registers_read("snprintf", 6, 0x1000, data.get) == (4, b"x=%d")
+    assert formats.registers_read("__snprintf_chk", 8, 0x1000, data.get) == (6, b"x=%d")
+
+
+MERGED = S(4, [8, 8, 8, 8, 8, 8], variadic=True)
+
+
+def prove_merged(fmt: str, body: str):
+    """As prove_f, with snprintf's signature merged from every call of it (abi_facts.merge): another call of
+    the C passes six arguments, so six look named."""
+    img = original(orig_src(fmt), "x86_64-elf")
+    return prove_and_replay(img, "f", DECLS + body, F, {img.symbols["snprintf"]: MERGED}, ["msg", "snprintf"],
+                            fuzz=100)
+
+
+def test_a_merged_signature_still_leaves_out_what_the_format_does_not_read():
+    """The fresh pilot's tensor_read_data: snprintf(err, err_size, "invalid tensor read request") with junk in
+    RCX, and other snprintf calls in the C with more arguments."""
+    r, replay_diffs, fuzz_fail = prove_merged("bad request", "int f(char *e, unsigned long n, long x) "
+                                              "{ snprintf(e, n, msg); return (int)(x + 7); }\n")
+    assert r.verdict == PROVEN and r.relaxed == [VARARGS], (r.verdict, r.reason, r.relaxed)
+    assert any("reads 3 integer argument register(s)" in d for d in r.relaxed_detail), r.relaxed_detail
+    assert not replay_diffs and not fuzz_fail, (replay_diffs, fuzz_fail)
+
+
+def test_a_merged_signature_still_compares_what_the_format_reads():
+    r, replay_diffs, _ = prove_merged("bad %ld", "int f(char *e, unsigned long n, long x) "
+                                      "{ snprintf(e, n, msg, x); return (int)(x + 7); }\n")
+    assert r.verdict == COUNTEREXAMPLE and "call 0 argument 3" in r.reason, (r.verdict, r.reason)
+    assert replay_diffs, "the counterexample must replay"
 
 
 # ------------------------------------------------------------------- fixed-most variadic functions (open, ...)

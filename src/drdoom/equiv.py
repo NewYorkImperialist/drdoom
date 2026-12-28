@@ -883,7 +883,7 @@ class Differ:
                 continue
             varargs = ea.reg_origin is None and self._past_named(ea.sig, i)
             skip, why = self._skip(k, ea, i, eb, y, varargs)
-            if not skip and varargs and self._format_unread(k, ea, i, x, y):
+            if not skip and ea.reg_origin is None and self._format_unread(k, ea, i, x, y):
                 continue
             if not skip:
                 out.append((f"call {k} argument {i}", x != y))
@@ -948,10 +948,12 @@ class Differ:
         return view is not None and view.variadic and len(view.arg_bytes) <= i < len(self.arch.arg_regs)
 
     def _format_unread(self, k: int, ea, i: int, x, y) -> bool:
-        """Whether argument register i of the original's call k, past the named parameters of a variadic
-        printf-family callee, is past what the call's format string reads (coverage gap G26): the format is a
-        constant string in read-only data (formats.registers_read), so the callee reads no more of its variadic
-        arguments than the format asks for. Left out then, with the label "varargs" where the versions can pass
+        """Whether argument register i of the original's call k, to a variadic C library callee, is past what
+        the call reads (coverage gap G26): a printf-family callee whose format is a constant string in
+        read-only data (formats.registers_read) reads its named parameters, as the C library defines them, and
+        no more of its variadic arguments than the format asks for; a FIXED_VARARGS one at most a fixed count.
+        Asked for every register, not only those past the signature's named parameters: the signature merges
+        every call of the callee, so one call passing more arguments makes them look named. Left out then, with the label "varargs" where the versions can pass
         different values there. Not on Apple arm64 (variadic arguments go on the stack there), nor for a
         signature with float or struct-return parameters (the register count would not be the parameter count)."""
         sig = ea.sig

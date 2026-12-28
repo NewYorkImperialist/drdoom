@@ -2580,8 +2580,9 @@ def _events_skipped(sig: Signature, a: Run, b: Run, ea: list, eb: list,
         for i, o in enumerate(oa[:len(xa)]):
             if isinstance(xa[i], tuple) or isinstance(xb[i], tuple):
                 continue                        # a frame pointer (or UNSET): compared as it is
-            if fixed is not None and i < fixed:
-                continue                        # a variadic callee's named parameter: compared
+            if fixed is not None and i < fixed and (used is None or i < used):
+                continue                        # a variadic callee's named parameter: compared (unless past
+                #                                 what the format reads: the signature merges every call)
             why = _skip_reason(sig, i, o, ob[i] if ob is not None and i < len(ob) else None)
             if why is None and site is not None and i >= site:
                 why = SKIP_SITE     # past the parameters of the C's pointer type, as the prover reads the call
