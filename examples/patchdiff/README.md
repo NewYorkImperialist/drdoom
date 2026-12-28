@@ -183,9 +183,9 @@ it.
   string (its own text is the same; `CJSON_VERSION_PATCH` in `cJSON.h` went from 17 to 18). We
   didn't run DrDoom on those. Checking every function of a library is a different job:
   DrDoom's limits apply to each (loops are proven up to a bound, some code is not supported; see
-  [Known gaps](../../docs/known-gaps.md)). We tried `cJSON_free` on arm64 while building the
-  demo: its call through a function pointer as its last instruction is not supported, and the
-  verdict was UNKNOWN.
+  [Known gaps](../../docs/known-gaps.md)). We did try `cJSON_free`, whose last instruction jumps
+  through a function pointer the caller set: the 1.7.17 source against the 1.7.18 machine code is
+  PROVEN on arm64 and x86-64 (DrDoom compares that jump as a tail call).
 - A COUNTEREXAMPLE says the C and the machine code differ. If the C were a bad transcription of
   the old version, it would say that too. Here the C is the 1.7.17 source itself, and the
   difference is exactly the line the fix changed. We also tried to rule that out formally, on x86-64:

@@ -9,11 +9,6 @@ How to report a vulnerability in DrDoom, what counts as one, and how to report a
 Report it privately through GitHub: on the repository's **Security** tab, choose **Report a
 vulnerability** (GitHub's private vulnerability reporting). Please don't open a public issue for it.
 
-<!-- owner: confirm contact -->
-<!-- owner: private vulnerability reporting only works once the repo is public and the feature is turned
-     on (Settings, Code security). Until then this route and the link in .github/ISSUE_TEMPLATE/config.yml
-     don't work, and there is no other contact here. -->
-
 Say what happened and what you expected, the OS, and the DrDoom version (it is in `report.json` and in
 the header of every certificate). A file or C source that triggers it helps most. Only the latest commit
 on `main` is supported; there are no older releases to patch.

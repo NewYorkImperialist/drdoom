@@ -1,5 +1,3 @@
-# owner: the first link works only once the repo is public and private vulnerability reporting is on
-# (Settings, Code security); both links 404 while the repo is private.
 blank_issues_enabled: true
 contact_links:
   - name: Report a vulnerability privately

@@ -1,18 +1,27 @@
 DrDoom
-Copyright: [PLACEHOLDER - year and holder, to be filled in by the project owner]
+Copyright 2026 Jayden Lin
 
-DrDoom's own licence: [PLACEHOLDER - to be decided by the project owner.
-The repository currently carries an Apache-2.0 LICENSE file, and pyproject.toml
-and .claude-plugin/plugin.json say "Apache-2.0"; confirm or replace this line.]
+Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 
 Third-party components
 ======================
 
-DrDoom does not copy third-party source code into this repository or into its
-Python package. The components below are installed separately, from PyPI by
-pip or uv, or by the user (Ghidra, a JDK, clang and lld). Each one keeps its
-own licence; the full licence texts ship with each package or download.
+DrDoom's Python package contains no third-party source code. The repository
+includes some as example and test material, listed first below. The other
+components are installed separately, from PyPI by pip or uv, or by the user
+(Ghidra, a JDK, clang and lld). Each one keeps its own licence; the full
+licence texts ship with each package or download.
+
+
+Source code included in this repository
+---------------------------------------
+
+  cJSON 1.7.17 and 1.7.18   MIT. Copyright (c) 2009-2017 Dave Gamble and cJSON
+                            contributors. In examples/patchdiff/source/, with
+                            each version's LICENSE file. The example's build
+                            puts examples/patchdiff/source/libc.h (DrDoom's own)
+                            in place of cJSON's C library includes.
 
 Licence names below come from the metadata of the installed packages
 (importlib.metadata: License-Expression, License, or the License classifier),

@@ -5,8 +5,6 @@ title: "Possible wrong PROVEN: "
 labels: soundness
 ---
 
-<!-- owner: the `soundness` label doesn't exist on the repo yet; create it, or GitHub leaves these issues unlabelled. -->
-
 <!-- Thank you: these are the most important reports DrDoom gets.
      If you can't share the binary in public, or the bug could be used on purpose to certify a
      binary that hides behaviour, report it privately instead (see SECURITY.md). -->
