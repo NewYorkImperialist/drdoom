@@ -159,7 +159,7 @@ def _table_recursion(frame: int, before: str = "", base_case: bytes = _BASE_CASE
 def test_self_call_through_a_read_only_table_is_not_proven(frames, table):
     a, b = (_table_recursion(f) for f in frames)
     r = check(X86_64, a, b, S(8, [8]), rodata=[(G, table)])
-    assert r.verdict == UNSUPPORTED and "calls itself" in r.reason, (r.verdict, r.reason)
+    assert r.verdict == UNSUPPORTED and "may reach this function's own entry" in r.reason, (r.verdict, r.reason)
 
 
 def test_self_call_through_a_read_only_table_after_a_call_is_not_proven():
@@ -168,7 +168,7 @@ def test_self_call_through_a_read_only_table_after_a_call_is_not_proven():
     before = "push rdi; mov r11, 0x300000; call r11; pop rdi; "
     a, b = (_table_recursion(f, before) for f in (8, 24))
     r = check(X86_64, a, b, S(8, [8]), rodata=[(G, _ENTRY + _OTHER)])
-    assert r.verdict == UNSUPPORTED and "calls itself" in r.reason, (r.verdict, r.reason)
+    assert r.verdict == UNSUPPORTED and "may reach this function's own entry" in r.reason, (r.verdict, r.reason)
 
 
 def test_call_through_a_read_only_table_of_other_functions_still_proves():

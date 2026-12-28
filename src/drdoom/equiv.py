@@ -1892,8 +1892,9 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         # because it is unsound for a self-call (loops-redteam R1). A target that is no constant but is read
         # from read-only data (a const table of handlers at a computed index) is refused when the solver can
         # make it either entry (review-sysreg3-rest S1).
-        return Result(UNSUPPORTED, "the function calls itself other than by a direct call to its own entry (through "
-                      "a pointer, say); the recursion rule (A15) covers direct self-calls only",
+        return Result(UNSUPPORTED, "a call may reach this function's own entry other than as a direct self-call "
+                      "(through a function pointer or a table of them, say: the solver could not rule it out); the "
+                      "recursion rule (A15) covers direct self-calls only",
                       seconds=time.monotonic() - t0)
     assume = [f for _, f in named]
     names = [n for n, _ in named]

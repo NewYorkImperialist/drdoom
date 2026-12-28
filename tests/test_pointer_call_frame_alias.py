@@ -61,7 +61,7 @@ def test_calls_through_a_struct_field_are_ordinary_calls(monkeypatch):
     img = original(TABLE + END, "x86_64-elf")
     seen = _pointer_calls(monkeypatch)
     r = prove(img, "end", END, S(4, [8]))
-    assert "calls itself" not in r.reason and r.verdict != equiv.UNSUPPORTED, (r.verdict, r.reason)
+    assert "own entry" not in r.reason and r.verdict != equiv.UNSUPPORTED, (r.verdict, r.reason)
     assert seen.get("B") == 0 and seen.get("A") == 0, seen
 
 
