@@ -41,6 +41,21 @@ input. A **certificate** is a text file (`.smt2`) holding the exact question the
 anyone can ask it again. **Differential testing** runs both versions on the same random inputs and
 compares what they do.
 
+### Why not just compare the bytes?
+
+Because correct C almost never compiles back to the same bytes. The original was built with some
+compiler, version and set of flags you usually don't know; DrDoom's clang picks other registers,
+orders instructions differently and puts the code somewhere else. And same bytes is the wrong goal
+anyway: `x * 2` and `x + x` compile to different instructions that always give the same result,
+while changing one constant leaves the bytes nearly identical and the behavior wrong. Projects that
+do insist on identical bytes ("matching decompilation") need the exact original compiler and flags,
+and often weeks of hand-tuning for one hard function.
+
+So DrDoom compares behavior instead: for every possible input, do both versions return the same
+values, write the same memory, and make the same calls with the same arguments? The solver answers
+that question for all inputs at once. When the answer is no, it produces an input that shows the
+difference, and DrDoom runs both versions on it to confirm.
+
 ## In action
 
 ![A Claude Code session. Asked to decompile the stripped binary ~/demo/target, Claude submits C for clamp that tests the high bound before the low one. DrDoom answers COUNTEREXAMPLE: it differs in the return value, with the three input values and a replay where the original returns 0xfffff7fd and the C returns 0xffff8000. Claude swaps the two tests and submits again. DrDoom answers PROVEN, attempt 2: certificate clamp.smt2, 200 of 200 random runs agree. Running z3 on clamp.smt2 prints unsat.](docs/images/plugin.gif)
