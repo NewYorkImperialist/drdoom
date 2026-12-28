@@ -175,7 +175,11 @@ Assumptions (part of the trusted base, recorded in every certificate):
       (a const table of function pointers at a computed index) that can be either entry on some path. Assumed:
       a call through a pointer not known at proof time (passed in, or loaded from writable memory or through a
       pointer passed in) reaches neither version's entry; it is compared as an ordinary call (A4), as in
-      mutual recursion.
+      mutual recursion. Likewise a jump through such a pointer (an argument register's entry value, or one read
+      from memory at an address made of constants plus at most one such pointer: a field, a global, `s->ops->f`)
+      lands in neither version's code: it is compared as a tail call (symex.Executor._through_pointer). A jump
+      to any other target that isn't a constant (an index, arithmetic on the value, the return address, another
+      register) is enumerated as a jump table or refused.
   A16. The recompiled C's own sections (its code, constants, string literals, jump tables and variables: one
       per output section of its link) may be anywhere a linker can put them, and the claim holds for every such
       placement (drdoom/placement.py; variables own<k>_<section>_shift, the distance from drdoom's address for

@@ -2125,6 +2125,8 @@ class Executor:
                 self._goto(st, addr)
                 return ("goto", None)
             return ("exit", self._leave(st, target))
+        if self._through_pointer(st, target):
+            return ("exit", self._leave(st, target))
         # Jump table: enumerate the feasible targets under the path condition.
         s = budget(z3.Solver(), ENUM_RLIMIT)
         s.add(*st.cond)
@@ -2188,6 +2190,8 @@ class Executor:
         if z3.is_bv_value(target):
             elsewhere(target.as_long())
             return ("exit", self._leave(st, target))
+        if self._through_pointer(st, target):
+            return ("exit", self._leave(st, target))
         for v in (values := self._enumerate(st, insn, target)):
             elsewhere(v)
         forks = []
@@ -2196,6 +2200,38 @@ class Executor:
             f.cond.append(target == v)
             self._extra_exits.append(self._leave(f, z3.BitVecVal(v, 64)))
         return ("fork", forks)
+
+    def _through_pointer(self, st: State, target: z3.BitVecRef) -> bool:
+        """Whether an indirect jump to `target` (not a constant) is a tail call through a function pointer the
+        caller handed over: the target is, as it stands, an argument register's entry value or bytes of memory
+        read at an address made of constants plus at most one such pointer (a field of a struct passed in, a
+        global's field, one read through another: `s->ops->f`). Then it is a jump out of the function (A15's
+        assumption for calls through a pointer not known at proof time: it lands in neither version's code),
+        compared as a tail call. Not a target read from read-only data (a jump table, enumerated), nor one
+        with any arithmetic on the value itself, a selection (if-then-else), an index (`tbl[i]`), the stack
+        pointer, the return address or another register: those can be the function's own code (a jump table,
+        a computed goto's label, a return) and are enumerated as before (R2: cJSON_free's
+        `jmp *global_hooks.deallocate` was refused as an unbounded indirect jump)."""
+        if st.returns or self._read_only_target(target, st=st) is not None:
+            return False
+        inp = self.inputs
+        args = {inp.named[n].get_id() for n in self.arch.arg_regs if n in inp.named}
+        mems = {inp.mem0_raw.get_id()} | {m.get_id() for m in inp._call_mems.values()}
+
+        def addr_ok(a: z3.ExprRef) -> bool:
+            terms = a.children() if z3.is_app_of(a, z3.Z3_OP_BADD) else [a]
+            ptrs = [x for x in terms if not z3.is_bv_value(x)]
+            return len(ptrs) <= 1 and all(value_ok(x) for x in ptrs)
+
+        def value_ok(e: z3.ExprRef) -> bool:
+            if z3.is_const(e) and not z3.is_bv_value(e):
+                return e.get_id() in args
+            if z3.is_select(e):
+                return e.arg(0).get_id() in mems and addr_ok(e.arg(1))
+            if z3.is_app_of(e, z3.Z3_OP_CONCAT) or z3.is_app_of(e, z3.Z3_OP_EXTRACT):
+                return all(value_ok(c) for c in e.children())
+            return False
+        return value_ok(target)
 
     def _enumerate(self, st: State, insn: Insn, what: z3.BitVecRef) -> list[int]:
         """The values `what` can take on this path, for an indirect jump (at most 511)."""
