@@ -224,7 +224,8 @@ A proof is only as good as what it rests on. DrDoom assumes:
   declares are compared, and the original's argument registers past them, and its stack
   slots past the declared stack arguments (likely its locals), are left out with a label
   instead: the callee is assumed to read only the arguments its function-pointer type
-  declares. With two or more such types none is used (which call is which isn't known):
+  declares (for a type with no parameter list, such as `int (*)()`, the ones the call
+  passes). With two or more such types none is used (which call is which isn't known):
   then every argument register is compared, and a call through a pointer that passes
   arguments on the stack is not proven.
 - Memory is always there: a load through any pointer returns a value, and a store through

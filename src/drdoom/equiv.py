@@ -2249,7 +2249,8 @@ def _relaxation_labels(arch: Arch, sig: Signature) -> dict[str, str]:
         "ret2": (f"callees whose signature gives a result of at most 8 bytes, or a struct returned through memory, "
                  f"leave no part of their result in {arch.ret_reg2}"),
         "site": ("callees reached through a function pointer read only the arguments its function-pointer type "
-                 "in the recovered C declares, at the declared widths"),
+                 "in the recovered C declares, at the declared widths (for a type with no parameter list, such as "
+                 "int (*)(), the arguments the call passes, at the widths it passes them)"),
         "sret": "this function returns its struct only through x8 (x0 holds no part of its result)",
         "x8": "callees not declared to return a struct through x8 don't read x8",
         "x8 entry": ("this function returns no struct through memory, as its declared return type says (so x8, "
