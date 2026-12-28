@@ -1818,6 +1818,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                                  loop_bound=k, ret_two_regs=two, call_refusal=call_refusal, ends=ends,
                                  self_sig=me, self_target=a.base, self_mode=self_mode, apple=apple)
                 ex_a.concrete_trips = trips
+                ex_a.falls_out = True
                 ex_b = None
                 failed = None
                 try:

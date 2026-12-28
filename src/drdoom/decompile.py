@@ -1267,6 +1267,13 @@ def _function_info(program, ifc, f, timeout: int, monitor) -> DecompiledFunction
     for ins in listing.getInstructions(body, True):
         lines.append(f"{_u(ins.getAddress()):08x}: {ins}")
         immediates |= _immediate_operands(ins)
+        ft = ins.getFallThrough()
+        if ft is not None and not body.contains(ft):
+            # The code runs on into the next function (no jump: G19-L1). The prover compares that as a jump
+            # there (symex.Executor.falls_out), so the C reaches it as a tail call, by name: a callee.
+            run_on = fm.getFunctionAt(ft)
+            if run_on is not None and run_on.getEntryPoint() != entry:
+                callees[_u(ft)] = run_on.getName()
         for ref in ins.getReferencesFrom():
             to = ref.getToAddress()
             if not to.isMemoryAddress() or to.isExternalAddress():

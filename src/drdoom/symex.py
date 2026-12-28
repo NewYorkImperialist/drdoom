@@ -1421,6 +1421,12 @@ class Executor:
     # Code borrow_ni's check entered by a call `called_depth` bytes below sp0 (None: not entered by a call): a jump
     # from it to code that never returns passes that on (review-call-noreturn N2's finding 4: at depth 0 it was lost).
     called_depth: int | None = None
+    # The original function in equiv.check: running on past the end of its code (no jump, no return: the last
+    # instruction falls through, or a conditional branch there is not taken) goes to the next address as a jump
+    # there would, and is compared as one (_leave: a tail call, the target checked as any jump's; G19-L1, a
+    # function that runs on into the next one). Off elsewhere (the recompiled code, borrow_ni's target runs):
+    # running off the end there stays refused.
+    falls_out = False
 
     def __init__(self, program: Program, inputs: Inputs, tag: str,
                  callee_sigs: dict[int, Signature] | None = None,
@@ -1642,7 +1648,13 @@ class Executor:
                 if st.idx == 0 and self.arch.name == "aarch64":
                     self._return_address_auth(st, insn)
                 if st.idx >= len(insn.ops):           # fall through to the next instruction
-                    self._goto(st, insn.addr + insn.length)
+                    nxt = insn.addr + insn.length
+                    if self.falls_out and not self.p.contains(nxt):
+                        done.append(self._leave(st, z3.BitVecVal(nxt, 64)))
+                        if len(done) > self.max_paths:
+                            raise self._too_big(f"more than {self.max_paths} paths")
+                        break
+                    self._goto(st, nxt)
                     continue
                 if st.idx == 0 and self.arch.name == "aarch64":
                     self._note_saturating(st, insn)
