@@ -674,11 +674,18 @@ def _check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict
             stats["strict"] = str(r2)
             loose = r2 != z3.unsat
             if r2 == z3.sat:
-                m = s2.model()
-                hit = [rs[w] for pa, pb, _, ex, rs in pairs
-                       if z3.is_true(m.eval(z3.And(*pa.cond, *pb.cond), model_completion=True))
-                       for w, c in ex if z3.is_true(m.eval(c, model_completion=True))]
-                why = list(dict.fromkeys(hit)) or why
+                # Each reason the strict question can make differ on its own (unknown: named too), in their
+                # order: not the reasons one model happens to make differ, which depend on how z3 found it (a
+                # target saving both x19 and x30 was named by either).
+                hit = []
+                for reason in why:
+                    conds = [z3.And(*pa.cond, *pb.cond, c) for pa, pb, _, ex, rs in pairs for w, c in ex
+                             if rs[w] == reason]
+                    q = budget(z3.Solver(), limits.rlimit, max(1, int((deadline - time.monotonic()) * 1000)))
+                    q.add(*assume, z3.Or(*conds))
+                    if q.check() != z3.unsat:
+                        hit.append(reason)
+                why = hit or why
             stats["secs"] = round(time.monotonic() - t0, 2)
         if refuting and (cut or loose):
             left = (["paths past its loop bound"] if ex_a.cuts or ex_b.cuts else []) + \
