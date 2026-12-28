@@ -12,11 +12,6 @@ The ways a PROVEN verdict can still be wrong that are known and not yet closed, 
 > - Crashes on bad pointers are not modelled (see the memory assumption in [Trusted base and assumptions](trusted-base.md)).
 > - A store that writes back the value already there (`*p = *p`), into memory that is
 >   read-only only on some systems, can be PROVEN equal to no store.
-> - On x86-64, Ghidra's instruction semantics never update the AF flag (the "auxiliary
->   carry" flag, a carry out of the low 4 bits, which C code never asks for), so code
->   that reads it with `lahf` sees a stale value, and two functions that differ only in
->   the AF they read can be PROVEN equal (`tests/test_liftfuzz_findings.py` keeps this
->   as an expected failure).
 > - A result of 9-16 bytes comes back in two registers; when the recovered C declares 8
 >   bytes or less, Ghidra's prototype doesn't say the result is wider, and no caller in the
 >   binary reads the second register, a difference in the second register goes unseen (see

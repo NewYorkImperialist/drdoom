@@ -3,7 +3,7 @@ each pair behaves differently on hardware, so equiv.check must not say PROVEN.
 
 `mrs x, nzcv` and `msr nzcv, x0` are refused (system registers, main review 5 F1); rmif and all LSE atomics are
 refused (sleigh_fixes); SHR/SHRD's OF, BSF with a memory source and `sbcs wzr, w, wzr` are fixed there. LAHF
-reading AF is the known gap (SLEIGH never computes AF) and stays an expected failure.
+and PUSHF/PUSHFQ read AF, which SLEIGH never computes: refused there too.
 """
 
 import pytest
@@ -97,7 +97,7 @@ CASES = [
      'mov w0, #1; ret',
      bytes.fromhex('20008052c0035fd6'),
      S(4, [8, 4])),
-    # KNOWN: SLEIGH never computes AF, so LAHF reads the value from before.
+    # SLEIGH never computes AF, so LAHF would read the value from before: refused (sleigh_fixes._X86_READS_AF).
     ('lahf_reads_stale_af', X86_64,
      'cmp edi, esi; lahf; movzx eax, ah; and eax, 16; ret',
      bytes.fromhex('39f79f0fb6c483e010c3'),
@@ -107,7 +107,7 @@ CASES = [
 ]
 
 
-KNOWN = {"lahf_reads_stale_af": "SLEIGH never computes AF (SLEIGH never computes AF)"}
+KNOWN: dict[str, str] = {}      # case id -> why it is still an expected failure (none left)
 
 
 @pytest.mark.parametrize("arch, original_asm, original, other_asm, other, sig",
@@ -117,6 +117,16 @@ def test_different_code_is_not_proven(arch, original_asm, original, other_asm, o
     r = equiv.check(arch, equiv.Version(original, 0x100000, "original"),
                     equiv.Version(other, equiv.RECOMPILED_BASE, "recompiled"), sig)
     assert r.verdict != equiv.PROVEN, f"{original_asm!r} PROVEN equal to {other_asm!r}"
+
+
+@pytest.mark.parametrize("insn, code", [("lahf", "39f79f0fb6c483e010c3"),               # cmp; lahf; movzx; and; ret
+                                         ("pushfq", "39f79c58c3")])                     # cmp; pushfq; pop rax; ret
+def test_an_instruction_reading_af_is_refused(insn, code):
+    """AF is never computed by Ghidra's x86 model: an instruction that reads it is refused, so the function is
+    UNSUPPORTED (random testing, on an emulator that computes AF, can still test it)."""
+    v = equiv.Version(bytes.fromhex(code), 0x100000, "original")
+    r = equiv.check(X86_64, v, equiv.Version(bytes.fromhex(code), equiv.RECOMPILED_BASE, "recompiled"), S(8, [4, 4]))
+    assert r.verdict == equiv.UNSUPPORTED and insn in r.reason and "AF" in r.reason, (r.verdict, r.reason)
 
 
 # ------------------------------------------------------------------ twins: the fixed instructions still prove

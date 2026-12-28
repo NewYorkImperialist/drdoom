@@ -28,7 +28,8 @@ P-code of these instructions:
   AArch64 SQDMULL/SQDMLAL/SQDMLSL, SQ(R)DMULH by element
                                                       refused: lifted without saturation (and any other
                                                       saturating instruction not lifted as a CALLOTHER)
-  x86-64  HLT, WBINVD, INVD, LAR, NOP with a register operand (rdsspd); AArch64 MTE (STG, LDG, IRG, ...)
+  x86-64  HLT, WBINVD, INVD, LAR, LAHF and PUSHF/PUSHFQ (they read AF, which SLEIGH never computes),
+          NOP with a register operand (rdsspd); AArch64 MTE (STG, LDG, IRG, ...)
           and pointer authentication of other registers than the return address (PACIA, AUTDA, XPACI, ...)
                                                       refused: lifted to no effect or without the tag or
                                                       signature; and so is any instruction lifted to no effect
@@ -207,6 +208,10 @@ _X86_MACHINE = {"hlt": "halts the processor (a fault in user mode)",
                 "wbinvd": "writes back and invalidates the caches (a fault in user mode)",
                 "invd": "invalidates the caches (a fault in user mode)",
                 "lar": "loads a segment descriptor's access rights from the descriptor tables"}
+# x86-64: the flags as data, AF (the auxiliary carry) among them. Ghidra's x86 model never computes AF, so these
+# would read the value from before the instruction that set it on the CPU, and two versions that differ only
+# there would be proven equal (liftfuzz finding lahf_reads_stale_af). Jumps, set and cmov never read AF.
+_X86_READS_AF = frozenset({"lahf", "pushf", "pushfq"})
 # x86-64 NOPs with a register operand: the reserved-NOP space (0f 18-1f with mod = 3) newer cores assign
 # instructions in; Ghidra disassembles rdsspd (f3 0f 1e c8+r, the shadow-stack pointer into r32 when CET
 # shadow stacks are on) as one. Compilers pad only with the operand-free and memory forms.
@@ -229,6 +234,9 @@ def _machine_refusal(arch_name: str, m: str, b: str, ops: list) -> str | None:
     """Why an instruction is refused that SLEIGH lifts as less than it does, or None."""
     if arch_name == "x86_64" and m in _X86_MACHINE:
         return f"{m}: {_X86_MACHINE[m]}, which the prover does not model"
+    if arch_name == "x86_64" and m in _X86_READS_AF:
+        return (f"{m}: reads the flags as data, AF (the auxiliary carry) included, and Ghidra's x86 model never "
+                "computes AF")
     if arch_name == "x86_64" and m == "nop" and _X86_REGISTER_NOP.fullmatch(b):
         return (f"nop {b}: a reserved NOP with a register operand, which some cores run as another instruction "
                 "(rdsspd reads the shadow-stack pointer)")
