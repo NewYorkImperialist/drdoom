@@ -1437,6 +1437,27 @@ def _small_address_problems(image, entry, code, rec, moved, names, starts, seen)
     return problems
 
 
+_IR_DEFINE = re.compile(r'^define\b[^@\n]*@"?([^"(\s]+)"?\(', re.M)
+
+
+def helper_functions(rec: build.Recompiled, name: str) -> list[str]:
+    """Functions the C defines besides `name` that its build keeps as code of their own (G24). Recovered C is
+    compiled with -fno-inline-functions, so a helper is not folded into the function: the function calls it
+    where the original, one function, makes no such call, and the check can only end in a counterexample
+    about a call the user's model can't place. Read from the frontend's IR (the C's own definitions, not a
+    linker's thunks) and kept only if the linked image still has the code."""
+    defined = set(_IR_DEFINE.findall(rec.ir or ""))
+    return sorted(n for n in defined - {name} if n in rec.image.functions and rec.image.functions[n].size)
+
+
+def helper_text(helpers: list[str], name: str) -> str:
+    which = ", ".join(helpers)
+    return (f"the C defines {'another function' if len(helpers) == 1 else 'other functions'} besides {name} "
+            f"({which}), which the build keeps as separate code: recovered C is compiled without automatic "
+            f"inlining, so {name} would call {'it' if len(helpers) == 1 else 'them'} where the original makes "
+            f"no such call. Write {name} as one function: put the helper's code into it.")
+
+
 def _reject(rep: FunctionReport, rnd: int, problems: list[str], when: str = "compiling") -> Check:
     text = "\n".join(f"- {p}" for p in problems)
     rep.rounds.append(Round(rnd, "lint", "rejected", text))
@@ -1516,6 +1537,10 @@ def _check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: 
         literal = []
     if literal:
         return _reject(rep, rnd, literal, "proving")
+
+    helpers = helper_functions(rec, result.name)
+    if helpers:
+        return _reject(rep, rnd, [helper_text(helpers, result.name)], "proving")
 
     # What the prover compares comes from clang's IR of this C, never from the prototype text; the prototype
     # field (what callers will be shown) must say the same as the definition.
