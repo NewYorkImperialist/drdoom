@@ -1189,12 +1189,20 @@ class Pair:
             bool(why & {replay.BOTH_FAILED, replay.LIMIT_HIGH}) and \
             why <= {replay.BOTH_FAILED, replay.LIMIT_HIGH, replay.LIMIT_TOP_PAGE}
 
-    def fuzz(self, runs: int = 200, seed: str | None = None, exit_kind_blind: bool = False) -> FuzzReport:
+    def fuzz(self, runs: int = 200, seed: str | None = None, exit_kind_blind: bool = False,
+             refused_blind: bool = False) -> FuzzReport:
         """exit_kind_blind (no proof to cross-check, pipeline): with site_blind, a run whose only difference is
         the exit kind (replay.EXIT_KIND) says nothing (replay.LIMIT_EXIT_KIND) instead of being the failure: the
         compiler turns the C's call through a pointer into a tail call when its stack arguments can stay in
         place, which no C changes, and whether the callee then sees the same stack arguments is what random
-        testing can't compare there (red team R3). Never TESTED either way (site_blind)."""
+        testing can't compare there (red team R3). Never TESTED either way (site_blind).
+
+        refused_blind (no proof to cross-check, pipeline): a run in which the original reached code the prover
+        refuses to take for a C function (Run.refused) and the rewrite did not says nothing, though the runs
+        differ: the run modelled that code as a callee, so a rewrite that does what the code does (it can't
+        jump there itself) differs in the calls whatever it does, and correct C was blamed (red team G18, O1).
+        Such a run is counted as refused (replay.LIMIT_REFUSED), so never TESTED either. After a proof, a
+        difference there still counts: it is the cross-check that finds the prover's mistakes."""
         rng = random.Random(seed or f"{self.arch.name}:{self.entry:#x}")
         rep = FuzzReport(float_blind=self.float_blind)
         skipped: set[str] = set()
@@ -1219,6 +1227,8 @@ class Pair:
             i += 1
             diffs, ra, rb, used = self._run_u3(sc)
             why = replay.inconclusive_reason(ra, rb) or replay.refused_reason(ra, rb, diffs)
+            if why is None and refused_blind and diffs and ra.refused and not rb.refused:
+                why, diffs = (replay.LIMIT_REFUSED, ra.refused), []
             if why is None and exit_kind_blind and self.site_blind and diffs and \
                     all(d.startswith(replay.EXIT_KIND) for d in diffs):
                 why, diffs = (replay.LIMIT_EXIT_KIND, diffs[0]), []

@@ -1685,7 +1685,7 @@ def _check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: 
             f"runs the code as Ghidra reads it" + ("" if misread == res.reason else f" ({misread})")
         return Check(True)
     phase("fuzz")
-    fz = pair.fuzz(ctx.options.fuzz_tested, exit_kind_blind=True)
+    fz = pair.fuzz(ctx.options.fuzz_tested, exit_kind_blind=True, refused_blind=True)
     rep.fuzz = fz.to_dict()
     if not fz.ok:
         event(Events.counterexample)
