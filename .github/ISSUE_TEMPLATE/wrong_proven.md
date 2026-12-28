@@ -50,7 +50,7 @@ recheck fails on the missing signature.
 
 ```sh
 uvx --from z3-solver z3 <name>.smt2                  # unsat is what DrDoom claimed
-uv run python spike/recheck/recheck.py drdoom-out/   # add --allow-unsigned for drdoom prove output
+uv run python recheck/recheck.py drdoom-out/         # add --allow-unsigned for drdoom prove output
 ```
 
 ```text
