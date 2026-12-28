@@ -154,9 +154,10 @@ def test_misread_code_is_neither_proven_nor_tested(case):
         # f returns x + 1 once g returns: a real difference, found once g is no longer taken to never return
         assert f["verdict"] == "COUNTEREXAMPLE"
     elif case == "eborrow-nosym":
-        # the tail call is refused (the text below); random testing then finds that f leaves by a jump to code
-        # the C never calls, a real difference
-        assert f["verdict"] == "COUNTEREXAMPLE" and "exit kind" in text
+        # the tail call is refused (the text below); random testing models the code f jumps to as a callee, so
+        # the C, which can't jump there, differs in how it leaves whatever it does: with no proof to cross-check
+        # those runs say nothing (verify.Pair.fuzz refused_blind, red team G18 O1), and none is TESTED
+        assert f["verdict"] == "UNKNOWN" and "refused" in f.get("detail", ""), (f["verdict"], text)
     else:
         assert f["verdict"] == "UNKNOWN"
     if case == "evexfall":

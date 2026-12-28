@@ -249,12 +249,15 @@ def test_prove_through_mcp_on_the_stripped_build(flat, tmp_path, monkeypatch):
     assert right["verdict"] == "PROVEN", right
 
 
-def test_before_the_fix_the_correct_c_was_blamed(flat, tmp_path, monkeypatch):
-    # The old cached project (Ghidra's short body): the jump into the case blocks looked like a tail call.
+def test_before_the_fix_the_correct_c_could_not_pass(flat, tmp_path, monkeypatch):
+    # The old cached project (Ghidra's short body): the jump into the case blocks looked like a tail call into
+    # code inside another function, which the prover refuses. Random testing blamed the correct C for it until
+    # its runs that reach such code said nothing (verify.Pair.fuzz refused_blind, red team G18 O1): UNKNOWN now,
+    # still no proof.
     monkeypatch.setattr(dc, "ANALYSIS_VERSION", 1)
     monkeypatch.setattr(dc, "_recover_jump_tables", lambda *a, **k: 0)
     (right,) = _prove(flat, tmp_path, monkeypatch, CLAMP)
-    assert right["verdict"] == "COUNTEREXAMPLE", right
+    assert right["verdict"] == "UNKNOWN" and "refused" in right["message"], right
 
 
 # -- a table entry into code that is not the switch's function's own (G18-M1) -----------------------------------
