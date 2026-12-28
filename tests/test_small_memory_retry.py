@@ -50,6 +50,17 @@ def test_loops_over_size_fields_complete_with_small_memory(monkeypatch):
     assert after.ok and after.conclusive >= verify.MIN_CONCLUSIVE and after.runs > 60, after.to_dict()
 
 
+def test_small_runs_start_before_the_planned_runs_end(monkeypatch):
+    """G29: when the first EARLY_SMALL_AFTER runs mostly go to the step limit, every other run after them is
+    small, so a check whose time ends before the planned runs (zlib's slide_hash: 177 of 500) still gets them.
+    With no retries after the planned runs, all small runs here come from the early switch."""
+    monkeypatch.setattr(verify, "SMALL_RETRY_SHARE", 0.0)
+    rep = _fuzz(SLIDE, 40)
+    assert rep.runs == 40 and rep.small > 0 and rep.ok, rep.to_dict()
+    monkeypatch.setattr(verify, "EARLY_SMALL_AFTER", 10**9)
+    assert _fuzz(SLIDE, 40).small == 0
+
+
 def test_a_difference_in_the_retries_is_found():
     rep = _fuzz(WRONG, 60)
     assert not rep.ok, rep.to_dict()

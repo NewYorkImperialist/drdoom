@@ -39,6 +39,11 @@ MIN_CONCLUSIVE = 50
 # (replay.Sampler.small; coverage gap G15: slide_hash's size fields, random, made its loops run billions of
 # steps), until MIN_CONCLUSIVE complete.
 SMALL_RETRY_SHARE = 0.5
+# G29: after this many runs, if small values may help (Pair._small_may_help) and the runs so far say the planned
+# runs won't reach MIN_CONCLUSIVE, every other run from then on is a small one, so a check whose time budget
+# ends before the planned runs do (the zlib pilot's slide_hash: 177 of 500, runs that go to the step limit) gets
+# small runs too, not only after a full first pass. The ordinary runs go on in between.
+EARLY_SMALL_AFTER = 20
 
 # Label texts for what random testing leaves out that the prover has no label for (replay.SKIP_UNSET,
 # SKIP_NAN); left-out argument registers ("clobber", "ret2", "entry", "varargs") use the prover's own texts
@@ -1213,16 +1218,20 @@ class Pair:
         als: dict[int, set[int]] = {}
         dropped: dict[int, str] = {}
         i, total = 0, runs
+        mixed = False                       # G29: every other run small from EARLY_SMALL_AFTER on
         clock = checkbudget.current()
         while True:
             if clock.whole_expired():
                 rep.planned = total         # G17: the runs made so far are what the verdict rests on
                 break
+            if i == EARLY_SMALL_AFTER < runs and self._small_may_help(rep) and \
+                    rep.conclusive * runs < MIN_CONCLUSIVE * i:
+                mixed = True
             if i == runs and total == runs and self._small_may_help(rep):
                 total = runs + int(runs * SMALL_RETRY_SHARE)
             if i >= total or (i > runs and rep.conclusive >= MIN_CONCLUSIVE):
                 break
-            small = i >= runs
+            small = i >= runs or (mixed and i % 2 == 1)
             sc = replay.random_scenario(self.arch, rng, small=small)
             i += 1
             diffs, ra, rb, used = self._run_u3(sc)
