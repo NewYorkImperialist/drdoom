@@ -395,10 +395,11 @@ class Inputs:
         self.mem0_raw = z3.Array("mem0", BV64, z3.BitVecSort(8))
         self.mem0 = self.mem0_raw
         # The stack-range tests the memory model builds after a call (Memory._base_byte), as built and as
-        # simplified: _ac_key -> (condition, the addresses it tests), the condition kept alive so the ids in its
-        # key stay its own. They pick which byte a load reads: the walks that ask whether a value is computed
-        # from the stack pointer (Executor._picks_only) skip them unless an address they test is laundered.
-        self.mem_conds: dict[tuple, tuple[z3.BoolRef, tuple]] = {}
+        # simplified: ac_keys.key -> (condition, the addresses it tests). They pick which byte a load reads: the
+        # walks that ask whether a value is computed from the stack pointer (Executor._picks_only) skip them
+        # unless an address they test is laundered.
+        self.mem_conds: dict[int, tuple[z3.BoolRef, tuple]] = {}
+        self.ac_keys = ACKeys()
         # Initial memory built as a lambda over an address variable (borrow_ni's second run: its own stack
         # window, else shared memory): (variable, a condition of its body). A read of it becomes, once
         # simplified, an if-then-else on that condition at the read's address (Executor._picks_only).
@@ -638,9 +639,9 @@ def _join_bytes(parts: list[z3.BitVecRef]) -> z3.BitVecRef:
 def _mem_ite(inputs: "Inputs", addrs: tuple, c: z3.BoolRef, t: z3.BitVecRef, e: z3.BitVecRef) -> z3.BitVecRef:
     """If(c, t, e), one of the memory model's own choices of where a byte comes from, c comparing the addresses
     addrs (Inputs.mem_conds)."""
-    inputs.mem_conds[_ac_key(c)] = (c, addrs)       # (c kept alive: the key holds its leaves' ids)
+    inputs.mem_conds[inputs.ac_keys.key(c)] = (c, addrs)
     sc = simplify(c)                # as it stands in a loaded value once that is simplified
-    inputs.mem_conds[_ac_key(sc)] = (sc, addrs)
+    inputs.mem_conds[inputs.ac_keys.key(sc)] = (sc, addrs)
     return z3.If(c, t, e)
 
 
@@ -1303,22 +1304,46 @@ def _equality_operands(c: z3.BoolRef, width: int) -> list | None:
     return out
 
 
-def _ac_key(e: z3.ExprRef, memo: dict | None = None):
-    """A key equal for terms that differ only in the order of the arguments of and/or (z3's simplify orders
-    them by term id, which depends on what was built before)."""
-    memo = {} if memo is None else memo
-    hit = memo.get(e.get_id())
-    if hit is not None:
-        return hit
-    if e.num_args() == 0:
-        out = (e.get_id(),)
-    else:
-        kids = [_ac_key(k, memo) for k in e.children()]
-        if z3.is_and(e) or z3.is_or(e):
-            kids.sort()
-        out = (e.decl().kind(), e.decl().name(), *kids)
-    memo[e.get_id()] = out
-    return out
+class ACKeys:
+    """Keys equal for terms that differ only in the order of the arguments of and/or (z3's simplify orders them
+    by term id, which depends on what was built before), for one check (Inputs.ac_keys). Each term gets a small
+    number once: its operator (with its parameters: which bits an extract takes, how far an extension goes),
+    and its arguments' numbers, sorted under and/or. A term's number is remembered, the term kept alive so its
+    id is not reused, so a condition over a large shared address costs only its new parts. (The fresh pilot's
+    st_scan_dir: the keys were nested tuples rebuilt for every load and hashed as trees, minutes for one load
+    of an address shared many times over: 40 s for five keys on an address built in 18 rounds.)"""
+
+    def __init__(self):
+        self.nodes: dict[int, tuple[z3.ExprRef, int]] = {}     # term id -> (term, its number)
+        self.numbers: dict[tuple, int] = {}                    # (operator, parameters, argument numbers) -> number
+
+    def key(self, e: z3.ExprRef) -> int:
+        hit = self.nodes.get(e.get_id())
+        if hit is not None:
+            return hit[1]
+        todo = [e]
+        while todo:
+            x = todo[-1]
+            xid = x.get_id()
+            if xid in self.nodes:
+                todo.pop()
+                continue
+            if x.num_args() == 0:
+                sig: tuple = ("leaf", xid)
+            else:
+                kids = x.children()
+                missing = [k for k in kids if k.get_id() not in self.nodes]
+                if missing:
+                    todo.extend(missing)
+                    continue
+                nums = [self.nodes[k.get_id()][1] for k in kids]
+                if z3.is_and(x) or z3.is_or(x):
+                    nums.sort()
+                d = x.decl()
+                sig = (d.kind(), d.name(), tuple(str(p) for p in d.params()), *nums)
+            todo.pop()
+            self.nodes[xid] = (x, self.numbers.setdefault(sig, len(self.numbers)))
+        return self.nodes[e.get_id()][1]
 
 
 def _realigned(sp0: z3.BitVecRef) -> tuple:
@@ -3159,7 +3184,7 @@ class Executor:
         """The addresses c tests if it is one of the memory model's stack-range tests (Inputs.mem_conds,
         Inputs.mem_templates) or built from them with and, or, not (z3 merges two nested tests that pick the
         same byte into one disjunction); else None."""
-        m = self.inputs.mem_conds.get(_ac_key(c))
+        m = self.inputs.mem_conds.get(self.inputs.ac_keys.key(c))
         if m is not None:
             return m[1]
         if self.inputs.mem_templates:
@@ -3188,10 +3213,11 @@ class Executor:
             if z3.is_bv(x) and x.size() == self.inputs.sp0.size() and not z3.is_bv_value(x):
                 cands.append(x)
             todo.extend(x.children())
-        want = _ac_key(c)
+        keys = self.inputs.ac_keys
+        want = keys.key(c)
         for x in cands:
             for var, tmpl in self.inputs.mem_templates:
-                if _ac_key(simplify(z3.substitute(tmpl, (var, x)))) == want:
+                if keys.key(simplify(z3.substitute(tmpl, (var, x)))) == want:
                     return (x,)
         return None
 
