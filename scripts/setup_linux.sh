@@ -77,7 +77,13 @@ if ! command -v uv >/dev/null; then
 fi
 uv python install 3.12
 if [ "$GHIDRA" = 1 ]; then uv sync --locked --extra ghidra; else uv sync --locked; fi
-uv run python -c "from drdoom import sandbox; print('compiler sandbox:', sandbox.pick())"
+uv run python -c "
+import sys
+from drdoom import sandbox
+k = sandbox.pick()
+print('compiler sandbox:', k)
+sys.exit(f'no compiler sandbox works here (DrDoom refuses to compile without one): run uv run drdoom setup to see why' if k == 'none' else 0)
+"
 uv run python -c "
 import os
 from drdoom import build

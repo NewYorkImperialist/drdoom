@@ -352,6 +352,26 @@ def test_bwrap_command_line(tmp_path):
     assert env["TMPDIR"] == w and "HOME" not in env
 
 
+def test_multi_call_tool_outside_usr_keeps_its_name(tmp_path):
+    """LLVM's release builds ship bin/ld.lld -> lld outside /usr. lld picks its role from its name, so the
+    sandboxed path must still end in ld.lld (not the real file, `lld`: 'lld is a generic driver'), also
+    when reached through another link (Homebrew's opt/ -> Cellar/)."""
+    bin_ = tmp_path / "LLVM-23" / "bin"
+    bin_.mkdir(parents=True)
+    (bin_ / "lld").write_text("")
+    (bin_ / "ld.lld").symlink_to("lld")
+    outer = tmp_path / "opt" / "bin"
+    outer.mkdir(parents=True)
+    (outer / "ld.lld").symlink_to(bin_ / "ld.lld")
+    real_bin = os.path.realpath(bin_)
+    assert sandbox._exec_path(str(bin_ / "ld.lld")) == os.path.join(real_bin, "ld.lld")
+    assert sandbox._exec_path(str(outer / "ld.lld")) == os.path.join(real_bin, "ld.lld")
+    assert sandbox._exec_path(str(bin_ / "lld")) == os.path.join(real_bin, "lld")
+    # A link whose name has no same-named entry in the real folder still resolves to the real file.
+    (outer / "my-ld").symlink_to(bin_ / "lld")
+    assert sandbox._exec_path(str(outer / "my-ld")) == os.path.join(real_bin, "lld")
+
+
 def test_landlock_off_linux_fails_closed(tmp_path):
     if sandbox.landlock_abi():
         pytest.skip("Landlock is available here")

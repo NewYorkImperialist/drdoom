@@ -139,7 +139,9 @@ def _exec_path(exe: str) -> str:
     """The path to start `exe` by inside a Linux sandbox. Not the fully resolved path: LLVM's tools are
     multi-call binaries that pick their role from argv[0] (/usr/bin/ld.lld -> .../lld), so the link's own
     name must survive. Follow the symlink chain only until it lands under /usr, which every backend
-    exposes (CI links /opt/homebrew/opt/lld/bin/ld.lld to /usr/bin/ld.lld); else use the real path."""
+    exposes (CI links /opt/homebrew/opt/lld/bin/ld.lld to /usr/bin/ld.lld); else use the real path, under
+    the tool's own name when a link in the real folder carries it (LLVM's release builds and Homebrew's
+    Cellar: bin/ld.lld -> lld), since that folder is the one the sandbox exposes."""
     p, seen = os.path.abspath(exe), 0
     while seen < 16:
         if p.startswith("/usr/") and os.path.realpath(p).startswith("/usr/"):
@@ -148,7 +150,11 @@ def _exec_path(exe: str) -> str:
             break
         p = os.path.normpath(os.path.join(os.path.dirname(p), os.readlink(p)))
         seen += 1
-    return os.path.realpath(exe)
+    real = os.path.realpath(exe)
+    named = os.path.join(os.path.dirname(real), os.path.basename(os.path.abspath(exe)))
+    if named != real and os.path.realpath(named) == real:
+        return named
+    return real
 
 
 def toolchain_roots(cmd: list[str]) -> list[str]:
