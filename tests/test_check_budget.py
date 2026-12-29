@@ -80,6 +80,56 @@ def test_slices_end_before_the_whole_budget():
     assert s.ran_out == "check"
 
 
+def test_memory_from_env(monkeypatch):
+    monkeypatch.delenv(checkbudget.MEM_ENV, raising=False)
+    assert 1024 <= checkbudget.default_memory_mb() <= 4096
+    assert checkbudget.memory_from_env() == checkbudget.default_memory_mb() * 2**20
+    for off in ("0", "off", "none"):
+        monkeypatch.setenv(checkbudget.MEM_ENV, off)
+        assert checkbudget.memory_from_env() is None
+    monkeypatch.setenv(checkbudget.MEM_ENV, "1500")
+    assert checkbudget.memory_from_env() == 1500 * 2**20
+    monkeypatch.setenv(checkbudget.MEM_ENV, "lots")
+    with pytest.raises(ValueError):
+        checkbudget.memory_from_env()
+
+
+def test_memory_limit_stops_the_pass_it_hit_in():
+    """z3's memory passing the limit counts as the running pass's time running out: that pass and the passes
+    inside it are expired, the rest of the check goes on once it ends."""
+    c = Clock(100.0, mem_limit=10)
+    with c.slice(0.5, "unrolling"):
+        c.mem_hit = len(c._deadlines)                   # what the watcher does
+        with c.slice(0.5, "inner"):
+            assert c.expired() and not c.whole_expired()
+        assert c.expired() and "memory limit was reached" in c.text() and "during unrolling" in c.text()
+    assert not c.expired() and not c.ran_out and c.mem_out == ["unrolling"] and "unrolling" not in c.cut
+    with c.slice(0.5, "next"):
+        assert not c.expired()
+    assert c.summary()["memory_stopped"] == ["unrolling"]
+    w = Clock(100.0, mem_limit=10)
+    w.mem_hit = 1                                       # outside any pass: the whole check
+    assert w.expired() and w.whole_expired() and w.ran_out == "check" and "memory limit" in w.text()
+
+
+def test_no_proof_past_the_memory_limit(orig, monkeypatch):
+    """The watcher itself: with a limit z3 is always over, a check that lasts past one poll gives no proof."""
+    pair = _pair(orig, "clamp", CLAMP, S(4, [4, 4, 4]), {}, [])
+    real = equiv._a6_vacuous
+
+    def slow(*a, **k):
+        time.sleep(4 * checkbudget.POLL_S)
+        return real(*a, **k)
+
+    monkeypatch.setattr(equiv, "_a6_vacuous", slow)
+    clock = Clock(3600.0, mem_limit=1)
+    with checkbudget.active(clock):
+        r = pair.prove()
+    assert r.verdict == UNKNOWN, (r.verdict, r.reason)
+    assert "memory limit was reached" in r.reason
+    assert clock.summary()["memory_stopped"] == ["check"]
+
+
 def test_a_spent_budget_starves_new_solvers():
     with checkbudget.active(spent()):
         assert checkbudget.rlimit(10**9) == 1

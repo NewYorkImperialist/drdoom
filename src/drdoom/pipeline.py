@@ -1493,6 +1493,11 @@ def check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: S
             f"of the check ({checkbudget.ENV})"
         if rep.detail and note not in rep.detail:
             rep.detail += f"; {note}"
+    if clock.mem_out:
+        note = (f"{', '.join(clock.mem_out)} stopped at the prover's memory limit "
+                f"({clock.mem_limit // 2**20} MB of z3 memory; {checkbudget.MEM_ENV} raises it)")
+        if rep.detail and note not in rep.detail:
+            rep.detail += f"; {note}"
     return chk
 
 

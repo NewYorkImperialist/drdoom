@@ -19,6 +19,12 @@ higher loop bound is only explored with what is left after keeping QUERY_SHARE f
 already reached (Clock.slice).
 
 DRDOOM_CHECK_BUDGET: CPU seconds per check (default DEFAULT_S); 0 or "off": no limit.
+
+The same watcher keeps z3's memory within a limit (MEM_ENV, default default_memory_mb()): a proof that would need
+more (the Ascon permutation's twelve unrolled rounds took 8.7 GB on an 8 GB laptop) is stopped like a pass whose
+time ran out, at the pass it was in, so the verdict falls back as above (a smaller loop bound, else no proof and
+random testing) instead of the machine running out of memory or the kernel killing drdoom. Only z3's own memory
+is counted (Z3_get_estimated_alloc_size), and only while a check with a time budget runs.
 """
 
 from __future__ import annotations
@@ -35,6 +41,7 @@ TEST_SHARE = 0.25               # of the budget, kept for random testing
 MIN_TEST_S = 60.0               # but at least this much (when the budget allows)
 QUERY_SHARE = 0.5               # of what is left, kept for the query when a higher loop bound is explored
 POLL_S = 0.2                    # how often the watcher looks at the clock during a long solver call
+MEM_ENV = "DRDOOM_PROVER_MEMORY"
 
 
 def budget_from_env(default: float = DEFAULT_S) -> float | None:
@@ -51,6 +58,41 @@ def budget_from_env(default: float = DEFAULT_S) -> float | None:
     return None if v <= 0 else v
 
 
+def default_memory_mb() -> int:
+    """A quarter of the machine's memory, between 1 and 4 GB."""
+    try:
+        total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // 2**20
+    except (AttributeError, OSError, ValueError):
+        total = 8192
+    return int(min(4096, max(1024, total // 4)))
+
+
+def memory_from_env() -> int | None:
+    """z3's memory limit in bytes from $DRDOOM_PROVER_MEMORY (megabytes; None: no limit)."""
+    raw = os.environ.get(MEM_ENV, "").strip().lower()
+    if not raw:
+        return default_memory_mb() * 2**20
+    if raw in ("0", "off", "none", "unlimited"):
+        return None
+    try:
+        v = float(raw)
+    except ValueError:
+        raise ValueError(f"{MEM_ENV}={raw!r} is not a number of megabytes (or 'off')") from None
+    return None if v <= 0 else int(v * 2**20)
+
+
+def z3_memory() -> int:
+    """Bytes z3 has allocated now, in this process (0 before z3 is loaded)."""
+    import sys
+    z3 = sys.modules.get("z3")
+    if z3 is None:
+        return 0
+    try:
+        return int(z3.Z3_get_estimated_alloc_size())
+    except Exception:  # noqa: BLE001 - an old z3 without it: no memory limit
+        return 0
+
+
 @dataclass
 class Clock:
     """The budget of one check. `limit` in CPU seconds (None: unlimited, a clock that never runs out)."""
@@ -61,6 +103,11 @@ class Clock:
     cut: list = field(default_factory=list)            # passes a slice stopped (the check went on with less)
     spent: dict = field(default_factory=dict)          # pass -> CPU seconds
     emulator: object = None         # the Unicorn engine running for this check now (replay.execute), or None
+    mem_limit: int | None = field(default_factory=memory_from_env)    # bytes of z3 memory (None: no limit)
+    # Set by the watcher when z3's memory passed mem_limit: the number of deadlines in force then. Every pass at
+    # that depth or deeper counts as out of time (expired), until the pass it hit in ends (Clock.until).
+    mem_hit: int = 0
+    mem_out: list = field(default_factory=list)        # passes stopped for memory, in order
 
     def __post_init__(self):
         self._deadlines = [(self.t0 + self.limit, "check")] if self.limit is not None else []
@@ -76,7 +123,15 @@ class Clock:
         d = self.deadline()
         return float("inf") if d is None else d - time.process_time()
 
+    def mem_stopped(self) -> bool:
+        """z3's memory passed the limit during the pass now running (or one it is part of)."""
+        return bool(self.mem_hit) and len(self._deadlines) >= self.mem_hit
+
     def expired(self) -> bool:
+        if self.mem_stopped():
+            if not self.ran_out and self.whole_expired():
+                self.ran_out = self._what()
+            return True
         d = self.deadline()
         if d is None or time.process_time() < d:
             return False
@@ -87,7 +142,13 @@ class Clock:
     def whole_expired(self) -> bool:
         """The whole check's budget (not just a slice) is used up (and then `ran_out` says so: the watcher may
         not have seen it yet when a check ends right after its deadline)."""
-        if self.limit is None or self.used() < self.limit:
+        if self.limit is None:
+            return False
+        if self.mem_hit == 1 and self.mem_stopped():
+            if not self.ran_out:
+                self.ran_out = "check"
+            return True
+        if self.used() < self.limit:
             return False
         if not self.ran_out:
             self.ran_out = self._what()
@@ -100,6 +161,10 @@ class Clock:
     def text(self) -> str:
         """Why a pass stopped, for verdict reasons."""
         what = self.ran_out or self._what()
+        if self.mem_stopped():
+            where = "" if what == "check" else f", during {what}"
+            return (f"the prover's memory limit was reached ({self.mem_limit // 2**20} MB of z3 memory{where}; "
+                    f"{MEM_ENV} raises it)")
         if self.whole_expired():
             where = "" if what == "check" else f", during {what}"
             return (f"the check's time budget ran out ({self.limit:g} CPU seconds{where}; {ENV} raises it); "
@@ -120,9 +185,14 @@ class Clock:
             yield self
         finally:
             with _Watcher.firing:
+                stopped_for_memory = self.mem_stopped() and len(self._deadlines) == self.mem_hit
                 self._deadlines.pop()
+                if stopped_for_memory:
+                    self.mem_hit = 0        # the pass it hit in is over: the rest of the check goes on
+                    if what not in self.mem_out:
+                        self.mem_out.append(what)
             self.spent[what] = round(self.spent.get(what, 0.0) + time.process_time() - t, 2)
-            if time.process_time() >= deadline and what not in self.cut:
+            if time.process_time() >= deadline and what not in self.cut and what not in self.mem_out:
                 self.cut.append(what)
             if _Watcher.interrupts != fired:
                 clear_pending()         # the rest of the check runs with time left: no interrupt meant for this pass
@@ -143,7 +213,9 @@ class Clock:
 
     def summary(self) -> dict:
         return {"limit_s": self.limit, "used_s": round(self.used(), 1), "ran_out": self.ran_out or None,
-                "cut": list(self.cut), "spent_s": dict(self.spent)}
+                "cut": list(self.cut), "spent_s": dict(self.spent),
+                "memory_mb": self.mem_limit // 2**20 if self.mem_limit else None,
+                "memory_stopped": list(self.mem_out) + (["check"] if self.mem_hit == 1 else [])}
 
 
 _UNLIMITED = Clock(None)
@@ -220,9 +292,14 @@ class _Watcher:
         while True:
             time.sleep(POLL_S)
             with cls.firing:
+                mem = None
                 for c in list(cls.clocks.values()):
+                    if c.mem_limit is not None and not c.mem_hit and c._deadlines:
+                        mem = z3_memory() if mem is None else mem
+                        if mem > c.mem_limit:
+                            c.mem_hit = len(c._deadlines)
                     d = c.deadline()
-                    if d is None or time.process_time() < d:
+                    if not c.mem_stopped() and (d is None or time.process_time() < d):
                         continue
                     if not c.ran_out and c.whole_expired():
                         c.ran_out = c._what()
