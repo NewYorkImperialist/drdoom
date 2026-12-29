@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -392,3 +393,32 @@ def test_narrow_callee_result_upper_bits():
     sext = Signature(1, [], ret_abi=4, ret_ext="sext")
     movsx = f"  push rbx\n{CALL_H}  movsx eax, al\n  mov eax, eax\n  pop rbx\n  ret\n"
     assert pair(full, movsx, Signature(8, []), {H: sext}).fuzz(50).ok
+
+
+# ---------------------------------------------------------------------------------------- MAX_RUN_PAGES
+
+def test_a_run_that_maps_too_many_pages_stops_and_says_nothing():
+    """Unicorn's time per mapped page grows with the pages mapped, so a run touching thousands of pages took
+    minutes (one random run used all of random testing's reserve). Past MAX_RUN_PAGES the run stops at once and
+    is inconclusive, never a difference; below it nothing changes."""
+    # xor eax, eax; loop: test rsi, rsi; je done; add rax, [rdi]; add rdi, 0x1000; dec rsi; jmp loop; done: ret
+    code = bytes.fromhex("31c0" "4885f6" "740f" "480307" "4881c700100000" "48ffce" "ebec" "c3")
+    sp = 0x7100_0000_0008
+    ret = (0x5000_0000_0000).to_bytes(8, "little")
+    rng = [(A_BASE, A_BASE + len(code))]
+
+    def run(n: int) -> replay.Run:
+        regs = {r: 0 for r in X86_64.seeded}
+        regs.update(RSP=sp, RDI=0x2000_0000_0000, RSI=n)
+        sc = replay.Scenario(regs, lambda a: ret[a - sp] if sp <= a < sp + 8 else 0, [],
+                             overrides={sp + i: b for i, b in enumerate(ret)})
+        return replay.execute(X86_64, [(A_BASE, code)], A_BASE, sc, {}, set(), protect=rng, fixed=rng,
+                              readonly=rng)
+
+    small = run(100)
+    assert small.error is None and small.emulator_limit is None and small.regs["RAX"] == 0, small.error
+    t = time.process_time()
+    big = run(replay.MAX_RUN_PAGES + 50)
+    assert big.limit_kind == replay.LIMIT_PAGES and big.error is not None and not big.out_of_steps
+    assert replay.inconclusive_reason(big, small)[0] == replay.LIMIT_PAGES
+    assert time.process_time() - t < 60

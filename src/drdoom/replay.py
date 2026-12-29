@@ -79,12 +79,20 @@ MAX_CALLS = 100_000
 MAX_FETCH_RESTARTS = 64
 # Accesses Unicorn refused though on_unmapped mapped their page, resumed at the faulting instruction (execute).
 MAX_ACCESS_RESTARTS = 4096
+# Pages one run may map on demand (on_unmapped; the binary's image and the scenario's pinned bytes are not
+# counted). Unicorn keeps each mapping as a region of its own, and mapping one more costs time in proportion to
+# how many there are already (about 3.7 us per region on a 2020 Mac), so a run's mapping time grows with the
+# square of its pages: about 8 s at this cap, 96 s at the 7,284 pages that one random run of a loop calling
+# free() on random pointers mapped (fresh-code benchmark, h3_st_free_header: one such run used the whole of
+# random testing's reserve). A run that needs more stops there and says nothing (LIMIT_PAGES).
+MAX_RUN_PAGES = 2048
 
 # Short names for why a run is inconclusive (FuzzReport.inconclusive counts runs per name).
 LIMIT_TOP_PAGE = "top page of memory the emulator can't serve"
 LIMIT_HIGH = "memory above the emulator's 52-bit addresses"
 LIMIT_MAP = "emulator could not use a page it mapped"
 LIMIT_BUDGET = "the check's time budget ran out"     # G17: a run the budget stopped (inconclusive)
+LIMIT_PAGES = "touched more pages of memory than one run may map"      # MAX_RUN_PAGES
 LIMIT_EXCEPTION = "memory access raised a CPU exception in the emulator"
 LIMIT_FRAME = "callee views of the two frames the emulator could not match"
 # A run reached code the prover refuses to take for a callee (execute's `refused`): a fragment of a function
@@ -691,6 +699,7 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
     # outside the emulator and runs the faulting instruction again.
     top_pending: set[int] = set()
     clock = checkbudget.current()
+    demand_pages = [0]                          # pages on_unmapped has mapped (MAX_RUN_PAGES)
 
     def on_unmapped(mu_, access, address, size, value, user):
         # An access may wrap around the top of the address space: its last byte is then on page 0.
@@ -719,6 +728,15 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             limit(LIMIT_BUDGET, "the check's time budget ran out during this run")
             mu_.emu_stop()
             return False
+        fresh = len(pages - mapped)
+        if fresh and demand_pages[0] + fresh > MAX_RUN_PAGES:
+            # Like the budget stop above: the run stops here and says nothing, never a difference. The restart
+            # loop below does not restart a run stopped here.
+            limit(LIMIT_PAGES, f"the run touched more than {MAX_RUN_PAGES} pages of memory, more than one run "
+                               "may map (the emulator's time per page grows with the pages mapped)")
+            mu_.emu_stop()
+            return False
+        demand_pages[0] += fresh
         try:
             for p in pages:
                 map_page(p, fill=not fetch)     # a fetch outside the code is a call: never executed
@@ -1533,8 +1551,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         except uc.UcError as err:
             e = err
             pc = mu.reg_read(pc_id)
-            if run.limit_kind == LIMIT_BUDGET:
-                break                           # G17: stopped by the budget (on_unmapped): no restart
+            if run.limit_kind in (LIMIT_BUDGET, LIMIT_PAGES):
+                break                           # stopped by on_unmapped (G17's budget, MAX_RUN_PAGES): no restart
             if err.errno in _UNMAPPED_ERRORS and run.error is None and restart - access_restarts < MAX_FETCH_RESTARTS \
                     and fetch_failed[0] is not None and pc != ret_target \
                     and not any(lo <= pc < hi for lo, hi in code):
