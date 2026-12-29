@@ -18,6 +18,10 @@ uv run pytest                       # everything
 uv run python scripts/test_parallel.py -j 3   # everything, three test files at a time (one process each)
 ```
 
+On a fresh Debian or Ubuntu machine, `scripts/setup_linux.sh` installs everything first, as CI does
+(`--ghidra` adds JDK 21, a checksum-verified Ghidra 12.1.4 and PyGhidra, and prints the
+`GHIDRA_INSTALL_DIR` export to run).
+
 `scripts/test_parallel.py` runs each test file in its own pytest process, longest files first, a few at a
 time, and stops before swap fills the disk (`--min-disk`); extra arguments such as `-m "not slow"` go to
 every pytest run. Use about one job per 2 GB of memory the machine can spare.
