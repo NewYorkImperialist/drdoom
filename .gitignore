@@ -8,10 +8,6 @@ __pycache__/
 dist/
 build/
 
-# Spike build output
-spike/build/
-spike/out/
-
 # drdoom run data
 .drdoom/
 
@@ -22,15 +18,5 @@ reference/
 .DS_Store
 drdoom-out/
 
-# zlib prover survey (downloaded source, outputs)
-spike/zlib/vendor/
-spike/zlib/out/
-
 # Agent worktrees
 .claude/
-# liblzma prover survey (downloaded source, outputs)
-spike/lzma/vendor/
-spike/lzma/out/
-spike/mutation/out/
-spike/review/identical-vendor/
-spike/review/identical-out/

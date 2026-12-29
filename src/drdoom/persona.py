@@ -1,7 +1,7 @@
 """Output layer: verdict lines, persona lines, summaries, and the JSON mode.
 
 Persona text lives in ``LINES``. The project owner approves each character line
-personally before it ships (the record is spike/decisions/PERSONA-APPROVED.md).
+personally before it ships.
 Approved lines are marked ``# approved``; every other entry is a neutral
 placeholder marked ``# TODO-approve``. Placeholders (lines that start with
 ``[placeholder]``) are never printed, so until a line is approved ``persona()``
