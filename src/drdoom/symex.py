@@ -388,6 +388,9 @@ class Inputs:
         self._anon: dict[int, z3.BitVecRef] = {}
         self.stack_max = stack_max
         self.sp0 = self.named[arch.sp]
+        # A6b's switch (Executor._assume_outside_frame): each A6b condition is `a6b_off or c`. The proof asserts
+        # not a6b_off; equiv asks again with it true to tell whether the proof needs A6b (then labelled "dead").
+        self.a6b_off = z3.Bool("drdoom_a6b_off")
         self.rodata = rodata
         # [lo, hi) ranges a store crashes on (read-only data, code): the rodata itself unless given.
         self.readonly = _merge_ranges(readonly if readonly is not None
@@ -1619,6 +1622,7 @@ class Executor:
         self._launder_cache: dict[int, tuple[z3.ExprRef, bool]] = {}
         self._pick_cache: dict[int, tuple[z3.ExprRef, bool]] = {}
         self.a6_conds: dict[int, z3.BoolRef] = {}      # the A6 conditions put on paths (_assume_outside_frame)
+        self.a6b_used = False                          # an A6b condition was put on a path (_assume_outside_frame)
         self._leaf_cache: dict[int, tuple[z3.ExprRef, frozenset | None]] = {}
         self._saved_ids: set[int] | None = None
         self._q_bases: set[int] | None = None
@@ -3260,7 +3264,14 @@ class Executor:
         recovered C's accesses would let it make an access A6 rules out exactly where it misbehaves, and those
         inputs would never be compared (IDENTICAL-CX.md, a6_vacuous.py). A6 so assumes the original doesn't
         reach into its own stack window through a pointer it didn't compute from the stack pointer."""
-        if self.tag != "A" or z3.is_bv_value(addr) or self._carries_sp(addr):
+        if self.tag != "A" or z3.is_bv_value(addr):
+            return
+        if self._carries_sp(addr):
+            # Maybe a frame address (computed from the stack pointer, or loaded after a callee that could see the
+            # frame): A6 says nothing; A6b keeps it out of the dead stack unless it is sp0 plus a constant, which
+            # the model places exactly (and which stack probes below sp use).
+            if sp_offset(addr, self.inputs.sp0) is None:
+                self._assume_not_dead_stack(st, addr, n)
             return
         if self._may_hold_frame_address(st, addr):
             # A7 constrains what such a callee hands back (_handed_back_facts), never this function's own
@@ -3272,6 +3283,7 @@ class Executor:
             if self.tag == "A" and z3.is_const(addr) and addr.decl().kind() == z3.Z3_OP_UNINTERPRETED \
                     and _RESULT_NAME.fullmatch(addr.decl().name()) is not None:
                 st.exact_access = st.exact_access | {(addr.get_id(), n)}
+            self._assume_not_dead_stack(st, addr, n)
             return
         if n > 1:
             # No byte of the access, not just its first: one starting just below the window would otherwise read
@@ -3287,6 +3299,33 @@ class Executor:
             sp0 = self.inputs.sp0
             c = z3.And(c, z3.Not(z3.And(z3.UGE(addr, sp0), z3.ULT(addr, sp0 + self.arch.pointer_bytes))))
         self.a6_conds[c.get_id()] = c       # equiv._a6_vacuous: a path A6 alone makes impossible is refused
+        st.cond.append(c)
+
+    def _assume_not_dead_stack(self, st: State, addr: z3.BitVecRef, n: int) -> None:
+        """Assumption A6b, for an address A6 leaves alone because it may be a frame address (computed from the
+        stack pointer other than as sp0 plus a constant, or built from what a callee that could see the frame
+        returned or left in memory): no byte of the original's access lies in the stack window below the stack
+        pointer now, less the red zone (a6b_red). Every object a C function can reach lives in the live frame
+        [sp now, sp0) or above it, or just below it in the red zone; below that are the leftovers of finished calls, and
+        reaching them is undefined in C (a use after return, an underflow of a local). Without it the solver aims
+        a pointer the original loads after a call (stacky->stack after memcpy(&local, ...)) at those leftovers,
+        which differ between the builds: a false difference on identical code (A6b design note).
+
+        The original's accesses only, as A6. Each condition is `a6b_off or c` (Inputs.a6b_off): equiv proves
+        with a6b_off false and labels the proof ("dead") only when it is unsat no longer with a6b_off true. Put in
+        a6_conds too, so a path A6b alone makes impossible is refused (equiv._a6_vacuous). Nothing when the
+        stack pointer now isn't sp0 plus a constant the window holds."""
+        inp, red = self.inputs, a6b_red(self.arch, self.apple, bool(st.events))
+        off = sp_offset(self.reg(st, self.arch.sp), inp.sp0)
+        if off is None or not -inp.stack_max + red < off <= 0:
+            return
+        lo = inp.sp0 - inp.stack_max
+        width = inp.stack_max + off - red              # [lo, lo + width) = [sp0 - stack_max, sp now - red)
+        # Byte addr+i (mod 2**64, i < n) is in [lo, lo + width) exactly when addr - (lo - n + 1) < width + n - 1
+        # modulo 2**64 (as A6's n > 1 case).
+        c = z3.Or(inp.a6b_off, z3.Not(z3.ULT(addr - (lo - (n - 1)), z3.BitVecVal(width + n - 1, 64))))
+        self.a6_conds[c.get_id()] = c
+        self.a6b_used = True
         st.cond.append(c)
 
     def _readonly_store(self, st: State, addr: z3.BitVecRef, n: int) -> None:
@@ -3616,6 +3655,14 @@ USEROPS = {
 _CALLEE_SAVED_GPR = {"aarch64": tuple(f"x{i}" for i in range(19, 29)),
                      "x86_64": ("RBX", "RBP", "R12", "R13", "R14", "R15")}
 SCAN_INSNS = 64                     # instructions scanned from a callee's entry
+# A6b's margin below the stack pointer (Executor._assume_not_dead_stack): the red zone, where code may keep a local
+# below sp. SysV x86-64 and Apple arm64 have 128 bytes; Linux arm64 (AAPCS64) has none: a signal handler may
+# overwrite anything below sp there. Only before the path's first call: a call overwrites what lies below sp (an
+# x86-64 call pushes its return address there), and clang and GCC use the red zone only in functions that make no
+# calls, so after one nothing of the function's own is below sp.
+def a6b_red(arch: Arch, apple: bool, called: bool) -> int:
+    return 0 if called or not (arch.name == "x86_64" or apple) else 128
+
 # Bytes below sp that the ABI keeps from signal handlers: SysV x86-64's red zone (GCC saves callee-saved registers
 # there in leaf functions). AAPCS64 promises none on Linux, so none is assumed for aarch64.
 _RED_ZONE = {"x86_64": 128}

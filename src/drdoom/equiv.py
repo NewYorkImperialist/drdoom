@@ -67,6 +67,15 @@ Assumptions (part of the trusted base, recorded in every certificate):
       the stack pointer itself (a test for a fixed stack address; A6 covers what such a path reaches). A
       proof is refused when A6 alone makes a whole path of the original impossible. The recovered C's
       accesses add no such assumption.
+  A6b. (Labelled "dead" when a proof needs it.) The original's accesses through an address A6 leaves alone (one
+      that may be a frame address: computed from the entry stack pointer other than as sp0 plus a constant,
+      or built from what a callee that may have reached the frame returned or left in memory) touch no byte of
+      the stack window below its stack pointer at the access, less the red zone (128 bytes before the path's
+      first call on Apple arm64 or x86-64, none after it or on Linux arm64). Only the leftovers of finished
+      calls are there, and reaching them is undefined in C; clang and GCC use the red zone only in functions
+      that make no calls. Each condition is asserted under a switch (assume_A6b in the certificate); the proof
+      is asked again without it, and is labelled only when it doesn't hold then. As with A6, a path A6b alone
+      makes impossible is refused.
   A7. A callee that may reach the caller's frame (a frame address is in an argument register, in the
       struct-return or static-chain register (x8, for every callee, whatever its signature or proof says;
       R10 or x18), in a declared stack argument, in an undeclared stack slot, or anywhere in
@@ -294,6 +303,9 @@ Relaxations (only with a label: Result.relaxed names them, the certificate heade
       the same instruction on the same operands raises the same flags, and a callee may set, clear or restore
       them), the exception flags (and arm64's QC) are not compared (A13): the callee, or the caller, is
       assumed not to read them.
+  "dead": A6b: the original's accesses through an address that may be a frame address stay out of the stack
+      below its stack pointer (the leftovers of finished calls). Given only when the proof is unsat no longer
+      without A6b.
 Struct returns (Signature.sret): x86-64 compares RAX (the struct's address) and not RDX; at a call to an
 sret callee, arm64 compares x8, and x86-64 compares RDI as the first argument.
 """
@@ -1870,6 +1882,9 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             break                       # the query would be too big for the solver: unroll less
         chosen = (k, ex_a, ex_b, paths_a, paths_b, named)
     k, ex_a, ex_b, paths_a, paths_b, named = chosen
+    if ex_a.a6b_used:
+        # A6b's switch on (symex Executor._assume_not_dead_stack); _a6b_needed asks again with it off.
+        named = [*named, (A6B_NAME, z3.Not(inputs.a6b_off))]
     # A1 (SLEIGH's semantics) says nothing about bytes the CPU won't run: SLEIGH lifts some encodings the
     # CPU rejects (VEX with reserved bits, FF /7 as INC, arm64 reserved logical immediates; red team F6, F7).
     # Every instruction either version's paths lifted is cross-checked against LLVM's decoder, in one call.
@@ -2129,8 +2144,21 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                          link_smt2=link_certificate(norm, query, normalised, about, inst, ls))
         if rebound:
             smt2 = _rebounded(smt2, *rebound)
-        relaxed, detail, twin_backstop = _relaxations(assume, twins, arch, sig, rlimit, timeout_ms)
+        # With A6b off: a comparison left out may be needed only on inputs A6b rules out, and the proof must
+        # then say so whether or not it is labelled for A6b (needed with A6b implies needed without it).
+        relaxed, detail, twin_backstop = _relaxations(_a6b_off(assume, inputs) if ex_a.a6b_used else assume, twins,
+                                                      arch, sig, rlimit, timeout_ms)
         backstop = backstop or twin_backstop
+        if ex_a.a6b_used:
+            # Only the main query is asked again without A6b. A bound (cut paths, the guards of BOUNDED) or the
+            # recursion side conditions may rest on it too: then labelled without asking.
+            if cuts or ex_a.self_calls or ex_b.self_calls:
+                dead, dead_backstop = True, False
+            else:
+                dead, dead_backstop = _a6b_needed(query, inputs, rlimit, timeout_ms)
+            backstop = backstop or dead_backstop
+            if dead:
+                relaxed, detail = relaxed + [A6B_LABEL], detail + [A6B_LABEL]
         if tails:
             relaxed = relaxed + [tail_entry_label(tails)]
             # One ASSUMES line per target (the pipeline writes relaxed_detail so): the certificate's own record of
@@ -2644,7 +2672,7 @@ def backstop_text(timeout_ms: int | None) -> str:
 
 # Clauses of the assumptions above that apply only to x86-64 (an assumption that starts "(x86-64)" is left out
 # whole). Removed on other architectures, so the rest of each assumption stays intact.
-_X86_ONLY_CLAUSES = (", nor, on x86-64, at the return address the call pushed", "that return address (x86-64) or at ",
+_X86_ONLY_CLAUSES = (" or x86-64", ", nor, on x86-64, at the return address the call pushed", "that return address (x86-64) or at ",
                      " or that return address", ", nor (x86-64) the return address its call pushed",
                      " On x86-64, at a call to a variadic or unprototyped callee the original sets AL to the number of "
                      "vector registers the call uses (a constant from 0 to 8; at a call made in a variadic function "
@@ -2659,7 +2687,7 @@ _X86_ONLY_CLAUSES = (", nor, on x86-64, at the return address the call pushed", 
                      "R_X86_64_32S field below 2 GiB, a PC32 or PLT32 field within 2 GiB of itself",
                      " (and, on x86-64, the direction flag)")
 # Text in A1, A10, A13, A14 and A16 that applies only to arm64, left out of x86-64 certificates.
-_ARM64_ONLY_CLAUSES = (" (and arm64's saturation flag QC, which saturating NEON integer ops set)", "; FPCR = 0 on arm64, so default-NaN and alternate handling are off", "; the first signalling "
+_ARM64_ONLY_CLAUSES = ("Apple arm64 or ", " or on Linux arm64", " (and arm64's saturation flag QC, which saturating NEON integer ops set)", "; FPCR = 0 on arm64, so default-NaN and alternate handling are off", "; the first signalling "
                        "then the first quiet NaN on arm64", "on an Apple M1 (arm64) and ", " / v0-v7", " / v0-v3",
                        ", v0-v3", "; arm64 callees preserve d8-d15 (the low 8 bytes of v8-v15), and so must this "
                        "function (compared at exit)", "; from 0x1000 and below 2**48 on arm64", "; on arm64 an adrp "
@@ -2803,6 +2831,30 @@ def _rodata_mismatch(inputs: Inputs, m: z3.ModelRef, fs: list[z3.BoolRef]) -> li
         if not z3.is_bv_value(got) or got.as_long() != real:
             bad.append(v)
     return bad
+
+
+# A6b (symex Executor._assume_not_dead_stack): the name of its switch among the named assumptions, and its label.
+A6B_NAME = "assume_A6b"
+A6B_LABEL = ("the original reaches no stack memory below its stack pointer through an address it computes or reads "
+             "from memory (before its first call, none past the 128-byte red zone of x86-64 and Apple arm64): only "
+             "the leftovers of finished calls are there, and reaching them is undefined in C")
+
+
+def _a6b_off(fs: list[z3.BoolRef], inputs: Inputs) -> list[z3.BoolRef]:
+    """fs with A6b's switch off: the A6B_NAME assumption left out, Inputs.a6b_off asserted (every A6b condition
+    true)."""
+    on = z3.Not(inputs.a6b_off)
+    return [f for f in fs if not f.eq(on)] + [inputs.a6b_off]
+
+
+def _a6b_needed(query: list[z3.BoolRef], inputs: Inputs, rlimit: int, timeout_ms: int | None) -> tuple[bool, bool]:
+    """Whether an unsat query needs A6b: (needed, backstop). The query is asked again with A6b's switch off;
+    anything but unsat counts as needed, so the label can only appear by mistake, never disappear."""
+    s = budget(z3.Solver(), rlimit, timeout_ms)
+    s.add(*_a6b_off(query, inputs))
+    t0 = time.monotonic()
+    r = s.check()
+    return r != z3.unsat, r == z3.unknown and hit_backstop(s, time.monotonic() - t0, timeout_ms)
 
 
 # Work budget of each _a6_vacuous question.

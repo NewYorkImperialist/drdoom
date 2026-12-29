@@ -2,6 +2,7 @@
  "tests/test_a6_launder.py": 150,
  "tests/test_a6_launder_more.py": 40,
  "tests/test_a6_wraparound.py": 124,
+ "tests/test_a6b_dead_stack.py": 205,
  "tests/test_apple_abi.py": 217,
  "tests/test_binfmt_elf.py": 197,
  "tests/test_budgets.py": 123,
