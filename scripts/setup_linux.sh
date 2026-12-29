@@ -56,7 +56,8 @@ case "$(llvm_major clang)/$( [ -n "$objdump" ] && llvm_major "$objdump")" in
       echo "$lsha  $tmp/$tarball" | sha256sum -c -
       # Static libraries and C++ headers are most of the size and nothing here uses them (clang's own
       # headers, lib/clang/<N>/include, are kept: freestanding builds need stdint.h and friends).
-      tar --zstd -xf "$tmp/$tarball" -C "$HOME/.drdoom/llvm" --exclude='*.a' --exclude="LLVM-${lver}-Linux-X64/include"
+      # (The archive is compressed with a 1 GB window: zstd needs --long=31 to unpack it.)
+      zstd -dc --long=31 "$tmp/$tarball" | tar -xf - -C "$HOME/.drdoom/llvm" --exclude='*.a' --exclude="LLVM-${lver}-Linux-X64/include"
       rm -rf "$tmp"
     fi
     LLVM_PATH="$ldest/bin"
