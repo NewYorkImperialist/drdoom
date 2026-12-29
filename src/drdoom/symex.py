@@ -66,13 +66,15 @@ LAZY_RODATA = True
 # Most read-only bytes one read whose range is wide or unknown gets stated, from its lowest address (or its
 # constant part) on.
 RO_WINDOW = 0x10000
-# Most subterms _bv_range looks at for one address.
+# Most subterms _bv_range looks at for one address, and how deep it follows them (a loop that adds to a pointer
+# each time round, unrolled with a call in it, makes a chain of terms deeper than Python's recursion limit).
 RANGE_BUDGET = 4000
+RANGE_DEPTH = 200
 
 
-def _bv_range(e: z3.ExprRef, memo: dict, budget: list) -> tuple[int, int]:
+def _bv_range(e: z3.ExprRef, memo: dict, budget: list, depth: int = 0) -> tuple[int, int]:
     """(lo, hi), unsigned: every value the bit-vector term e can take lies in [lo, hi]. The whole range when it
-    can't tell (a wrap-around, an input, anything it doesn't know)."""
+    can't tell (a wrap-around, an input, anything it doesn't know, a term deeper than RANGE_DEPTH)."""
     top = (1 << e.size()) - 1
     k = e.get_id()
     hit = memo.get(k)
@@ -80,7 +82,7 @@ def _bv_range(e: z3.ExprRef, memo: dict, budget: list) -> tuple[int, int]:
         return hit
     budget[0] -= 1
     r = (0, top)
-    if budget[0] < 0:
+    if budget[0] < 0 or depth > RANGE_DEPTH:
         return r
     if z3.is_bv_value(e):
         r = (e.as_long(), e.as_long())
@@ -88,7 +90,7 @@ def _bv_range(e: z3.ExprRef, memo: dict, budget: list) -> tuple[int, int]:
         kind, kids = e.decl().kind(), e.children()
 
         def R(x):
-            return _bv_range(x, memo, budget)
+            return _bv_range(x, memo, budget, depth + 1)
         if kind == z3.Z3_OP_BADD:
             rs = [R(x) for x in kids]
             lo, hi = sum(x[0] for x in rs), sum(x[1] for x in rs)

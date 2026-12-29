@@ -137,3 +137,16 @@ def test_a_nicer_model_against_the_image_is_not_the_counterexample(monkeypatch):
     monkeypatch.setattr(equiv, "_image_checked", spy)
     r = prove(original(F, "x86_64-elf"), "f", F_BAD, S(4, [4, 4]))
     assert r.verdict == equiv.COUNTEREXAMPLE and len(calls) == 2, (r.verdict, calls)
+
+
+def test_a_deep_address_term_is_the_whole_range_not_a_crash():
+    """A pointer stepped once per pass of an unrolled loop with calls in it makes a chain of terms deeper than
+    Python's recursion limit (fresh corpus, ut_adam_free: drdoom FAILED with RecursionError). Past RANGE_DEPTH the
+    range is the whole range, as for anything _bv_range can't tell; a shallow term keeps its precise range."""
+    x = z3.BitVec("x", 64)
+    t = z3.ZeroExt(56, z3.Extract(7, 0, x))
+    assert symex._bv_range(t + 16, {}, [symex.RANGE_BUDGET]) == (16, 255 + 16)
+    deep = t
+    for i in range(5000):
+        deep = (deep + 8) ^ z3.BitVecVal(i, 64)   # no rewrite flattens this
+    assert symex._bv_range(deep, {}, [10**6]) == (0, 2**64 - 1)
