@@ -2722,14 +2722,24 @@ def _events_by_place(run: Run) -> list:
 
 
 def _unset_note(x: int, fa, fb) -> str:
-    """For a frame byte that differs at a call: a note when the original never set it before the call and the
-    rewrite did (zero-filling a local struct it passes, say). Still a difference (the callee can read the byte,
-    which holds whatever the stack held before in the original); the note says what to change."""
-    if x in fa.defined or x not in fb.defined:
-        return ""
-    return (" (the original never sets this byte before the call, so the callee sees whatever the stack held "
-            "there; the recovered C sets it, for example by initialising or zero-filling a local it passes to "
-            "the callee: leave it unset as the original does)")
+    """For a frame byte that differs at a call, a note for the text (still a difference either way): when the
+    original never set it before the call and the rewrite did (zero-filling a local struct it passes, say: the
+    callee can read the byte, which holds whatever the stack held before in the original), what to change; when
+    it is outside every frame object a pointer the callee sees points at, that it may be a compiler temporary
+    (spill slot)."""
+    if x not in fa.defined and x in fb.defined:
+        return (" (the original never sets this byte before the call, so the callee sees whatever the stack held "
+                "there; the recovered C sets it, for example by initialising or zero-filling a local it passes to "
+                "the callee: leave it unset as the original does)")
+    if not any(c <= x < e for v in (fa, fb) for c, e in v.objects.values()):
+        # Not in any object a pointer the callee can see points at: often a slot where the compiler keeps a
+        # temporary, which differs with register allocation. Still compared: the callee can reach the whole
+        # frame (an object just below a pointer, a frame address stored earlier), and the original's callee
+        # may read it.
+        return (" (this byte is outside every object the callee is pointed at; it may be a slot where the "
+                "compiler keeps a temporary value, which depends on how the C is written rather than what it "
+                "does. It is compared because the callee can reach this function's whole stack frame)")
+    return ""
 
 
 def _call_view_diffs(a: Run, b: Run) -> list[str]:

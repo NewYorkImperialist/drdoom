@@ -275,6 +275,23 @@ def test_a_frame_byte_only_the_rewrite_sets_is_a_difference_with_a_note():
     assert "never sets this byte" in fz.failure[0], fz
 
 
+def test_a_frame_byte_outside_every_object_passed_is_a_difference_with_a_note():
+    # A slot below the object the callee is pointed at (where a compiler keeps a temporary) holds different
+    # values: still a difference (the callee can reach it), and the text says it may be a temporary.
+    def ver(v):
+        return f"""
+  sub rsp, 24
+  mov dword ptr [rsp], {v}
+  lea rdi, [rsp+8]
+{CALL_H}  mov eax, dword ptr [rsp]
+  add rsp, 24
+  ret
+"""
+    fz = pair(ver(7), ver(8), Signature(4, []), {H: Signature(0, [8])}).fuzz(20)
+    frame = [f for f in fz.failure if "stack frame byte at entry sp" in f]
+    assert not fz.ok and frame and "outside every object the callee is pointed at" in frame[0], fz
+
+
 # ------------------------------------------------------------------------------------- F2, F3
 
 def test_caller_saved_registers_are_clobbered_at_calls():
