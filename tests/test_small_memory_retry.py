@@ -145,3 +145,31 @@ def test_the_agree_text_says_how_many_runs_were_small():
     assert pipeline.runs_agree_text(fz) == \
         "60 of 300 random runs ran to completion and agree (20 of them with small values in memory)"
     assert "small" not in pipeline.runs_agree_text(verify.FuzzReport(runs=200, conclusive=200))
+
+
+def test_small_retry_starts_for_runs_stopped_at_the_page_cap():
+    """A loop over a size field read from made-up memory touches page after page until the page cap stops it
+    (replay.MAX_RUN_PAGES): small values help there as with huge sizes that run out of steps."""
+    may = verify.Pair._small_may_help
+    assert may(verify.FuzzReport(runs=200, conclusive=9, inconclusive={replay.LIMIT_PAGES: 191}))
+    assert may(verify.FuzzReport(runs=200, conclusive=9, inconclusive={replay.LIMIT_PAGES: 100,
+                                                                      replay.LIMIT_TOP_PAGE: 91}))
+    assert not may(verify.FuzzReport(runs=200, conclusive=9, inconclusive={replay.LIMIT_TOP_PAGE: 191}))
+    assert not may(verify.FuzzReport(runs=200, conclusive=60, inconclusive={replay.LIMIT_PAGES: 140}))
+
+
+def test_callees_leave_small_values_in_a_small_run():
+    """In a small run what callees leave in memory is small too (a count read again after each call to free),
+    the same in both versions (it depends on the scenario, the call and the address only)."""
+    import random
+    from drdoom.arch import X86_64
+    small = replay.random_scenario(X86_64, random.Random(5), small=True)
+    plain = replay.random_scenario(X86_64, random.Random(5))
+    assert small.call_mem_small and not plain.call_mem_small
+    addr = replay.HEAP + 0x40
+    got = bytes(small.callee_byte(3, addr + i) for i in range(64))
+    assert got == replay._small_block(small.call_mem_seed ^ (3 * 0x9E3779B1), addr >> 6)
+    assert got == bytes(small.callee_byte(3, addr + i) for i in range(64))
+    halves = [int.from_bytes(got[i:i + 4], "little") for i in range(0, 64, 4)]
+    assert sum(v <= 64 for v in halves) >= 8
+    assert plain.callee_byte(3, addr) == replay._hash_byte(plain.call_mem_seed ^ (3 * 0x9E3779B1), addr)

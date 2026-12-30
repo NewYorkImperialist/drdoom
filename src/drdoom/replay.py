@@ -291,6 +291,9 @@ class Scenario:
     call_mem: dict[int, dict[int, int]] = field(default_factory=dict)
     # Fuzzing: every callee rewrites every byte it can with values generated from this seed.
     call_mem_seed: int | None = None
+    # Fuzzing, a small run (random_scenario's `small`): what callees leave there is small too (_small_block),
+    # else a size or count read again after a call (a loop calling free on each entry) is huge again.
+    call_mem_small: bool = False
     # Entry values of the vector registers (xmm / v, by number, 128 bits), the same in both versions; the
     # others start at 0.
     vregs: dict[int, int] = field(default_factory=dict)
@@ -323,7 +326,10 @@ class Scenario:
     def callee_byte(self, k: int, addr: int) -> int | None:
         """The byte callee k leaves at addr (outside the stack window), or None: unchanged."""
         if self.call_mem_seed is not None:
-            return _hash_byte(self.call_mem_seed ^ (k * 0x9E3779B1), addr)
+            seed = self.call_mem_seed ^ (k * 0x9E3779B1)
+            if self.call_mem_small:
+                return _small_block(seed, addr >> 6)[addr & 63]
+            return _hash_byte(seed, addr)
         m = self.call_mem.get(k)
         return None if m is None else m.get(addr)
 
@@ -3269,7 +3275,7 @@ def random_scenario(arch: Arch, rng: random.Random, ncalls: int = 4, small: bool
             return _ret[addr - _sp] if _sp <= addr < _sp + 8 else _b(addr)
     vregs = {n: float_value(rng) for n in range(16)}     # arguments in 0-7; arm64 d8-d15 are callee-saved
     sc = Scenario(regs, mem, [], frame_seed=seed ^ 0xF4A3, call_seed=seed ^ 0xCA11,
-                  call_mem_seed=seed ^ 0xC0DE, vregs=vregs, sampler=sampler)
+                  call_mem_seed=seed ^ 0xC0DE, call_mem_small=small, vregs=vregs, sampler=sampler)
     for i in range(ncalls):           # every call gets a result (Scenario.result); list the first ones now
         sc.result(i)
         sc.result_hi(i)

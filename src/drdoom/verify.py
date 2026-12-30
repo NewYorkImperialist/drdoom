@@ -1193,14 +1193,15 @@ class Pair:
     @staticmethod
     def _small_may_help(rep: FuzzReport) -> bool:
         """Whether fuzz retries with small memory (SMALL_RETRY_SHARE): fewer than MIN_CONCLUSIVE runs completed,
-        some ran out of steps, faulted, or reached memory above the emulator's addresses (what huge sizes and
-        wild pointers read from made-up memory cause), and the rest did that or reached the top page (where a
-        wild pointer can land too). Not for a system instruction or code the prover refuses, nor when every run
-        reached the top page (an address the code names itself): small values change none of those."""
+        some ran out of steps, faulted, reached memory above the emulator's addresses or mapped too many pages
+        (what huge sizes and wild pointers read from made-up memory cause), and the rest did that or reached the
+        top page (where a wild pointer can land too). Not for a system instruction or code the prover refuses,
+        nor when every run reached the top page (an address the code names itself): small values change none of
+        those."""
         why = set(rep.inconclusive)
         return rep.conclusive < MIN_CONCLUSIVE and not rep.refused and not rep.machine and \
-            bool(why & {replay.BOTH_FAILED, replay.LIMIT_HIGH}) and \
-            why <= {replay.BOTH_FAILED, replay.LIMIT_HIGH, replay.LIMIT_TOP_PAGE}
+            bool(why & {replay.BOTH_FAILED, replay.LIMIT_HIGH, replay.LIMIT_PAGES}) and \
+            why <= {replay.BOTH_FAILED, replay.LIMIT_HIGH, replay.LIMIT_PAGES, replay.LIMIT_TOP_PAGE}
 
     def fuzz(self, runs: int = 200, seed: str | None = None, exit_kind_blind: bool = False,
              refused_blind: bool = False) -> FuzzReport:
