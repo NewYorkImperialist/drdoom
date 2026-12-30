@@ -2379,10 +2379,11 @@ def conclusive(a: Run, b: Run) -> bool:
 
 def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
             final_byte_a: Callable[[int], int], final_byte_b: Callable[[int], int],
-            floats: FloatLayout | None = None) -> list[str]:
+            floats: FloatLayout | None = None, temp_blind: bool = False) -> list[str]:
     """Differences between two runs, in the prover's terms (empty list = same behaviour). floats: the float
     parts of the result to compare too (FloatLayout.ret). None for a run that stopped at a system instruction
-    (Run.machine): it ran only part of the code, and that part as the kernel (inconclusive_reason)."""
+    (Run.machine): it ran only part of the code, and that part as the kernel (inconclusive_reason). temp_blind:
+    _call_view_diffs leaves out frame bytes outside every object a callee is pointed at (SKIP_FRAME_TEMP)."""
     if a.machine is not None or b.machine is not None:
         return []
     diffs = []
@@ -2459,7 +2460,7 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
         diffs.append(f"calls: original {[(hex(t), args) for t, args in a.events]}, "
                      f"recovered {[(hex(t), args) for t, args in b.events]}")
     else:
-        diffs += _call_view_diffs(a, b)
+        diffs += _call_view_diffs(a, b, temp_blind)
     if faulted and a.fault_kind == FAULT_RO:
         return diffs       # nothing reads a crashed program's memory (the prover's Differ.parts)
     lo = sp0 - STACK_MAX
@@ -2544,8 +2545,9 @@ SKIP_PTR_STACK = "pointer stack"
 SKIP_SITE = "site"
 SKIP_FPFLAGS = "fpflags"
 SKIP_X8, SKIP_X8_ENTRY = "x8", "x8 entry"
+SKIP_FRAME_TEMP = "frame temporaries"
 SKIP_ORDER = (SKIP_CLOBBER, SKIP_RET2, SKIP_ENTRY, SKIP_VARARGS, SKIP_SITE, SKIP_STACK, SKIP_PTR_STACK, SKIP_X8,
-              SKIP_X8_ENTRY, SKIP_FPFLAGS, SKIP_UNSET, SKIP_NAN)
+              SKIP_X8_ENTRY, SKIP_FPFLAGS, SKIP_UNSET, SKIP_NAN, SKIP_FRAME_TEMP)
 
 
 def _x8_pairs(a: Run, b: Run):
@@ -2688,6 +2690,8 @@ def skips_that_mattered(arch: Arch, sig: Signature, a: Run, b: Run, floats: Floa
     _stack_arg_diffs(arch, sig, a, b, left_out)
     out.update(left_out)
     out |= _x8_skips(sig, a, b)
+    if frame_temp_diffs(a, b):
+        out.add(SKIP_FRAME_TEMP)
     # The exception flags, at the exit and at each call both versions make (A13: "fpflags").
     if (a.error is None and not a.noreturn and a.flags_exit != b.flags_exit) or any(
             a.flags_calls.get(kk) != b.flags_calls.get(kk) for kk in range(min(len(a.events), len(b.events)))):
@@ -2737,7 +2741,7 @@ def _unset_note(x: int, fa, fb) -> str:
         return (" (the original never sets this byte before the call, so the callee sees whatever the stack held "
                 "there; the recovered C sets it, for example by initialising or zero-filling a local it passes to "
                 "the callee: leave it unset as the original does)")
-    if not any(c <= x < e for v in (fa, fb) for c, e in v.objects.values()):
+    if _outside_objects(x, fa, fb):
         # Not in any object a pointer the callee can see points at: often a slot where the compiler keeps a
         # temporary, which differs with register allocation. Still compared: the callee can reach the whole
         # frame (an object just below a pointer, a frame address stored earlier), and the original's callee
@@ -2748,9 +2752,32 @@ def _unset_note(x: int, fa, fb) -> str:
     return ""
 
 
-def _call_view_diffs(a: Run, b: Run) -> list[str]:
+def _outside_objects(x: int, fa: FrameView, fb: FrameView) -> bool:
+    """Frame byte x is in no object a pointer the callee can see points at, in either version (FrameView.objects:
+    from where it is pointed at up to the next object, stored frame address or saved register)."""
+    return not any(c <= x < e for v in (fa, fb) for c, e in v.objects.values())
+
+
+def frame_temp_diffs(a: Run, b: Run) -> bool:
+    """Whether, at a call where both versions' frames are laid out the same and the callee can see them, a frame
+    byte outside every object the callee is pointed at holds different values (SKIP_FRAME_TEMP)."""
+    for k in range(min(len(a.seen), len(b.seen))):
+        fa, fb = a.frames.get(k), b.frames.get(k)
+        if fa is None or fb is None or not (fa.lo == fb.lo and fa.saved == fb.saved and fa.objects == fb.objects
+                                            and fa.skip == fb.skip):
+            continue
+        if any(x not in fa.saved and fa.data[x - fa.lo] != fb.data[x - fb.lo] and _outside_objects(x, fa, fb)
+               for x in range(fa.lo, 0)):
+            return True
+    return False
+
+
+def _call_view_diffs(a: Run, b: Run, temp_blind: bool = False) -> list[str]:
     """What each callee saw, when both versions made the same calls: the memory outside the stack window
-    (F14) and the live frame when the callee could see it (F7). The first difference. `a` is the original."""
+    (F14) and the live frame when the callee could see it (F7). The first difference. `a` is the original.
+    temp_blind: where both frames are laid out the same, bytes outside every object the callee is pointed at
+    (often slots where the compiler keeps temporaries) are left out; the caller labels the result when they
+    differed (SKIP_FRAME_TEMP, frame_temp_diffs)."""
     for k, (sa, sb) in enumerate(zip(a.seen, b.seen)):
         for x in sorted(set(sa) | set(sb)):
             va = sa[x] if x in sa else a.base_at(k, x) if a.base_at else None
@@ -2764,6 +2791,8 @@ def _call_view_diffs(a: Run, b: Run) -> list[str]:
             continue
         if fa.lo == fb.lo and fa.saved == fb.saved and fa.objects == fb.objects and fa.skip == fb.skip:
             for x in range(fa.lo, 0):
+                if temp_blind and _outside_objects(x, fa, fb):
+                    continue
                 if x not in fa.saved and fa.data[x - fa.lo] != fb.data[x - fb.lo]:
                     return [f"call {k} stack frame byte at entry sp{x:+d}: original {fa.data[x - fa.lo]:#04x}, "
                             f"recovered {fb.data[x - fb.lo]:#04x}" + _unset_note(x, fa, fb)]

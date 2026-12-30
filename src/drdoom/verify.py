@@ -53,6 +53,11 @@ SKIP_LABELS = {
                         "testing passed a value there in the recovered C only)"),
     replay.SKIP_NAN: ("callers don't depend on the sign or payload bits of a NaN result (random testing saw "
                       "the two versions return NaNs with different bits)"),
+    replay.SKIP_FRAME_TEMP: ("callees read only the stack-frame objects they are pointed at, not this function's "
+                             "other frame slots (random testing saw the two versions keep different values in "
+                             "slots outside every object a callee is pointed at, where compilers keep temporaries; "
+                             "wrong if a callee reads below a pointer it is given, or reaches the frame through an "
+                             "address stored earlier)"),
     replay.SKIP_PTR_STACK: ("callees reached through a function pointer read no stack argument past their "
                             "argument registers (random testing saw the two versions keep different values in "
                             "stack slots above the stack pointer at such a call, which no type here declares and "
@@ -934,7 +939,8 @@ class Pair:
     def _compare(self, sc: replay.Scenario, ra: replay.Run, rb: replay.Run, sig: Signature | None = None) -> list[str]:
         return replay.compare(self.arch, sig or self.sig, sc.regs[self.arch.sp], ra, rb,
                               replay._final_byte(ra, sc, self.segments, self.fixed),
-                              replay._final_byte(rb, sc, self.segments, self.fixed), self.floats)
+                              replay._final_byte(rb, sc, self.segments, self.fixed), self.floats,
+                              temp_blind=getattr(self, "_temp_blind", False))
 
     def _runs(self, sc: replay.Scenario, count_visits: bool = False, callees: dict[int, Signature] | None = None
               ) -> tuple[replay.Run, replay.Run]:
@@ -1204,7 +1210,21 @@ class Pair:
             why <= {replay.BOTH_FAILED, replay.LIMIT_HIGH, replay.LIMIT_PAGES, replay.LIMIT_TOP_PAGE}
 
     def fuzz(self, runs: int = 200, seed: str | None = None, exit_kind_blind: bool = False,
-             refused_blind: bool = False) -> FuzzReport:
+             refused_blind: bool = False, temp_blind: bool = False) -> FuzzReport:
+        """As _fuzz. temp_blind (no proof to cross-check, pipeline): where both versions' frames are laid out the
+        same and a callee can see them, frame bytes outside every object it is pointed at are not compared (the
+        slots where compilers keep temporaries, which differ with register allocation: correct C was rejected
+        over one, h3_st_inventory_dir, zlib deflate_stored); an agreeing run where they differed gives the label
+        SKIP_FRAME_TEMP, so the result is never plain TESTED. After a proof, and replaying a counterexample, every
+        byte is compared, as the prover does."""
+        self._temp_blind = temp_blind
+        try:
+            return self._fuzz(runs, seed, exit_kind_blind, refused_blind)
+        finally:
+            self._temp_blind = False
+
+    def _fuzz(self, runs: int = 200, seed: str | None = None, exit_kind_blind: bool = False,
+              refused_blind: bool = False) -> FuzzReport:
         """exit_kind_blind (no proof to cross-check, pipeline): with site_blind, a run whose only difference is
         the exit kind (replay.EXIT_KIND) says nothing (replay.LIMIT_EXIT_KIND) instead of being the failure: the
         compiler turns the C's call through a pointer into a tail call when its stack arguments can stay in

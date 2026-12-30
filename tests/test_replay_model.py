@@ -487,3 +487,32 @@ def test_a_run_capped_in_one_version_only_withholds_tested():
     assert rep.enough
     rep.runaway, rep.runaway_detail = 1, replay.runaway_run(big, capped)
     assert not rep.enough and rep.to_dict()["runaway"] == 1
+
+
+def test_frame_temporaries_are_left_out_with_a_label_only_when_asked():
+    # Same frame layout, the callee pointed at [rsp+8]; the slot at [rsp] (where a compiler keeps a temporary)
+    # holds different values. Strict (after a proof, a counterexample replay): a difference. temp_blind (the
+    # pipeline with no proof): agreement, labelled SKIP_FRAME_TEMP, never plain.
+    def ver(tmp, field=5):
+        return f"""
+  sub rsp, 24
+  mov dword ptr [rsp], {tmp}
+  mov dword ptr [rsp+8], {field}
+  lea rdi, [rsp+8]
+{CALL_H}  xor eax, eax
+  add rsp, 24
+  ret
+"""
+    p = pair(ver(7), ver(8), Signature(4, []), {H: Signature(0, [8])})
+    strict = p.fuzz(20)
+    assert not strict.ok and "outside every object" in strict.failure[0], strict
+    blind = p.fuzz(60, temp_blind=True)
+    assert blind.ok and blind.enough and replay.SKIP_FRAME_TEMP in blind.skipped, blind
+    assert any("stack-frame objects they are pointed at" in a for a in blind.assumes), blind.assumes
+    assert not getattr(p, "_temp_blind", False)
+    # A byte of the object the callee is pointed at still differs either way.
+    wrong = pair(ver(7), ver(7, field=6), Signature(4, []), {H: Signature(0, [8])})
+    assert not wrong.fuzz(20, temp_blind=True).ok
+    # Same frames: no label.
+    same = pair(ver(7), ver(7), Signature(4, []), {H: Signature(0, [8])}).fuzz(60, temp_blind=True)
+    assert same.ok and replay.SKIP_FRAME_TEMP not in same.skipped, same
