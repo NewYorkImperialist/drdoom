@@ -25,6 +25,10 @@ answer is False (the slots stay compared) as soon as:
     read; and so a store at an unknown stack address, or at or above the entry stack pointer, refuses;
   - a system call or trap runs (it reads registers, or memory at the stack pointer, that the P-code doesn't pass),
     or any user-defined operation runs while a register other than the stack pointer holds a stack address;
+  - code reads a register the decoding doesn't model in full (anything but the general-purpose, vector and x87
+    data registers, the status flags and the thread pointer: arm64 nzcv, x86 MXCSR or the x87 data pointer, which
+    hardware sets from a stack address unseen), writes a stack-derived value to one, or saves processor state to
+    memory (fxsave, xsave);
   - an indirect jump or an indirect call is reached (code not read), or code can't be decoded;
   - at a direct call, the stack pointer is not a known constant at or below the entry, or the called function fails
     the same rule for the area as seen from its own entry. After the call every register but the stack pointer is
@@ -42,6 +46,8 @@ Trusted: the SLEIGH decoding (as for the prover), and that a called function ret
 entered with (the ABI; symex assumes it too).
 """
 from __future__ import annotations
+
+import re
 
 import pypcode
 
@@ -64,6 +70,17 @@ _PLAIN = frozenset(getattr(OP, n) for n in (
     "INT_SRIGHT", "INT_ZEXT", "INT_SEXT", "SUBPIECE", "PIECE", "INT_MULT", "INT_EQUAL", "INT_NOTEQUAL", "INT_LESS",
     "INT_SLESS", "INT_LESSEQUAL", "INT_SLESSEQUAL", "INT_CARRY", "INT_SCARRY", "INT_SBORROW", "BOOL_NEGATE",
     "BOOL_AND", "BOOL_OR", "BOOL_XOR", "POPCOUNT", "LZCOUNT") if hasattr(OP, n))
+# Operations that store hidden processor state (x87/SSE/AVX state, including the x87 data pointer: the address of
+# the last x87 memory operand, a stack address after a load there) to memory, where a later load reads it as a
+# plain number.
+_STATE_SAVES = ("save", "stenv")
+# The registers the decoding models in full: general-purpose, vector, x87 data, the status flags and the thread
+# pointer (not derived from the stack pointer; a callee locating the caller's frame through it is the frame-access
+# assumption in docs/trusted-base.md). Every other register holds state the hardware changes in ways the decoding
+# leaves out (arm64 nzcv read by mrs, unconnected to NG/ZR/CY/OV; x86 FPUDataPointer, FPUStatusWord, MXCSR; the
+# flags pushf reads): reading one refuses, as does writing a value derived from the stack pointer to one.
+_X86_REGS = re.compile(r"(R[A-D]X|R[SD]I|R[SB]P|R(8|9|1[0-5])|RIP|[XYZ]MM\d+|K[0-7]|ST[0-7]|[CPAZSOD]F|[FG]S_OFFSET)$")
+_A64_REGS = re.compile(r"([xwqdshbvz]\d+|w?sp|pc|NG|ZR|CY|OV|tmp(NG|ZR|CY|OV)|tpidr_el0|tpidrro_el0)$")
 # User-defined operations that enter the kernel or a hypervisor: they may read memory through any register, or
 # through the stack pointer itself (a signal return reads its frame there).
 _TRAPS = ("syscall", "sysenter", "sysexit", "sysret", "swi", "int", "callsupervisor", "callhypervisor",
@@ -101,6 +118,10 @@ class _Walker:
             self.ctx.registers.get(n) for n in ("CF", "PF", "AF", "ZF", "SF", "OF", "NG", "ZR", "CY", "OV",
                                     "tmpNG", "tmpZR", "tmpCY", "tmpOV"))
             if r is not None)
+        pat = _X86_REGS if self.pushes else _A64_REGS
+        self._modelled = [(r.offset, r.offset + r.size) for n, r in self.ctx.registers.items()
+                          if r.space.name == "register" and pat.match(n)]
+        self._allowed: dict[tuple, bool] = {}
         self.code = sorted((s.addr, s.addr + len(s.data), s.data) for s in image.segments
                            if s.executable and s.data)
         self._insns: dict[int, tuple[int, list] | None] = {}
@@ -137,10 +158,19 @@ class _Walker:
     def _key(vn) -> tuple[str, int, int]:
         return (vn.space.name, vn.offset, vn.size)
 
+    def modelled(self, k: tuple) -> bool:
+        """Whether the register at key k lies inside one the decoding models in full (_X86_REGS, _A64_REGS)."""
+        got = self._allowed.get(k)
+        if got is None:
+            got = self._allowed[k] = any(lo <= k[1] and k[1] + k[2] <= hi for lo, hi in self._modelled)
+        return got
+
     def read(self, st: dict, vn):
         if vn.space.name == "const":
             return None
         k = self._key(vn)
+        if k[0] == "register" and not self.modelled(k):
+            raise _No(f"a read of processor state the decoding doesn't model (register at {k[1]:#x})")
         if k in st:
             return st[k]
         # A part of, or a register containing, a tracked value derived from the stack pointer.
@@ -151,6 +181,10 @@ class _Walker:
 
     def write(self, st: dict, vn, v) -> None:
         k = self._key(vn)
+        if k[0] == "register" and not self.modelled(k):
+            if _derived(v):
+                raise _No(f"a value derived from the stack pointer written to processor state (register at {k[1]:#x})")
+            return
         if k[0] not in ("register", "unique"):
             if _derived(v):
                 raise _No("a pointer into the stack written to memory")
@@ -291,6 +325,8 @@ class _Walker:
                     name = str(op).split("=")[-1].strip().split("(")[0].strip().lower()
                     if any(t in name for t in _TRAPS):
                         raise _No(f"a system call or trap ({name}) at {addr:#x}")
+                    if any(t in name for t in _STATE_SAVES):
+                        raise _No(f"an operation that saves processor state ({name}) at {addr:#x}")
                     self._escape_check(s, f"the operation at {addr:#x}")
                     if op.output is not None:
                         self.write(s, op.output, None)

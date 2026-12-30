@@ -335,3 +335,45 @@ def test_a_callee_that_rebuilds_the_stack_pointer_from_the_fp_status_keeps_the_s
     rec = f"long g({regs});\nlong f(long x, long y) {{ return g(x, x, x, x, x, x) + 1; }}\n"
     rep, _ = check("x86_64-elf", orig, rec, "long f(long x, long y)", callees={"g": f"long g({regs})"})
     assert rep.verdict not in pipeline.CERTIFIED and rep.verdict != pipeline.TESTED, (rep.verdict, rep.prover)
+
+
+# Processor state the decoding doesn't model in full (review round 5): arm64 `mrs xN, nzcv` reads the flags through
+# a register of its own, unconnected to NG/ZR/CY/OV; an x87 load records its address (a stack address) as the data
+# pointer, which fnstenv stores to memory; fxsave stores such state through an opaque operation; `msr nzcv` sets the
+# flags from a register. Each lets a callee rebuild its stack pointer unseen, so each refuses.
+STATE = {
+    "x86_64-elf": {
+        "x87_fdp": "fnclex\n\tmovw $0x037e, -4(%rsp)\n\tfldcw -4(%rsp)\n\tmovl $0x7fa00000, -8(%rsp)\n\t"
+                   "flds -8(%rsp)\n\tfnstenv -48(%rsp)\n\tfnclex\n\tfninit\n\tmovl -28(%rsp), %eax\n\t"
+                   "movq %fs:0, %rdx\n\tshrq $32, %rdx\n\tshlq $32, %rdx\n\torq %rdx, %rax\n\tmovq $0, %rdx\n\t"
+                   "movq 16(%rax), %rax\n\taddq %rdi, %rax\n\tret",
+        "fxsave": "flds -8(%rsp)\n\tfxsave fxbuf(%rip)\n\tfstp %st(0)\n\tret",
+    },
+    "aarch64-elf": {
+        "mrs_nzcv": "mov x9, #0\n\tmov x10, #0x800000000000\n1:\n\tadd x11, x9, x10\n\tmov x12, sp\n\t"
+                    "cmp x12, x11\n\tmrs x13, nzcv\n\ttbz x13, #29, 2f\n\tmov x9, x11\n2:\n\tlsr x10, x10, #1\n\t"
+                    "cbnz x10, 1b\n\tmov x12, #0\n\tcmp x0, x0\n\tldr x13, [x9]\n\tadd x0, x0, x13\n\tret",
+        "msr_nzcv": "cmp x0, x0\n\tmov x9, sp\n\tmsr nzcv, x9\n\tmov x9, #0\n\tb.eq 1f\n1:\n\tmov x10, #0\n\t"
+                    "msr nzcv, x10\n\tret",
+    },
+}
+
+
+@pytest.mark.parametrize("target,name", [(t, n) for t in STATE for n in STATE[t]])
+def test_processor_state_the_decoding_leaves_out_is_refused(target, name):
+    src = "char fxbuf[512] __attribute__((aligned(16)));\n"
+    for n, a in STATE[target].items():
+        body = a.replace("\n", "\\n").replace("\t", "\\t")
+        src += f'__attribute__((naked)) long {n}(long a, long b) {{ __asm__("{body}"); }}\n'
+    img = original(src, target)
+    assert not stackreads.reads_no_incoming_stack(img, img.symbols[name])
+
+
+def test_a_callee_that_rebuilds_the_stack_pointer_from_nzcv_keeps_the_slots_compared():
+    regs = "long a0, long a1, long a2, long a3, long a4, long a5, long a6, long a7"
+    body = STATE["aarch64-elf"]["mrs_nzcv"].replace("\n", "\\n").replace("\t", "\\t")
+    orig = (f'__attribute__((naked, noinline)) long g({regs}, long s) {{ __asm__("{body}"); }}\n'
+            "long f(long x, long y) { return g(x, x, x, x, x, x, x, x, y * 5) + 1; }\n")
+    rec = f"long g({regs});\nlong f(long x, long y) {{ return g(x, x, x, x, x, x, x, x) + 1; }}\n"
+    rep, _ = check("aarch64-elf", orig, rec, "long f(long x, long y)", callees={"g": f"long g({regs})"})
+    assert rep.verdict not in pipeline.CERTIFIED and rep.verdict != pipeline.TESTED, (rep.verdict, rep.prover)
