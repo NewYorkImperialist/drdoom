@@ -24,7 +24,10 @@ The same watcher keeps z3's memory within a limit (MEM_ENV, default default_memo
 more (the Ascon permutation's twelve unrolled rounds took 8.7 GB on an 8 GB laptop) is stopped like a pass whose
 time ran out, at the pass it was in, so the verdict falls back as above (a smaller loop bound, else no proof and
 random testing) instead of the machine running out of memory or the kernel killing drdoom. Only z3's own memory
-is counted (Z3_get_estimated_alloc_size), and only while a check with a time budget runs.
+is counted (Z3_get_estimated_alloc_size), and only while a check with a time budget runs. z3 keeps the memory a
+query used for later queries, so that count never goes back down: a check is stopped only when the count grows
+past the limit and past what it was when the check started or a pass was last stopped for memory (Clock.mem_floor).
+Otherwise one large proof would stop every later check in the process at once, random testing included.
 """
 
 from __future__ import annotations
@@ -108,6 +111,9 @@ class Clock:
     # that depth or deeper counts as out of time (expired), until the pass it hit in ends (Clock.until).
     mem_hit: int = 0
     mem_out: list = field(default_factory=list)        # passes stopped for memory, in order
+    # z3's memory when the check started, raised to its memory when a pass stopped for memory ends: z3 reuses
+    # that memory, so only growth past it (and past mem_limit) stops a pass (over_memory).
+    mem_floor: int = field(default_factory=lambda: z3_memory())
 
     def __post_init__(self):
         self._deadlines = [(self.t0 + self.limit, "check")] if self.limit is not None else []
@@ -122,6 +128,10 @@ class Clock:
     def left(self) -> float:
         d = self.deadline()
         return float("inf") if d is None else d - time.process_time()
+
+    def over_memory(self, mem: int) -> bool:
+        """z3's memory `mem` is past the limit, and past what z3 already held (mem_floor)."""
+        return self.mem_limit is not None and mem > max(self.mem_limit, self.mem_floor)
 
     def mem_stopped(self) -> bool:
         """z3's memory passed the limit during the pass now running (or one it is part of)."""
@@ -189,6 +199,7 @@ class Clock:
                 self._deadlines.pop()
                 if stopped_for_memory:
                     self.mem_hit = 0        # the pass it hit in is over: the rest of the check goes on
+                    self.mem_floor = max(self.mem_floor, z3_memory())    # z3 keeps it: only growth counts
                     if what not in self.mem_out:
                         self.mem_out.append(what)
             self.spent[what] = round(self.spent.get(what, 0.0) + time.process_time() - t, 2)
@@ -296,7 +307,7 @@ class _Watcher:
                 for c in list(cls.clocks.values()):
                     if c.mem_limit is not None and not c.mem_hit and c._deadlines:
                         mem = z3_memory() if mem is None else mem
-                        if mem > c.mem_limit:
+                        if c.over_memory(mem):
                             c.mem_hit = len(c._deadlines)
                     d = c.deadline()
                     if not c.mem_stopped() and (d is None or time.process_time() < d):

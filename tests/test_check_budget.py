@@ -4,6 +4,7 @@ Running out may only weaken a verdict: a stopped pass turns into what that pass 
 (unknown, the bound below, a run not made), never into PROVEN or a difference.
 """
 
+import itertools
 import time
 
 import pytest
@@ -112,6 +113,26 @@ def test_memory_limit_stops_the_pass_it_hit_in():
     assert w.expired() and w.whole_expired() and w.ran_out == "check" and "memory limit" in w.text()
 
 
+def test_memory_z3_already_held_stops_nothing(monkeypatch):
+    """z3 keeps the memory a query used, so its count never goes back down (review of fb3cc3b: after one large
+    proof every later check stopped at once, random testing too). Only growth past both the limit and what z3
+    held when the check started, or when a pass last stopped for memory, stops a pass."""
+    held = [500]
+    monkeypatch.setattr(checkbudget, "z3_memory", lambda: held[0])
+    c = Clock(100.0, mem_limit=100)
+    assert c.mem_floor == 500
+    assert not c.over_memory(500) and c.over_memory(501)
+    with c.slice(0.5, "unrolling"):
+        held[0] = 800                                   # this pass grew z3's memory past the limit
+        assert c.over_memory(held[0])
+        c.mem_hit = len(c._deadlines)                   # what the watcher does
+    assert c.mem_floor == 800 and not c.over_memory(800) and c.over_memory(801)
+    assert not c.expired()                              # the rest of the check (random testing) goes on
+    small = Clock(100.0, mem_limit=1000)                # below the limit: never stopped
+    assert not small.over_memory(900) and small.over_memory(1001)
+    assert not Clock(100.0, mem_limit=None).over_memory(10**12)
+
+
 def test_no_proof_past_the_memory_limit(orig, monkeypatch):
     """The watcher itself: with a limit z3 is always over, a check that lasts past one poll gives no proof."""
     pair = _pair(orig, "clamp", CLAMP, S(4, [4, 4, 4]), {}, [])
@@ -122,6 +143,8 @@ def test_no_proof_past_the_memory_limit(orig, monkeypatch):
         return real(*a, **k)
 
     monkeypatch.setattr(equiv, "_a6_vacuous", slow)
+    grows = itertools.count(10**6, 10**6)              # z3's memory, growing at every reading
+    monkeypatch.setattr(checkbudget, "z3_memory", lambda: next(grows))
     clock = Clock(3600.0, mem_limit=1)
     with checkbudget.active(clock):
         r = pair.prove()
