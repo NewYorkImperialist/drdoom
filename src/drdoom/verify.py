@@ -53,9 +53,9 @@ SKIP_LABELS = {
                         "testing passed a value there in the recovered C only)"),
     replay.SKIP_NAN: ("callers don't depend on the sign or payload bits of a NaN result (random testing saw "
                       "the two versions return NaNs with different bits)"),
-    replay.SKIP_FRAME_TEMP: ("callees read only the stack-frame objects they are pointed at, not this function's "
-                             "other frame slots (random testing saw the two versions keep different values in "
-                             "slots outside every object a callee is pointed at, where compilers keep temporaries; "
+    replay.SKIP_FRAME_TEMP: ("callees read none of this function's stack frame below the lowest frame address "
+                             "they are pointed at (random testing saw the two versions keep different values in "
+                             "slots below every object a callee is pointed at, where compilers keep temporaries; "
                              "wrong if a callee reads below a pointer it is given, or reaches the frame through an "
                              "address stored earlier)"),
     replay.SKIP_PTR_STACK: ("callees reached through a function pointer read no stack argument past their "
@@ -1212,7 +1212,7 @@ class Pair:
     def fuzz(self, runs: int = 200, seed: str | None = None, exit_kind_blind: bool = False,
              refused_blind: bool = False, temp_blind: bool = False) -> FuzzReport:
         """As _fuzz. temp_blind (no proof to cross-check, pipeline): where both versions' frames are laid out the
-        same and a callee can see them, frame bytes outside every object it is pointed at are not compared (the
+        same and a callee can see them, frame bytes below every frame address it is pointed at are not compared (the
         slots where compilers keep temporaries, which differ with register allocation: correct C was rejected
         over one, h3_st_inventory_dir, zlib deflate_stored); an agreeing run where they differed gives the label
         SKIP_FRAME_TEMP, so the result is never plain TESTED. After a proof, and replaying a counterexample, every

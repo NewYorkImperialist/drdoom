@@ -2383,7 +2383,7 @@ def compare(arch: Arch, sig: Signature, sp0: int, a: Run, b: Run,
     """Differences between two runs, in the prover's terms (empty list = same behaviour). floats: the float
     parts of the result to compare too (FloatLayout.ret). None for a run that stopped at a system instruction
     (Run.machine): it ran only part of the code, and that part as the kernel (inconclusive_reason). temp_blind:
-    _call_view_diffs leaves out frame bytes outside every object a callee is pointed at (SKIP_FRAME_TEMP)."""
+    _call_view_diffs leaves out frame bytes below every frame address a callee is pointed at (SKIP_FRAME_TEMP)."""
     if a.machine is not None or b.machine is not None:
         return []
     diffs = []
@@ -2758,15 +2758,22 @@ def _outside_objects(x: int, fa: FrameView, fb: FrameView) -> bool:
     return not any(c <= x < e for v in (fa, fb) for c, e in v.objects.values())
 
 
+def _below_objects(x: int, fa: FrameView, fb: FrameView) -> bool:
+    """Frame byte x is below the lowest frame address the callee can see a pointer to, in either version (where
+    temp_blind leaves bytes out). Not every byte outside FrameView.objects: an object stops at a stored frame
+    address, so a struct field past a pointer kept in the struct would count as outside (review of 976da13)."""
+    return all(x < c for v in (fa, fb) for c, _ in v.objects.values())
+
+
 def frame_temp_diffs(a: Run, b: Run) -> bool:
     """Whether, at a call where both versions' frames are laid out the same and the callee can see them, a frame
-    byte outside every object the callee is pointed at holds different values (SKIP_FRAME_TEMP)."""
+    byte below every frame address the callee is pointed at holds different values (SKIP_FRAME_TEMP)."""
     for k in range(min(len(a.seen), len(b.seen))):
         fa, fb = a.frames.get(k), b.frames.get(k)
         if fa is None or fb is None or not (fa.lo == fb.lo and fa.saved == fb.saved and fa.objects == fb.objects
                                             and fa.skip == fb.skip):
             continue
-        if any(x not in fa.saved and fa.data[x - fa.lo] != fb.data[x - fb.lo] and _outside_objects(x, fa, fb)
+        if any(x not in fa.saved and fa.data[x - fa.lo] != fb.data[x - fb.lo] and _below_objects(x, fa, fb)
                for x in range(fa.lo, 0)):
             return True
     return False
@@ -2775,7 +2782,7 @@ def frame_temp_diffs(a: Run, b: Run) -> bool:
 def _call_view_diffs(a: Run, b: Run, temp_blind: bool = False) -> list[str]:
     """What each callee saw, when both versions made the same calls: the memory outside the stack window
     (F14) and the live frame when the callee could see it (F7). The first difference. `a` is the original.
-    temp_blind: where both frames are laid out the same, bytes outside every object the callee is pointed at
+    temp_blind: where both frames are laid out the same, bytes below every frame address the callee is pointed at
     (often slots where the compiler keeps temporaries) are left out; the caller labels the result when they
     differed (SKIP_FRAME_TEMP, frame_temp_diffs)."""
     for k, (sa, sb) in enumerate(zip(a.seen, b.seen)):
@@ -2791,7 +2798,7 @@ def _call_view_diffs(a: Run, b: Run, temp_blind: bool = False) -> list[str]:
             continue
         if fa.lo == fb.lo and fa.saved == fb.saved and fa.objects == fb.objects and fa.skip == fb.skip:
             for x in range(fa.lo, 0):
-                if temp_blind and _outside_objects(x, fa, fb):
+                if temp_blind and _below_objects(x, fa, fb):
                     continue
                 if x not in fa.saved and fa.data[x - fa.lo] != fb.data[x - fb.lo]:
                     return [f"call {k} stack frame byte at entry sp{x:+d}: original {fa.data[x - fa.lo]:#04x}, "

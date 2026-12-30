@@ -508,7 +508,7 @@ def test_frame_temporaries_are_left_out_with_a_label_only_when_asked():
     assert not strict.ok and "outside every object" in strict.failure[0], strict
     blind = p.fuzz(60, temp_blind=True)
     assert blind.ok and blind.enough and replay.SKIP_FRAME_TEMP in blind.skipped, blind
-    assert any("stack-frame objects they are pointed at" in a for a in blind.assumes), blind.assumes
+    assert any("below the lowest frame address" in a for a in blind.assumes), blind.assumes
     assert not getattr(p, "_temp_blind", False)
     # A byte of the object the callee is pointed at still differs either way.
     wrong = pair(ver(7), ver(7, field=6), Signature(4, []), {H: Signature(0, [8])})
@@ -516,3 +516,28 @@ def test_frame_temporaries_are_left_out_with_a_label_only_when_asked():
     # Same frames: no label.
     same = pair(ver(7), ver(7), Signature(4, []), {H: Signature(0, [8])}).fuzz(60, temp_blind=True)
     assert same.ok and replay.SKIP_FRAME_TEMP not in same.skipped, same
+
+
+def test_frame_temporaries_leave_out_no_field_of_an_object_passed():
+    # struct {long tag; long *p; int field;} at [rsp+16] passed by pointer, p pointing at a local above it. An
+    # object stops at the stored frame address p, so `field` is outside every object (FrameView.objects), but the
+    # callee reads it through the pointer it is given: wrong C there still differs with temp_blind (review of
+    # 976da13, where it agreed under the label).
+    def ver(field):
+        return f"""
+  sub rsp, 72
+  mov qword ptr [rsp+48], 1
+  mov qword ptr [rsp+16], 3
+  lea rax, [rsp+48]
+  mov qword ptr [rsp+24], rax
+  mov dword ptr [rsp+32], {field}
+  mov dword ptr [rsp+36], 0
+  lea rdi, [rsp+16]
+{CALL_H}  xor eax, eax
+  add rsp, 72
+  ret
+"""
+    wrong = pair(ver(5), ver(6), Signature(4, []), {H: Signature(0, [8])}).fuzz(20, temp_blind=True)
+    assert not wrong.ok and replay.SKIP_FRAME_TEMP not in wrong.skipped, wrong
+    same = pair(ver(5), ver(5), Signature(4, []), {H: Signature(0, [8])}).fuzz(60, temp_blind=True)
+    assert same.ok and same.enough, same
