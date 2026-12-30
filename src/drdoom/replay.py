@@ -176,6 +176,9 @@ class Run:
     fault_kind: str | None = None             # FAULT_DIV / FAULT_RO when the error is a fault the prover models
     out_of_steps: bool = False                # stopped by max_insns, neither returned nor faulted
     demand_pages: int = 0                     # pages on_unmapped mapped for this run (MAX_RUN_PAGES)
+    # The run stopped at MAX_RUN_PAGES, whatever limit it hit first (limit_kind keeps only the first: review of
+    # 9bc0b9a, an access above 2^52 before a runaway hid the cap from runaway_run).
+    page_capped: bool = False
     # Calls whose callee could see the caller's frame (F2, F7): {call index: what it saw (FrameView)}.
     frames: dict[int, FrameView] = field(default_factory=dict)
     # {call index: {argument index: offset from the entry stack pointer}} of every argument (declared or not)
@@ -735,7 +738,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         fresh = len(pages - mapped)
         if fresh and demand_pages[0] + fresh > MAX_RUN_PAGES:
             # The run stops here; the restart loop below does not restart it. Whether it says anything depends
-            # on the other version's run (inconclusive_reason).
+            # on the other version's run (inconclusive_reason, runaway_run).
+            run.page_capped = True
             limit(LIMIT_PAGES, f"the run touched more than {MAX_RUN_PAGES} pages of memory, more than one run "
                                "may map (the emulator's time per page grows with the pages mapped)")
             mu_.emu_stop()
@@ -2342,7 +2346,7 @@ def runaway_run(a: Run, b: Run) -> str:
     after touching many pages, or trapped. No TESTED rests on other runs then (verify.FuzzReport.runaway; review
     of 2c4a903: a recovered C that runs away only where the original touches more than RUNAWAY_PAGES pages, or
     traps, was rated TESTED)."""
-    capped = [r.limit_kind == LIMIT_PAGES for r in (a, b)]
+    capped = [r.page_capped or r.limit_kind == LIMIT_PAGES for r in (a, b)]
     if capped[0] == capped[1]:
         return ""
     side, other = ("original", b) if capped[0] else ("recovered", a)

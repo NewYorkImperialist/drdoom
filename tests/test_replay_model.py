@@ -422,7 +422,7 @@ def test_a_run_that_maps_too_many_pages_stops_and_is_compared_only_against_a_sma
     assert 100 <= small.demand_pages <= replay.RUNAWAY_PAGES
     t = time.process_time()
     big = run(replay.MAX_RUN_PAGES + 50)
-    assert big.limit_kind == replay.LIMIT_PAGES and big.error is not None and not big.out_of_steps
+    assert big.limit_kind == replay.LIMIT_PAGES and big.page_capped and big.error is not None and not big.out_of_steps
     assert "pages of memory" in big.error
     assert time.process_time() - t < 60
     # Against the small run, in either order: compared, and a difference.
@@ -451,6 +451,10 @@ def test_a_run_capped_in_one_version_only_withholds_tested():
     assert "recovered" in replay.runaway_run(big, capped) and "pages" in replay.runaway_run(big, capped)
     assert "original" in replay.runaway_run(capped, trapped) and "divide" in replay.runaway_run(capped, trapped)
     assert replay.runaway_run(capped, capped) == "" and replay.runaway_run(big, trapped) == ""
+    # The cap after another limit (limit_kind keeps the first one): still a runaway (review of 9bc0b9a).
+    high_then_capped = replay.Run({}, {}, error="stopped", emulator_limit="above 2^52", limit_kind=replay.LIMIT_HIGH,
+                                  page_capped=True)
+    assert "recovered" in replay.runaway_run(big, high_then_capped)
     rep = verify.FuzzReport(runs=200, conclusive=190)
     assert rep.enough
     rep.runaway, rep.runaway_detail = 1, replay.runaway_run(big, capped)
