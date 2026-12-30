@@ -19,6 +19,12 @@ answer is False (the slots stay compared) as soon as:
     computes one into a temporary that no operation reads (x86 vpgatherdd leaves its base address so: the decoding
     models the memory access only in part);
   - the stack pointer stops being the entry stack pointer plus a known constant (aligned, loaded from memory);
+  - a return goes anywhere but to the return address the function was entered with (in the link register, or
+    loaded from the entry stack pointer on x86-64), or with the stack pointer not back at its entry value (past the
+    popped return address on x86-64): `push x; ret`, a retpoline thunk and arm64 `ret x16` are jumps to code not
+    read; and so a store at an unknown stack address, or at or above the entry stack pointer, refuses;
+  - a system call or trap runs (it reads registers, or memory at the stack pointer, that the P-code doesn't pass),
+    or any user-defined operation runs while a register other than the stack pointer holds a stack address;
   - an indirect jump or an indirect call is reached (code not read), or code can't be decoded;
   - at a direct call, the stack pointer is not a known constant at or below the entry, or the called function fails
     the same rule for the area as seen from its own entry. After the call every register but the stack pointer is
@@ -43,6 +49,11 @@ MAX_DEPTH = 6               # nested direct calls followed
 
 SP = "sp"                   # value kinds: (SP, c) = entry stack pointer + c; SPX = derived from it, offset unknown
 SPX = "spx"
+RA = "ra"                   # the return address this function was entered with (not derived from the stack pointer)
+# User-defined operations that enter the kernel or a hypervisor: they may read memory through any register, or
+# through the stack pointer itself (a signal return reads its frame there).
+_TRAPS = ("syscall", "sysenter", "sysexit", "sysret", "swi", "int", "callsupervisor", "callhypervisor",
+          "callsecuremonitor", "software_interrupt", "softwareinterrupt", "trap", "hlt", "halt", "breakpoint")
 
 
 
@@ -51,7 +62,11 @@ class _No(Exception):
 
 
 def _derived(v) -> bool:
-    return v is not None
+    return v is not None and v != RA
+
+
+def _exact(v) -> bool:
+    return isinstance(v, tuple)
 
 
 class _Walker:
@@ -60,6 +75,10 @@ class _Walker:
         self.ctx = pypcode.Context(image.arch.sleigh)
         reg = self.ctx.registers[image.arch.sp]
         self.sp_key = (reg.space.name, reg.offset, reg.size)
+        # Where the return address is at entry: in memory at the stack pointer (x86-64), or in the link register.
+        self.pushes = image.arch.call_pushes_return
+        lr = None if self.pushes else self.ctx.registers.get("x30")
+        self.lr_key = None if lr is None else (lr.space.name, lr.offset, lr.size)
         self.code = sorted((s.addr, s.addr + len(s.data), s.data) for s in image.segments
                            if s.executable and s.data)
         self._insns: dict[int, tuple[int, list] | None] = {}
@@ -154,7 +173,10 @@ class _Walker:
                 raise _No(f"a pointer into the stack in a register at {where}")
 
     def _walk(self, entry: int, limit: int, depth: int, stack: tuple) -> bool:
-        states: dict[int, dict] = {entry: {self.sp_key: (SP, 0)}}
+        first = {self.sp_key: (SP, 0)}
+        if self.lr_key is not None:
+            first[self.lr_key] = RA
+        states: dict[int, dict] = {entry: first}
         todo = [entry]
         while todo:
             addr = todo.pop()
@@ -204,24 +226,44 @@ class _Walker:
                 elif o in (OP.BRANCHIND, OP.CALLIND):
                     raise _No(f"indirect jump or call at {addr:#x}")
                 elif o == OP.RETURN:
+                    # Only a return to the address this function was entered with, with the stack pointer back
+                    # where it was (past the popped return address on x86-64): anything else is a jump to code not
+                    # read (`push x; ret`, a retpoline thunk, arm64 `ret x16`).
+                    back = self.arch.pointer_bytes if self.pushes else 0
+                    if self.read(s, op.inputs[0]) != RA or s.get(self.sp_key) != (SP, back):
+                        raise _No(f"a return that may go elsewhere at {addr:#x}")
                     self._escape_check(s, f"the return at {addr:#x}")
                     i = None
                 elif o == OP.CALL:
                     self._call(addr, op, s, limit, depth, stack)
                 elif o == OP.LOAD:
                     a = self.read(s, op.inputs[1])
-                    if a == SPX or (a is not None and a[1] + op.output.size > limit):
+                    if a == SPX or (_exact(a) and a[1] + op.output.size > limit):
                         raise _No(f"a read at or above the stack arguments at {addr:#x}")
-                    self.write(s, op.output, None)
+                    # x86-64: the return address, which no store below may change.
+                    ra = self.pushes and a == (SP, 0) and op.output.size == self.arch.pointer_bytes
+                    self.write(s, op.output, RA if ra else None)
                 elif o == OP.STORE:
                     if _derived(self.read(s, op.inputs[2])):
                         raise _No(f"a pointer into the stack stored to memory at {addr:#x}")
+                    # A store at an unknown stack address, or at or above the entry stack pointer (this function's
+                    # return address on x86-64, and its callers' frames, return addresses included, when it is
+                    # read as a called function), may redirect a return.
+                    a = self.read(s, op.inputs[1])
+                    if a == SPX or (_exact(a) and a[1] + op.inputs[2].size > 0):
+                        raise _No(f"a store that may overwrite a return address at {addr:#x}")
                 elif o == OP.CALLOTHER:
                     # A user-defined operation may read memory at an address the P-code computes but doesn't pass
                     # (x86 vpgatherdd: the base address is left in a temporary): any such temporary refuses.
                     if any(_derived(self.read(s, v)) for v in op.inputs[1:]) or \
                             any(k[0] == "unique" and _derived(v) for k, v in s.items()):
                         raise _No(f"a pointer into the stack given to an operation at {addr:#x}")
+                    # A system call reads whatever registers its number says, which the P-code doesn't pass
+                    # (SLEIGH's syscall() and CallSupervisor() take none).
+                    name = str(op).split("=")[-1].strip().split("(")[0].strip().lower()
+                    if any(t in name for t in _TRAPS):
+                        raise _No(f"a system call or trap ({name}) at {addr:#x}")
+                    self._escape_check(s, f"the operation at {addr:#x}")
                     if op.output is not None:
                         self.write(s, op.output, None)
                 elif op.output is not None:
@@ -253,19 +295,19 @@ class _Walker:
 
     def _value(self, o, op, s: dict, mask: int):
         ins = [self.read(s, v) for v in op.inputs]
+        if o == OP.COPY:
+            return ins[0]                        # the return address too (arm64 `ret`: pc = x30)
         if not any(_derived(v) for v in ins):
             return None
-        if o == OP.COPY:
-            return ins[0]
-        if o in (OP.INT_ADD, OP.INT_SUB) and ins[0] not in (None, SPX) and op.inputs[1].space.name == "const":
+        if o in (OP.INT_ADD, OP.INT_SUB) and _exact(ins[0]) and op.inputs[1].space.name == "const":
             k = op.inputs[1].offset & mask
             k = k - (mask + 1) if k >> (mask.bit_length() - 1) else k
             return (SP, ins[0][1] + (k if o == OP.INT_ADD else -k))
-        if o == OP.INT_ADD and ins[1] not in (None, SPX) and op.inputs[0].space.name == "const":
+        if o == OP.INT_ADD and _exact(ins[1]) and op.inputs[0].space.name == "const":
             k = op.inputs[0].offset & mask
             k = k - (mask + 1) if k >> (mask.bit_length() - 1) else k
             return (SP, ins[1][1] + k)
-        if o == OP.INT_SUB and ins[0] not in (None, SPX) and ins[1] not in (None, SPX):
+        if o == OP.INT_SUB and _exact(ins[0]) and _exact(ins[1]):
             return None                          # a known distance between two stack addresses, not an address
         return SPX
 

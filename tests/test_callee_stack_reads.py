@@ -148,3 +148,55 @@ def test_a_stack_address_kept_in_a_global_for_a_later_callee_keeps_the_slots_com
     assert not stackreads.reads_no_incoming_stack(img, img.symbols["g"])
     rep, _ = check("x86_64-elf", orig, rec, "long f(long x, long y)", callees={"g": f"long g({regs})"})
     assert rep.verdict not in pipeline.CERTIFIED and rep.verdict != pipeline.TESTED, (rep.verdict, rep.prover)
+
+
+# Re-review of 655d44c: a jump written as a return, and a system call, reached code or a reader the rule didn't see.
+NAKED = {
+    "x86_64-elf": {
+        "push_ret": "pushq fp(%rip)\n\tret",
+        "retpoline": "movq fp(%rip), %r11\n\tjmp thunk",
+        "syscall": "leaq 8(%rsp), %rsi\n\tmovl $1, %eax\n\tmovl $1, %edi\n\tmovl $8, %edx\n\tsyscall\n\t"
+                   "movl $0, %esi\n\tmovl $0, %edx\n\tmovl $0, %edi\n\tret",
+        "ret_slot": "movq fp(%rip), %rax\n\tmovq %rax, (%rsp)\n\tret",
+        "callers_ret_slot": "call over\n\tret",           # `over` replaces this function's return address
+        "plain": "movq %rdi, %rax\n\tret",
+    },
+    "aarch64-elf": {
+        "ret_x16": "adrp x16, fp\n\tldr x16, [x16, :lo12:fp]\n\tret x16",
+        "lr_moved": "adrp x30, fp\n\tldr x30, [x30, :lo12:fp]\n\tret",
+        "svc": "mov x1, sp\n\tmov x0, #1\n\tmov x2, #8\n\tmov x8, #64\n\tsvc #0\n\tmov x1, #0\n\tret",
+        "plain": "mov x0, x1\n\tret",
+    },
+}
+THUNK = ('__attribute__((naked)) void thunk(void) { __asm__("call 2f\\n1:\\tpause\\n\\tlfence\\n\\tjmp 1b\\n'
+         '2:\\tmov %r11, (%rsp)\\n\\tret"); }\n'
+         '__attribute__((naked)) void over(void) { __asm__("movq fp(%rip), %rax\\n\\tmovq %rax, 8(%rsp)\\n\\tret"); }\n')
+
+
+def _naked(target):
+    src = "void *fp;\n" + (THUNK if target.startswith("x86") else "")
+    for n, a in NAKED[target].items():
+        body = a.replace("\n", "\\n").replace("\t", "\\t")
+        src += f'__attribute__((naked)) long {n}(long a, long b) {{ __asm__("{body}"); }}\n'
+    return src
+
+
+@pytest.mark.parametrize("target,name", [(t, n) for t in NAKED for n in NAKED[t]])
+def test_returns_elsewhere_and_system_calls_are_refused(target, name):
+    img = original(_naked(target), target)
+    assert stackreads.reads_no_incoming_stack(img, img.symbols[name]) == (name == "plain")
+
+
+def test_a_callee_that_jumps_by_return_to_a_stack_argument_reader_keeps_the_slots_compared():
+    """g `returns` to h (push; ret), and h reads the 7th argument: the rewrite that drops it was PROVEN_ASSUMING
+    (re-review of 655d44c)."""
+    regs = "long a0, long a1, long a2, long a3, long a4, long a5"
+    orig = (f"__attribute__((noinline)) long h({regs}, long s) {{ return a0 + s; }}\n"
+            "long (*fp)() = (long (*)())h;\n"
+            f"__attribute__((naked, noinline)) long g({regs}, long s) {{ __asm__(\"pushq fp(%rip)\\n\\tret\"); }}\n"
+            "long f(long x, long y) { return g(x, x, x, x, x, x, y * 5) + 1; }\n")
+    rec = f"long g({regs});\nlong f(long x, long y) {{ return g(x, x, x, x, x, x) + 1; }}\n"
+    img = original(orig, "x86_64-elf")
+    assert not stackreads.reads_no_incoming_stack(img, img.symbols["g"])
+    rep, _ = check("x86_64-elf", orig, rec, "long f(long x, long y)", callees={"g": f"long g({regs})"})
+    assert rep.verdict not in pipeline.CERTIFIED and rep.verdict != pipeline.TESTED, (rep.verdict, rep.prover)
