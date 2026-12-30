@@ -535,7 +535,29 @@ def _merge(ranges) -> list[tuple[int, int]]:
     return [(lo, hi) for lo, hi in out]
 
 
-def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scenario,
+def execute(*args, **kw) -> Run:
+    """_execute (which says what the arguments mean), then the emulator's memory unmapped.
+
+    The emulator is in reference cycles (its hooks are closures over it, and the binding's callback thunks hold
+    those), so it is freed only when Python's cycle collector next runs, and its pages stay mapped until then. A
+    run maps up to a few thousand pages, each costing the process two memory mappings: a check doing many runs
+    reached Linux's limit of 65,530 mappings per process, and the next map failed with UC_ERR_NOMEM (fresh-code
+    benchmark, h3_st_free_header: "check_candidate crashed"). Unmapping at the end of each run keeps the count
+    low; it costs what freeing the emulator would anyway.
+    """
+    made: list = []
+    try:
+        return _execute(*args, _made=made, **kw)
+    finally:
+        for mu in made:
+            for lo, hi, _ in list(mu.mem_regions()):
+                try:
+                    mu.mem_unmap(lo, hi - lo + 1)
+                except uc.UcError:
+                    pass
+
+
+def _execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scenario,
             callee_sigs: dict[int, Signature], callees: set[int], max_insns: int = 200_000,
             protect: list[tuple[int, int]] = (), fixed: list[tuple[int, int]] | None = None,
             readonly: list[tuple[int, int]] = (), count_visits: bool = False,
@@ -543,7 +565,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             never_returns: Callable[[int], bool] | None = None, max_calls: int | None = None,
             refused: Callable[..., str | None] | None = None, stack_layout: str = SLOTS,
             stack_need: dict[int, tuple[int, ...]] | None = None,
-            format_reads: Callable[[int, list[int], Signature], int | None] | None = None) -> Run:
+            format_reads: Callable[[int, list[int], Signature], int | None] | None = None,
+            _made: list | None = None) -> Run:
     """Run one function on a scenario.
 
     format_reads(address, argument registers, signature): for a call to a variadic callee, how many integer
@@ -591,6 +614,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         mu.ctl_set_cpu_model(A64.UC_CPU_ARM64_MAX)
     else:
         mu = uc.Uc(uc.UC_ARCH_X86, uc.UC_MODE_64)
+    if _made is not None:
+        _made.append(mu)
     ids = _reg_ids(arch)
     mapped: set[int] = set()
 
