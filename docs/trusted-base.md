@@ -218,6 +218,15 @@ A proof is only as good as what it rests on. DrDoom assumes:
   argument went on the stack anyway (a struct passed in memory, an `__int128` or
   `long double`, a floating-point argument past the vector registers, an Apple arm64
   variadic argument).
+  None of those bytes are compared when the called function's machine code in the
+  original shows it never reads them: following every instruction it can reach (and the
+  functions it calls directly, a few levels deep), no load from an address computed from
+  its stack pointer reaches its entry stack pointer (on x86-64, past the return address),
+  and no address computed from its stack pointer is stored to memory or left in another
+  register at a call or a return. An indirect jump or call, code that can't be decoded,
+  recursion or a long walk keeps the bytes compared. This rests on the assumption above
+  that a callee reaches its caller's frame no other way (not through the caller's frame
+  pointer, for example).
   When the recovered C calls through function pointers of one type only (not variadic),
   the prover and random testing read every call of the recovered code through a pointer
   (an indirect call to an address that isn't a constant) by that type: the arguments it

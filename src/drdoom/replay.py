@@ -1269,7 +1269,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
         run.seen.append(dict(own))
         nstack = max(0, len(sig.arg_bytes) - len(arch.arg_regs)) if sig is not None else 0
         args_at = sp_now + (8 if arch.call_pushes_return else 0)
-        if stack_layout != NOT_READ and (sig is None or sig.variadic or not sig.trusted) and sp_now <= sp0:
+        if stack_layout != NOT_READ and (sig is None or sig.variadic or not sig.trusted) and sp_now <= sp0 and \
+                not (sig is not None and sig.no_stack_reads):       # symex: the same rule (Signature.no_stack_reads)
             run.stack_args[kk] = stack_args(mu_, sig, args_at, full[len(arch.arg_regs) - 1],
                                             (stack_need or {}).get(kk, ()))
         frame_writes(mu_, kk, sig, full, args_at, nstack)

@@ -43,7 +43,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
-from drdoom import checkbudget, abi_facts, binfmt, build, contract, cproto, decode_check, equiv, noreturn, outdir, placement, replay, retuse, symex, verify
+from drdoom import checkbudget, abi_facts, binfmt, build, contract, cproto, decode_check, equiv, noreturn, outdir, placement, replay, retuse, stackreads, symex, verify
 from drdoom import decompile as _decompile
 from drdoom import gaps as _gaps
 from drdoom import scribe as _scribe
@@ -966,7 +966,11 @@ def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[st
         typed = [contract.arg_bytes(w, abi) for w in m.arg_bytes]
         # The result: the bytes the ABI makes the callee define (Apple arm64 extends char/short to 4).
         ret_abi = contract.ret_bytes(m.ret_bytes, abi) if 0 < m.ret_bytes < 8 else 0
-        callees[addr] = dataclasses.replace(m, arg_bytes=typed, ret_abi=ret_abi, ret_junk=False)
+        # A callee whose machine code never reads where stack arguments are: the undeclared slots above the stack
+        # pointer at a call to it are not compared (Signature.no_stack_reads). Read only when they would be.
+        quiet = (not trusted or m.variadic) and stackreads.reads_no_incoming_stack(ctx.image, addr)
+        callees[addr] = dataclasses.replace(m, arg_bytes=typed, ret_abi=ret_abi, ret_junk=False,
+                                            no_stack_reads=quiet)
         # Strict pass (U3, review H3/M1): every argument at 8 bytes, stack slots included, and every argument
         # register unless the callee's own proof bounds what it reads (a prototype from Ghidra or from an
         # unproven C may miss parameters).
@@ -978,7 +982,7 @@ def make_plan(ctx: CheckContext, facts: abi_facts.FunctionFacts, pinned: dict[st
         # Float and double arguments at the whole vector register, as integer ones at 8 bytes (review round 3:
         # a callee declared to take a float may read the double the original passes).
         strict[addr] = dataclasses.replace(m, arg_bytes=full, ret_abi=ret_abi, ret_junk=True,
-                                           float_args=tuple((i, 16) for i, _ in m.float_args))
+                                           float_args=tuple((i, 16) for i, _ in m.float_args), no_stack_reads=quiet)
         if m.float_args:
             fnarrow[addr] = list(m.float_args)
         low = [i for i, w in enumerate(typed) if w < 8]

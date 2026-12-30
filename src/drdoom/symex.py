@@ -1133,6 +1133,12 @@ class Signature:
     ret_ext: str = field(default="", compare=False)
     ret_junk: bool = field(default=False, compare=False)
     trusted: bool = field(default=False, compare=False)
+    # As a callee's signature: the callee's machine code in the original provably never reads above its entry
+    # stack pointer where a caller's stack arguments would be, nor lets a pointer into the stack escape
+    # (stackreads.reads_no_incoming_stack). The slots above the stack pointer at a call to it that no signature
+    # declares are then not compared (CallEvent.stack_bytes, replay's stack_args): they are the caller's own
+    # locals, which the callee can't see that way (zlib deflate_stored at tr_stored_block).
+    no_stack_reads: bool = field(default=False, compare=False)
 
 
 def float_refused(sig: Signature | None) -> bool:
@@ -2736,9 +2742,10 @@ class Executor:
         al = z3.ZeroExt(56, self.reg(st, "AL")) if self.arch.name == "x86_64" else None
         stack_bytes, stack_last, stack_full = None, "", False
         dsig = csig or site
-        if csig is None or csig.variadic or not csig.trusted:
+        if (csig is None or csig.variadic or not csig.trusted) and not (csig is not None and csig.no_stack_reads):
             # No signature, a call-site one, a variadic callee, or a signature its own proof doesn't bound (a
-            # prototype from Ghidra or from unproven C may miss a stack parameter: review H3).
+            # prototype from Ghidra or from unproven C may miss a stack parameter: review H3), unless the callee's
+            # machine code never reads where stack arguments are (Signature.no_stack_reads).
             nregs = len(self.arch.arg_regs)
             first = max(0, len(dsig.arg_bytes) - nregs) if dsig is not None else 0
             stack_bytes = self._stack_run(st, at, first)

@@ -1,0 +1,286 @@
+"""Whether a callee in the original binary provably never reads the stack area above its entry stack pointer where
+a caller's stack arguments would be (x86-64: from entry sp + 8, past the return address; arm64: from entry sp).
+
+Used for Signature.no_stack_reads: at a call to such a callee, the slots above the caller's stack pointer that no
+signature declares are not compared (symex.Executor's stack_bytes, replay.stack_args): what is there is the caller's
+own locals, which the callee can't see that way (zlib deflate_stored: correct C was rejected on "call 0 stack
+argument 2 (undeclared)" at tr_stored_block, a four-argument callee, because the original used r9 as scratch).
+
+The rule is deliberately narrow, over the P-code of every instruction reachable from the entry (direct jumps
+followed wherever they lead, so a tail jump is read as part of the callee). A value is tracked as the entry stack
+pointer plus a known constant, as derived from the stack pointer in an unknown way, or as not derived from it. The
+answer is False (the slots stay compared) as soon as:
+  - a load's address is derived from the stack pointer and may reach the area (an unknown offset counts);
+  - a value derived from the stack pointer is stored to memory or passed to a user-defined operation (memory isn't
+    tracked: someone else could load it and follow it), or is in a register other than the stack pointer at a call
+    or a return (another function could follow it);
+  - an indirect jump or an indirect call is reached (code not read), or code can't be decoded;
+  - at a direct call, the stack pointer is not a known constant at or below the entry, or the called function fails
+    the same rule for the area as seen from its own entry. After the call every register but the stack pointer is
+    unknown and not derived from it (the called function passed the same rule, so it returned no such value);
+  - the walk exceeds its budget (instructions, call depth) or meets recursion.
+Every operation on a value derived from the stack pointer gives a value derived from it, comparisons included (a
+true/false result carries one bit of it: bits could be put back together into an address), except adding or
+subtracting a constant (tracked exactly) and the distance between two such values.
+Trusted: the SLEIGH decoding (as for the prover), and that a called function returns with the stack pointer it was
+entered with (the ABI; symex assumes it too).
+"""
+from __future__ import annotations
+
+import pypcode
+
+from drdoom import binfmt
+
+OP = pypcode.OpCode
+
+MAX_INSNS = 20_000          # instructions read for one question, nested calls included
+MAX_DEPTH = 6               # nested direct calls followed
+
+SP = "sp"                   # value kinds: (SP, c) = entry stack pointer + c; SPX = derived from it, offset unknown
+SPX = "spx"
+
+
+
+class _No(Exception):
+    """The rule can't show the area is never read."""
+
+
+def _derived(v) -> bool:
+    return v is not None
+
+
+class _Walker:
+    def __init__(self, image: binfmt.Image):
+        self.arch = image.arch
+        self.ctx = pypcode.Context(image.arch.sleigh)
+        reg = self.ctx.registers[image.arch.sp]
+        self.sp_key = (reg.space.name, reg.offset, reg.size)
+        self.code = sorted((s.addr, s.addr + len(s.data), s.data) for s in image.segments
+                           if s.executable and s.data)
+        self._insns: dict[int, tuple[int, list] | None] = {}
+        self._memo: dict[tuple[int, int], bool] = {}
+        self.budget = MAX_INSNS
+
+    # ---------------------------------------------------------------- decoding
+    def insn(self, addr: int) -> tuple[int, list]:
+        if addr not in self._insns:
+            self._insns[addr] = self._decode(addr)
+        got = self._insns[addr]
+        if got is None:
+            raise _No(f"can't decode {addr:#x}")
+        return got
+
+    def _decode(self, addr: int):
+        for lo, hi, data in self.code:
+            if lo <= addr < hi:
+                try:
+                    tx = self.ctx.translate(data[addr - lo:min(hi, addr + 16) - lo], addr, max_instructions=1)
+                except Exception:  # noqa: BLE001 - undecodable
+                    return None
+                ops = list(tx.ops)
+                if not ops or ops[0].opcode != OP.IMARK:
+                    return None
+                n = ops[0].inputs[0].size
+                if n <= 0 or addr + n > hi:
+                    return None
+                return n, [op for op in ops[1:] if op.opcode != OP.IMARK]
+        return None
+
+    # ---------------------------------------------------------------- the abstract state
+    @staticmethod
+    def _key(vn) -> tuple[str, int, int]:
+        return (vn.space.name, vn.offset, vn.size)
+
+    def read(self, st: dict, vn):
+        if vn.space.name == "const":
+            return None
+        k = self._key(vn)
+        if k in st:
+            return st[k]
+        # A part of, or a register containing, a tracked value derived from the stack pointer.
+        for (sp_, off, size), v in st.items():
+            if sp_ == k[0] and _derived(v) and off < k[1] + k[2] and k[1] < off + size:
+                return SPX
+        return None
+
+    def write(self, st: dict, vn, v) -> None:
+        k = self._key(vn)
+        for o in [o for o in st if o != k and o[0] == k[0] and o[1] < k[1] + k[2] and k[1] < o[1] + o[2]]:
+            if _derived(st[o]) and not (k[1] <= o[1] and o[1] + o[2] <= k[1] + k[2]):
+                st[o] = SPX                     # partly overwritten: what is left may still be part of it
+            else:
+                del st[o]
+        if v is None:
+            st.pop(k, None)
+        else:
+            st[k] = v
+
+    @staticmethod
+    def join(a: dict, b: dict) -> dict:
+        out = {}
+        for k in set(a) | set(b):
+            va, vb = a.get(k), b.get(k)
+            if va == vb:
+                if va is not None:
+                    out[k] = va
+            elif _derived(va) or _derived(vb):
+                out[k] = SPX
+        return out
+
+    # ---------------------------------------------------------------- the question
+    def never_reads(self, entry: int, limit: int, depth: int = 0, stack: tuple = ()) -> bool:
+        """No path from `entry` reads at entry sp + limit or above (nor lets a pointer into the stack escape)."""
+        key = (entry, limit)
+        if key in self._memo:
+            return self._memo[key]
+        if depth > MAX_DEPTH or entry in stack:
+            raise _No("call depth or recursion")
+        ok = self._walk(entry, limit, depth, stack + (entry,))
+        self._memo[key] = ok
+        return ok
+
+    def _escape_check(self, st: dict, where: str) -> None:
+        for k, v in st.items():
+            if k[0] == "register" and k != self.sp_key and _derived(v):
+                raise _No(f"a pointer into the stack in a register at {where}")
+
+    def _walk(self, entry: int, limit: int, depth: int, stack: tuple) -> bool:
+        states: dict[int, dict] = {entry: {self.sp_key: (SP, 0)}}
+        todo = [entry]
+        while todo:
+            addr = todo.pop()
+            self.budget -= 1
+            if self.budget < 0:
+                raise _No("too many instructions")
+            n, ops = self.insn(addr)
+            for succ, out in self._step(addr, n, ops, dict(states[addr]), limit, depth, stack):
+                old = states.get(succ)
+                new = out if old is None else self.join(old, out)
+                if old is None or new != old:
+                    states[succ] = new
+                    todo.append(succ)
+        return True
+
+    def _step(self, addr: int, n: int, ops: list, st: dict, limit: int, depth: int, stack: tuple):
+        """The successors of one instruction with their states. P-code branches inside the instruction (relative,
+        in the const space) are followed as a small graph of their own."""
+        mask = (1 << (8 * self.arch.pointer_bytes)) - 1
+        at: dict[int, dict] = {0: st}
+        todo = [0]
+        out: list[tuple[int, dict]] = []
+        seen_edges = 0
+        while todo:
+            i = todo.pop()
+            s = dict(at[i])
+            while i < len(ops):
+                op = ops[i]
+                seen_edges += 1
+                if seen_edges > 10_000:
+                    raise _No("instruction p-code loops")
+                o = op.opcode
+                nxt = None                       # an extra successor index inside the instruction
+                if o in (OP.BRANCH, OP.CBRANCH) and op.inputs[0].space.name == "const":
+                    t = i + op.inputs[0].offset if op.inputs[0].offset < (1 << 63) else \
+                        i + op.inputs[0].offset - (1 << 64)
+                    if o == OP.BRANCH:
+                        nxt, i = t, None
+                    else:
+                        nxt = t
+                elif o in (OP.BRANCH, OP.CBRANCH):
+                    out.append((op.inputs[0].offset, dict(s)))
+                    if o == OP.BRANCH:
+                        i = None
+                elif o in (OP.BRANCHIND, OP.CALLIND):
+                    raise _No(f"indirect jump or call at {addr:#x}")
+                elif o == OP.RETURN:
+                    self._escape_check(s, f"the return at {addr:#x}")
+                    i = None
+                elif o == OP.CALL:
+                    self._call(addr, op, s, limit, depth, stack)
+                elif o == OP.LOAD:
+                    a = self.read(s, op.inputs[1])
+                    if a == SPX or (a is not None and a[1] + op.output.size > limit):
+                        raise _No(f"a read at or above the stack arguments at {addr:#x}")
+                    self.write(s, op.output, None)
+                elif o == OP.STORE:
+                    if _derived(self.read(s, op.inputs[2])):
+                        raise _No(f"a pointer into the stack stored to memory at {addr:#x}")
+                elif o == OP.CALLOTHER:
+                    if any(_derived(self.read(s, v)) for v in op.inputs[1:]):
+                        raise _No(f"a pointer into the stack given to an operation at {addr:#x}")
+                    if op.output is not None:
+                        self.write(s, op.output, None)
+                elif op.output is not None:
+                    self.write(s, op.output, self._value(o, op, s, mask))
+                if nxt is not None:
+                    if not 0 <= nxt <= len(ops):
+                        raise _No(f"p-code branch out of the instruction at {addr:#x}")
+                    old = at.get(nxt)
+                    new = dict(s) if old is None else self.join(old, s)
+                    if old is None or new != old:
+                        at[nxt] = new
+                        todo.append(nxt)
+                if i is None:
+                    break
+                i += 1
+            if i is not None and i >= len(ops):
+                out.append((addr + n, {k: v for k, v in s.items() if k[0] != "unique"}))
+        return [(a, {k: v for k, v in s.items() if k[0] != "unique"}) for a, s in out]
+
+    def _value(self, o, op, s: dict, mask: int):
+        ins = [self.read(s, v) for v in op.inputs]
+        if not any(_derived(v) for v in ins):
+            return None
+        if o == OP.COPY:
+            return ins[0]
+        if o in (OP.INT_ADD, OP.INT_SUB) and ins[0] not in (None, SPX) and op.inputs[1].space.name == "const":
+            k = op.inputs[1].offset & mask
+            k = k - (mask + 1) if k >> (mask.bit_length() - 1) else k
+            return (SP, ins[0][1] + (k if o == OP.INT_ADD else -k))
+        if o == OP.INT_ADD and ins[1] not in (None, SPX) and op.inputs[0].space.name == "const":
+            k = op.inputs[0].offset & mask
+            k = k - (mask + 1) if k >> (mask.bit_length() - 1) else k
+            return (SP, ins[1][1] + k)
+        if o == OP.INT_SUB and _derived(ins[0]) and _derived(ins[1]):
+            return None                          # a distance between two stack addresses, not an address
+        return SPX
+
+    def _call(self, addr: int, op, s: dict, limit: int, depth: int, stack: tuple) -> None:
+        self._escape_check(s, f"the call at {addr:#x}")
+        sp = s.get(self.sp_key)
+        if sp is None or sp == SPX or sp[1] > 0:
+            raise _No(f"the stack pointer at the call at {addr:#x} is not known")
+        target = op.inputs[0]
+        if target.space.name != "ram":
+            raise _No(f"call at {addr:#x} to no fixed address")
+        # The callee's entry sp is sp here (x86's call has pushed the return address in the P-code before the
+        # CALL op); a read there at its sp + c lands at this function's entry sp + sp[1] + c.
+        if not self.never_reads(target.offset, limit - sp[1], depth + 1, stack):
+            raise _No(f"the function called at {addr:#x} may read the area")
+        # After the call: the callee returns with sp as it was before the call's push, and (by the rule above)
+        # with no pointer into the stack in any register.
+        back = sp[1] + (self.arch.pointer_bytes if self.arch.call_pushes_return else 0)
+        for k in [k for k in s if k[0] == "register"]:
+            del s[k]
+        s[self.sp_key] = (SP, back)
+
+
+_CACHE: dict[int, tuple[binfmt.Image, _Walker]] = {}
+
+
+def reads_no_incoming_stack(image: binfmt.Image, entry: int) -> bool:
+    """True only when the rule above shows that the function at `entry` never reads the area where a caller's stack
+    arguments are (nor lets a pointer into the stack escape). False whenever it can't."""
+    if image.arch.name not in ("x86_64", "aarch64"):
+        return False
+    got = _CACHE.get(id(image))
+    if got is None or got[0] is not image:
+        got = (image, _Walker(image))
+        _CACHE.clear()
+        _CACHE[id(image)] = got
+    w = got[1]
+    w.budget = MAX_INSNS
+    try:
+        return w.never_reads(entry, w.arch.pointer_bytes if w.arch.call_pushes_return else 0)
+    except _No:
+        return False
