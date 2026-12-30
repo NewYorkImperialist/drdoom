@@ -1102,6 +1102,23 @@ class Pair:
         why = replay.inconclusive_reason(ra, rb) or replay.refused_reason(ra, rb, diffs)
         return ReplayReport(diffs, why is None, "" if why is None else why[1])
 
+    def frame_temps_only(self, cx: equiv.Counterexample) -> str:
+        """The prover's counterexample run on both versions, when it differs only in frame bytes below every frame
+        address a callee is pointed at (replay.SKIP_FRAME_TEMP, slots where compilers keep temporaries): the first
+        difference; else "". The run must be conclusive, and the comparison that leaves those bytes out
+        (temp_blind) must find nothing else. The pipeline then tests the pair as with no proof, which labels the
+        result (pipeline.prove_u3): correct C was sent back over a spill slot (zlib deflate_stored)."""
+        sc = replay.scenario_from_counterexample(cx)
+        diffs, ra, rb = self._run(sc)
+        if not diffs or replay.inconclusive_reason(ra, rb) or replay.refused_reason(ra, rb, diffs) \
+                or not replay.frame_temp_diffs(ra, rb):
+            return ""
+        self._temp_blind = True
+        try:
+            return "" if self._compare(sc, ra, rb) else diffs[0]
+        finally:
+            self._temp_blind = False
+
     # Bytes of the integer result register (Arch.ret_reg) to watch though the Signature doesn't compare them: set
     # by the caller (pipeline.check_candidate) when Ghidra's prototype of the original has an integer result
     # where the C's is a float (source-holes review S2). Two runs that leave different values there agree on

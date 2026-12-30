@@ -1085,6 +1085,9 @@ class Proof:
     header: list[str] = field(default_factory=list)
     full: equiv.Result | None = None  # the full-width attempt, when a declared width was tried after it
     relaxed: set = field(default_factory=set)   # what the proof relies on: "ret", "args", "cret"
+    # A counterexample that differs only in frame temporaries (verify.Pair.frame_temps_only): its replayed
+    # difference. `pair` is then the one testing with no proof uses, and the check goes on to random testing.
+    frame_temps: str = ""
 
 
 # Random testing reads no call-site type (replay leaves the slots above the stack pointer at a call through a
@@ -1129,6 +1132,19 @@ def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Rec
         p = pair("ret" in relaxed, "args" in relaxed, "cret" in relaxed, strict)
         return p, p.prove(opt.timeout_ms, opt.loop_bound)
 
+    def differs(r: equiv.Result, p: verify.Pair, full: equiv.Result | None = None) -> Proof:
+        # A counterexample whose run differs only in frame bytes below everything a callee is pointed at (slots
+        # where compilers keep temporaries, which change with how the C is written) goes on to random testing
+        # with no proof, which leaves those bytes out and labels the result (replay.SKIP_FRAME_TEMP): never a
+        # proof, and any other difference is still the counterexample.
+        # Every difference the prover names must be a frame byte too, so one the replay misses still goes back.
+        frame_only = all(re.fullmatch(r"call \d+ stack frame byte at entry sp[-+]\d+", d)
+                         for d in r.reason.split(", "))
+        temps = p.frame_temps_only(r.counterexample) if r.counterexample is not None and frame_only else ""
+        if temps:
+            return Proof(r, pair(True, True), full=full, frame_temps=temps)
+        return Proof(r, p, full=full)
+
     p1 = pair(False, False)
     r1 = p1.prove(opt.timeout_ms, opt.loop_bound)
     if r1.verdict in (equiv.PROVEN, equiv.BOUNDED, equiv.COUNTEREXAMPLE):
@@ -1153,7 +1169,7 @@ def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Rec
     # self-call is what the strict pass can't do, so try the declared callee types (and label the proof).
     relaxed = ({"args"} if can["args"] else None) if r1.self_refused else grow(r1.reason, set())
     if relaxed is None:
-        return Proof(r1, p1)
+        return differs(r1, p1) if r1.verdict == equiv.COUNTEREXAMPLE else Proof(r1, p1)
     while True:
         p, r = attempt(relaxed)
         if r.verdict in (equiv.PROVEN, equiv.BOUNDED):
@@ -1188,9 +1204,9 @@ def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Rec
             # this pass's doesn't (an artifact of the model) but the strict pass's inputs show a difference
             # here too, under the declared types, those are shown instead (coverage gap G14).
             if r.counterexample is None or p.replay_report(r.counterexample).diffs:
-                return Proof(r, p, full=r1)
+                return differs(r, p, r1)
             if r1.counterexample is not None and p.replay_report(r1.counterexample).diffs:
-                return Proof(r1, p, full=r1)
+                return differs(r1, p, r1)
             return Proof(r, p, full=r1)
         return Proof(r, pair(True, True), full=r1)
 
@@ -1651,7 +1667,9 @@ def _check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: 
                 "width (more than the declared types define); the parts it found differing: "
                 + " and ".join(sorted({"ret": "the return value", "args": "call arguments"}[k] for k in kinds)))
 
-    if res.verdict == equiv.COUNTEREXAMPLE:
+    if proof.frame_temps:
+        rep.prover["frame_temporaries"] = proof.frame_temps
+    if res.verdict == equiv.COUNTEREXAMPLE and not proof.frame_temps:
         event(Events.counterexample)
         rr = pair.replay_report(res.counterexample)
         rep.counterexample = {"source": "prover", "differs": res.reason, "replayed": bool(rr.diffs),
@@ -1719,6 +1737,10 @@ def _check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: 
         return Check(True)
     phase("fuzz")
     fz = pair.fuzz(ctx.options.fuzz_tested, exit_kind_blind=True, refused_blind=True, temp_blind=True)
+    if fz.ok and proof.frame_temps and replay.SKIP_FRAME_TEMP not in fz.skipped:
+        # The prover's counterexample differed in those bytes, whether or not a random run did.
+        fz.skipped.append(replay.SKIP_FRAME_TEMP)
+        fz.assumes.append(verify.SKIP_LABELS[replay.SKIP_FRAME_TEMP])
     rep.fuzz = fz.to_dict()
     if not fz.ok:
         event(Events.counterexample)
@@ -1736,6 +1758,9 @@ def _check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: 
             return _reject(rep, rnd, [refuted], "accepting the test")
         fz.assumes = fz.assumes + [a for a in proof.assumes if a not in before and a not in fz.assumes]
     why = f"prover {res.verdict}" + (f" ({res.reason})" if res.reason else "")
+    if proof.frame_temps:
+        why = (f"prover COUNTEREXAMPLE only in a stack-frame slot below everything a callee is pointed at, where "
+               f"compilers keep temporaries ({proof.frame_temps.split(' (')[0]})")
     rep.counterexample = None
     agree = runs_agree_text(fz)
     # Values the comparison left out that differed between the versions (verify.FuzzReport.assumes): the
