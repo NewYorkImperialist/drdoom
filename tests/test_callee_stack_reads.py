@@ -110,3 +110,41 @@ def test_a_stack_parameter_the_prototype_misses_is_still_compared(target, via):
     assert not stackreads.reads_no_incoming_stack(img, img.symbols["g"])
     rep, _ = check(target, orig, rec, "long f(long x, long y)", callees={"g": f"long g({regs})"})
     assert rep.verdict not in pipeline.CERTIFIED and rep.verdict != pipeline.TESTED, (rep.verdict, rep.prover)
+
+
+# Review of 890b947: ways a stack address escaped the rule, or a read of the area went unseen.
+ASM = {
+    "to_global": "movq %rsp, gp(%rip)",                         # a COPY into memory, not a STORE
+    "add_to_global": "addq %rsp, gp(%rip)",
+    "via_rax_to_global": "leaq 8(%rsp), %rax\n\tmovq %rax, gp(%rip)\n\txorl %eax, %eax",
+    "gather": "vpgatherdd %xmm2, (%rsp,%xmm1,4), %xmm0",          # the address stays in a temporary
+    "sp_twice_minus_sp": "movq %rsp, %rax\n\taddq %rsp, %rax\n\tsubq %rsp, %rax\n\tmovq 16(%rax), %rax",
+    "sp_from_memory": "movq %rsp, %rax\n\tpopq %rsp\n\tmovq %rax, %rsp",
+    "aligned_sp": "pushq %rbp\n\tmovq %rsp, %rbp\n\tandq $-32, %rsp\n\tmovq %rbp, %rsp\n\tpopq %rbp",
+}
+
+
+@pytest.mark.parametrize("name", sorted(ASM))
+def test_escapes_and_hidden_reads_are_refused(name):
+    src = "long *gp;\n" + "".join(
+        f'long {n}(void) {{ __asm__ volatile("{a.replace("%", "%%").replace(chr(10) + chr(9), "; ")}" '
+        f'::: "rax", "xmm0", "xmm2", "memory"); return 0; }}\n'
+        for n, a in ASM.items())
+    img = original(src, "x86_64-elf")
+    assert not stackreads.reads_no_incoming_stack(img, img.symbols[name])
+
+
+def test_a_stack_address_kept_in_a_global_for_a_later_callee_keeps_the_slots_compared():
+    """g stores the address of its stack parameter s in a global and calls peek, which reads through it: the
+    rewrite that drops s was PROVEN_ASSUMING (review of 890b947)."""
+    orig = ("long *gp;\n"
+            "__attribute__((noinline)) long peek(long q) { return *gp + q; }\n"
+            "__attribute__((noinline)) long g(long a0, long a1, long a2, long a3, long a4, long a5, long s) "
+            "{ gp = &s; long t = a0 + a1 + a2 + a3 + a4 + a5; long r = peek(a0 / (a1 | 1)); return r + t; }\n"
+            "long f(long x, long y) { return g(x, x, x, x, x, x, y * 5) + 1; }\n")
+    regs = "long a0, long a1, long a2, long a3, long a4, long a5"
+    rec = f"long g({regs});\nlong f(long x, long y) {{ return g(x, x, x, x, x, x) + 1; }}\n"
+    img = original(orig, "x86_64-elf")
+    assert not stackreads.reads_no_incoming_stack(img, img.symbols["g"])
+    rep, _ = check("x86_64-elf", orig, rec, "long f(long x, long y)", callees={"g": f"long g({regs})"})
+    assert rep.verdict not in pipeline.CERTIFIED and rep.verdict != pipeline.TESTED, (rep.verdict, rep.prover)

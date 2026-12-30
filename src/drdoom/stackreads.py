@@ -11,9 +11,14 @@ followed wherever they lead, so a tail jump is read as part of the callee). A va
 pointer plus a known constant, as derived from the stack pointer in an unknown way, or as not derived from it. The
 answer is False (the slots stay compared) as soon as:
   - a load's address is derived from the stack pointer and may reach the area (an unknown offset counts);
-  - a value derived from the stack pointer is stored to memory or passed to a user-defined operation (memory isn't
-    tracked: someone else could load it and follow it), or is in a register other than the stack pointer at a call
-    or a return (another function could follow it);
+  - a value derived from the stack pointer is written to memory in any form (a STORE, or a COPY or other operation
+    into a fixed address: x86 `mov %rsp, sym(%rip)`) or passed to a user-defined operation (memory isn't tracked:
+    someone else could load it and follow it), or is in a register other than the stack pointer at a call or a
+    return (another function could follow it);
+  - a user-defined operation runs while a temporary of the instruction holds such a value, or an instruction
+    computes one into a temporary that no operation reads (x86 vpgatherdd leaves its base address so: the decoding
+    models the memory access only in part);
+  - the stack pointer stops being the entry stack pointer plus a known constant (aligned, loaded from memory);
   - an indirect jump or an indirect call is reached (code not read), or code can't be decoded;
   - at a direct call, the stack pointer is not a known constant at or below the entry, or the called function fails
     the same rule for the area as seen from its own entry. After the call every register but the stack pointer is
@@ -21,7 +26,7 @@ answer is False (the slots stay compared) as soon as:
   - the walk exceeds its budget (instructions, call depth) or meets recursion.
 Every operation on a value derived from the stack pointer gives a value derived from it, comparisons included (a
 true/false result carries one bit of it: bits could be put back together into an address), except adding or
-subtracting a constant (tracked exactly) and the distance between two such values.
+subtracting a constant (tracked exactly) and the distance between two exactly tracked ones.
 Trusted: the SLEIGH decoding (as for the prover), and that a called function returns with the stack pointer it was
 entered with (the ABI; symex assumes it too).
 """
@@ -105,6 +110,10 @@ class _Walker:
 
     def write(self, st: dict, vn, v) -> None:
         k = self._key(vn)
+        if k[0] not in ("register", "unique"):
+            if _derived(v):
+                raise _No("a pointer into the stack written to memory")
+            return
         for o in [o for o in st if o != k and o[0] == k[0] and o[1] < k[1] + k[2] and k[1] < o[1] + o[2]]:
             if _derived(st[o]) and not (k[1] <= o[1] and o[1] + o[2] <= k[1] + k[2]):
                 st[o] = SPX                     # partly overwritten: what is left may still be part of it
@@ -169,6 +178,7 @@ class _Walker:
         todo = [0]
         out: list[tuple[int, dict]] = []
         seen_edges = 0
+        made, used = set(), set()           # temporaries given a value derived from the stack pointer; temporaries read
         while todo:
             i = todo.pop()
             s = dict(at[i])
@@ -179,6 +189,7 @@ class _Walker:
                     raise _No("instruction p-code loops")
                 o = op.opcode
                 nxt = None                       # an extra successor index inside the instruction
+                used.update(self._key(v) for v in op.inputs if v.space.name == "unique")
                 if o in (OP.BRANCH, OP.CBRANCH) and op.inputs[0].space.name == "const":
                     t = i + op.inputs[0].offset if op.inputs[0].offset < (1 << 63) else \
                         i + op.inputs[0].offset - (1 << 64)
@@ -206,12 +217,21 @@ class _Walker:
                     if _derived(self.read(s, op.inputs[2])):
                         raise _No(f"a pointer into the stack stored to memory at {addr:#x}")
                 elif o == OP.CALLOTHER:
-                    if any(_derived(self.read(s, v)) for v in op.inputs[1:]):
+                    # A user-defined operation may read memory at an address the P-code computes but doesn't pass
+                    # (x86 vpgatherdd: the base address is left in a temporary): any such temporary refuses.
+                    if any(_derived(self.read(s, v)) for v in op.inputs[1:]) or \
+                            any(k[0] == "unique" and _derived(v) for k, v in s.items()):
                         raise _No(f"a pointer into the stack given to an operation at {addr:#x}")
                     if op.output is not None:
                         self.write(s, op.output, None)
                 elif op.output is not None:
-                    self.write(s, op.output, self._value(o, op, s, mask))
+                    v = self._value(o, op, s, mask)
+                    self.write(s, op.output, v)
+                    if _derived(v) and op.output.space.name == "unique":
+                        made.add(self._key(op.output))
+                sp = s.get(self.sp_key)
+                if not isinstance(sp, tuple):
+                    raise _No(f"the stack pointer is no longer a known offset from its entry value at {addr:#x}")
                 if nxt is not None:
                     if not 0 <= nxt <= len(ops):
                         raise _No(f"p-code branch out of the instruction at {addr:#x}")
@@ -225,6 +245,10 @@ class _Walker:
                 i += 1
             if i is not None and i >= len(ops):
                 out.append((addr + n, {k: v for k, v in s.items() if k[0] != "unique"}))
+        if made - used:
+            # An address computed from the stack pointer that no operation reads: the decoding may leave out what
+            # uses it (a memory access of an instruction it models only in part).
+            raise _No(f"an address computed from the stack pointer is not used at {addr:#x}")
         return [(a, {k: v for k, v in s.items() if k[0] != "unique"}) for a, s in out]
 
     def _value(self, o, op, s: dict, mask: int):
@@ -241,8 +265,8 @@ class _Walker:
             k = op.inputs[0].offset & mask
             k = k - (mask + 1) if k >> (mask.bit_length() - 1) else k
             return (SP, ins[1][1] + k)
-        if o == OP.INT_SUB and _derived(ins[0]) and _derived(ins[1]):
-            return None                          # a distance between two stack addresses, not an address
+        if o == OP.INT_SUB and ins[0] not in (None, SPX) and ins[1] not in (None, SPX):
+            return None                          # a known distance between two stack addresses, not an address
         return SPX
 
     def _call(self, addr: int, op, s: dict, limit: int, depth: int, stack: tuple) -> None:
