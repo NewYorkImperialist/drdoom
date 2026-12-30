@@ -394,6 +394,19 @@ def test_flags_an_instruction_leaves_unwritten_count_as_derived():
     assert not stackreads.reads_no_incoming_stack(img, img.symbols["g"])
 
 
+# sar by more than 1 leaves OF undefined; the decoding writes it as a constant, so it looked independent of the value.
+# Intel cores clear it, but a core may compute it from the operand: every flag of such an instruction counts as derived.
+SAR_OF = MUL_SF.replace("movl $1, %r9d\n\ttestl %r11d, %r11d\n\tmulq %r9\n\tjns 2f",
+                        "testl %r11d, %r11d\n\tsarq $5, %rax\n\tjno 2f")
+
+
+def test_flags_an_instruction_writes_as_constants_count_as_derived():
+    assert "sarq" in SAR_OF
+    body = SAR_OF.replace("\n", "\\n").replace("\t", "\\t")
+    img = original(f'__attribute__((naked)) long g(long a) {{ __asm__("{body}"); }}\n', "x86_64-elf")
+    assert not stackreads.reads_no_incoming_stack(img, img.symbols["g"])
+
+
 def test_a_callee_that_rebuilds_the_stack_pointer_from_muls_sign_flag_keeps_the_slots_compared():
     regs = "long a0, long a1, long a2, long a3, long a4, long a5"
     body = MUL_SF.replace("\n", "\\n").replace("\t", "\\t")

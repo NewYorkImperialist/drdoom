@@ -42,8 +42,8 @@ than those integer operations (floating point and conversions set status bits th
 can read back: x86 MXCSR's inexact flag, arm64 FPSR; a division can trap). The status flags are left out of
 the escape checks (an instruction that moves the stack pointer sets them from it, as `add $8, %rsp` before a ret);
 flags the function did not set itself, at its entry and after a call, count as derived, so a branch on them refuses;
-so do the flags an instruction leaves unwritten when it sets others from a derived value (the hardware may set them:
-x86 mul's SF, add's AF).
+so do all the flags of an instruction that sets any flag and writes a derived value to a register or flag,
+whatever the decoding writes to them (the hardware may set undefined flags from the value: x86 mul's SF, add's AF, sar's OF).
 Trusted: the SLEIGH decoding (as for the prover), and that a called function returns with the stack pointer it was
 entered with (the ABI; symex assumes it too).
 """
@@ -260,7 +260,9 @@ class _Walker:
         out: list[tuple[int, dict]] = []
         seen_edges = 0
         made, used = set(), set()           # temporaries given a value derived from the stack pointer; temporaries read
-        flags_set, saw_derived = set(), False   # status flags the decoding writes; whether any input is derived
+        # Status flags the decoding writes; whether it writes a stack-derived value to a register or flag (an
+        # address it computes only to load or store through doesn't count: flags don't depend on it).
+        flags_set, saw_derived = set(), False
         while todo:
             i = todo.pop()
             s = dict(at[i])
@@ -271,8 +273,6 @@ class _Walker:
                     raise _No("instruction p-code loops")
                 o = op.opcode
                 nxt = None                       # an extra successor index inside the instruction
-                if not saw_derived and any(_derived(self.read(s, v)) for v in op.inputs):
-                    saw_derived = True
                 if op.output is not None and self._key(op.output) in self.flag_keys:
                     flags_set.add(self._key(op.output))
                 if o == OP.CBRANCH and _derived(self.read(s, op.inputs[1])):
@@ -342,6 +342,8 @@ class _Walker:
                     self.write(s, op.output, v)
                     if _derived(v) and op.output.space.name == "unique":
                         made.add(self._key(op.output))
+                    elif _derived(v):
+                        saw_derived = True
                 sp = s.get(self.sp_key)
                 if not isinstance(sp, tuple):
                     raise _No(f"the stack pointer is no longer a known offset from its entry value at {addr:#x}")
@@ -362,10 +364,12 @@ class _Walker:
             # An address computed from the stack pointer that no operation reads: the decoding may leave out what
             # uses it (a memory access of an instruction it models only in part).
             raise _No(f"an address computed from the stack pointer is not used at {addr:#x}")
-        # Flags the decoding leaves unwritten where the hardware sets them (x86 mul sets SF from the result on
-        # Intel cores, documented as undefined; add sets AF, which the decoding never writes): an instruction that
-        # sets some flags from a stack-derived value may set the others from it too.
-        rest = self.flag_keys - flags_set if saw_derived and flags_set else ()
+        # An instruction that computes a stack-derived value and sets any status flag may set every flag from it,
+        # whatever the decoding says: flags it leaves unwritten (x86 mul sets SF from the result on Intel cores,
+        # documented as undefined; add sets AF, which the decoding never writes), and flags documented as
+        # undefined that it writes as a constant or as their old value (sar's OF for a count above 1, the PF and
+        # AF of andn, bextr and blsr), which another core may compute from the operand.
+        rest = self.flag_keys if saw_derived and flags_set else ()
         return [(a, {**{k: v for k, v in s.items() if k[0] != "unique"}, **dict.fromkeys(rest, SPX)})
                 for a, s in out]
 
