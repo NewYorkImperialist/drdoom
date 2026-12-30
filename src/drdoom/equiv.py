@@ -649,14 +649,41 @@ class Twin:
 _RESULT_VAR = re.compile(r"(?:call|self)\d+_(ret(_hi)?|fret\d+)")    # symex.Inputs.call_result / _hi / call_fresult
 
 
+def _occurs(var: z3.ExprRef, e: z3.ExprRef) -> bool:
+    """Whether `var` occurs in the value `e` (a frame byte that may hold a frame address mentions the entry stack
+    pointer, directly or through a callee result of one: Differ._frame_parts). Not in the address of a memory
+    read or write: a byte read from the frame is addressed by it whatever it holds. A write's value counts. Not
+    in a condition either (a true/false term carries no address: If(sp0 - 24 == &g, 1, old) holds 1 or old)."""
+    want, seen, todo = var.get_id(), set(), [e]
+    while todo:
+        t = todo.pop()
+        i = t.get_id()
+        if i == want:
+            return True
+        if i in seen:
+            continue
+        seen.add(i)
+        if z3.is_select(t):
+            todo.append(t.arg(0))                      # the memory read from, not where
+        elif z3.is_store(t):
+            todo.extend((t.arg(0), t.arg(2)))          # the memory and the value written, not where
+        else:
+            todo.extend(c for c in t.children() if not z3.is_bool(c))
+    return False
+
+
 class Differ:
     """Builds 'these two paths behave differently' formulas, with named parts for explanations.
 
     After parts(pa, pb), `twins` holds the comparisons of that pair left out on the strength of a declaration
     (check() asks whether the proof needs them, and labels it if so)."""
 
-    def __init__(self, inputs: Inputs, arch: Arch, sig: Signature, tail_rax=None, name_of=None, apple=False):
+    def __init__(self, inputs: Inputs, arch: Arch, sig: Signature, tail_rax=None, name_of=None, apple=False,
+                 frame_temp_blind: bool = False):
         self.inputs = inputs
+        # check(frame_temp_blind=True): frame bytes below every frame address a callee is pointed at are left out
+        # (_frame_parts), only to look for another difference once one counterexample differed there alone.
+        self.frame_temp_blind = frame_temp_blind
         self.arch = arch
         self.sig = sig
         self.tail_rax = tail_rax
@@ -1287,9 +1314,11 @@ class Differ:
         tag = "" if declared else LAYOUT
         return [(tag + f"call {k} {what}: a pointer into the stack frame in one version only", z3.BoolVal(True))]
 
-    @staticmethod
-    def _frame_parts(k: int, ea, eb) -> list[tuple[str, z3.BoolRef]]:
-        """The live frame callee k can see (F2): its bytes, relative to the entry stack pointer."""
+    def _frame_parts(self, k: int, ea, eb) -> list[tuple[str, z3.BoolRef]]:
+        """The live frame callee k can see (F2): its bytes, relative to the entry stack pointer. With
+        frame_temp_blind, the bytes below the lowest frame address in either version's arguments are left out,
+        when both versions pass one and no frame byte of either could hold a frame address (replay.SKIP_FRAME_TEMP's
+        bytes, or fewer: replay also counts addresses stored in the frame as pointed at)."""
         fa, fb = ea.frame, eb.frame
         if fa is None and fb is None:
             return []
@@ -1306,7 +1335,14 @@ class Differ:
             return [(LAYOUT + f"call {k}: the two versions keep saved registers in different frame slots",
                      z3.BoolVal(True))]
         out = []
+        below = fa[0]
+        if self.frame_temp_blind and ea.frame_ptrs and eb.frame_ptrs:
+            sp0 = self.inputs.sp0
+            if not any(_occurs(sp0, v) for v in (*fa[1], *fb[1])):
+                below = min(*ea.frame_ptrs.values(), *eb.frame_ptrs.values())
         for x, va, vb in zip(range(fa[0], 0), fa[1], fb[1]):
+            if x < below:
+                continue
             if not va.eq(vb):
                 # A byte holding an entry callee-saved register in both versions (found by content): the
                 # versions save registers in a different order (review F2-5a). Not a counterexample replay
@@ -1688,7 +1724,7 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
           site_sigs: dict[int, Signature] | None = None, call_refusal=None,
           images: list[tuple[int, int]] | None = None, ends=None,
           self_sig: Signature | None = None, placement=None, apple: bool = False, tail_rax=None,
-          tail_assumed=None) -> Result:
+          tail_assumed=None, frame_temp_blind: bool = False) -> Result:
     """PROVEN, BOUNDED (loops: proven for inputs within the loop bound), COUNTEREXAMPLE, UNKNOWN,
     UNSUPPORTED, or LOOP (only with loop_bound=0).
 
@@ -1734,7 +1770,8 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     clear_caches()              # each proof builds its terms in the same order, whatever came before
     try:
         res = _check(arch, a, b, sig, callee_sigs, rodata, timeout_ms, loop_bound, readonly, rlimit, site_sigs,
-                     call_refusal, images, ends, self_sig, placement, apple, tail_rax, tail_assumed)
+                     call_refusal, images, ends, self_sig, placement, apple, tail_rax, tail_assumed,
+                     frame_temp_blind)
         # G17: the query at bound K ran out of its share of the check's time: ask again at K/2, whose bounds are
         # explored again (cheap: each bound costs a fraction of the next) and whose query is smaller. Sound: a
         # check at a smaller bound, whose verdict states that bound.
@@ -1744,7 +1781,8 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
             notes.append(f"the query at K={res.query_timed_out} ran out of time, asked at K={k}")
             clear_caches()
             res = _check(arch, a, b, sig, callee_sigs, rodata, timeout_ms, k, readonly, rlimit, site_sigs,
-                         call_refusal, images, ends, self_sig, placement, apple, tail_rax, tail_assumed)
+                         call_refusal, images, ends, self_sig, placement, apple, tail_rax, tail_assumed,
+                         frame_temp_blind)
         if notes:
             res.budget_note = "; ".join(notes + ([res.budget_note] if res.budget_note else []))
         if res.verdict in (PROVEN, BOUNDED) and checkbudget.current().expired():
@@ -1772,7 +1810,8 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
 
 def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, rodata, timeout_ms: int | None,
            loop_bound: int, readonly, rlimit: int, site_sigs=None, call_refusal=None, images=None,
-           ends=None, self_sig=None, placement=None, apple=False, tail_rax=None, tail_assumed=None) -> Result:
+           ends=None, self_sig=None, placement=None, apple=False, tail_rax=None, tail_assumed=None,
+           frame_temp_blind=False) -> Result:
     t0 = time.monotonic()
     if float_refused(sig):
         return Result(UNSUPPORTED, "the prototype has floating-point or vector values the prover does not model "
@@ -1982,7 +2021,8 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     # judged by their names (noreturn.PathEnds.assumed). `facts` (every reason) is Result.noreturn_facts.
     code_facts, library = ends.assumed(ex_a.noreturn_targets | ex_b.noreturn_targets) if facts else ([], [])
 
-    differ = Differ(inputs, arch, sig, tail_rax, name_of=ends.name_of if ends is not None else None, apple=apple)
+    differ = Differ(inputs, arch, sig, tail_rax, name_of=ends.name_of if ends is not None else None, apple=apple,
+                    frame_temp_blind=frame_temp_blind)
     disjuncts, explain, twins = [], [], []
     for pa in paths_a:
         for pb in paths_b:

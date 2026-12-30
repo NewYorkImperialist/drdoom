@@ -1141,9 +1141,14 @@ def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Rec
         frame_only = all(re.fullmatch(r"call \d+ stack frame byte at entry sp[-+]\d+", d)
                          for d in r.reason.split(", "))
         temps = p.frame_temps_only(r.counterexample) if r.counterexample is not None and frame_only else ""
-        if temps:
-            return Proof(r, pair(True, True), full=full, frame_temps=temps)
-        return Proof(r, p, full=full)
+        if not temps:
+            return Proof(r, p, full=full)
+        # One model differing only there can hide another difference on rarer inputs (review of 567e42d): ask
+        # again with those bytes left out, and send back any counterexample that finds.
+        r2 = p.prove(opt.timeout_ms, opt.loop_bound, frame_temp_blind=True)
+        if r2.verdict == equiv.COUNTEREXAMPLE:
+            return Proof(r2, p, full=full)
+        return Proof(r, pair(True, True), full=full, frame_temps=temps)
 
     p1 = pair(False, False)
     r1 = p1.prove(opt.timeout_ms, opt.loop_bound)
@@ -1725,7 +1730,9 @@ def _check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: 
     # UNKNOWN (e.g. solver timeout), UNSUPPORTED, LOOP: no proof; fall back to differential testing.
     if res.verdict == equiv.UNKNOWN:
         event(Events.solver_timeout)
-    rep.rounds.append(Round(rnd, "prove", res.verdict, res.reason))
+    # A counterexample in frame temporaries only is not one the agent was sent (mcp_server counts those rounds).
+    rep.rounds.append(Round(rnd, "prove", res.verdict + (" (frame temporaries only)" if proof.frame_temps else ""),
+                            res.reason))
     # Unicorn runs the encodings SLEIGH misreads the way SLEIGH reads them (the VEX forms of red team F6), so
     # random testing would only check the same reading; no repair of the C changes the original's bytes. The
     # code testing runs is checked here whatever the prover refused for (decode-check-review.md F3: fnstcw first).

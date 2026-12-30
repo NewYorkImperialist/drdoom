@@ -806,8 +806,9 @@ class Pair:
         return out, False
 
     def prove(self, timeout_ms: int | None = None, loop_bound: int = equiv.DEFAULT_LOOP_BOUND,
-              rlimit: int = equiv.MAIN_RLIMIT) -> equiv.Result:
+              rlimit: int = equiv.MAIN_RLIMIT, frame_temp_blind: bool = False) -> equiv.Result:
         """timeout_ms: wall-clock backstop only; rlimit: the final query's work budget (equiv.check).
+        frame_temp_blind: as equiv.check's (pipeline.prove_u3, after a counterexample in frame temporaries only).
 
         The recompiled code's own sections are placed symbolically (placement.py, assumption A16): only the
         original's read-only data, read-only ranges and segments are concrete. Without them (no third link)
@@ -832,6 +833,7 @@ class Pair:
             apple=getattr(self.original, "fmt", "elf") == "macho",
             tail_rax=self._rax_kept.__contains__,
             tail_assumed=self._a17.get,
+            frame_temp_blind=frame_temp_blind,
         )
         if res.verdict == equiv.COUNTEREXAMPLE and re.fullmatch(r"exit kind \((return vs tailcall|tailcall vs "
                                                                 r"return)\)", res.reason) and \
