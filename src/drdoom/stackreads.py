@@ -32,7 +32,8 @@ answer is False (the slots stay compared) as soon as:
   - the walk exceeds its budget (instructions, call depth) or meets recursion.
 Every operation on a value derived from the stack pointer gives a value derived from it, comparisons included (a
 true/false result carries one bit of it: bits could be put back together into an address), except adding or
-subtracting a constant (tracked exactly) and the distance between two exactly tracked ones.
+subtracting a constant (tracked exactly) and the distance between two exactly tracked ones; and a conditional
+branch on such a value refuses (the same bits, carried by where the code goes).
 Trusted: the SLEIGH decoding (as for the prover), and that a called function returns with the stack pointer it was
 entered with (the ABI; symex assumes it too).
 """
@@ -211,6 +212,11 @@ class _Walker:
                     raise _No("instruction p-code loops")
                 o = op.opcode
                 nxt = None                       # an extra successor index inside the instruction
+                if o == OP.CBRANCH and _derived(self.read(s, op.inputs[1])):
+                    # A branch on a value derived from the stack pointer (cmov and csel are such branches inside
+                    # one instruction) carries part of it into what the code does next: a search by comparisons
+                    # can rebuild the address in a register the rule doesn't track.
+                    raise _No(f"a branch on a value derived from the stack pointer at {addr:#x}")
                 used.update(self._key(v) for v in op.inputs if v.space.name == "unique")
                 if o in (OP.BRANCH, OP.CBRANCH) and op.inputs[0].space.name == "const":
                     t = i + op.inputs[0].offset if op.inputs[0].offset < (1 << 63) else \

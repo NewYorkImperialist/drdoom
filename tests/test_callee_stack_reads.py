@@ -200,3 +200,47 @@ def test_a_callee_that_jumps_by_return_to_a_stack_argument_reader_keeps_the_slot
     assert not stackreads.reads_no_incoming_stack(img, img.symbols["g"])
     rep, _ = check("x86_64-elf", orig, rec, "long f(long x, long y)", callees={"g": f"long g({regs})"})
     assert rep.verdict not in pipeline.CERTIFIED and rep.verdict != pipeline.TESTED, (rep.verdict, rep.prover)
+
+
+# Review round 3 of 905c460: the stack pointer rebuilt by a search of comparisons and branches (or cmov / csel)
+# into a register the rule doesn't track, then a read of the 7th argument through it.
+SEARCH = {
+    "x86_64-elf": {
+        "search_jb": "xorl %eax, %eax\n\tmovabsq $0x800000000000, %rdx\n1:\n\tmovq %rax, %rcx\n\taddq %rdx, %rcx\n\t"
+                     "cmpq %rcx, %rsp\n\tjb 2f\n\tmovq %rcx, %rax\n2:\n\tshrq %rdx\n\tjnz 1b\n\t"
+                     "movq 8(%rax), %rax\n\taddq %rdi, %rax\n\tret",
+        "search_cmov": "xorl %eax, %eax\n\tmovabsq $0x800000000000, %rdx\n1:\n\tmovq %rax, %rcx\n\taddq %rdx, %rcx\n\t"
+                       "cmpq %rcx, %rsp\n\tcmovaeq %rcx, %rax\n\tshrq %rdx\n\tjnz 1b\n\t"
+                       "movq 8(%rax), %rax\n\taddq %rdi, %rax\n\tret",
+    },
+    "aarch64-elf": {
+        "search_csel": "mov x9, #0\n\tmov x10, #0x800000000000\n1:\n\tadd x11, x9, x10\n\tmov x12, sp\n\t"
+                       "cmp x12, x11\n\tcsel x9, x11, x9, hs\n\tlsr x10, x10, #1\n\tcbnz x10, 1b\n\t"
+                       "mov x12, #0\n\tcmp x0, x0\n\tldr x0, [x9]\n\tret",
+        "search_b": "mov x9, #0\n\tmov x10, #0x800000000000\n1:\n\tadd x11, x9, x10\n\tmov x12, sp\n\t"
+                    "cmp x12, x11\n\tb.lo 2f\n\tmov x9, x11\n2:\n\tlsr x10, x10, #1\n\tcbnz x10, 1b\n\t"
+                    "mov x12, #0\n\tcmp x0, x0\n\tldr x0, [x9]\n\tret",
+    },
+}
+
+
+@pytest.mark.parametrize("target,name", [(t, n) for t in SEARCH for n in SEARCH[t]])
+def test_a_stack_pointer_rebuilt_by_comparisons_is_refused(target, name):
+    src = ""
+    for n, a in SEARCH[target].items():
+        body = a.replace("\n", "\\n").replace("\t", "\\t")
+        src += f'__attribute__((naked)) long {n}(long a, long b) {{ __asm__("{body}"); }}\n'
+    img = original(src, target)
+    assert not stackreads.reads_no_incoming_stack(img, img.symbols[name])
+
+
+def test_a_callee_that_rebuilds_the_stack_pointer_by_comparisons_keeps_the_slots_compared():
+    regs = "long a0, long a1, long a2, long a3, long a4, long a5"
+    body = SEARCH["x86_64-elf"]["search_jb"].replace("\n", "\\n").replace("\t", "\\t")
+    orig = (f'__attribute__((naked, noinline)) long g({regs}, long s) {{ __asm__("{body}"); }}\n'
+            "long f(long x, long y) { return g(x, x, x, x, x, x, y * 5) + 1; }\n")
+    rec = f"long g({regs});\nlong f(long x, long y) {{ return g(x, x, x, x, x, x) + 1; }}\n"
+    img = original(orig, "x86_64-elf")
+    assert not stackreads.reads_no_incoming_stack(img, img.symbols["g"])
+    rep, _ = check("x86_64-elf", orig, rec, "long f(long x, long y)", callees={"g": f"long g({regs})"})
+    assert rep.verdict not in pipeline.CERTIFIED and rep.verdict != pipeline.TESTED, (rep.verdict, rep.prover)
