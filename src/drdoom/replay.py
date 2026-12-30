@@ -2721,6 +2721,17 @@ def _events_by_place(run: Run) -> list:
     return out
 
 
+def _unset_note(x: int, fa, fb) -> str:
+    """For a frame byte that differs at a call: a note when the original never set it before the call and the
+    rewrite did (zero-filling a local struct it passes, say). Still a difference (the callee can read the byte,
+    which holds whatever the stack held before in the original); the note says what to change."""
+    if x in fa.defined or x not in fb.defined:
+        return ""
+    return (" (the original never sets this byte before the call, so the callee sees whatever the stack held "
+            "there; the recovered C sets it, for example by initialising or zero-filling a local it passes to "
+            "the callee: leave it unset as the original does)")
+
+
 def _call_view_diffs(a: Run, b: Run) -> list[str]:
     """What each callee saw, when both versions made the same calls: the memory outside the stack window
     (F14) and the live frame when the callee could see it (F7). The first difference. `a` is the original."""
@@ -2739,7 +2750,7 @@ def _call_view_diffs(a: Run, b: Run) -> list[str]:
             for x in range(fa.lo, 0):
                 if x not in fa.saved and fa.data[x - fa.lo] != fb.data[x - fb.lo]:
                     return [f"call {k} stack frame byte at entry sp{x:+d}: original {fa.data[x - fa.lo]:#04x}, "
-                            f"recovered {fb.data[x - fb.lo]:#04x}"]
+                            f"recovered {fb.data[x - fb.lo]:#04x}" + _unset_note(x, fa, fb)]
             continue
         # Laid out differently (the prover gives no verdict then): each object both versions pass, byte by
         # byte from where it is pointed at, over the extent both have, where the original set the byte (an

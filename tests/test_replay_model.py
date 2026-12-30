@@ -262,6 +262,17 @@ def test_whole_visible_frame_is_compared():
     assert not fz.ok and "stack frame byte at entry sp" in fz.failure[0], fz
     same = pair(ver(7), ver(7), Signature(4, []), {H: Signature(0, [8])}).fuzz(100)
     assert same.ok and same.conclusive >= 95, same
+    assert "never sets this byte" not in fz.failure[0], fz
+
+
+def test_a_frame_byte_only_the_rewrite_sets_is_a_difference_with_a_note():
+    # The rewrite zero-fills a slot the original leaves unset (as `struct S s = {0};` does) before passing the
+    # frame to a callee: still a difference, and the text says what to change.
+    unset = f"  sub rsp, 24\n  mov rdi, rsp\n{CALL_H}  mov eax, dword ptr [rsp]\n  add rsp, 24\n  ret\n"
+    zeroed = unset.replace("  mov rdi, rsp\n", "  mov dword ptr [rsp+4], 0\n  mov rdi, rsp\n")
+    fz = pair(unset, zeroed, Signature(4, []), {H: Signature(0, [8])}).fuzz(20)
+    assert not fz.ok and "stack frame byte at entry sp" in fz.failure[0], fz
+    assert "never sets this byte" in fz.failure[0], fz
 
 
 # ------------------------------------------------------------------------------------- F2, F3
