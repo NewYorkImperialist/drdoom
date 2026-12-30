@@ -397,10 +397,12 @@ def test_narrow_callee_result_upper_bits():
 
 # ---------------------------------------------------------------------------------------- MAX_RUN_PAGES
 
-def test_a_run_that_maps_too_many_pages_stops_and_says_nothing():
+def test_a_run_that_maps_too_many_pages_stops_and_is_compared_only_against_a_small_run():
     """Unicorn's time per mapped page grows with the pages mapped, so a run touching thousands of pages took
-    minutes (one random run used all of random testing's reserve). Past MAX_RUN_PAGES the run stops at once and
-    is inconclusive, never a difference; below it nothing changes."""
+    minutes (one random run used all of random testing's reserve). Past MAX_RUN_PAGES the run stops at once.
+    Against a version that returned after touching few pages it is a difference (a recovered C that runs away
+    writing memory where the original returns, review of 67cdb9a); against one near the cap, or one that also
+    stopped, it says nothing. Below the cap nothing changes."""
     # xor eax, eax; loop: test rsi, rsi; je done; add rax, [rdi]; add rdi, 0x1000; dec rsi; jmp loop; done: ret
     code = bytes.fromhex("31c0" "4885f6" "740f" "480307" "4881c700100000" "48ffce" "ebec" "c3")
     sp = 0x7100_0000_0008
@@ -417,8 +419,21 @@ def test_a_run_that_maps_too_many_pages_stops_and_says_nothing():
 
     small = run(100)
     assert small.error is None and small.emulator_limit is None and small.regs["RAX"] == 0, small.error
+    assert 100 <= small.demand_pages <= replay.RUNAWAY_PAGES
     t = time.process_time()
     big = run(replay.MAX_RUN_PAGES + 50)
     assert big.limit_kind == replay.LIMIT_PAGES and big.error is not None and not big.out_of_steps
-    assert replay.inconclusive_reason(big, small)[0] == replay.LIMIT_PAGES
+    assert "pages of memory" in big.error
     assert time.process_time() - t < 60
+    # Against the small run, in either order: compared, and a difference.
+    for a, b in ((big, small), (small, big)):
+        assert replay.inconclusive_reason(a, b) is None
+        assert any("one version faulted" in d for d in replay.compare(X86_64, Signature(0, [8, 8]), sp, a, b,
+                                                                     lambda _: 0, lambda _: 0))
+    # Against a run that also stopped: says nothing.
+    assert replay.inconclusive_reason(big, big)[0] == replay.LIMIT_PAGES
+    # Against a run that returned after touching more than RUNAWAY_PAGES: says nothing (too near the cap).
+    near = run(replay.RUNAWAY_PAGES + 50)
+    assert near.error is None and near.demand_pages > replay.RUNAWAY_PAGES
+    assert replay.inconclusive_reason(big, near)[0] == replay.LIMIT_PAGES
+    assert replay.inconclusive_reason(near, big)[0] == replay.LIMIT_PAGES

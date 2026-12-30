@@ -84,8 +84,11 @@ MAX_ACCESS_RESTARTS = 4096
 # how many there are already (about 3.7 us per region on a 2020 Mac), so a run's mapping time grows with the
 # square of its pages: about 8 s at this cap, 96 s at the 7,284 pages that one random run of a loop calling
 # free() on random pointers mapped (fresh-code benchmark, h3_st_free_header: one such run used the whole of
-# random testing's reserve). A run that needs more stops there and says nothing (LIMIT_PAGES).
+# random testing's reserve). A run that needs more stops there (LIMIT_PAGES). It says nothing when the other
+# version also touched many pages; against one that returned after touching at most RUNAWAY_PAGES, it is a
+# difference (inconclusive_reason): the version that stopped may run away writing memory without end.
 MAX_RUN_PAGES = 2048
+RUNAWAY_PAGES = MAX_RUN_PAGES // 2
 
 # Short names for why a run is inconclusive (FuzzReport.inconclusive counts runs per name).
 LIMIT_TOP_PAGE = "top page of memory the emulator can't serve"
@@ -172,6 +175,7 @@ class Run:
     limit_kind: str | None = None             # one of the LIMIT_* names, with emulator_limit
     fault_kind: str | None = None             # FAULT_DIV / FAULT_RO when the error is a fault the prover models
     out_of_steps: bool = False                # stopped by max_insns, neither returned nor faulted
+    demand_pages: int = 0                     # pages on_unmapped mapped for this run (MAX_RUN_PAGES)
     # Calls whose callee could see the caller's frame (F2, F7): {call index: what it saw (FrameView)}.
     frames: dict[int, FrameView] = field(default_factory=dict)
     # {call index: {argument index: offset from the entry stack pointer}} of every argument (declared or not)
@@ -730,13 +734,14 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
             return False
         fresh = len(pages - mapped)
         if fresh and demand_pages[0] + fresh > MAX_RUN_PAGES:
-            # Like the budget stop above: the run stops here and says nothing, never a difference. The restart
-            # loop below does not restart a run stopped here.
+            # The run stops here; the restart loop below does not restart it. Whether it says anything depends
+            # on the other version's run (inconclusive_reason).
             limit(LIMIT_PAGES, f"the run touched more than {MAX_RUN_PAGES} pages of memory, more than one run "
                                "may map (the emulator's time per page grows with the pages mapped)")
             mu_.emu_stop()
             return False
         demand_pages[0] += fresh
+        run.demand_pages = demand_pages[0]
         try:
             for p in pages:
                 map_page(p, fill=not fetch)     # a fetch outside the code is a call: never executed
@@ -1595,7 +1600,8 @@ def execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scena
                 continue
             break
     if e is not None:
-        run.error = str(e)
+        run.error = str(e) if run.limit_kind != LIMIT_PAGES else \
+            f"stopped after touching more than {MAX_RUN_PAGES} pages of memory (at {mu.reg_read(pc_id):#x})"
         if e.errno in _UNMAPPED_ERRORS:
             # Every page is mapped on demand by on_unmapped, as the prover treats all memory as
             # accessible. An unmapped-memory error means the emulator could not serve an access our hook
@@ -2308,10 +2314,19 @@ def inconclusive_reason(a: Run, b: Run) -> tuple[str, str] | None:
     run only counts against the version that hit it. Nor when either ran a system instruction (Run.machine,
     LIMIT_MACHINE): the run stopped there, and what the emulator does with one is not what hardware does with
     it in a user program, so such a run shows no difference (compare).
+      A run stopped at MAX_RUN_PAGES (LIMIT_PAGES) is compared, as a run that failed, when the other version
+    returned cleanly after touching at most RUNAWAY_PAGES: the stopped version wrote or read far more memory
+    on the same inputs and may never stop (review of 67cdb9a: a recovered C that loops writing memory where
+    the original returns was dropped, and the function rated TESTED on the other runs). Near the cap, or
+    against a run that also failed, it says nothing.
     """
     for r in (a, b):
         if r.machine is not None:
             return LIMIT_MACHINE, r.machine
+    for r, o in ((a, b), (b, a)):
+        if r.limit_kind == LIMIT_PAGES and o.error is None and o.emulator_limit is None \
+                and o.demand_pages <= RUNAWAY_PAGES:
+            return None
     for r in (a, b):
         if r.emulator_limit is not None:
             return r.limit_kind or LIMIT_MAP, r.emulator_limit
