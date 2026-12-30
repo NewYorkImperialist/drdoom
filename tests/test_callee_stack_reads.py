@@ -377,3 +377,28 @@ def test_a_callee_that_rebuilds_the_stack_pointer_from_nzcv_keeps_the_slots_comp
     rec = f"long g({regs});\nlong f(long x, long y) {{ return g(x, x, x, x, x, x, x, x) + 1; }}\n"
     rep, _ = check("aarch64-elf", orig, rec, "long f(long x, long y)", callees={"g": f"long g({regs})"})
     assert rep.verdict not in pipeline.CERTIFIED and rep.verdict != pipeline.TESTED, (rep.verdict, rep.prover)
+
+
+# Flags the decoding leaves unwritten where the hardware sets them (review round 6): x86 `mul` writes CF and OF in
+# the decoding, but Intel cores also set SF from the result (documented as undefined), so a `jns` after it carried
+# one bit of the stack pointer per step; the original read the 7th argument natively.
+MUL_SF = ("movq %rsp, %rcx\n\txorl %r8d, %r8d\n\tmovl $1, %r10d\n\tmovl $64, %r11d\n1:\n\tmovq %rcx, %rax\n\t"
+          "shlq $63, %rax\n\tmovl $1, %r9d\n\ttestl %r11d, %r11d\n\tmulq %r9\n\tjns 2f\n\torq %r10, %r8\n2:\n\t"
+          "shrq $1, %rcx\n\taddq %r10, %r10\n\tsubl $1, %r11d\n\tjnz 1b\n\tmovq $0, %rcx\n\tmovq $0, %rdx\n\t"
+          "movq 8(%r8), %rax\n\taddq %rdi, %rax\n\tret")
+
+
+def test_flags_an_instruction_leaves_unwritten_count_as_derived():
+    body = MUL_SF.replace("\n", "\\n").replace("\t", "\\t")
+    img = original(f'__attribute__((naked)) long g(long a) {{ __asm__("{body}"); }}\n', "x86_64-elf")
+    assert not stackreads.reads_no_incoming_stack(img, img.symbols["g"])
+
+
+def test_a_callee_that_rebuilds_the_stack_pointer_from_muls_sign_flag_keeps_the_slots_compared():
+    regs = "long a0, long a1, long a2, long a3, long a4, long a5"
+    body = MUL_SF.replace("\n", "\\n").replace("\t", "\\t")
+    orig = (f'__attribute__((naked, noinline)) long g({regs}, long s) {{ __asm__("{body}"); }}\n'
+            "long f(long x, long y) { return g(x, x, x, x, x, x, y * 5) + 1; }\n")
+    rec = f"long g({regs});\nlong f(long x, long y) {{ return g(x, x, x, x, x, x) + 1; }}\n"
+    rep, _ = check("x86_64-elf", orig, rec, "long f(long x, long y)", callees={"g": f"long g({regs})"})
+    assert rep.verdict not in pipeline.CERTIFIED and rep.verdict != pipeline.TESTED, (rep.verdict, rep.prover)

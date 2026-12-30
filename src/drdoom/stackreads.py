@@ -41,7 +41,9 @@ branch on such a value refuses (the same bits, carried by where the code goes), 
 than those integer operations (floating point and conversions set status bits the decoding leaves out, which code
 can read back: x86 MXCSR's inexact flag, arm64 FPSR; a division can trap). The status flags are left out of
 the escape checks (an instruction that moves the stack pointer sets them from it, as `add $8, %rsp` before a ret);
-flags the function did not set itself, at its entry and after a call, count as derived, so a branch on them refuses.
+flags the function did not set itself, at its entry and after a call, count as derived, so a branch on them refuses;
+so do the flags an instruction leaves unwritten when it sets others from a derived value (the hardware may set them:
+x86 mul's SF, add's AF).
 Trusted: the SLEIGH decoding (as for the prover), and that a called function returns with the stack pointer it was
 entered with (the ABI; symex assumes it too).
 """
@@ -258,6 +260,7 @@ class _Walker:
         out: list[tuple[int, dict]] = []
         seen_edges = 0
         made, used = set(), set()           # temporaries given a value derived from the stack pointer; temporaries read
+        flags_set, saw_derived = set(), False   # status flags the decoding writes; whether any input is derived
         while todo:
             i = todo.pop()
             s = dict(at[i])
@@ -268,6 +271,10 @@ class _Walker:
                     raise _No("instruction p-code loops")
                 o = op.opcode
                 nxt = None                       # an extra successor index inside the instruction
+                if not saw_derived and any(_derived(self.read(s, v)) for v in op.inputs):
+                    saw_derived = True
+                if op.output is not None and self._key(op.output) in self.flag_keys:
+                    flags_set.add(self._key(op.output))
                 if o == OP.CBRANCH and _derived(self.read(s, op.inputs[1])):
                     # A branch on a value derived from the stack pointer (cmov and csel are such branches inside
                     # one instruction) carries part of it into what the code does next: a search by comparisons
@@ -355,7 +362,12 @@ class _Walker:
             # An address computed from the stack pointer that no operation reads: the decoding may leave out what
             # uses it (a memory access of an instruction it models only in part).
             raise _No(f"an address computed from the stack pointer is not used at {addr:#x}")
-        return [(a, {k: v for k, v in s.items() if k[0] != "unique"}) for a, s in out]
+        # Flags the decoding leaves unwritten where the hardware sets them (x86 mul sets SF from the result on
+        # Intel cores, documented as undefined; add sets AF, which the decoding never writes): an instruction that
+        # sets some flags from a stack-derived value may set the others from it too.
+        rest = self.flag_keys - flags_set if saw_derived and flags_set else ()
+        return [(a, {**{k: v for k, v in s.items() if k[0] != "unique"}, **dict.fromkeys(rest, SPX)})
+                for a, s in out]
 
     def _value(self, o, op, s: dict, mask: int, addr: int):
         ins = [self.read(s, v) for v in op.inputs]
