@@ -1144,10 +1144,14 @@ def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Rec
         if not temps:
             return Proof(r, p, full=full)
         # One model differing only there can hide another difference on rarer inputs (review of 567e42d): ask
-        # again with those bytes left out, and send back any counterexample that finds.
+        # again with those bytes left out, and send back any counterexample that finds. Only a proof of the rest
+        # (PROVEN or BOUNDED) lets the check go on: a re-prove that can't decide (UNKNOWN, a timeout, UNSUPPORTED)
+        # may be hiding just such a difference, so the first counterexample goes back (review of f42d2e4).
         r2 = p.prove(opt.timeout_ms, opt.loop_bound, frame_temp_blind=True)
         if r2.verdict == equiv.COUNTEREXAMPLE:
             return Proof(r2, p, full=full)
+        if r2.verdict not in (equiv.PROVEN, equiv.BOUNDED):
+            return Proof(r, p, full=full)
         return Proof(r, pair(True, True), full=full, frame_temps=temps)
 
     p1 = pair(False, False)

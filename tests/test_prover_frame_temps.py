@@ -114,3 +114,18 @@ def test_a_frame_address_left_by_an_earlier_call_keeps_the_bytes_below_compared(
     p = _pair(img, "f", REC_P, Signature(0, [4]), {img.symbols["use"]: Signature(0, [8] * 6)}, ["use"])
     r = p.prove(60_000, frame_temp_blind=True)
     assert r.verdict == equiv.COUNTEREXAMPLE, (r.verdict, r.reason)
+
+
+def test_an_undecided_reprove_sends_the_first_counterexample_back(monkeypatch):
+    # Review of f42d2e4: a re-prove that can't decide may hide a rarer difference, so only PROVEN or BOUNDED for the
+    # rest lets the check go on to labelled testing.
+    import dataclasses
+    real = verify.Pair.prove
+
+    def undecided(self, *a, frame_temp_blind=False, **k):
+        r = real(self, *a, frame_temp_blind=frame_temp_blind, **k)
+        return dataclasses.replace(r, verdict=equiv.UNKNOWN, counterexample=None) if frame_temp_blind else r
+    monkeypatch.setattr(verify.Pair, "prove", undecided)
+    rep, c = check("x86_64-elf", ORIG, REC, "int f(int a)", {"use": "void use(int *p)"})
+    assert not c.done and c.kind == "counterexample", (rep.verdict, rep.detail, rep.prover)
+    assert "stack frame byte" in rep.counterexample["differs"], rep.counterexample
