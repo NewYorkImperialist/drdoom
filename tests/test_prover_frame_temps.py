@@ -87,3 +87,30 @@ def test_the_prover_leaves_out_only_bytes_below_every_pointer_when_asked():
     field = pair(ver(7), ver(7, 6), Signature(4, []), {H: Signature(0, [8])})
     r = field.prove(60_000, frame_temp_blind=True)
     assert r.verdict == equiv.COUNTEREXAMPLE and "stack frame byte at entry sp-16" in r.reason, (r.verdict, r.reason)
+
+
+# Review of 3a03c33: s.p holds &s.buf, below &s.p (the pointer use() gets). After the first call, the prover's value
+# of s.p is what use() left there (call 0's frame_out), which no longer mentions the stack pointer, yet is &s.buf in
+# a real run. s.buf differs on one rare input, s.t always: the bytes below &s.p must still be compared at call 1.
+USE2 = "void use(long **p, long n, long b, long c, long d, long e)"
+ORIG_P = ("__attribute__((noinline)) " + USE2 + " { **p += n + b + c + d + e; }\n"
+          "struct S { long t; long buf; long *p; };\n"
+          "void f(int a) { struct S s; s.t = 0; s.buf = 5; s.p = &s.buf; use(&s.p, 1, 2, 3, 4, 5);\n"
+          "  s.t = 7; s.buf = 5; if ((unsigned)a * 0x9E3779B1u == 0x87654321u) s.buf = 6;\n"
+          "  use(&s.p, 1, 2, 3, 4, 5); }\n")
+REC_P = ("#include <stddef.h>\n" + USE2 + ";\n"
+         "struct S { long t; long buf; long *p; };\n"
+         "_Static_assert(offsetof(struct S, t) == 0, \"t\");\n"
+         "_Static_assert(offsetof(struct S, buf) == 8, \"buf\");\n"
+         "_Static_assert(offsetof(struct S, p) == 16, \"p\");\n"
+         + ORIG_P.split("struct S { long t; long buf; long *p; };\n")[1]
+         .replace("s.t = 7", "s.t = 8").replace("0x87654321u", "0x12345678u"))
+
+
+def test_a_frame_address_left_by_an_earlier_call_keeps_the_bytes_below_compared():
+    rep, c = check("x86_64-elf", ORIG_P, REC_P, "void f(int a)", {"use": USE2})
+    assert not c.done and c.kind == "counterexample", (rep.verdict, rep.detail, rep.prover)
+    img = original(ORIG_P, "x86_64-elf")
+    p = _pair(img, "f", REC_P, Signature(0, [4]), {img.symbols["use"]: Signature(0, [8] * 6)}, ["use"])
+    r = p.prove(60_000, frame_temp_blind=True)
+    assert r.verdict == equiv.COUNTEREXAMPLE, (r.verdict, r.reason)

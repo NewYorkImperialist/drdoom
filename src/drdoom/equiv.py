@@ -649,24 +649,38 @@ class Twin:
 _RESULT_VAR = re.compile(r"(?:call|self)\d+_(ret(_hi)?|fret\d+)")    # symex.Inputs.call_result / _hi / call_fresult
 
 
-def _occurs(var: z3.ExprRef, e: z3.ExprRef) -> bool:
-    """Whether `var` occurs in the value `e` (a frame byte that may hold a frame address mentions the entry stack
-    pointer, directly or through a callee result of one: Differ._frame_parts). Not in the address of a memory
-    read or write: a byte read from the frame is addressed by it whatever it holds. A write's value counts. Not
-    in a condition either (a true/false term carries no address: If(sp0 - 24 == &g, 1, old) holds 1 or old)."""
-    want, seen, todo = var.get_id(), set(), [e]
+_PLACED_VAR = re.compile(r"own\d+_.*_shift")      # placement.Placement.vars: the C's own sections (A16)
+
+
+def _may_hold_frame_address(e: z3.ExprRef, sp0: z3.ExprRef) -> bool:
+    """Whether the value `e` (a frame byte: Differ._frame_parts) could be, or be part of, an address in this
+    function's stack frame. Only a value built from the entry registers other than the stack pointer, initial
+    memory (A2: no input points into a frame this call hasn't made yet) and the C's own section addresses (A16)
+    can't. Anything else could: the stack pointer itself, and whatever a callee left (its results, the memory and
+    frame bytes it leaves, registers it clobbers), which may be a frame address the function stored before the
+    call (review of 3a03c33: after a call, a stored &local is the callee's frame_out symbol). Not in the address
+    of a memory read or write: a byte read from the frame is addressed by it whatever it holds. A write's value
+    counts. Not in a condition either (a true/false term carries no address: If(sp0 - 24 == &g, 1, old) holds 1
+    or old)."""
+    sp, seen, todo = sp0.get_id(), set(), [e]
     while todo:
         t = todo.pop()
         i = t.get_id()
-        if i == want:
-            return True
         if i in seen:
             continue
         seen.add(i)
+        if i == sp:
+            return True
         if z3.is_select(t):
             todo.append(t.arg(0))                      # the memory read from, not where
         elif z3.is_store(t):
             todo.extend((t.arg(0), t.arg(2)))          # the memory and the value written, not where
+        elif z3.is_app(t) and t.decl().kind() == z3.Z3_OP_UNINTERPRETED:
+            name = t.decl().name()
+            if t.num_args() or not (name.startswith("in_") or name == "mem0" or _PLACED_VAR.fullmatch(name)):
+                return True
+        elif z3.is_quantifier(t) or z3.is_var(t):
+            return True                                # a lambda (borrow_ni's memory templates): not looked into
         else:
             todo.extend(c for c in t.children() if not z3.is_bool(c))
     return False
@@ -1317,7 +1331,8 @@ class Differ:
     def _frame_parts(self, k: int, ea, eb) -> list[tuple[str, z3.BoolRef]]:
         """The live frame callee k can see (F2): its bytes, relative to the entry stack pointer. With
         frame_temp_blind, the bytes below the lowest frame address in either version's arguments are left out,
-        when both versions pass one and no frame byte of either could hold a frame address (replay.SKIP_FRAME_TEMP's
+        when both versions pass one and no frame byte of either could hold a frame address (_may_hold_frame_address:
+        so not after an earlier call left the frame's bytes unknown) (replay.SKIP_FRAME_TEMP's
         bytes, or fewer: replay also counts addresses stored in the frame as pointed at)."""
         fa, fb = ea.frame, eb.frame
         if fa is None and fb is None:
@@ -1338,7 +1353,7 @@ class Differ:
         below = fa[0]
         if self.frame_temp_blind and ea.frame_ptrs and eb.frame_ptrs:
             sp0 = self.inputs.sp0
-            if not any(_occurs(sp0, v) for v in (*fa[1], *fb[1])):
+            if not any(_may_hold_frame_address(v, sp0) for v in (*fa[1], *fb[1])):
                 below = min(*ea.frame_ptrs.values(), *eb.frame_ptrs.values())
         for x, va, vb in zip(range(fa[0], 0), fa[1], fb[1]):
             if x < below:
