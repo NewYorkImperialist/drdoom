@@ -292,3 +292,46 @@ def test_a_callee_that_rebuilds_the_stack_pointer_from_a_callees_flags_keeps_the
     assert not stackreads.reads_no_incoming_stack(img, img.symbols["g"])
     rep, _ = check("x86_64-elf", orig, rec, "long f(long x, long y)", callees={"g": f"long g({regs})"})
     assert rep.verdict not in pipeline.CERTIFIED and rep.verdict != pipeline.TESTED, (rep.verdict, rep.prover)
+
+
+# Status bits the decoding leaves out: a floating-point conversion sets x86 MXCSR's inexact flag (arm64: FPSR's IXC)
+# when the integer doesn't fit the mantissa; code reads the flag back as a plain number, one bit of the stack pointer
+# per conversion, and rebuilds the address (review round 4; the x86 loop returned the 7th argument natively).
+HIDDEN = {
+    "x86_64-elf": {
+        "fp_mxcsr": "movq %rsp, %rcx\n\txorl %eax, %eax\n\tmovl $64, %r10d\n\tmovl $0x1f80, -16(%rsp)\n1:\n\t"
+                    "movl %ecx, %edx\n\tandl $1, %edx\n\torl $0x40000000, %edx\n\tldmxcsr -16(%rsp)\n\t"
+                    "cvtsi2ssl %edx, %xmm0\n\tstmxcsr -8(%rsp)\n\tmovl -8(%rsp), %r9d\n\tshrl $5, %r9d\n\t"
+                    "andl $1, %r9d\n\tshrq $1, %rax\n\tshlq $63, %r9\n\torq %r9, %rax\n\tshrq $1, %rcx\n\t"
+                    "subl $1, %r10d\n\tjnz 1b\n\tmovq $0, %rcx\n\tmovq $0, %rdx\n\tmovaps %xmm1, %xmm0\n\t"
+                    "movq 8(%rax), %rax\n\taddq %rdi, %rax\n\tret",
+        "div": "movq %rsp, %rcx\n\tmovq $1, %rax\n\txorl %edx, %edx\n\tdivq %rcx\n\tmovq $0, %rcx\n\t"
+               "movq $0, %rax\n\tmovq $0, %rdx\n\tret",
+    },
+    "aarch64-elf": {
+        "fp_fpsr": "mov x10, #0\n\tmov x12, #64\n\tmov x11, sp\n1:\n\tand x13, x11, #1\n\torr x13, x13, #0x40000000\n\t"
+                   "msr fpsr, xzr\n\tscvtf s0, x13\n\tmrs x14, fpsr\n\tubfx x14, x14, #4, #1\n\t"
+                   "orr x10, x14, x10, lsl #1\n\tlsr x11, x11, #1\n\tsubs x12, x12, #1\n\tb.ne 1b\n\t"
+                   "mov x11, #0\n\tmov x13, #0\n\tmovi v0.2d, #0\n\tldr x0, [x10]\n\tret",
+    },
+}
+
+
+@pytest.mark.parametrize("target,name", [(t, n) for t in HIDDEN for n in HIDDEN[t]])
+def test_operations_with_effects_the_decoding_leaves_out_are_refused(target, name):
+    src = ""
+    for n, a in HIDDEN[target].items():
+        body = a.replace("\n", "\\n").replace("\t", "\\t")
+        src += f'__attribute__((naked)) long {n}(long a, long b) {{ __asm__("{body}"); }}\n'
+    img = original(src, target)
+    assert not stackreads.reads_no_incoming_stack(img, img.symbols[name])
+
+
+def test_a_callee_that_rebuilds_the_stack_pointer_from_the_fp_status_keeps_the_slots_compared():
+    regs = "long a0, long a1, long a2, long a3, long a4, long a5"
+    body = HIDDEN["x86_64-elf"]["fp_mxcsr"].replace("\n", "\\n").replace("\t", "\\t")
+    orig = (f'__attribute__((naked, noinline)) long g({regs}, long s) {{ __asm__("{body}"); }}\n'
+            "long f(long x, long y) { return g(x, x, x, x, x, x, y * 5) + 1; }\n")
+    rec = f"long g({regs});\nlong f(long x, long y) {{ return g(x, x, x, x, x, x) + 1; }}\n"
+    rep, _ = check("x86_64-elf", orig, rec, "long f(long x, long y)", callees={"g": f"long g({regs})"})
+    assert rep.verdict not in pipeline.CERTIFIED and rep.verdict != pipeline.TESTED, (rep.verdict, rep.prover)

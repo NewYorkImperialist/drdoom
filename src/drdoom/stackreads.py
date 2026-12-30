@@ -33,7 +33,9 @@ answer is False (the slots stay compared) as soon as:
 Every operation on a value derived from the stack pointer gives a value derived from it, comparisons included (a
 true/false result carries one bit of it: bits could be put back together into an address), except adding or
 subtracting a constant (tracked exactly) and the distance between two exactly tracked ones; and a conditional
-branch on such a value refuses (the same bits, carried by where the code goes). The status flags are left out of
+branch on such a value refuses (the same bits, carried by where the code goes), as does any operation on it other
+than those integer operations (floating point and conversions set status bits the decoding leaves out, which code
+can read back: x86 MXCSR's inexact flag, arm64 FPSR; a division can trap). The status flags are left out of
 the escape checks (an instruction that moves the stack pointer sets them from it, as `add $8, %rsp` before a ret);
 flags the function did not set itself, at its entry and after a call, count as derived, so a branch on them refuses.
 Trusted: the SLEIGH decoding (as for the prover), and that a called function returns with the stack pointer it was
@@ -53,6 +55,15 @@ MAX_DEPTH = 6               # nested direct calls followed
 SP = "sp"                   # value kinds: (SP, c) = entry stack pointer + c; SPX = derived from it, offset unknown
 SPX = "spx"
 RA = "ra"                   # the return address this function was entered with (not derived from the stack pointer)
+# The operations a value derived from the stack pointer may go through: integer operations whose every effect the
+# decoding states. Floating point and conversions also set status bits the decoding leaves out (x86 MXCSR's inexact
+# flag, arm64 FPSR), which code can read back as a plain number; a division can trap. Any other operation on such a
+# value refuses.
+_PLAIN = frozenset(getattr(OP, n) for n in (
+    "INT_ADD", "INT_SUB", "INT_AND", "INT_OR", "INT_XOR", "INT_NEGATE", "INT_2COMP", "INT_LEFT", "INT_RIGHT",
+    "INT_SRIGHT", "INT_ZEXT", "INT_SEXT", "SUBPIECE", "PIECE", "INT_MULT", "INT_EQUAL", "INT_NOTEQUAL", "INT_LESS",
+    "INT_SLESS", "INT_LESSEQUAL", "INT_SLESSEQUAL", "INT_CARRY", "INT_SCARRY", "INT_SBORROW", "BOOL_NEGATE",
+    "BOOL_AND", "BOOL_OR", "BOOL_XOR", "POPCOUNT", "LZCOUNT") if hasattr(OP, n))
 # User-defined operations that enter the kernel or a hypervisor: they may read memory through any register, or
 # through the stack pointer itself (a signal return reads its frame there).
 _TRAPS = ("syscall", "sysenter", "sysexit", "sysret", "swi", "int", "callsupervisor", "callhypervisor",
@@ -284,7 +295,7 @@ class _Walker:
                     if op.output is not None:
                         self.write(s, op.output, None)
                 elif op.output is not None:
-                    v = self._value(o, op, s, mask)
+                    v = self._value(o, op, s, mask, addr)
                     self.write(s, op.output, v)
                     if _derived(v) and op.output.space.name == "unique":
                         made.add(self._key(op.output))
@@ -310,12 +321,14 @@ class _Walker:
             raise _No(f"an address computed from the stack pointer is not used at {addr:#x}")
         return [(a, {k: v for k, v in s.items() if k[0] != "unique"}) for a, s in out]
 
-    def _value(self, o, op, s: dict, mask: int):
+    def _value(self, o, op, s: dict, mask: int, addr: int):
         ins = [self.read(s, v) for v in op.inputs]
         if o == OP.COPY:
             return ins[0]                        # the return address too (arm64 `ret`: pc = x30)
         if not any(_derived(v) for v in ins):
             return None
+        if o not in _PLAIN:
+            raise _No(f"a value derived from the stack pointer goes through {o.name} at {addr:#x}")
         if o in (OP.INT_ADD, OP.INT_SUB) and _exact(ins[0]) and op.inputs[1].space.name == "const":
             k = op.inputs[1].offset & mask
             k = k - (mask + 1) if k >> (mask.bit_length() - 1) else k
