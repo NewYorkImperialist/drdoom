@@ -2336,6 +2336,21 @@ def inconclusive_reason(a: Run, b: Run) -> tuple[str, str] | None:
     return None
 
 
+def runaway_run(a: Run, b: Run) -> str:
+    """Which version stopped at MAX_RUN_PAGES when the other did not ("" if neither or both did), for runs that
+    say nothing (inconclusive_reason): the stopped one may run away writing memory where the other returned
+    after touching many pages, or trapped. No TESTED rests on other runs then (verify.FuzzReport.runaway; review
+    of 2c4a903: a recovered C that runs away only where the original touches more than RUNAWAY_PAGES pages, or
+    traps, was rated TESTED)."""
+    capped = [r.limit_kind == LIMIT_PAGES for r in (a, b)]
+    if capped[0] == capped[1]:
+        return ""
+    side, other = ("original", b) if capped[0] else ("recovered", a)
+    return (f"the {side} version touched more than {MAX_RUN_PAGES} pages of memory, where the other "
+            + (f"stopped with: {other.error}" if other.error is not None else
+               f"returned after touching {other.demand_pages} pages"))
+
+
 def refused_reason(a: Run, b: Run, diffs: list[str]) -> tuple[str, str] | None:
     """(LIMIT_REFUSED, detail) when two runs that compare equal (no `diffs`) reached code the prover refuses
     to take for a callee (Run.refused): both modelled it as one, so their agreement there says nothing (review

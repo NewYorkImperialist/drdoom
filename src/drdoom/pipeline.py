@@ -1765,6 +1765,10 @@ def _check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: 
         rep.verdict, rep.detail = UNKNOWN, (f"{why}; {agree}, but in {fz.machine} of {fz.runs} runs random testing "
                                             f"reached a system instruction, which it can't test "
                                             f"({fz.machine_detail}){labels}")
+    elif fz.runaway and fz.ok and fz.conclusive >= verify.MIN_CONCLUSIVE:
+        rep.verdict, rep.detail = UNKNOWN, (f"{why}; {agree}, but in {fz.runaway} of {fz.runs} runs one version "
+                                            f"stopped at the page cap and the other did not ({fz.runaway_detail}): "
+                                            f"it may run away writing memory{labels}")
     elif fz.enough:
         rep.verdict, rep.detail = TESTED, f"{why}; {agree}{labels}"
     elif fz.float_blind:

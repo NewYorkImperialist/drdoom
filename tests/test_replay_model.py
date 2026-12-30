@@ -437,3 +437,21 @@ def test_a_run_that_maps_too_many_pages_stops_and_is_compared_only_against_a_sma
     assert near.error is None and near.demand_pages > replay.RUNAWAY_PAGES
     assert replay.inconclusive_reason(big, near)[0] == replay.LIMIT_PAGES
     assert replay.inconclusive_reason(near, big)[0] == replay.LIMIT_PAGES
+
+
+def test_a_run_capped_in_one_version_only_withholds_tested():
+    """Review of 2c4a903: a run stopped at the page cap in one version only says nothing when the other version
+    touched many pages or trapped, but the stopped one may run away writing memory where the other returns. No
+    TESTED then, however many other runs agree; both capped, or neither, changes nothing."""
+    capped = replay.Run({}, {}, error="stopped after touching more than 2048 pages of memory",
+                        emulator_limit="cap", limit_kind=replay.LIMIT_PAGES, demand_pages=replay.MAX_RUN_PAGES)
+    big = replay.Run({}, {}, demand_pages=replay.RUNAWAY_PAGES + 1)
+    trapped = replay.Run({}, {}, error="divide by zero", fault_kind=replay.FAULT_DIV)
+    assert replay.inconclusive_reason(big, capped)[0] == replay.LIMIT_PAGES
+    assert "recovered" in replay.runaway_run(big, capped) and "pages" in replay.runaway_run(big, capped)
+    assert "original" in replay.runaway_run(capped, trapped) and "divide" in replay.runaway_run(capped, trapped)
+    assert replay.runaway_run(capped, capped) == "" and replay.runaway_run(big, trapped) == ""
+    rep = verify.FuzzReport(runs=200, conclusive=190)
+    assert rep.enough
+    rep.runaway, rep.runaway_detail = 1, replay.runaway_run(big, capped)
+    assert not rep.enough and rep.to_dict()["runaway"] == 1

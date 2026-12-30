@@ -87,6 +87,11 @@ class FuzzReport:
     # kernel, with its own CPU's values, so it can't test them. Then no TESTED either (red team merge-3 F1).
     machine: int = 0
     machine_detail: str = ""
+    # Runs in which one version stopped at replay.MAX_RUN_PAGES and the other did not (replay.runaway_run), and
+    # the first one's detail: the stopped version may run away writing memory where the other returns or traps,
+    # a difference the cap hid (review of 2c4a903). Then no TESTED either, however many other runs agree.
+    runaway: int = 0
+    runaway_detail: str = ""
     # What the comparison left out that differed between the versions in at least one conclusive run with no
     # difference (replay.skips_that_mattered: replay.SKIP_* keys, in replay.SKIP_ORDER), and the label text of
     # each: what a TESTED verdict then rests on.
@@ -113,9 +118,10 @@ class FuzzReport:
     @property
     def enough(self) -> bool:
         """No difference, enough conclusive runs (MIN_CONCLUSIVE), every float value compared, no run
-        reaching code the prover refused as no C function and none reaching a system instruction: TESTED."""
+        reaching code the prover refused as no C function, none reaching a system instruction and none stopped
+        at the page cap in one version only: TESTED."""
         return self.ok and self.conclusive >= MIN_CONCLUSIVE and not self.float_blind and not self.refused \
-            and not self.machine
+            and not self.machine and not self.runaway
 
     def within_bound(self, bound: int) -> bool:
         """Whether the failing run stayed inside a loop bound of `bound` iterations in the original: then a
@@ -136,6 +142,8 @@ class FuzzReport:
             d["refused"], d["refused_detail"] = self.refused, self.refused_detail
         if self.machine:
             d["machine"], d["machine_detail"] = self.machine, self.machine_detail
+        if self.runaway:
+            d["runaway"], d["runaway_detail"] = self.runaway, self.runaway_detail
         if self.skipped:
             d["skipped"] = list(self.skipped)
         if self.relaxed:
@@ -1267,6 +1275,10 @@ class Pair:
                 elif why[0] == replay.LIMIT_MACHINE:
                     rep.machine += 1
                     rep.machine_detail = rep.machine_detail or why[1]
+                runaway = replay.runaway_run(ra, rb)
+                if runaway:
+                    rep.runaway += 1
+                    rep.runaway_detail = rep.runaway_detail or runaway
             if diffs:
                 regs = self.floats.args if self.floats is not None else \
                     tuple((r, 8) for r in range(8)) if self.sig.has_float else ()
