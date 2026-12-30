@@ -54,10 +54,11 @@ SKIP_LABELS = {
     replay.SKIP_NAN: ("callers don't depend on the sign or payload bits of a NaN result (random testing saw "
                       "the two versions return NaNs with different bits)"),
     replay.SKIP_FRAME_TEMP: ("callees read none of this function's stack frame below the lowest frame address "
-                             "they are pointed at (random testing saw the two versions keep different values in "
-                             "slots below every object a callee is pointed at, where compilers keep temporaries; "
-                             "wrong if a callee reads below a pointer it is given, or reaches the frame through an "
-                             "address stored earlier)"),
+                             "in their argument registers or in an aligned slot of the frame itself, and none of "
+                             "it at a call where there is no such address (random testing saw the two versions "
+                             "keep different values there, where compilers keep temporaries; wrong if a callee "
+                             "reads below a pointer it is given, or reaches the frame through an address kept "
+                             "elsewhere, such as in heap memory or registered by an earlier call)"),
     replay.SKIP_PTR_STACK: ("callees reached through a function pointer read no stack argument past their "
                             "argument registers (random testing saw the two versions keep different values in "
                             "stack slots above the stack pointer at such a call, which no type here declares and "

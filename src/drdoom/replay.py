@@ -2759,7 +2759,8 @@ def _outside_objects(x: int, fa: FrameView, fb: FrameView) -> bool:
 
 
 def _below_objects(x: int, fa: FrameView, fb: FrameView) -> bool:
-    """Frame byte x is below the lowest frame address the callee can see a pointer to, in either version (where
+    """Frame byte x is below the lowest frame address in the callee's argument registers or an aligned frame slot
+    (FrameView.objects starts), in either version; every byte when there is none (where
     temp_blind leaves bytes out). Not every byte outside FrameView.objects: an object stops at a stored frame
     address, so a struct field past a pointer kept in the struct would count as outside (review of 976da13)."""
     return all(x < c for v in (fa, fb) for c, _ in v.objects.values())
