@@ -33,7 +33,9 @@ answer is False (the slots stay compared) as soon as:
 Every operation on a value derived from the stack pointer gives a value derived from it, comparisons included (a
 true/false result carries one bit of it: bits could be put back together into an address), except adding or
 subtracting a constant (tracked exactly) and the distance between two exactly tracked ones; and a conditional
-branch on such a value refuses (the same bits, carried by where the code goes).
+branch on such a value refuses (the same bits, carried by where the code goes). The status flags are left out of
+the escape checks (an instruction that moves the stack pointer sets them from it, as `add $8, %rsp` before a ret);
+flags the function did not set itself, at its entry and after a call, count as derived, so a branch on them refuses.
 Trusted: the SLEIGH decoding (as for the prover), and that a called function returns with the stack pointer it was
 entered with (the ABI; symex assumes it too).
 """
@@ -80,6 +82,14 @@ class _Walker:
         self.pushes = image.arch.call_pushes_return
         lr = None if self.pushes else self.ctx.registers.get("x30")
         self.lr_key = None if lr is None else (lr.space.name, lr.offset, lr.size)
+        # The status flags. An instruction that moves the stack pointer sets them from it (add $8, %rsp before a
+        # ret), so they are left out of the escape checks: one bit is no pointer. They still carry its bits to a
+        # branch, so flags this function did not set itself (at entry, and after a call) count as derived from
+        # the stack pointer, and a branch on them refuses; compiled code compares before it branches.
+        self.flag_keys = frozenset((r.space.name, r.offset, r.size) for r in (
+            self.ctx.registers.get(n) for n in ("CF", "PF", "AF", "ZF", "SF", "OF", "NG", "ZR", "CY", "OV",
+                                    "tmpNG", "tmpZR", "tmpCY", "tmpOV"))
+            if r is not None)
         self.code = sorted((s.addr, s.addr + len(s.data), s.data) for s in image.segments
                            if s.executable and s.data)
         self._insns: dict[int, tuple[int, list] | None] = {}
@@ -170,11 +180,12 @@ class _Walker:
 
     def _escape_check(self, st: dict, where: str) -> None:
         for k, v in st.items():
-            if k[0] == "register" and k != self.sp_key and _derived(v):
+            if k[0] == "register" and k != self.sp_key and k not in self.flag_keys and _derived(v):
                 raise _No(f"a pointer into the stack in a register at {where}")
 
     def _walk(self, entry: int, limit: int, depth: int, stack: tuple) -> bool:
         first = {self.sp_key: (SP, 0)}
+        first.update(dict.fromkeys(self.flag_keys, SPX))
         if self.lr_key is not None:
             first[self.lr_key] = RA
         states: dict[int, dict] = {entry: first}
@@ -335,6 +346,7 @@ class _Walker:
         for k in [k for k in s if k[0] == "register"]:
             del s[k]
         s[self.sp_key] = (SP, back)
+        s.update(dict.fromkeys(self.flag_keys, SPX))
 
 
 _CACHE: dict[int, tuple[binfmt.Image, _Walker]] = {}

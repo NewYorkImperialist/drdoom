@@ -244,3 +244,51 @@ def test_a_callee_that_rebuilds_the_stack_pointer_by_comparisons_keeps_the_slots
     assert not stackreads.reads_no_incoming_stack(img, img.symbols["g"])
     rep, _ = check("x86_64-elf", orig, rec, "long f(long x, long y)", callees={"g": f"long g({regs})"})
     assert rep.verdict not in pipeline.CERTIFIED and rep.verdict != pipeline.TESTED, (rep.verdict, rep.prover)
+
+
+# The status flags: an instruction that moves the stack pointer sets them from it (an epilogue's add $8, %rsp before
+# its ret), so flags at a return are no escape; but flags carry its bits to a branch, so flags a function did not set
+# itself (left by a callee, or by its caller at entry) count as derived from the stack pointer.
+FLAGS = {
+    "x86_64-elf": {
+        "fl_epilogue": (True, "subq $8, %rsp\n\taddq $8, %rsp\n\tret"),
+        "fl_cmp": (True, "leaq 8(%rsp), %r8\n\tcmpq %rcx, %r8\n\tmovq $0, %r8\n\tret"),
+        "fl_search_ret": (False, "xorl %eax, %eax\n\tmovabsq $0x800000000000, %rdx\n1:\n\tmovq %rax, %rcx\n\t"
+                                 "addq %rdx, %rcx\n\tcall fl_cmp\n\tjb 2f\n\tmovq %rcx, %rax\n2:\n\tshrq %rdx\n\t"
+                                 "jnz 1b\n\tmovq 8(%rax), %rax\n\taddq %rdi, %rax\n\tret"),
+        "fl_bit": (False, "jb 1f\n\tmovq $0, %r8\n\tret\n1:\n\tmovq $1, %r8\n\tret"),
+        "fl_search_entry": (False, "xorl %eax, %eax\n\tmovabsq $0x800000000000, %rdx\n1:\n\tmovq %rax, %rcx\n\t"
+                                   "addq %rdx, %rcx\n\tcmpq %rcx, %rsp\n\tcall fl_bit\n\ttestq %r8, %r8\n\tjz 2f\n\t"
+                                   "movq %rcx, %rax\n2:\n\tshrq %rdx\n\tjnz 1b\n\tmovq 8(%rax), %rax\n\t"
+                                   "addq %rdi, %rax\n\tret"),
+    },
+    "aarch64-elf": {
+        "fl_epilogue": (True, "mov x9, sp\n\tcmp x9, #16\n\tmov x9, #0\n\tret"),
+        "fl_bit": (False, "b.lo 1f\n\tmov x0, #0\n\tret\n1:\n\tmov x0, #1\n\tret"),
+    },
+}
+
+
+@pytest.mark.parametrize("target,name", [(t, n) for t in FLAGS for n in FLAGS[t]])
+def test_flags_from_the_stack_pointer(target, name):
+    src = ""
+    for n, (_, a) in FLAGS[target].items():
+        body = a.replace("\n", "\\n").replace("\t", "\\t")
+        src += f'__attribute__((naked)) long {n}(long a, long b) {{ __asm__("{body}"); }}\n'
+    img = original(src, target)
+    assert stackreads.reads_no_incoming_stack(img, img.symbols[name]) is FLAGS[target][name][0]
+
+
+def test_a_callee_that_rebuilds_the_stack_pointer_from_a_callees_flags_keeps_the_slots_compared():
+    regs = "long a0, long a1, long a2, long a3, long a4, long a5"
+    cmp_ = FLAGS["x86_64-elf"]["fl_cmp"][1].replace("\n", "\\n").replace("\t", "\\t")
+    body = FLAGS["x86_64-elf"]["fl_search_ret"][1].replace("\n", "\\n").replace("\t", "\\t")
+    orig = (f'__attribute__((naked, noinline)) long fl_cmp(void) {{ __asm__("{cmp_}"); }}\n'
+            f'__attribute__((naked, noinline)) long g({regs}, long s) {{ __asm__("{body.replace("fl_search_ret", "g")}"); }}\n'
+            "long f(long x, long y) { return g(x, x, x, x, x, x, y * 5) + 1; }\n")
+    rec = f"long g({regs});\nlong f(long x, long y) {{ return g(x, x, x, x, x, x) + 1; }}\n"
+    img = original(orig, "x86_64-elf")
+    assert stackreads.reads_no_incoming_stack(img, img.symbols["fl_cmp"])
+    assert not stackreads.reads_no_incoming_stack(img, img.symbols["g"])
+    rep, _ = check("x86_64-elf", orig, rec, "long f(long x, long y)", callees={"g": f"long g({regs})"})
+    assert rep.verdict not in pipeline.CERTIFIED and rep.verdict != pipeline.TESTED, (rep.verdict, rep.prover)
