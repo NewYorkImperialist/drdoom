@@ -2336,8 +2336,11 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     images = [(v.base, v.base + len(v.code)) for v in (a, b)] + [(x, x + len(d)) for x, d in rodata or []]
     declared = dict(zip(arch.arg_regs, sig.arg_bytes))
     args = [(inputs.named[r], declared.get(r, 8)) for r in arch.arg_regs if r in inputs.named]
+    # (The Differ's memory probes, by name: probe_mem, and probe_call{k}_mem for call k.)
+    ncalls = max((len(p.events) for p in paths_a + paths_b), default=0)
+    probes = [z3.BitVec(n, 64) for n in ["probe_mem", *(f"probe_call{k}_mem" for k in range(ncalls))]]
     better = replayable.prefer(s, m, paths_a + paths_b, inputs.sp0, _merge_ranges(images + list(readonly or [])),
-                               args, keep)
+                               args, keep, probes)
     better = _image_checked(inputs, better, m, query)
     if better is not m and _satisfies(better, query):
         d2, e2, _ = _explain(better, explain)

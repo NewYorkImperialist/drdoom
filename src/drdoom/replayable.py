@@ -50,10 +50,14 @@ def _accesses(paths: list[PathResult]) -> list[tuple[z3.BitVecRef, int, z3.BoolR
     return [(a, n, z3.Or(*c.values()) if len(c) > 1 else next(iter(c.values()))) for a, n, c in seen.values()]
 
 
-def _tiers(paths, sp0: z3.BitVecRef, images, args, keep) -> list[list[z3.BoolRef]]:
+def _tiers(paths, sp0: z3.BitVecRef, images, args, keep, probes) -> list[list[z3.BoolRef]]:
     acc = _accesses(paths)
     when = lambda c, f: z3.Implies(c, f)  # noqa: E731
     low = [when(c, z3.ULE(a, LOW - n)) for a, n, c in acc]
+    # The addresses the query compares the two memories at. When the difference is elsewhere (in the calls, say)
+    # they are free, the byte there still goes into the counterexample, and one pinned at or above 2^52 makes an
+    # x86-64 replay inconclusive as soon as it touches the page with the same low 52 bits (the null page, say).
+    low += [z3.ULT(p, LOW) for p in probes]
 
     def clear(a: z3.BitVecRef, n: int) -> z3.BoolRef:
         """Outside the null pages, the images and the stack around the entry stack pointer."""
@@ -83,16 +87,17 @@ def _tiers(paths, sp0: z3.BitVecRef, images, args, keep) -> list[list[z3.BoolRef
 
 def prefer(s: z3.Solver, model: z3.ModelRef, paths: list[PathResult], sp0: z3.BitVecRef,
            images: list[tuple[int, int]], args: list[tuple[z3.BitVecRef, int]],
-           keep: list[z3.BoolRef] = ()) -> z3.ModelRef:
+           keep: list[z3.BoolRef] = (), probes: list[z3.BitVecRef] = ()) -> z3.ModelRef:
     """A model of s's assertions satisfying as many preferences as found within TOTAL_RLIMIT, else `model`.
 
     Greedy, tier by tier: all of a tier's constraints are assumed at once; when that is unsatisfiable the
     ones in the unsat core are dropped and the rest tried again; what holds is kept for the later tiers.
-    keep: the caller's own preferences (tried first). images: [lo, hi) ranges of both binaries."""
+    keep: the caller's own preferences (tried first). images: [lo, hi) ranges of both binaries. probes: the free
+    addresses at which the query compares memory."""
     best, accepted, spent, count = model, [], 0, 0
     budget(s, CHECK_RLIMIT)
     try:
-        for tier in _tiers(paths, sp0, images, args, keep):
+        for tier in _tiers(paths, sp0, images, args, keep, probes):
             lits = []
             for f in tier:
                 lit = z3.Bool(f"prefer!{count}")
