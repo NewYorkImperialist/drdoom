@@ -22,6 +22,10 @@ variables, of the form (facts => old = new):
 The lemmas go into <name>.lemmas.smt2 and their instances into <name>.link.smt2 with the normaliser's
 (equiv.lemma_certificate, link_certificate): recheck/recheck.py checks each lemma unsat and derives the
 rewritten query from the original one by congruence closure and unit propagation.
+
+The feasibility queries (<name>.feasible.smt2, the side questions about the loop bound) are rewritten by the
+same steps (equiv._pruned_feasibility). Their blocks stay as they are; the rewritten ones are a second way to
+prove them (<name>.feasible.pruned.smt2), tied by <name>.feasible.link.smt2.
 """
 
 from __future__ import annotations
@@ -134,12 +138,14 @@ class Pruner:
     """One rewrite of one goal. lemmas and instances are what the certificate needs for it."""
 
     def __init__(self, assume: list, sp0: z3.BitVecRef, skip: z3.BoolRef | None = None,
-                 expired=lambda: False):
+                 expired=lambda: False, prefix: str = ""):
         """assume: the query's assumptions; skip: a switch (A6b's) whose conditions are never used as facts;
-        expired: the check's time budget ran out."""
+        expired: the check's time budget ran out; prefix: starts each lemma's name, so that the lemmas of
+        several rewrites can share one lemma file."""
         self.sp0 = sp0
         self.skip = None if skip is None else skip.get_id()
         self.expired = expired
+        self.prefix = prefix
         self.lemmas: list[Lemma] = []
         self.instances: list[tuple[str, list]] = []
         self.replaced = 0
@@ -256,7 +262,7 @@ class Pruner:
                 s.add(*hyps, z3.Not(concl))
                 if s.check() != z3.unsat:
                     raise Failed(f"a {kind} lemma of the stack-test rewrite did not check")
-            name = self._by_shape[shape] = f"prune {kind} {len(self.lemmas)}"
+            name = self._by_shape[shape] = f"{self.prefix}prune {kind} {len(self.lemmas)}"
             self.lemmas.append(Lemma(name, hyps, concl))      # keeps the formulas, so their ids stay theirs
         key = (name, *[t.get_id() for _, t in binds])
         if key not in self._seen:

@@ -146,7 +146,7 @@ class FunctionReport:
 
 
 CERT_SUFFIXES = (".smt2", ".original.smt2", ".lemmas.smt2", ".pairs.smt2", ".link.smt2", ".assumptions.smt2",
-                 ".feasible.smt2", ".recursion.smt2")
+                 ".feasible.smt2", ".recursion.smt2", ".feasible.pruned.smt2", ".feasible.link.smt2")
 # A placed certificate's build files (assumption A16): the compiled C and the placement link its "; A16" lines come
 # from, copied next to it so that a re-checker can recompute those lines (recheck/recheck.py --object, or found by
 # name). In certificate_extra they are paths: the build folder's until write_certificate copies them.
@@ -172,7 +172,8 @@ def certificate_extra(res: equiv.Result, header: list[str] = ()) -> dict[str, st
         out[".recursion.smt2"] = res.recursion_smt2
     if res.pairs_smt2:                # proven one path pair at a time (equiv.check_pairs re-checks it)
         out[".pairs.smt2"] = _with_header(res.pairs_smt2, list(header))
-    for suffix in (".link.smt2", ".assumptions.smt2", ".feasible.smt2"):     # format 2 (equiv.certificate_files)
+    for suffix in (".link.smt2", ".assumptions.smt2", ".feasible.smt2",      # format 2 (equiv.certificate_files)
+                   ".feasible.pruned.smt2", ".feasible.link.smt2"):
         text = equiv.certificate_files(res).get(suffix)
         if text:
             out[suffix] = text

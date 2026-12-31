@@ -128,6 +128,16 @@ top-level README):
   it carries), and each block asks exactly for the cut paths the query names (its one other assertion is
   `drdoom_cut_K<k>`, see "The loop bound"), or for a BOUNDED claim about the original exactly for the
   guard pair (below); in an older file that is taken as given, and recheck says so.
+- `<name>.feasible.pruned.smt2` and `<name>.feasible.link.smt2` (only for a loop that calls a
+  function): the feasibility blocks rewritten by drdoom's stack-test rewrite, and the lemma instances that
+  derive each rewritten block from its block of `<name>.feasible.smt2`. A block counts as `unsat` for a
+  solver that proves it, or that proves its rewritten form, asked first, when the link and every lemma
+  pass. The rewritten block must declare no new symbol, assert the block's named assumptions (all but the
+  loop-bound definitions) and one more assertion with no annotation; the files must come together, carry
+  the certificate's pair and sha256 lines, and have one block and one link section per feasibility block,
+  under the same titles. Anything wrong with them is a failure, also where the block itself is proven.
+  Their rows in the table give the solvers' answers on the rewritten form; an answer other than `unsat`
+  there is not a failure, as the block itself is then asked.
 - **The loop bound.** A BOUNDED certificate's query leaves the paths past K out, so nothing in an older
   query shows it: deleting the `; BOUNDED:` lines turned BOUNDED (K=8) into PROVEN. From certificate
   format 3 the query names those paths: `(declare-fun drdoom_cut_K<k> () Bool)` and the assumption

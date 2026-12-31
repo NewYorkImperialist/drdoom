@@ -423,6 +423,10 @@ class Result:
     assumptions_smt2: str | None = None
     feasible_smt2: str | None = None
     link_smt2: str | None = None
+    # A loop that calls something: each feasibility query again with the stack tests dropped (prune.py), an
+    # easier way to prove it, and the lemma instances that show it follows from the unrewritten one.
+    feasible_pruned_smt2: str | None = None
+    feasible_link_smt2: str | None = None
     assumptions: list[str] = field(default_factory=list)
     # Some solver call stopped at the wall-clock backstop instead of its work budget: the outcome may depend on
     # machine load (the reason says so when it decided the verdict). Never set when budgets decide.
@@ -2178,6 +2182,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         verdict, reason, bound = PROVEN, "", None
         unreachable: list[z3.BoolRef] | None = None       # the cut paths, when no input reaches one
         rebound: tuple[int, int] | None = None              # BOUNDED (K', K) resting on _original_bound's query
+        feasibility: tuple[str, list] | None = None         # the feasibility query: (title, the symbols it asks)
         if cuts:
             reach, cut_backstop = _feasible(assume, cuts, timeout_ms)
             backstop = backstop or cut_backstop
@@ -2199,10 +2204,10 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                                   seconds=time.monotonic() - t0, backstop=backstop)
                 verdict, reason, bound = BOUNDED, bound_text(kk), kk
                 if guard is not None:
+                    feasibility = (f"an input on which the original runs no instruction more than {kk + 1} times "
+                                   f"reaches a path of the recovered C past its loop bound K={k_b}", guard_syms)
                     extra["feasible_smt2"] = feasible_certificate(
-                        [(f"an input on which the original runs no instruction more than {kk + 1} times reaches a "
-                          f"path of the recovered C past its loop bound K={k_b}", [*assume, *guard_syms])],
-                        names, about, hashes)
+                        [(feasibility[0], [*assume, *guard_syms])], names, about, hashes)
                     rebound = (kk, k, k_b)
         if unreachable is not None:
             # PROVEN although paths were cut: the claim rests on no input reaching them. Say so in the header
@@ -2210,8 +2215,9 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             smt2 = _unrolled(smt2, k)
             # The query asks for exactly the paths the main query names cut (cut_sym, defined by assume_cut_K<k>
             # among the assumptions): the same as asking for `unreachable`.
+            feasibility = (f"an input reaches a path past the loop bound K={k}", [cut_sym])
             extra["feasible_smt2"] = feasible_certificate(
-                [(f"an input reaches a path past the loop bound K={k}", [*assume, cut_sym])], names, about, hashes)
+                [(feasibility[0], [*assume, cut_sym])], names, about, hashes)
         if used_norm:
             norm = norm if normalised is not None else _Normaliser()     # (too deep to normalise: none)
             o = z3.Solver()
@@ -2224,6 +2230,13 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             original = _certificate(o, arch, a, b, False, note, rlimit, facts=code_facts,
                                     library=library, names=names, floats=floats, placement=placement, tails=tails)
             original = _unrolled(original, k) if unreachable is not None else original
+            if pruner is not None and feasibility is not None:
+                # The loop made the main query need the stack-test rewrite; its feasibility query does too
+                # (cvc5 doesn't answer it otherwise). The block stays; the rewritten one is added beside it.
+                side = _pruned_feasibility(named, *feasibility, inputs, about, hashes, clock.expired)
+                if side is not None:
+                    extra["feasible_pruned_smt2"], extra["feasible_link_smt2"], side_lemmas = side
+                    ls = [*ls, *side_lemmas]
             extra.update(original_smt2=_rebounded(original, *rebound) if rebound else original,
                          lemmas_smt2=lemma_certificate(norm, about, ls),
                          link_smt2=link_certificate(norm, query, asked, about, inst, ls, pruner))
@@ -3372,22 +3385,91 @@ def assumptions_certificate(named: list[tuple[str, z3.BoolRef]], about: str) -> 
 
 
 def feasible_certificate(blocks: list[tuple[str, list[z3.BoolRef]]], names: list[str], about: str,
-                         hashes: list[str] = ()) -> str:
+                         hashes: list[str] = (), pruned: bool = False) -> str:
     """The feasibility queries a verdict depends on, one (push)/(pop) block each: (title, assumptions + what
     must be unreachable). Every answer must be unsat. hashes: the main certificate's sha256 lines, which tie
-    this file to it (recheck/recheck.py compares them)."""
+    this file to it (recheck/recheck.py compares them). pruned: the same blocks rewritten
+    (<name>.feasible.pruned.smt2, see _pruned_feasibility)."""
     lines = [
-        f"; drdoom feasibility queries for the certificate of {about}",
+        f"; drdoom {'pruned ' if pruned else ''}feasibility queries for the certificate of {about}",
         f"; drdoom certificate format {CERT_FORMAT}",
         *hashes,
         f"; {len(blocks)} queries. Each asks for an input the assumptions allow (named as in <name>.smt2) that",
         "; reaches what the verdict says no input reaches; every answer must be unsat.",
     ]
+    if pruned:
+        lines += ["; These are the blocks of <name>.feasible.smt2 with their definitions written out and the stack tests",
+                  "; dropped (drdoom/prune.py): another way to prove them, tied to them by <name>.feasible.link.smt2."]
     queries = [_query_smt2(fs, names) for _, fs in blocks]
     lines.append(f"(set-logic {smt_logic(any(uses_fp(q) for q in queries))})")
     for (title, _), q in zip(blocks, queries):
         lines += [f"; query: {title}", "(push 1)", q, "(pop 1)"]
     return "\n".join(lines) + "\n"
+
+
+FEASIBLE_PRUNE_PREFIX = "feasible "      # of the lemma names of the feasibility query's rewrite
+
+
+def _pruned_feasibility(named: list[tuple[str, z3.BoolRef]], title: str, syms: list, inputs: Inputs, about: str,
+                        hashes: list[str], expired) -> tuple[str, str, list] | None:
+    """The feasibility query (named assumptions + the symbols syms, each defined by one of them) with its
+    definitions written out and the stack tests dropped (prune.Pruner): (<name>.feasible.pruned.smt2,
+    <name>.feasible.link.smt2, the lemmas of its steps for <name>.lemmas.smt2), or None when the rewrite
+    changes nothing. The loop bound's definitions (assume_cut_K..., assume_cutB_K..., assume_within_K...) are
+    left out of the rewritten query, which mentions none of their symbols; the link derives its question from
+    the unrewritten block."""
+    bodies = [next(f.arg(1) for _, f in named if z3.is_eq(f) and f.arg(0).eq(sym)) for sym in syms]
+    assume = [f for _, f in named]
+    pruner = prune.Pruner(assume, inputs.sp0, skip=inputs.a6b_off, expired=expired, prefix=FEASIBLE_PRUNE_PREFIX)
+    pruned = pruner.run(z3.And(*bodies) if len(bodies) > 1 else bodies[0])
+    if pruned is None:
+        return None
+    kept = [(n, f) for n, f in named if not re.fullmatch(r"assume_(?:cut|cutB|within)_K\d+", n)]
+    asked = [*[f for _, f in kept], pruned]
+    blocks = feasible_certificate([(title, asked)], [n for n, _ in kept], about, hashes, pruned=True)
+    return blocks, _feasible_link(title, [*assume, *syms], asked, about, pruner), pruner.lemmas
+
+
+def _feasible_link(title: str, query: list, pruned: list, about: str, pruner: prune.Pruner) -> str:
+    """<name>.feasible.link.smt2: for each block (one), the lemma instances from which every assertion of the
+    rewritten feasibility query follows from those of the unrewritten one, as link_certificate does for the
+    main query."""
+    flat = z3.get_param("pp.flat_assoc")
+    z3.set_param("pp.flat_assoc", False)    # print terms as they are, as to_smt2 does: the check is syntactic
+    try:
+        d = z3.Solver()
+        d.add(*query, *pruned)
+        defs, instances = pruner.link_terms()
+        by_name = {lem.name: lem for lem in pruner.lemmas}
+        lines = [
+            f"; drdoom feasibility link for the certificate of {about}",
+            f"; {len(instances)} instances of the lemmas in <name>.lemmas.smt2: with them every assertion of a block",
+            "; of <name>.feasible.pruned.smt2 follows from those of the same block of <name>.feasible.smt2. Not a",
+            "; query (recheck/recheck.py checks it as it does <name>.link.smt2).",
+            f"; link of query: {title}",
+            "(set-logic ALL)",
+            *_declarations(d),
+            *defs,
+        ]
+        for name, binds in instances:
+            lines += _instance_lines(by_name[name], binds)
+        return "\n".join(lines) + "\n"
+    finally:
+        z3.set_param("pp.flat_assoc", flat)
+
+
+def _declarations(s: z3.Solver) -> list[str]:
+    return [ln for ln in s.to_smt2().splitlines() if ln.startswith(("(declare-fun", "(declare-const",
+                                                                    "(declare-sort", "(define-sort"))]
+
+
+def _instance_lines(lem, binds: list, term=lambda x: x) -> list[str]:
+    """One lemma instance of a link file: the lemma's body under its variables bound to term(x)."""
+    used = _constants([*lem.hyps, lem.concl])
+    bind = " ".join(f"({v.sexpr()} {term(x).sexpr()})" for v, x in binds if v.get_id() in used)
+    body = z3.Not(z3.And(*lem.hyps, z3.Not(lem.concl))) if lem.hyps else lem.concl
+    return [f"; instance: {lem.name}", f"(assert (let ({bind}) {body.sexpr()}))" if binds
+            else f"(assert {body.sexpr()})"]
 
 
 def _decode_array(expr) -> tuple[int, dict[int, int]]:
@@ -4171,8 +4253,7 @@ def _link_text(n: _Normaliser, query: list[z3.BoolRef], normalised: list[z3.Bool
     by_name = {lem.name: lem for lem in ls}
     d = z3.Solver()
     d.add(*query, *normalised)
-    decls = [ln for ln in d.to_smt2().splitlines() if ln.startswith(("(declare-fun", "(declare-const",
-                                                                     "(declare-sort", "(define-sort"))]
+    decls = _declarations(d)
     # Leaves in an order where a leaf's inner leaves come first (a define-fun may only use earlier names).
     order: list[int] = []
     done: set[int] = set()
@@ -4207,13 +4288,7 @@ def _link_text(n: _Normaliser, query: list[z3.BoolRef], normalised: list[z3.Bool
     defs, first = pruner.link_terms() if pruner is not None else ([], [])
     lines += defs
     for name, binds, named in [*[(m, b, False) for m, b in first], *[(m, b, True) for m, b in instances]]:
-        lem = by_name[name]
-        used = _constants([*lem.hyps, lem.concl])
-        bind = " ".join(f"({v.sexpr()} {(_named_leaves(n, x) if named else x).sexpr()})" for v, x in binds
-                        if v.get_id() in used)
-        body = z3.Not(z3.And(*lem.hyps, z3.Not(lem.concl))) if lem.hyps else lem.concl
-        lines += [f"; instance: {name}", f"(assert (let ({bind}) {body.sexpr()}))" if binds
-                  else f"(assert {body.sexpr()})"]
+        lines += _instance_lines(by_name[name], binds, (lambda x: _named_leaves(n, x)) if named else lambda x: x)
     return "\n".join(lines) + "\n"
 
 
@@ -4224,7 +4299,9 @@ def certificate_files(res: Result) -> dict[str, str]:
     for suffix, text in ((".original.smt2", res.original_smt2), (".lemmas.smt2", res.lemmas_smt2),
                          (".link.smt2", res.link_smt2), (".pairs.smt2", res.pairs_smt2),
                          (".assumptions.smt2", res.assumptions_smt2), (".feasible.smt2", res.feasible_smt2),
-                         (".recursion.smt2", res.recursion_smt2)):
+                         (".recursion.smt2", res.recursion_smt2),
+                         (".feasible.pruned.smt2", res.feasible_pruned_smt2),
+                         (".feasible.link.smt2", res.feasible_link_smt2)):
         if text:
             out[suffix] = text
     return out

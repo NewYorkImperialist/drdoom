@@ -33,10 +33,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 CERTIFIED = ("PROVEN", "PROVEN_ASSUMING", "BOUNDED", "BOUNDED_ASSUMING")
-SUFFIXES = (".assumptions.smt2", ".original.smt2", ".feasible.smt2", ".lemmas.smt2", ".pairs.smt2", ".query.smt2",
-            ".link.smt2", ".recursion.smt2")                                # see stem_of
+# The longer of two suffixes that end alike comes first (.feasible.link.smt2 before .link.smt2: see stem_of).
+SUFFIXES = (".feasible.pruned.smt2", ".feasible.link.smt2", ".assumptions.smt2", ".original.smt2", ".feasible.smt2",
+            ".lemmas.smt2", ".pairs.smt2", ".query.smt2", ".link.smt2", ".recursion.smt2")
 COMPANIONS = (".lemmas.smt2", ".pairs.smt2", ".original.smt2", ".link.smt2", ".assumptions.smt2", ".feasible.smt2",
-              ".recursion.smt2")
+              ".recursion.smt2", ".feasible.pruned.smt2", ".feasible.link.smt2")
 FIRST_LINE = {
     "; drdoom equivalence certificate": "query",
     "; drdoom normalisation lemmas": "lemmas",
@@ -44,6 +45,8 @@ FIRST_LINE = {
     "; drdoom normalisation link": "link",
     "; drdoom assumptions": "assumptions",
     "; drdoom feasibility queries": "feasible",
+    "; drdoom pruned feasibility queries": "feasible.pruned",
+    "; drdoom feasibility link": "feasible.link",
     "; drdoom recursion side conditions": "recursion",
 }
 BLOCK_PATTERNS = {
@@ -56,6 +59,7 @@ BLOCK_PATTERNS = {
     # side conditions proper (see recursion_problems).
     "recursion": r"^; ((?:stripping lemma|side condition) \d+)\n\(push 1\)\n(.*?)\n\(pop 1\)$",
 }
+BLOCK_PATTERNS["feasible.pruned"] = BLOCK_PATTERNS["feasible"]
 ANSWERS = ("sat", "unsat", "unknown", "timeout")
 
 
@@ -120,8 +124,8 @@ def kind_of(path: Path, text: str) -> str:
     for prefix, kind in FIRST_LINE.items():
         if first.startswith(prefix):
             return kind
-    for suffix in (".lemmas.smt2", ".pairs.smt2", ".link.smt2", ".assumptions.smt2", ".feasible.smt2",
-                   ".recursion.smt2"):
+    for suffix in (".feasible.pruned.smt2", ".feasible.link.smt2", ".lemmas.smt2", ".pairs.smt2", ".link.smt2",
+                   ".assumptions.smt2", ".feasible.smt2", ".recursion.smt2"):
         if name.endswith(suffix):
             return suffix[1:-len(".smt2")]
     return "query"
@@ -308,12 +312,14 @@ PRELUDE_COMMANDS = {
     "pairs": ("set-logic", "declare-fun", "declare-const", "declare-sort", "define-sort", "assert"),
     "lemmas": ("set-logic",),
     "feasible": ("set-logic",),
+    "feasible.pruned": ("set-logic",),
     "recursion": ("set-logic",),
 }
 BODY_COMMANDS = {
     "pairs": ("assert", "check-sat"),
     "lemmas": ("declare-fun", "declare-const", "assert", "check-sat"),
     "feasible": ("declare-fun", "declare-const", "assert", "check-sat"),
+    "feasible.pruned": ("declare-fun", "declare-const", "assert", "check-sat"),
     "recursion": ("declare-fun", "declare-const", "assert", "check-sat"),
 }
 QUERY_COMMANDS = ("set-logic", "set-info", "declare-fun", "declare-const", "declare-sort", "define-sort", "assert",
@@ -748,6 +754,122 @@ def feasible_problems(main: str, h: Header, text: str, named: list[tuple[str, st
         notes.append(f"{base} doesn't name its cut paths (a drdoom before format 3), so nothing shows that these "
                      "queries ask exactly for them (each shares terms with the query's paths, no more is checked)")
     return probs, notes
+
+
+DEFINITION_NAME = re.compile(r"assume_(?:cut|cutB|within)_K\d+")
+
+
+def _asserts(forms: list, tb: TermBuilder) -> tuple[list[tuple[str, int]], int, int]:
+    """([(name, term) of the assertions written (assert (! T :named assume_...)) with no other annotation in T],
+    the number of assertions with no annotation at all, the number of all others). Terms are compared built
+    (lets expanded): z3 numbers its let names across a whole script."""
+    named, plain, other = [], 0, 0
+
+    def annotated(e) -> bool:
+        todo = [e]
+        while todo:
+            x = todo.pop()
+            if x == "!":
+                return True
+            if isinstance(x, list):
+                todo += x
+        return False
+
+    for f in forms:
+        if not (isinstance(f, list) and f[:1] == ["assert"]):
+            continue
+        e = f[1] if len(f) == 2 else None
+        if e is None:
+            other += 1
+        elif not annotated(e):
+            plain += 1
+        elif isinstance(e, list) and len(e) == 4 and e[0] == "!" and e[2] == ":named" and \
+                isinstance(e[3], str) and e[3].startswith("assume_") and not annotated(e[1]):
+            named.append((e[3], tb.build(e[1])))
+        else:
+            other += 1
+    return named, plain, other
+
+
+def pruned_block_problems(name: str, block: str, pruned: str) -> list[str]:
+    """The shape of a rewritten feasibility block against its own block: it declares no symbol the block
+    doesn't, asserts the block's named assumptions (all of them but the definitions of the loop-bound
+    symbols), and one more assertion without any annotation (a :named would give it a second meaning to a
+    solver that the link check does not read). What that assertion says is for the link check."""
+    try:
+        forms, want_forms = parse_sexps(pruned), parse_sexps(block)
+        have, want = _decls(forms), _decls(want_forms)
+        tb = TermBuilder(Terms())
+        named, plain, other = _asserts(forms, tb)
+        kept = [(n, t) for n, t in _asserts(want_forms, tb)[0] if not DEFINITION_NAME.fullmatch(n)]
+    except (ValueError, IndexError, KeyError, TypeError, RecursionError) as e:
+        return [f"query {name!r}: can't read it: {e}"]
+    probs = [f"query {name!r}: declares {s} as the block of the .feasible.smt2 file does not"
+             for s, sort in have.items() if want.get(s) != sort]
+    if named != kept:
+        probs.append(f"query {name!r}: its named assumptions are not those of the block (without the loop-bound "
+                     "definitions)")
+    if plain != 1 or other:
+        probs.append(f"query {name!r}: needs exactly one assertion besides the named assumptions, without an "
+                     "annotation")
+    return probs
+
+
+def pruned_header_problems(main: str, h: Header, text: str) -> list[str]:
+    """The first line of a rewritten feasibility file or its link names the certificate's pair."""
+    about = header_lines(text)[:1]
+    want = f"{h.a_label} vs {h.b_label} ({h.arch})"
+    if not (h.a_label and about and about[0].endswith(want)):
+        return [f"its header ({about[0] if about else ''!r}) is not about {want!r}"]
+    return []
+
+
+def feasible_alternative(main: str, h: Header, feasible: str, pruned_res: FileResult, link_res: FileResult,
+                         texts: dict[str, str], opts: Options) -> dict[str, str]:
+    """{block name: script} of the rewritten feasibility queries (<stem>.feasible.pruned.smt2) that the link
+    (<stem>.feasible.link.smt2) shows to follow from their blocks of <stem>.feasible.smt2, using the lemmas
+    of <stem>.lemmas.smt2 (which must be proven for any of them to be used: check_set). Problems go to
+    pruned_res and link_res; a block with one is left out."""
+    pruned, link = texts[".feasible.pruned.smt2"], texts[".feasible.link.smt2"]
+    pruned_res.problems += pruned_header_problems(main, h, pruned)
+    link_res.problems += pruned_header_problems(main, h, link)
+    ph = parse_header(pruned)
+    if ph.sha_a is None or (ph.sha_a, ph.sha_b, ph.sha_parts) != (h.sha_a, h.sha_b, h.sha_parts) or \
+            (ph.sha_c is not None and ph.sha_c != h.sha_c):
+        pruned_res.problems.append(f"its sha256 lines are not {main}'s: it is about other code")
+    prelude, blocks, _ = split_blocks(feasible, "feasible")
+    other_prelude, others, probs = split_blocks(pruned, "feasible.pruned")
+    pruned_res.problems += probs
+    names = [n for n, _ in blocks]
+    if [n for n, _ in others] != names or len(set(names)) != len(names):
+        pruned_res.problems.append("its queries are not the .feasible.smt2 file's, one each in the same order")
+        return {}
+    parts = re.split(r"^; link of query: (.*)$", link, flags=re.M)
+    titles = parts[1::2]
+    if titles != names:
+        link_res.problems.append("its sections are not one for each query of the .feasible.smt2 file, in order")
+        return {}
+    if any(ln.strip() and not ln.startswith(";") for ln in parts[0].split("\n")):
+        link_res.problems.append("it has commands before its first section")
+    if pruned_res.problems or link_res.problems:
+        return {}
+    out = {}
+    for (name, body), (_, other), section in zip(blocks, others, parts[2::2]):
+        shape = pruned_block_problems(name, body, other)
+        pruned_res.problems += shape
+        if shape:
+            continue
+        script = other_prelude + "\n" + other + "\n"
+        t0 = time.monotonic()
+        why = link_check(prelude + "\n" + body + "\n", script, texts[".lemmas.smt2"], section, opts.z3,
+                         opts.timeout)
+        link_res.checks.append(Check("recheck", [("link", "fails" if why else "follows", time.monotonic() - t0)]))
+        if why:
+            link_res.problems.append(f"query {name!r}: does not tie the rewritten query to the .feasible.smt2 "
+                                     f"file's: {why}")
+        else:
+            out[name] = script
+    return out
 
 
 class QuestionSymbols:
@@ -1231,7 +1353,27 @@ def scripts_for(text: str, kind: str, res: FileResult) -> list[tuple[str, str]]:
     return [("query", "\n".join(f for _, f in forms) + "\n")]
 
 
-def check_file(path: Path, opts: Options, expect: str = "unsat", kind: str | None = None) -> FileResult:
+def either_check(run, scripts: list[tuple[str, str]], others: dict[str, str]) -> tuple[Check, Check]:
+    """run (one solver over [(name, script)]) on blocks that have a second form (others: {name: script}, each
+    shown by a link to follow from its block, so that its unsat answer is the block's): the second form first,
+    then the block itself where that did not answer unsat. (the answers about the blocks, the second forms')."""
+    alt = run([(name, others[name]) for name, _ in scripts if name in others])
+    proven = {name: secs for name, answer, secs in alt.blocks if answer == "unsat" and not alt.error
+              and not alt.unreadable}
+    rest = [(name, script) for name, script in scripts if name not in proven]
+    own = run(rest) if rest else Check(alt.solver)
+    answered = {name: (answer, secs) for name, answer, secs in own.blocks}
+    spent = {name: secs for name, _, secs in alt.blocks}
+    out = Check(alt.solver, unreadable=own.unreadable, error=own.error)
+    for name, _ in scripts:
+        answer, secs = ("unsat", 0.0) if name in proven else answered[name]
+        out.blocks.append((name, answer, secs + spent.get(name, 0.0)))
+    return out, alt
+
+
+def check_file(path: Path, opts: Options, expect: str = "unsat", kind: str | None = None,
+               others: dict[str, str] | None = None, others_res: FileResult | None = None) -> FileResult:
+    """others, others_res: second forms of some blocks (either_check) and the result row their answers go to."""
     text = path.read_text(errors="replace")
     kind = kind or kind_of(path, text)
     res = FileResult(path, kind, expect)
@@ -1249,9 +1391,20 @@ def check_file(path: Path, opts: Options, expect: str = "unsat", kind: str | Non
                             "floating-point terms: solvers may reject them")
     if scripts:
         limit = opts.block_timeout if kind in ("lemmas", "pairs", "recursion") else opts.timeout
-        res.checks.append(z3_check(opts.z3, scripts, limit, opts.jobs))
+        runs = [lambda s: z3_check(opts.z3, s, limit, opts.jobs)]
         if opts.use_cvc5:
-            res.checks.append(cvc5_check(scripts, limit, opts.jobs))
+            runs.append(lambda s: cvc5_check(s, limit, opts.jobs))
+        for run in runs:
+            if others and expect == "unsat":
+                own, alt = either_check(run, scripts, others)
+                res.checks.append(own)
+                others_res.checks.append(alt)
+                through = [n for n, a, _ in alt.blocks if a == "unsat"]
+                if through and not alt.error and not alt.unreadable:
+                    res.notes.append(f"{alt.solver}: {len(through)} of {len(scripts)} queries proven through the "
+                                     f"rewritten form in {others_res.path.name}")
+            else:
+                res.checks.append(run(scripts))
     return res
 
 
@@ -1938,6 +2091,37 @@ def check_set(main: Path, opts: Options, expect: dict[str, str] | None = None,
             res.problems.append(msg)
 
     after: list[FileResult] = []
+    lres = None
+    if ".lemmas.smt2" in have:          # first: a rewritten feasibility query is used only if these are proven
+        p = have[".lemmas.smt2"]
+        lres = check_file(p, opts, expect.get(p.name, "unsat"), "lemmas")
+        about = header_lines(text[".lemmas.smt2"])[:1]
+        want = f"{h.a_label} vs {h.b_label} ({h.arch})"
+        if h.a_label and about and not about[0].endswith(want):
+            lres.problems.append(f"its header ({about[0]!r}) is not about {want!r}")
+        if not h.normalised:
+            lres.notes.append(f"{main.name} does not say it is normalised")
+        judge(lres)
+    # A rewritten form of the feasibility queries (drdoom/prune.py) and its link: present, they must be right.
+    alt_rows: list[FileResult] = []
+    others: dict[str, str] = {}
+    pres = None
+    alt = [s for s in (".feasible.pruned.smt2", ".feasible.link.smt2") if s in have]
+    if alt:
+        rows = {s: FileResult(have[s], "feasible.pruned" if "pruned" in s else "feasible.link",
+                              "unsat" if "pruned" in s else "follows") for s in alt}
+        alt_rows = list(rows.values())
+        missing = [s for s in (".feasible.smt2", ".feasible.pruned.smt2", ".feasible.link.smt2", ".lemmas.smt2")
+                   if s not in have]
+        if missing:
+            alt_rows[0].problems.append(f"it needs {', '.join(stem + s for s in missing)}, which is missing")
+        else:
+            pres = rows[".feasible.pruned.smt2"]
+            others = feasible_alternative(main.name, h, text[".feasible.smt2"], pres, rows[".feasible.link.smt2"],
+                                          text, opts)
+            if others and not lres.ok:
+                others = {}
+                pres.notes.append(f"not used: {stem}.lemmas.smt2, which its link rests on, did not pass")
     if proof:
         if h.normalised and ".lemmas.smt2" not in have:
             mres.problems.append(f"the header says it is normalised, but {stem}.lemmas.smt2 is missing")
@@ -2027,7 +2211,7 @@ def check_set(main: Path, opts: Options, expect: dict[str, str] | None = None,
                                   "reads as this one does (format 3 marks both in the query)")
         if ".feasible.smt2" in have:
             p = have[".feasible.smt2"]
-            fres = check_file(p, opts, expect.get(p.name, "unsat"), "feasible")
+            fres = check_file(p, opts, expect.get(p.name, "unsat"), "feasible", others, pres)
             _, blocks, _ = split_blocks(text[".feasible.smt2"], "feasible")
             for name, body in blocks:
                 if named_assertions(body)[0] != named:
@@ -2050,17 +2234,6 @@ def check_set(main: Path, opts: Options, expect: dict[str, str] | None = None,
                 rres.notes.append(f"{main.name}'s header doesn't say it rests on this file (no 'Recursive calls' "
                                   "line)")
             after.append(rres)
-    lres = None
-    if ".lemmas.smt2" in have:
-        p = have[".lemmas.smt2"]
-        lres = check_file(p, opts, expect.get(p.name, "unsat"), "lemmas")
-        about = header_lines(text[".lemmas.smt2"])[:1]
-        want = f"{h.a_label} vs {h.b_label} ({h.arch})"
-        if h.a_label and about and not about[0].endswith(want):
-            lres.problems.append(f"its header ({about[0]!r}) is not about {want!r}")
-        if not h.normalised:
-            lres.notes.append(f"{main.name} does not say it is normalised")
-        judge(lres)
     ores = None
     if ".original.smt2" in have:
         p = have[".original.smt2"]
@@ -2109,6 +2282,9 @@ def check_set(main: Path, opts: Options, expect: dict[str, str] | None = None,
         results.append(ores)
     for r in after:
         judge(r)
+        results.append(r)
+    for r in alt_rows:              # a second way to prove the blocks: judged by its shape and link, not answers
+        r.ok = not r.problems
         results.append(r)
     return results
 
@@ -2356,7 +2532,8 @@ def collect(paths: list[Path], opts: Options) -> tuple[list[FileResult], list[st
             judge(r)
             add([r], [], [])
             continue
-        if kind in ("lemmas", "pairs", "original", "link", "assumptions", "feasible", "recursion"):
+        if kind in ("lemmas", "pairs", "original", "link", "assumptions", "feasible", "recursion", "feasible.pruned",
+                    "feasible.link"):
             main = q.parent / f"{stem_of(q)}.smt2"
             if main.is_file() and main != q:
                 q = main
