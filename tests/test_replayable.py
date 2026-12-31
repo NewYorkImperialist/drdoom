@@ -7,6 +7,7 @@ x86-64 counterexample does not replay; switched on it does. The verdict must be 
 from __future__ import annotations
 
 import pytest
+import z3
 
 from drdoom import equiv, replayable
 from drdoom.symex import Signature
@@ -84,6 +85,39 @@ def test_no_budget_keeps_the_model(monkeypatch):
     monkeypatch.setattr(replayable, "TOTAL_RLIMIT", 0)
     new = pair.prove()
     assert new.verdict == equiv.COUNTEREXAMPLE and calls and all(calls)
+
+
+def test_a_free_memory_probe_is_kept_low():
+    """The address the query compares memory at is free when the difference is elsewhere, and its byte is pinned
+    in the counterexample: above 2^52 the x86-64 replay is inconclusive (patchdiff's cJSON_SetValuestring, some
+    runs). prefer moves it below 2^47, unless the difference is only there."""
+    probe, sp0 = z3.BitVec("probe_mem", 64), z3.BitVec("sp0", 64)
+    s = z3.Solver()
+    s.add(sp0 == 0x7000_0000)
+    assert s.check(probe == 1 << 61) == z3.sat
+    best = replayable.prefer(s, s.model(), [], sp0, [], [], probes=[probe])
+    assert best.eval(probe, model_completion=True).as_long() < replayable.LOW
+    s.add(z3.UGE(probe, 1 << 61))
+    assert s.check() == z3.sat
+    best = replayable.prefer(s, s.model(), [], sp0, [], [], probes=[probe])
+    assert best.eval(probe, model_completion=True).as_long() >= 1 << 61
+
+
+def test_the_prover_hands_its_memory_probes_to_prefer(monkeypatch):
+    a, b, sig = UNREPLAYED["field"]
+    pair = _pair(original(a, "x86_64-elf"), "f", b, sig, {}, [])
+    real, seen = replayable.prefer, []
+
+    def watched(*args):
+        out = real(*args)
+        seen.extend((str(p), out.eval(p, model_completion=True).as_long()) for p in args[-1])
+        return out
+
+    monkeypatch.setattr(replayable, "prefer", watched)
+    res = pair.prove()
+    assert res.verdict == equiv.COUNTEREXAMPLE
+    assert [n for n, _ in seen] == ["probe_mem"] and seen[0][1] < replayable.LOW, seen
+    assert all(x < 1 << 52 for x in res.counterexample.mem)
 
 
 @pytest.mark.parametrize("target", ["x86_64-elf", "aarch64-elf"])
