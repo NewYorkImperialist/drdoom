@@ -108,3 +108,21 @@ def test_only_what_the_facts_imply_is_replaced():
     goal = z3.Or(z3.And(z3.Or(switch, z3.Not(window)), part), z3.And(x == 7, part))
     assert prune.Pruner([low], sp0, skip=switch).run(goal) is None
     assert equiv.prune is prune
+
+
+def test_a_test_answered_among_three_conjuncts_is_dropped():
+    """An And of three or more conjuncts, one of them answered true, keeps the others (review 9: the rewrite
+    used to fail there and the whole query went unpruned)."""
+    sp0, a, x, y = z3.BitVecs("sp0 a x y", 64)
+    low = z3.UGE(sp0, 0x10000)
+    window = z3.And(z3.ULE(sp0 - 0x10000, a), z3.ULT(a, sp0))
+    inner = z3.And(z3.Not(window), x == 3, y == 1)
+    goal = z3.Or(z3.And(z3.Not(window), z3.Or(inner, x == 5)), z3.And(x == 7, y == 2))
+    out = prune.Pruner([low], sp0).run(goal)
+    assert out is not None
+    s = z3.Solver()
+    s.add(low, goal != out)
+    assert s.check() == z3.unsat
+    p, q, r = z3.Bools("p q r")
+    assert prune._simplified(z3.And(p, z3.BoolVal(True), r)).eq(z3.And(p, r))
+    assert prune._simplified(z3.Or(p, z3.BoolVal(False), q, r)).eq(z3.Or(p, q, r))

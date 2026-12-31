@@ -97,7 +97,10 @@ def _simplified(n: z3.ExprRef) -> z3.ExprRef:
         if len(rest) != len(args):
             if not rest:
                 return z3.BoolVal(kind == z3.Z3_OP_AND)
-            return rest[0] if len(rest) == 1 else _update(n, rest)
+            if len(rest) == 1:
+                return rest[0]
+            # a new application: Z3_update_term keeps the arity, so it refuses fewer arguments
+            return z3.And(*rest) if kind == z3.Z3_OP_AND else z3.Or(*rest)
     elif kind == z3.Z3_OP_ITE:
         c, a, b = args
         if z3.is_true(c) or a.eq(b):
