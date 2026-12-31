@@ -180,7 +180,9 @@ top-level README):
   be `unsat`. The tool also checks the file's shape: the lemma count in its header equals the number
   of blocks, there are as many `(check-sat)` commands as blocks, no command sits outside a block, and
   the header names the same two functions as the certificate. If the certificate's header says it
-  was normalised but the lemma file is missing, that is a failure. (drdoom's own `equiv.check_lemmas`
+  was normalised but the lemma file is missing, that is a failure. A block with an annotation
+  (`(! ...)`, such as `:named`) is refused: it gives a name a value for a solver that the link check
+  would not see. (drdoom's own `equiv.check_lemmas`
   checks the same shape.)
 - `<name>.pairs.smt2` (only for proofs that were split one path pair at a time): every block
   must be `unsat`, and a link query (main query AND NOT (shared assumptions AND some block)) must be
