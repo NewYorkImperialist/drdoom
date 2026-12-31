@@ -395,6 +395,15 @@ point), A15 (recursion), A16 (placement) and each labelled relaxation (`; ASSUME
 others (A1, A4, A6-A11, A14) apply to every proof for its architecture and are not named in
 the file.
 
+## The stack-test rewrite is not trusted
+
+In a loop that calls a function, `src/drdoom/prune.py` simplifies the query before the solver sees it,
+and the feasibility queries behind the loop bound a second time. `recheck.py` takes none of it on trust:
+every step is a lemma in `<name>.lemmas.smt2` that each solver proves, and `<name>.link.smt2` (for the
+main query) or `<name>.feasible.link.smt2` (for `<name>.feasible.pruned.smt2`, against the unrewritten
+`<name>.feasible.smt2`) must derive the rewritten query from the unrewritten one. What this adds to what
+you trust is `recheck.py`'s own link check, as for the normaliser ([Certificates](certificates.md)).
+
 ## What the proof is about
 
 The proof is about the recovered C **as compiled by clang with the recorded

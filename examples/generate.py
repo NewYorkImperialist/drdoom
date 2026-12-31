@@ -326,6 +326,9 @@ def generate(ex: Example, images: dict[str, binfmt.Image], out_root: Path, work:
             ".assumptions.smt2": "sat: the assumptions alone allow some input",
             ".feasible.smt2": "unsat for every block", ".pairs.smt2": "unsat for every block",
             ".recursion.smt2": "unsat for every block",
+            ".feasible.pruned.smt2": "unsat for every block (the feasibility queries rewritten)",
+            ".feasible.link.smt2": "the lemma instances tying those to the feasibility queries (checked by "
+            "recheck/recheck.py, not by a solver)",
             ".o": "the compiled C (assumption A16: recheck/recheck.py recomputes the header's \"; A16\" lines from it)",
             ".own.elf": "the C linked with its sections moved (assumption A16, as for the .o)"}
     if rep.verdict in pipeline.CERTIFIED:

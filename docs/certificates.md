@@ -68,6 +68,8 @@ sit next to it, and the rewriting is checked rather than taken on trust:
 | `<name>.link.smt2` | An instance of each lemma, its variables bound to terms of the query, from which every assertion of `<name>.smt2` follows from those of `<name>.original.smt2` (see below). | Not a query: `recheck.py` checks it |
 | `<name>.assumptions.smt2` | The certificate's assumptions alone, named as in `<name>.smt2`. | `sat`: the assumptions don't contradict each other, so the `unsat` doesn't come for free |
 | `<name>.feasible.smt2` | The queries a bound rests on, one block each. Written when unrolling cut paths at the loop bound but no input reaches them (the verdict is then PROVEN, and the header says `; UNROLLED:`), and for a BOUNDED claim about the original whose recovered C was cut at its own bound (no input within the bound reaches a cut path of the recovered C). From format 3 it carries the certificate's sha256 lines, and each block asks for exactly the paths the query names: `drdoom_cut_K<k>`, or for the BOUNDED guard the pair `drdoom_cutB_K<k_b>`, `drdoom_within_K<K'>`. | `unsat` for every block |
+| `<name>.feasible.pruned.smt2` | Only for a loop that calls a function, when the stack-test rewrite changed something: each block of `<name>.feasible.smt2` with its loop-bound definitions written out and the stack tests dropped. A second way to prove the block: z3 answers the block itself, cvc5 does not. | `unsat` for every block |
+| `<name>.feasible.link.smt2` | With the file above: for each of its blocks, instances of lemmas in `<name>.lemmas.smt2` from which the rewritten block follows from the block of `<name>.feasible.smt2`. | Not a query: `recheck.py` checks it |
 | `<name>.recursion.smt2` | Only for a proof that treats recursive calls as calls of the original: the side conditions that makes necessary, and the stripping lemmas they rest on, one block each. It adds premises rather than standing in for the main query, so it is tied to the certificate by its header, code hashes and named assumptions. | `unsat` for every block |
 | `<stem>.o`, `<stem>.own.elf` | From format 3, only for a proof that places the C's own sections symbolically (A16): the compiled C and the C linked with its sections moved, copied from DrDoom's build folder. The header's `; A16` lines hold their sha256, and `recheck.py` recomputes those lines from them. | Not queries: binary build files |
 | `<name>.pairs.smt2` | Only when the whole query ran out of its work budget and was then proven one path pair at a time: the shared assumptions once, then one `(push)`/`(pop)` block per pair of paths (the parts of the query's final `or`, in order). A pair too hard to prove whole is proven one compared part at a time: one block per part, then one block asserting the pair and the negation of its parts' `or` (the parts cover the pair). | `unsat` for every block |
@@ -79,6 +81,16 @@ uv run python recheck/recheck.py examples/   # every file of every example
 ```
 
 [`examples/`](../examples/) has real certificate sets to try this on.
+
+In a loop that calls a function, DrDoom also drops, before solving, the tests of whether an address
+is in the function's stack frame where the path's own conditions answer them (`src/drdoom/prune.py`).
+Each such step is a lemma in `<name>.lemmas.smt2` like the others, instantiated in `<name>.link.smt2`.
+The feasibility queries are rewritten the same way, into a file of their own: `recheck.py` counts a
+feasibility block as `unsat` if a solver proves the block itself, or proves its rewritten form and the
+link derives that form from the block and every lemma passed. It asks for the rewritten form first. A
+rewritten file or link that is present and wrong (a missing partner, a step the link can't derive, other
+assumptions, other code) fails the set even where the block itself is proven. A set without these two
+files is checked as before.
 
 Each lemma states one rewrite as an identity: an operator applied to its operands'
 normal forms equals the normal form of the result. The values the rewrite treats as
