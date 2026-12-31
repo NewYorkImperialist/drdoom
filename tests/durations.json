@@ -29,6 +29,7 @@
  "tests/test_pipeline.py": 114,
  "tests/test_pointer_call_frame_alias.py": 156,
  "tests/test_prover.py": 119,
+ "tests/test_prune.py": 105,
  "tests/test_recursion.py": 1800,
  "tests/test_replay_fixes.py": 394,
  "tests/test_replay_holes.py": 550,

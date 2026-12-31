@@ -322,7 +322,7 @@ from dataclasses import dataclass, field
 
 import z3
 
-from drdoom import contract, decode_check, formats, replayable
+from drdoom import contract, decode_check, formats, prune, replayable
 from drdoom.arch import Arch
 from drdoom import checkbudget
 from drdoom.symex import OutOfTime
@@ -2022,7 +2022,8 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
         # fact, and puts the bound into the query's terms, so a re-checker reads it there rather than from a
         # header comment and ties the feasibility query to exactly these paths (cert-redteam.md C3).
         cut_sym = z3.Bool(f"drdoom_cut_K{k}")
-        named = [*named, (f"assume_cut_K{k}", cut_sym == z3.Or(*[z3.And(*c) for c in cuts]))]
+        named = [*named, (f"assume_cut_K{k}", cut_sym == _any_placement(z3.Or(*[z3.And(*c) for c in cuts]),
+                                                                        placement))]
         if ex_b.cuts and orig_bound is not None and orig_bound[0] is not None and orig_bound[3] is not None:
             # The guard a BOUNDED(K') claim rests on (_original_bound), named in the query as the cut paths are:
             # drdoom_cutB_K<k_b>, the recovered C's cut paths, and drdoom_within_K<K'>, the original's complete
@@ -2031,6 +2032,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             # its "Paths past K=" line to these names (recheck/recheck.py, bound_problems).
             cutb, within = z3.Bool(f"drdoom_cutB_K{k_b}"), z3.Bool(f"drdoom_within_K{orig_bound[0]}")
             g_cut, g_within = orig_bound[3]
+            g_cut = _any_placement(g_cut, placement)
             named = [*named, (f"assume_cutB_K{k_b}", cutb == g_cut),
                      (f"assume_within_K{orig_bound[0]}", within == g_within)]
             guard_syms = [cutb, within]
@@ -2062,6 +2064,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
     note = k if cuts else None
     goal = z3.Or(*disjuncts) if len(disjuncts) > 1 else disjuncts[0]
     backstop = rung_backstop
+    pruning: dict[int, tuple] = {}           # goal id -> (Pruner, goal rewritten), for the rounds below
     # G17: at a bound above 1 the query keeps part of what is left for asking again at half the bound.
     qslice = clock.slice(QUERY_FIRST_SHARE, f"the query at K={k}") if cuts and k > 1 \
         else contextlib.nullcontext()
@@ -2072,16 +2075,28 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             named = _with_rodata(named, inputs)
             assume, names = [f for _, f in named], [n for n, _ in named]
             query = [*assume, goal]
-            norm, normalised = _normalise(query)
+            # A loop that calls something: stack tests the query's own facts answer are dropped before the
+            # solver sees them (prune.py; each step is a lemma of the certificate, as the normaliser's are).
+            pruner, pruned = None, None
+            if ex_a.looped and any(p.events for p in paths_a):
+                if goal.get_id() not in pruning:    # (later rounds only add read-only facts, which it never uses)
+                    pruner = prune.Pruner(assume, inputs.sp0, skip=inputs.a6b_off, expired=clock.expired)
+                    pruning[goal.get_id()] = (pruner, pruner.run(goal))
+                pruner, pruned = pruning[goal.get_id()]
+                if pruned is None:
+                    pruner = None
+            reduced = query if pruned is None else [*assume, pruned]
+            norm, normalised = _normalise(reduced)
+            asked = normalised or reduced
+            used_norm = normalised is not None or pruner is not None
             s = budget(z3.Solver(), rlimit, timeout_ms)
-            s.add(*(normalised or query))
-            smt2 = _certificate(s, arch, a, b, normalised is not None, note, rlimit, facts=code_facts,
+            s.add(*asked)
+            smt2 = _certificate(s, arch, a, b, used_norm, note, rlimit, facts=code_facts,
                                 library=library, names=names, floats=floats, placement=placement, tails=tails)
             t1 = time.monotonic()
-            res, s = _solve(s, normalised or query, query, floats, rlimit, timeout_ms)
+            res, s = _solve(s, asked, query, floats, rlimit, timeout_ms)
             main_secs = time.monotonic() - t1
-            used_norm = normalised is not None
-            if res == z3.sat and normalised is not None and not _satisfies(s.model(), query):
+            if res == z3.sat and used_norm and not _satisfies(s.model(), query):
                 # Can't happen if the normaliser is right (its rewrites are identities); never trust it over the
                 # original query.
                 s = budget(z3.Solver(), rlimit, timeout_ms)
@@ -2093,7 +2108,7 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                 res, s = _solve(s, query, query, floats, rlimit, timeout_ms)
                 main_secs = time.monotonic() - t1
             pairs_smt2, split_why = None, ""
-            q = normalised if used_norm else query
+            q = asked if used_norm else query
             main_backstop = res == z3.unknown and hit_backstop(s, main_secs, timeout_ms)
             if len(disjuncts) > 1 and z3.is_or(q[-1]) and q[-1].num_args() == len(disjuncts):
                 split_pairs = list(q[-1].children())
@@ -2197,16 +2212,21 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             # among the assumptions): the same as asking for `unreachable`.
             extra["feasible_smt2"] = feasible_certificate(
                 [(f"an input reaches a path past the loop bound K={k}", [*assume, cut_sym])], names, about, hashes)
-        if used_norm and norm is not None:
+        if used_norm:
+            norm = norm if normalised is not None else _Normaliser()     # (too deep to normalise: none)
             o = z3.Solver()
             o.add(*query)
             ls, inst = _lemma_set(norm)
+            if pruner is not None:
+                ls = [*pruner.lemmas, *ls]
+                smt2 = _note(smt2, "; Stack tests that the path conditions and A2/A3 answer are replaced by their "
+                             "value (drdoom/prune.py); lemmas and link cover those steps too.")
             original = _certificate(o, arch, a, b, False, note, rlimit, facts=code_facts,
                                     library=library, names=names, floats=floats, placement=placement, tails=tails)
             original = _unrolled(original, k) if unreachable is not None else original
             extra.update(original_smt2=_rebounded(original, *rebound) if rebound else original,
                          lemmas_smt2=lemma_certificate(norm, about, ls),
-                         link_smt2=link_certificate(norm, query, normalised, about, inst, ls))
+                         link_smt2=link_certificate(norm, query, asked, about, inst, ls, pruner))
         if rebound:
             smt2 = _rebounded(smt2, *rebound)
         # With A6b off: a comparison left out may be needed only on inputs A6b rules out, and the proof must
@@ -2220,7 +2240,8 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             if cuts or ex_a.self_calls or ex_b.self_calls:
                 dead, dead_backstop = True, False
             else:
-                dead, dead_backstop = _a6b_needed(query, inputs, rlimit, timeout_ms)
+                # (the rewrite never uses an A6b condition, so the reduced query stands for the original here)
+                dead, dead_backstop = _a6b_needed(query if pruner is None else reduced, inputs, rlimit, timeout_ms)
             backstop = backstop or dead_backstop
             if dead:
                 relaxed, detail = relaxed + [A6B_LABEL], detail + [A6B_LABEL]
@@ -3316,6 +3337,19 @@ def _rebounded(smt2: str | None, kk: int, k: int, k_b: int) -> str | None:
     return "\n".join(out)
 
 
+def _any_placement(f: z3.BoolRef, placement) -> z3.BoolRef:
+    """f, a definition of cut paths, with each placement variable of the C's own sections (A16) replaced by a
+    variable nothing constrains. A recovered C path's conditions can mention one (a load that may land on the
+    pushed return address, say), but only the assume_A16_* assertions of a certificate may say anything about
+    them (recheck/recheck.py refuses any other). The claim only gets stronger: the queries that use a cut
+    definition ask that no input reaches it, now for every value of the new variable, the placement's among
+    them."""
+    if placement is None:
+        return f
+    return z3.substitute(f, *[(v, z3.BitVec(f"drdoom_any_{i}", v.size()))
+                              for i, v in enumerate(placement.vars)])
+
+
 def _query_smt2(fs: list[z3.BoolRef], names: list[str]) -> str:
     """One query (assumptions first, named) as a script body without (set-info) lines."""
     q = z3.Solver()
@@ -4107,7 +4141,8 @@ def _named_leaves(n: _Normaliser, t: z3.ExprRef, inside: bool = False) -> z3.Exp
 
 
 def link_certificate(n: _Normaliser, query: list[z3.BoolRef], normalised: list[z3.BoolRef], about: str,
-                     instances: list[Instance] | None = None, ls: list[Lemma] | None = None) -> str:
+                     instances: list[Instance] | None = None, ls: list[Lemma] | None = None,
+                     pruner: prune.Pruner | None = None) -> str:
     """How the lemmas of lemma_certificate tie the normalised query to the original one: each lemma
     instantiated, its variables bound (a `let`) to terms of the query, with the normaliser's leaves named by
     zero-argument define-funs. A lemma valid for all values of its variables holds for any terms, and a
@@ -4126,13 +4161,13 @@ def link_certificate(n: _Normaliser, query: list[z3.BoolRef], normalised: list[z
     flat = z3.get_param("pp.flat_assoc")
     z3.set_param("pp.flat_assoc", False)    # print terms as they are, as to_smt2 does: the check is syntactic
     try:
-        return _link_text(n, query, normalised, about, instances, ls)
+        return _link_text(n, query, normalised, about, instances, ls, pruner)
     finally:
         z3.set_param("pp.flat_assoc", flat)
 
 
 def _link_text(n: _Normaliser, query: list[z3.BoolRef], normalised: list[z3.BoolRef], about: str,
-               instances: list[Instance], ls: list[Lemma]) -> str:
+               instances: list[Instance], ls: list[Lemma], pruner: prune.Pruner | None = None) -> str:
     by_name = {lem.name: lem for lem in ls}
     d = z3.Solver()
     d.add(*query, *normalised)
@@ -4157,7 +4192,7 @@ def _link_text(n: _Normaliser, query: list[z3.BoolRef], normalised: list[z3.Bool
                     todo.append((inner.get_id(), False))
     lines = [
         f"; drdoom normalisation link for the certificate of {about}",
-        f"; {len(instances)} instances of the lemmas in <name>.lemmas.smt2: each binds a lemma's variables (let) to",
+        f"; {len(instances) + (len(pruner.instances) if pruner else 0)} instances of the lemmas in <name>.lemmas.smt2: each binds a lemma's variables (let) to",
         "; terms of the query (the define-funs name the normaliser's leaves). With them every assertion of the",
         "; normalised query (<name>.smt2) follows from those of the original (<name>.original.smt2) by congruence",
         "; alone. Not a query: a re-checker takes the lemma bodies from <name>.lemmas.smt2 (each checked unsat",
@@ -4168,10 +4203,14 @@ def _link_text(n: _Normaliser, query: list[z3.BoolRef], normalised: list[z3.Bool
     for k in order:
         t = n.leaves[k][0]
         lines.append(f"(define-fun {_leaf_name(k)} () {t.sort().sexpr()} {_named_leaves(n, t, inside=True).sexpr()})")
-    for name, binds in instances:
+    # The stack-test rewrite's instances come first: the normaliser's are about the terms they give.
+    defs, first = pruner.link_terms() if pruner is not None else ([], [])
+    lines += defs
+    for name, binds, named in [*[(m, b, False) for m, b in first], *[(m, b, True) for m, b in instances]]:
         lem = by_name[name]
         used = _constants([*lem.hyps, lem.concl])
-        bind = " ".join(f"({v.sexpr()} {_named_leaves(n, x).sexpr()})" for v, x in binds if v.get_id() in used)
+        bind = " ".join(f"({v.sexpr()} {(_named_leaves(n, x) if named else x).sexpr()})" for v, x in binds
+                        if v.get_id() in used)
         body = z3.Not(z3.And(*lem.hyps, z3.Not(lem.concl))) if lem.hyps else lem.concl
         lines += [f"; instance: {name}", f"(assert (let ({bind}) {body.sexpr()}))" if binds
                   else f"(assert {body.sexpr()})"]
