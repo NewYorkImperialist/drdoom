@@ -15,6 +15,8 @@
 
 ---
 
+![drdoom setup: the DRDOOM banner wipes in, then a check mark appears for each prerequisite (Python 3.12, clang, ld.lld, llvm-objdump and llvm-mc from LLVM 23, the macOS SDK, the Python modules, the MCP server, JDK 21, Ghidra 12.1.4, the compiler sandbox, disk space, z3), Claude credentials marked optional, and "All checks passed."](https://raw.githubusercontent.com/NewYorkImperialist/drdoom/main/docs/images/setup.gif)
+
 Give DrDoom a binary with no source code. For each function, Claude writes readable C with real
 names and types. DrDoom compiles that C and asks a solver one question: **is there any input on which
 this C and the original machine code behave differently?**
@@ -191,8 +193,6 @@ for anything missing (every package name per system: [Install](https://github.co
 - **A compiler sandbox**: built into macOS; on Linux, bubblewrap (or Landlock, Linux 5.13+)
 - **Java (a JDK) 21 or newer**, as your Ghidra needs (25 for Ghidra 12.2)
 - **Ghidra**: `drdoom setup` offers to download it
-
-![drdoom setup: the DRDOOM banner, then a check mark for each prerequisite (Python 3.12, clang, ld.lld, llvm-objdump and llvm-mc from LLVM 23, the macOS SDK, the Python modules, the MCP server, JDK 21, Ghidra 12.1.4, the compiler sandbox, disk space, z3), Claude credentials marked optional, and "All checks passed."](https://raw.githubusercontent.com/NewYorkImperialist/drdoom/main/docs/images/setup.svg)
 
 ### Install the Claude Code plugin
 
