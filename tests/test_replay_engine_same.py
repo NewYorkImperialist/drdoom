@@ -16,7 +16,8 @@ from drdoom import replay
 from drdoom.arch import X86_64
 from drdoom.symex import Signature
 from tests.helpers import _pair, original
-from tests.test_replay_model import CALL_H, H, RO, pair as asm_pair
+from tests.test_replay_model import CALL_H, RO, H
+from tests.test_replay_model import pair as asm_pair
 
 CAP = 64            # MAX_RUN_PAGES for most runs here: the old engine takes seconds per run at the real cap
 TOP, HIGH = 2**64 - 16, 1 << 52
