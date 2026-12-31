@@ -348,6 +348,11 @@ MAX_RECOVERED_BOUND = 127       # the most the recovered C is unrolled to keep a
 # (on an M1): final query 5x (x86 copy_bytes, ~186M), cut 400x, the rest 2x-100x.
 MAIN_RLIMIT = 1_000_000_000     # the equivalence query (~200 CPU s on an idle M1); `rlimit` overrides it
 CUT_RLIMIT = 50_000_000         # can any input reach a cut path (unknown: the verdict stays BOUNDED)
+# _original_bound: one budget for all its checks, spent in order from the largest bound down, so the first check
+# (the claim at K) may use all of it. A loop that calls a function each time round needs ~200M units at K=8
+# (a free-each-element loop, fresh corpus h3_st_free_header); 50M per check gave up there, and each give-up
+# was retried at every smaller bound and then again with the recovered C unrolled further (most of 900 s).
+ORIGINAL_BOUND_RLIMIT = 400_000_000
 LAYOUT_RLIMIT = 10_000_000      # does drdoom's own layout satisfy A16 (placement.py): a few linear constraints
 FRIENDLY_RLIMIT = 50_000_000    # a nicer counterexample (used up: the plain model is reported)
 LEMMA_RLIMIT = 10_000_000       # one normaliser lemma in check_lemmas
@@ -1993,8 +1998,13 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             rung_backstop = rung_backstop or ex_b2.backstop
             if not paths_b2 or len(paths_a) * len(paths_b2) > MAX_LOOP_PAIRS or calls_an_entry(ex_b2, entries_b):
                 break
-            ex_b, paths_b, k_b = ex_b2, paths_b2, kb2
-            orig_bound = _original_bound(assume, paths_a, ex_b.cuts, k, timeout_ms) if ex_b.cuts else (k, "", False, None)
+            bound2 = _original_bound(assume, paths_a, ex_b2.cuts, k, timeout_ms) if ex_b2.cuts else (k, "", False, None)
+            if bound2[1] and (bound2[0] or 0) <= (orig_bound[0] or 0):
+                # The solver gave up, and unrolled further the recovered C keeps the original's bound no higher:
+                # each further rung only makes the question bigger. (A real answer, inputs on which the C runs
+                # more rounds than the original, as a scalar loop against a vectorized one, still goes on.)
+                break
+            ex_b, paths_b, k_b, orig_bound = ex_b2, paths_b2, kb2, bound2
         if orig_bound[0] is None:
             # No bound for the original either way: the query at the rung's own bound, smaller, can still find a
             # counterexample (and its UNKNOWN reads the same).
@@ -2997,6 +3007,7 @@ def _original_bound(assume: list[z3.BoolRef], paths_a: list[PathResult], cuts_b:
     cut = z3.Or(*[z3.And(*c) for c in cuts_b])
     most = [(_most_visits(p), p) for p in paths_a]
     backstop, why, last = False, "", None
+    left = ORIGINAL_BOUND_RLIMIT        # one budget for every check below, spent in order
     for kk in range(k, -1, -1):
         within = [z3.And(*p.cond) for m, p in most if m <= kk + 1]
         if not within:
@@ -3004,11 +3015,15 @@ def _original_bound(assume: list[z3.BoolRef], paths_a: list[PathResult], cuts_b:
         if last == len(within):
             continue                    # the same inputs as at kk + 1, which reach a cut
         last = len(within)
+        if left <= 0:
+            why = why or " (or the solver could not tell: its work budget was used up)"
+            break
         guard = [cut, z3.Or(*within)]
-        s = budget(z3.Solver(), CUT_RLIMIT, timeout_ms)
+        s = budget(z3.Solver(), left, timeout_ms)
         s.add(*assume, *guard)
-        t0 = time.monotonic()
+        w0, t0 = _work(s), time.monotonic()
         r = s.check()
+        left -= max(_work(s) - w0, 1)
         if r == z3.unknown:
             backstop = backstop or hit_backstop(s, time.monotonic() - t0, timeout_ms)
             why = f" (or the solver could not tell: {s.reason_unknown()})"

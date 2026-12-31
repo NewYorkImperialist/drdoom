@@ -139,7 +139,7 @@ def test_legacy_timeout_argument_still_works():
 
 
 @pytest.mark.parametrize("budget", [symex.FEASIBLE_RLIMIT, symex.ENUM_RLIMIT, equiv.MAIN_RLIMIT,
-                                    equiv.CUT_RLIMIT, equiv.FRIENDLY_RLIMIT, equiv.LEMMA_RLIMIT])
+                                    equiv.CUT_RLIMIT, equiv.ORIGINAL_BOUND_RLIMIT, equiv.FRIENDLY_RLIMIT, equiv.LEMMA_RLIMIT])
 def test_budgets_fit_z3s_unsigned_parameter(budget):
     assert 0 < budget < 2**32
 
