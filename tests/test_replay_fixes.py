@@ -610,12 +610,17 @@ def test_arm64_load_in_the_last_kib_reads_its_own_address():
             assert run.regs["x0"] & 0xFFFF_FFFF == want, hex(x0)
 
 
-def test_no_access_restart_that_would_run_a_completed_load_again():
+@pytest.mark.parametrize("engine", ["old", "vtlb"])
+def test_no_access_restart_that_would_run_a_completed_load_again(engine, monkeypatch):
     """When one of our memory hooks raised, the instruction may have completed: the access restart runs it again
     only when that changes nothing (replay._rerun_safe). Here the scenario's memory raises once inside on_read,
     as on_read's seeding of an unmapped page does: the load into another register is run again and is right,
-    the load into its own base register is not run again and the run is inconclusive, not a wrong value."""
+    the load into its own base register is not run again and the run is inconclusive, not a wrong value.
+    The vtlb engine restarts no instruction: it hands anything unusual to the old engine, which runs the
+    whole scenario again from the start. That second run doesn't raise (this memory raises once), so both
+    loads come out right there."""
     import unicorn as uc
+    monkeypatch.setattr(replay, "ENGINE", engine)
     x0 = replay.HEAP + 0x40
     seen: set[int] = set()
     raised: list[int] = []
@@ -633,7 +638,7 @@ def test_no_access_restart_that_would_run_a_completed_load_again():
         raised.clear()
         run = _a64_load(code, x0, mem)
         assert raised, "the scenario's memory never raised inside the read hook"
-        if rerun:
+        if rerun or engine == "vtlb":
             assert run.error is None and run.emulator_limit is None and run.regs["x0"] & 0xFFFF_FFFF == want
         else:
             assert run.emulator_limit is not None and run.limit_kind == replay.LIMIT_MAP, run.error
