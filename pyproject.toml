@@ -59,8 +59,9 @@ packages = ["src/drdoom"]
 
 # The sdist carries what builds and tests the package (recheck/ too: tests load it); the plugin and assets stay in git.
 [tool.hatch.build.targets.sdist]
-include = ["src/drdoom", "tests", "examples", "recheck", "README.md", "LICENSE",
-           "pyproject.toml"]
+# Leading slashes anchor each pattern at the top: a bare "tests" or "README.md" also matches inside other folders.
+include = ["/src/drdoom", "/tests", "/examples", "/recheck", "/README.md", "/LICENSE",
+           "/NOTICE", "/pyproject.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

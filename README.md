@@ -1,10 +1,10 @@
 <div align="center">
 
-<img src="./assets/banner.png" alt="DrDoom: The Verified Agentic Decompiler. The world's first formally verifying agentic reverse engineer." width="100%">
+<img src="https://raw.githubusercontent.com/NewYorkImperialist/drdoom/main/assets/banner.png" alt="DrDoom: The Verified Agentic Decompiler. The world's first formally verifying agentic reverse engineer." width="100%">
 
 **LLM-written C, mathematically proven to match the machine code.**
 
-[![License: Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-blue.svg)](LICENSE)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-blue.svg)](https://github.com/NewYorkImperialist/drdoom/blob/main/LICENSE)
 ![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)
 ![Targets: x86-64 and arm64, ELF and Mach-O](https://img.shields.io/badge/targets-x86--64%20%7C%20arm64-green.svg)
 ![Claude Code plugin](https://img.shields.io/badge/Claude_Code-plugin-orange.svg)
@@ -27,12 +27,12 @@ this C and the original machine code behave differently?**
 Every function ends with a [verdict](#what-the-verdicts-mean), so you know which parts of the output
 rest on a proof and which don't.
 
-![A Claude Code session. Asked to decompile the stripped binary ~/demo/target, Claude submits C for clamp that tests the high bound before the low one. DrDoom answers COUNTEREXAMPLE: it differs in the return value, with the three input values and a replay where the original returns 0xfffff7fd and the C returns 0xffff8000. Claude swaps the two tests and submits again. DrDoom answers PROVEN, attempt 2: certificate clamp.smt2, 200 of 200 random runs agree. Running z3 on clamp.smt2 prints unsat.](docs/images/plugin.gif)
+![A Claude Code session. Asked to decompile the stripped binary ~/demo/target, Claude submits C for clamp that tests the high bound before the low one. DrDoom answers COUNTEREXAMPLE: it differs in the return value, with the three input values and a replay where the original returns 0xfffff7fd and the C returns 0xffff8000. Claude swaps the two tests and submits again. DrDoom answers PROVEN, attempt 2: certificate clamp.smt2, 200 of 200 random runs agree. Running z3 on clamp.smt2 prints unsat.](https://raw.githubusercontent.com/NewYorkImperialist/drdoom/main/docs/images/plugin.gif)
 
 *The plugin, replayed from a real session: every DrDoom reply is its actual output, from `drdoom mcp`
-driven over stdio on a stripped build of [`examples/target.c`](examples/target.c). The request, Claude's
+driven over stdio on a stripped build of [`examples/target.c`](https://github.com/NewYorkImperialist/drdoom/blob/main/examples/target.c). The request, Claude's
 sentences and the C were written by hand in Claude's place, and the pauses are set for reading.
-Scripts: [`scripts/readme/`](scripts/readme/).*
+Scripts: [`scripts/readme/`](https://github.com/NewYorkImperialist/drdoom/blob/main/scripts/readme/).*
 
 ## Why
 
@@ -91,18 +91,18 @@ Sonnet 5.6 writing the C. Both benchmarks use stripped x86-64 binaries built wit
 
 ### It catches a planted backdoor
 
-[`examples/backdoor/`](examples/backdoor/) asks whether a binary matches its published source. One
+[`examples/backdoor/`](https://github.com/NewYorkImperialist/drdoom/blob/main/examples/backdoor/) asks whether a binary matches its published source. One
 build has a master password planted in it. The honest build is PROVEN; the other gets a
 COUNTEREXAMPLE, and the input DrDoom finds *is the password*, in about two seconds. 2,000 random test
 runs on the same build find nothing.
 
-![DrDoom comparing a login check's published source against two builds: the honest build is PROVEN, the backdoored builds (x86-64 and arm64) get a COUNTEREXAMPLE whose input is the planted master password, letmein!](docs/images/backdoor.gif)
+![DrDoom comparing a login check's published source against two builds: the honest build is PROVEN, the backdoored builds (x86-64 and arm64) get a COUNTEREXAMPLE whose input is the planted master password, letmein!](https://raw.githubusercontent.com/NewYorkImperialist/drdoom/main/docs/images/backdoor.gif)
 
-*A recording of [`examples/backdoor/demo.py`](examples/backdoor/demo.py), real output.*
+*A recording of [`examples/backdoor/demo.py`](https://github.com/NewYorkImperialist/drdoom/blob/main/examples/backdoor/demo.py), real output.*
 
 ### A real result
 
-`clamp` from [`examples/target.c`](examples/target.c), compiled for x86-64 with clang `-O2`, is 13 bytes
+`clamp` from [`examples/target.c`](https://github.com/NewYorkImperialist/drdoom/blob/main/examples/target.c), compiled for x86-64 with clang `-O2`, is 13 bytes
 of machine code:
 
 ```
@@ -114,7 +114,7 @@ cmovl  eax, esi
 ret
 ```
 
-DrDoom proved this C ([`examples/clamp/clamp.c`](examples/clamp/clamp.c)) equal to it on every input:
+DrDoom proved this C ([`examples/clamp/clamp.c`](https://github.com/NewYorkImperialist/drdoom/blob/main/examples/clamp/clamp.c)) equal to it on every input:
 
 ```c
 int clamp(int value, int low, int high)
@@ -133,7 +133,7 @@ int clamp(int value, int low, int high)
 ```
 
 With `<=` in place of the first `<`, the verdict is COUNTEREXAMPLE
-([`examples/clamp-counterexample/`](examples/clamp-counterexample/)): for value = 3, low = 3 and
+([`examples/clamp-counterexample/`](https://github.com/NewYorkImperialist/drdoom/blob/main/examples/clamp-counterexample/)): for value = 3, low = 3 and
 high = 0 the original returns 0 and the changed C returns 3, and replaying that input on both in the
 emulator shows the same difference (`"replay": ["return value: original 0x0, recovered 0x3"]`).
 
@@ -143,17 +143,17 @@ rebuild them without an API key; the verdicts and certificates come from DrDoom'
 ### More examples
 
 Each one asks a question and ends with a command that checks the answer using nothing but z3.
-Details: [`examples/README.md`](examples/README.md).
+Details: [`examples/README.md`](https://github.com/NewYorkImperialist/drdoom/blob/main/examples/README.md).
 
 | Example | The question | Verdict | Check |
 |---|---|---|---|
-| [`clamp`](examples/clamp/) (x86-64) | Is this C equal to `clamp`'s machine code? | PROVEN | `z3 examples/clamp/clamp.smt2` prints `unsat` |
-| [`header_sum`](examples/header_sum/) (arm64) | Is a weighted byte sum, computed in another order, equal? | PROVEN (assumes callers read no floating-point value from this function's vector result registers (v0-v3): its declared return type has no floating-point part (wrong if the original returns a float or double, which its callers read in d0)) | `z3 examples/header_sum/header_sum.smt2` prints `unsat` |
-| [`str_len`](examples/str_len/) (x86-64) | Is this strlen-like loop equal, for strings of up to 8 characters? | BOUNDED (K=8) | `z3 examples/str_len/str_len.smt2` prints `unsat` |
-| [`clamp-counterexample`](examples/clamp-counterexample/) (x86-64) | Does `<=` in place of `<` change anything? | COUNTEREXAMPLE | `z3 examples/clamp-counterexample/clamp.query.smt2` prints `sat` |
-| [`backdoor`](examples/backdoor/) (x86-64, arm64) | Does a binary match its published source? | PROVEN for the honest build; COUNTEREXAMPLE for the other, and the input is the password | `z3 examples/backdoor/shipped-x86_64/check_token.query.smt2` prints `sat` |
-| [`patchdiff`](examples/patchdiff/) (x86-64, arm64) | Did a security fix (cJSON 1.7.18, CVE-2024-31755) change these 4 functions? Each is 1.7.17's source against 1.7.18's machine code: three whose source didn't change, then `cJSON_SetValuestring`, where the counterexample's input is `valuestring = NULL`, the case the fix is about. | PROVEN, PROVEN, PROVEN; COUNTEREXAMPLE | `z3 examples/patchdiff/x86_64/cJSON_SetValuestring/cJSON_SetValuestring.query.smt2` prints `sat` |
-| [`deobf`](examples/deobf/) (x86-64) | Is a short, readable rewrite equal to a scrambled function? (We scrambled four functions by hand; a Claude run that was not given the source wrote the C.) | PROVEN for Claude's C; COUNTEREXAMPLE for a believable wrong rewrite of each, including one 2,000 random test runs miss | `z3 examples/deobf/add_or_magic-wrong-x86_64/add_or_magic.query.smt2` prints `sat` |
+| [`clamp`](https://github.com/NewYorkImperialist/drdoom/blob/main/examples/clamp/) (x86-64) | Is this C equal to `clamp`'s machine code? | PROVEN | `z3 examples/clamp/clamp.smt2` prints `unsat` |
+| [`header_sum`](https://github.com/NewYorkImperialist/drdoom/blob/main/examples/header_sum/) (arm64) | Is a weighted byte sum, computed in another order, equal? | PROVEN (assumes callers read no floating-point value from this function's vector result registers (v0-v3): its declared return type has no floating-point part (wrong if the original returns a float or double, which its callers read in d0)) | `z3 examples/header_sum/header_sum.smt2` prints `unsat` |
+| [`str_len`](https://github.com/NewYorkImperialist/drdoom/blob/main/examples/str_len/) (x86-64) | Is this strlen-like loop equal, for strings of up to 8 characters? | BOUNDED (K=8) | `z3 examples/str_len/str_len.smt2` prints `unsat` |
+| [`clamp-counterexample`](https://github.com/NewYorkImperialist/drdoom/blob/main/examples/clamp-counterexample/) (x86-64) | Does `<=` in place of `<` change anything? | COUNTEREXAMPLE | `z3 examples/clamp-counterexample/clamp.query.smt2` prints `sat` |
+| [`backdoor`](https://github.com/NewYorkImperialist/drdoom/blob/main/examples/backdoor/) (x86-64, arm64) | Does a binary match its published source? | PROVEN for the honest build; COUNTEREXAMPLE for the other, and the input is the password | `z3 examples/backdoor/shipped-x86_64/check_token.query.smt2` prints `sat` |
+| [`patchdiff`](https://github.com/NewYorkImperialist/drdoom/blob/main/examples/patchdiff/) (x86-64, arm64) | Did a security fix (cJSON 1.7.18, CVE-2024-31755) change these 4 functions? Each is 1.7.17's source against 1.7.18's machine code: three whose source didn't change, then `cJSON_SetValuestring`, where the counterexample's input is `valuestring = NULL`, the case the fix is about. | PROVEN, PROVEN, PROVEN; COUNTEREXAMPLE | `z3 examples/patchdiff/x86_64/cJSON_SetValuestring/cJSON_SetValuestring.query.smt2` prints `sat` |
+| [`deobf`](https://github.com/NewYorkImperialist/drdoom/blob/main/examples/deobf/) (x86-64) | Is a short, readable rewrite equal to a scrambled function? (We scrambled four functions by hand; a Claude run that was not given the source wrote the C.) | PROVEN for Claude's C; COUNTEREXAMPLE for a believable wrong rewrite of each, including one 2,000 random test runs miss | `z3 examples/deobf/add_or_magic-wrong-x86_64/add_or_magic.query.smt2` prints `sat` |
 
 ## Check a proof yourself in one minute, without Ghidra
 
@@ -170,11 +170,11 @@ uvx --from z3-solver z3 examples/clamp-counterexample/clamp.query.smt2  # sat: t
 
 `unsat` means that, under DrDoom's [stated assumptions](#what-a-proof-rests-on-trusted-base-and-assumptions), no input makes the
 recovered C and the original machine code behave differently. (That the question says this still
-rests on DrDoom's lifting; see [Certificates](docs/certificates.md).) For a deeper check,
-[`recheck/recheck.py`](recheck/) re-checks a whole certificate set with both z3 and cvc5, without
+rests on DrDoom's lifting; see [Certificates](https://github.com/NewYorkImperialist/drdoom/blob/main/docs/certificates.md).) For a deeper check,
+[`recheck/recheck.py`](https://github.com/NewYorkImperialist/drdoom/blob/main/recheck/) re-checks a whole certificate set with both z3 and cvc5, without
 importing DrDoom:
 
-![Re-checking the certificates from the session above: z3 prints unsat for clamp.smt2, 48 unsat for its 48 lemma blocks, and unsat for string_length.smt2; recheck.py checks every file of both sets with z3 and cvc5 and ends with 9 files ok, 0 failed, 2 skipped.](docs/images/recheck.svg)
+![Re-checking the certificates from the session above: z3 prints unsat for clamp.smt2, 48 unsat for its 48 lemma blocks, and unsat for string_length.smt2; recheck.py checks every file of both sets with z3 and cvc5 and ends with 9 files ok, 0 failed, 2 skipped.](https://raw.githubusercontent.com/NewYorkImperialist/drdoom/main/docs/images/recheck.svg)
 
 ## Get started
 
@@ -182,7 +182,7 @@ The Claude Code plugin is the main way in. It needs no API key: your own Claude 
 the C on your plan. Other MCP clients work too.
 
 **Prerequisites.** `drdoom setup` checks all of these and prints the install command for your system
-for anything missing (every package name per system: [Install](docs/install.md)):
+for anything missing (every package name per system: [Install](https://github.com/NewYorkImperialist/drdoom/blob/main/docs/install.md)):
 
 - **uv** (it fetches Python 3.12 itself)
 - **clang and lld**, and **`llvm-objdump` and `llvm-mc` from LLVM 21 or 23** (macOS:
@@ -192,7 +192,7 @@ for anything missing (every package name per system: [Install](docs/install.md))
 - **Java (a JDK) 21 or newer**, as your Ghidra needs (25 for Ghidra 12.2)
 - **Ghidra**: `drdoom setup` offers to download it
 
-![drdoom setup: the DRDOOM banner, then a check mark for each prerequisite (Python 3.12, clang, ld.lld, llvm-objdump and llvm-mc from LLVM 23, the macOS SDK, the Python modules, the MCP server, JDK 21, Ghidra 12.1.4, the compiler sandbox, disk space, z3), Claude credentials marked optional, and "All checks passed."](docs/images/setup.svg)
+![drdoom setup: the DRDOOM banner, then a check mark for each prerequisite (Python 3.12, clang, ld.lld, llvm-objdump and llvm-mc from LLVM 23, the macOS SDK, the Python modules, the MCP server, JDK 21, Ghidra 12.1.4, the compiler sandbox, disk space, z3), Claude credentials marked optional, and "All checks passed."](https://raw.githubusercontent.com/NewYorkImperialist/drdoom/main/docs/images/setup.svg)
 
 ### Install the Claude Code plugin
 
@@ -217,7 +217,7 @@ Results go to `./drdoom-out/<binary name>/`: the C, the certificates, `report.js
 
 **Your first binary.** DrDoom reads ELF and Mach-O binaries for x86-64 and arm64 (an x86-64 Mach-O
 loads as well; see [Supported targets](#supported-targets)).
-[`examples/target.c`](examples/target.c) holds thirteen small test functions (`clamp`, `abs_diff`, a
+[`examples/target.c`](https://github.com/NewYorkImperialist/drdoom/blob/main/examples/target.c) holds thirteen small test functions (`clamp`, `abs_diff`, a
 `switch`, three loops, ...). Build it in a clone of this repo:
 
 ```sh
@@ -240,7 +240,7 @@ verdict for each, word for word. `clamp.c` and its certificate `clamp.smt2` land
 `drdoom-out/target.dylib/`, where `uvx --from z3-solver z3 clamp.smt2` prints `unsat`. When every
 function is done, `drdoom_status` sums them up:
 
-![drdoom_status for the stripped target: 13 functions, proven 10, bounded 2, todo 1, with a table of entry, Ghidra name, size, status and recovered name (clamp PROVEN after two attempts, string_length BOUNDED K=8, hash_bytes BOUNDED K=4, one function still todo), the reminder that BOUNDED holds only up to its loop bound and TESTED and UNKNOWN are not proofs, and verdict tiles.](docs/images/status.svg)
+![drdoom_status for the stripped target: 13 functions, proven 10, bounded 2, todo 1, with a table of entry, Ghidra name, size, status and recovered name (clamp PROVEN after two attempts, string_length BOUNDED K=8, hash_bytes BOUNDED K=4, one function still todo), the reminder that BOUNDED holds only up to its loop bound and TESTED and UNKNOWN are not proofs, and verdict tiles.](https://raw.githubusercontent.com/NewYorkImperialist/drdoom/main/docs/images/status.svg)
 
 ### Other MCP clients, and the CLI
 
@@ -278,8 +278,8 @@ too. Scratch registers, the function's own frame, instruction order and register
 differ. A function that calls itself directly can be PROVEN for any depth, by an induction rule whose
 side conditions are checked for each proof.
 
-Every verdict, label and plugin status in full: [Verdicts](docs/verdicts.md). Every observable, register by register:
-[What "equivalent" means](docs/equivalence.md).
+Every verdict, label and plugin status in full: [Verdicts](https://github.com/NewYorkImperialist/drdoom/blob/main/docs/verdicts.md). Every observable, register by register:
+[What "equivalent" means](https://github.com/NewYorkImperialist/drdoom/blob/main/docs/equivalence.md).
 
 ## What a proof rests on (trusted base and assumptions)
 
@@ -300,8 +300,8 @@ A PROVEN verdict is only as good as what it takes as given:
 **Claude and Ghidra's decompiler are not trusted.** The prover compares the recompiled C with the
 original machine code itself, so anything they get wrong is caught as a COUNTEREXAMPLE and goes back to Claude to fix. Names, comments and types shown next to a verdict are not part of the proof.
 
-One page on what a verdict guarantees and what it doesn't: [Trust](docs/trust.md). Every assumption
-in full, and every case that is not supported: [Trusted base and assumptions](docs/trusted-base.md).
+One page on what a verdict guarantees and what it doesn't: [Trust](https://github.com/NewYorkImperialist/drdoom/blob/main/docs/trust.md). Every assumption
+in full, and every case that is not supported: [Trusted base and assumptions](https://github.com/NewYorkImperialist/drdoom/blob/main/docs/trusted-base.md).
 
 ## Scope
 
@@ -320,14 +320,14 @@ For a universal (fat) Mach-O, DrDoom reads the first slice.
   machine is.
 - **Proofs where proofs are sound.** Code that would break one of the proof's assumptions, such as
   floating-point SIMD, `long double` or x87 code, is checked by random testing instead and labelled
-  TESTED ([the list](docs/trusted-base.md#what-is-not-supported)).
+  TESTED ([the list](https://github.com/NewYorkImperialist/drdoom/blob/main/docs/trusted-base.md#what-is-not-supported)).
 - **Loops** are proven up to a stated bound (BOUNDED), or for every input when they always end
   within it. Functions that call themselves can be proven for any depth.
 - **Memory** is modelled as always mapped: the proof compares what both versions compute and
   write, not where they would crash.
 
-Exactly what a verdict covers: [Trust](docs/trust.md), [Trusted base and assumptions](docs/trusted-base.md)
-and [Known gaps](docs/known-gaps.md).
+Exactly what a verdict covers: [Trust](https://github.com/NewYorkImperialist/drdoom/blob/main/docs/trust.md), [Trusted base and assumptions](https://github.com/NewYorkImperialist/drdoom/blob/main/docs/trusted-base.md)
+and [Known gaps](https://github.com/NewYorkImperialist/drdoom/blob/main/docs/known-gaps.md).
 
 ## Security
 
@@ -346,7 +346,7 @@ DrDoom reads untrusted binaries and compiles C written by a language model. In s
   download can't mark functions as proven (saved progress is signed with a key in `~/.drdoom`).
 
 Everything in full (how the sandbox is tested, the checks on the C, limits, cost):
-[Security](docs/security.md). To report a vulnerability, see [SECURITY.md](SECURITY.md).
+[Security](https://github.com/NewYorkImperialist/drdoom/blob/main/docs/security.md). To report a vulnerability, see [SECURITY.md](https://github.com/NewYorkImperialist/drdoom/blob/main/SECURITY.md).
 
 ### Sandbox
 
@@ -386,16 +386,16 @@ mention this switch; its setup errors point only at the Sandbox section above.
 
 | Guide | Use it for |
 |---|---|
-| [Install](docs/install.md) | Every prerequisite per system, the plugin's first run, other MCP clients, where DrDoom looks for Ghidra |
-| [How it works](docs/how-it-works.md) | Why DrDoom checks its output, the architecture, the steps from lifting to repair |
-| [Verdicts](docs/verdicts.md) | Every verdict and label in full, the plugin's statuses, how BOUNDED works, recursive functions |
-| [Trust](docs/trust.md) | What a PROVEN verdict guarantees and doesn't, what is trusted, how it was tested |
-| [Trusted base and assumptions](docs/trusted-base.md) | Every assumption in full, what is not supported |
-| [Known gaps](docs/known-gaps.md) | The ways PROVEN can still be wrong that are known and open |
-| [What "equivalent" means](docs/equivalence.md) | Every observable compared, register by register |
-| [Certificates](docs/certificates.md) | The certificate files, re-checking them, normalisation and its lemmas |
-| [Security](docs/security.md) | The sandbox in detail, checks on the C, saved progress, limits, cost |
-| [Contributing](CONTRIBUTING.md) | Running the tests, CI and shards, the stack |
+| [Install](https://github.com/NewYorkImperialist/drdoom/blob/main/docs/install.md) | Every prerequisite per system, the plugin's first run, other MCP clients, where DrDoom looks for Ghidra |
+| [How it works](https://github.com/NewYorkImperialist/drdoom/blob/main/docs/how-it-works.md) | Why DrDoom checks its output, the architecture, the steps from lifting to repair |
+| [Verdicts](https://github.com/NewYorkImperialist/drdoom/blob/main/docs/verdicts.md) | Every verdict and label in full, the plugin's statuses, how BOUNDED works, recursive functions |
+| [Trust](https://github.com/NewYorkImperialist/drdoom/blob/main/docs/trust.md) | What a PROVEN verdict guarantees and doesn't, what is trusted, how it was tested |
+| [Trusted base and assumptions](https://github.com/NewYorkImperialist/drdoom/blob/main/docs/trusted-base.md) | Every assumption in full, what is not supported |
+| [Known gaps](https://github.com/NewYorkImperialist/drdoom/blob/main/docs/known-gaps.md) | The ways PROVEN can still be wrong that are known and open |
+| [What "equivalent" means](https://github.com/NewYorkImperialist/drdoom/blob/main/docs/equivalence.md) | Every observable compared, register by register |
+| [Certificates](https://github.com/NewYorkImperialist/drdoom/blob/main/docs/certificates.md) | The certificate files, re-checking them, normalisation and its lemmas |
+| [Security](https://github.com/NewYorkImperialist/drdoom/blob/main/docs/security.md) | The sandbox in detail, checks on the C, saved progress, limits, cost |
+| [Contributing](https://github.com/NewYorkImperialist/drdoom/blob/main/CONTRIBUTING.md) | Running the tests, CI and shards, the stack |
 
 ## Related work
 
@@ -409,15 +409,15 @@ mention this switch; its setup errors point only at the Sandbox section above.
 ## Contributing
 
 Issues and pull requests are welcome. How to run the tests, how CI runs them, and what DrDoom is built
-with: [CONTRIBUTING.md](CONTRIBUTING.md).
+with: [CONTRIBUTING.md](https://github.com/NewYorkImperialist/drdoom/blob/main/CONTRIBUTING.md).
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache License 2.0. See [LICENSE](https://github.com/NewYorkImperialist/drdoom/blob/main/LICENSE) and [NOTICE](https://github.com/NewYorkImperialist/drdoom/blob/main/NOTICE).
 
 ---
 
 <p align="center">
-  <img src="./assets/logo.png" width="160" alt="DrDoom"> <br />
+  <img src="https://raw.githubusercontent.com/NewYorkImperialist/drdoom/main/assets/logo.png" width="160" alt="DrDoom"> <br />
   <b>DrDoom</b>: The world's first formally verifying agentic reverse engineer.
 </p>
