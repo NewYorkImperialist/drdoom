@@ -625,7 +625,9 @@ def _execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scen
         mu.mem_map(page, PAGE)
         mapped.add(page)
         if fill:
-            mu.mem_write(page, bytes(sc.mem(page + i) & 0xFF for i in range(PAGE)))
+            whole = getattr(sc.mem, "page", None)       # the random scenarios' fast fill (_sampled_mem)
+            mu.mem_write(page, whole(page) if whole is not None
+                         else bytes(sc.mem(page + i) & 0xFF for i in range(PAGE)))
 
     for addr, data in segments:                  # the binary image (code + data) is mapped as-is
         lo, hi = addr & ~(PAGE - 1), (addr + len(data) + PAGE - 1) & ~(PAGE - 1)
@@ -3001,6 +3003,17 @@ def _sampled_mem(seed: int, fill: list[bytes | None]) -> Callable[[int], int]:
         if len(fill) > 1:           # Sampler.small
             return _small_block(seed, addr >> 6)[addr & 63]
         return _filled_block(seed, addr >> 6, word)[addr & 63]
+
+    def page(at: int) -> bytes:
+        """The PAGE bytes from `at` (PAGE-aligned), equal to f on each of them, built 64 at a time: filling a page
+        byte by byte through f was most of the cost of a run that maps thousands of pages."""
+        word, b0 = fill[0], at >> 6
+        if word is None:
+            return b"".join(_mem_block(seed, b0 + j) for j in range(PAGE >> 6))
+        if len(fill) > 1:           # Sampler.small
+            return b"".join(_small_block(seed, b0 + j) for j in range(PAGE >> 6))
+        return b"".join(_filled_block(seed, b0 + j, word) for j in range(PAGE >> 6))
+    f.page = page                   # type: ignore[attr-defined]
     return f
 
 
@@ -3336,6 +3349,14 @@ def random_scenario(arch: Arch, rng: random.Random, ncalls: int = 4, small: bool
 
         def mem(addr: int, _b=base, _ret=ret, _sp=sp0) -> int:  # type: ignore[no-redef]
             return _ret[addr - _sp] if _sp <= addr < _sp + 8 else _b(addr)
+
+        def page(at: int, _b=base, _ret=ret, _sp=sp0) -> bytes:
+            d = bytearray(_b.page(at))
+            for i in range(8):
+                if at <= _sp + i < at + PAGE:
+                    d[_sp + i - at] = _ret[i]
+            return bytes(d)
+        mem.page = page                           # type: ignore[attr-defined]
     vregs = {n: float_value(rng) for n in range(16)}     # arguments in 0-7; arm64 d8-d15 are callee-saved
     sc = Scenario(regs, mem, [], frame_seed=seed ^ 0xF4A3, call_seed=seed ^ 0xCA11,
                   call_mem_seed=seed ^ 0xC0DE, call_mem_small=small, vregs=vregs, sampler=sampler)
