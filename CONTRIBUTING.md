@@ -67,3 +67,14 @@ docstring says what the bug was.
 - **Binary parsing**: [LIEF](https://lief.re/)
 - **Toolchain**: [clang and lld](https://llvm.org/)
 - **LLM**: [Anthropic SDK](https://github.com/anthropics/anthropic-sdk-python) with Claude
+
+## Releasing
+
+Publishing a GitHub release uploads the package to PyPI automatically
+([`.github/workflows/publish.yml`](.github/workflows/publish.yml), PyPI trusted publishing, so no token):
+
+1. Raise `version` in `pyproject.toml` (PyPI never takes the same version twice), commit and push to main.
+2. Create a release whose tag is `v` plus that version, for example
+   `gh release create v0.0.2 --target main --title "DrDoom 0.0.2" --notes "..."`.
+3. The workflow checks that the tag matches the version, builds the wheel and sdist, installs the wheel and
+   runs it, then uploads both. Only tags starting with `v` may publish (the `pypi` environment's rule).
