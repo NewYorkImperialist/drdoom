@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./assets/card-16x9.png" alt="DrDoom: The Verified Agentic Decompiler. The world's first formally verifying agentic reverse engineer." width="100%">
+<img src="./assets/banner.png" alt="DrDoom: The Verified Agentic Decompiler. The world's first formally verifying agentic reverse engineer." width="100%">
 
 **LLM-written C, mathematically proven to match the machine code.**
 
