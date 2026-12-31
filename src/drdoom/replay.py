@@ -32,6 +32,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import hashlib
+import os
 import random
 import re
 import struct
@@ -535,8 +536,284 @@ def _merge(ranges) -> list[tuple[int, int]]:
     return [(lo, hi) for lo, hi in out]
 
 
+# Which engine execute() runs on (DRDOOM_REPLAY_ENGINE):
+#   "old"   every page a run touches is a Unicorn region of its own. Mapping and unmapping one costs time in
+#           proportion to how many there are, so a run's memory costs the square of its pages;
+#   "vtlb"  Unicorn's virtual TLB serves the pages from one mapped pool (_VtlbUc), at a flat cost per page. A run
+#           that meets anything _VtlbUc does not reproduce exactly is thrown away and run again on "old";
+#   "auto"  "old", and a run that maps more than VTLB_AFTER_PAGES pages is thrown away and run again as "vtlb":
+#           the runs that are cheap anyway never depend on the second engine.
+# The two give the same Run (tests/test_replay_engine_same.py).
+ENGINE = os.environ.get("DRDOOM_REPLAY_ENGINE", "auto")
+VTLB_AFTER_PAGES = 128
+# Pages of the pool past the ones known at the start and MAX_RUN_PAGES: frame and below-sp pages, which are not
+# counted against the cap. A run that needs more goes to "old".
+_POOL_SPARE = 256
+_UNMAPPED_ACCESS = {uc.UC_MEM_READ: uc.UC_MEM_READ_UNMAPPED, uc.UC_MEM_WRITE: uc.UC_MEM_WRITE_UNMAPPED}
+
+
+class _Rerun(Exception):
+    """Throw this run away and run it again on the engine named."""
+
+    def __init__(self, engine: str):
+        super().__init__(engine)
+        self.engine = engine
+
+
+class _VtlbUc:
+    """The part of uc.Uc that _execute uses, over Unicorn's virtual TLB: a "mapped" page is a page of one pool
+    (physical memory) and an entry in a table. Callers see virtual addresses everywhere, as on an emulator with
+    a region per page: Unicorn gives its memory hooks, mem_read and mem_write physical ones in this mode, and
+    cuts no x86 address to 52 bits, so both are done here.
+
+    The first touch of a page asks the unmapped-memory hook, as the old engine does, but the TLB names only the
+    page, and a refusal reaches no hook (a CPU exception). So an access that would be refused (`deny`) is
+    refused here, then found by running its instruction once more with the page given and no hook called, the CPU
+    state put back, and the hooks then called in the old order: the write hooks (for a store), the unmapped hook.
+    An access crossing into a new page is mapped as the old engine does it (_watch). Everything else that is not
+    the plain case raises _Rerun("old"): a fetch from a page not mapped, a new page holding read-only bytes (the
+    old engine stops a store there before mapping it), the top page on arm64, and any Unicorn error of the
+    run."""
+
+    def __init__(self, mu, x86: bool, pool_pages: int):
+        self.mu = mu
+        self.x86 = x86
+        self.pc_id = X86.UC_X86_REG_RIP if x86 else A64.UC_ARM64_REG_PC
+        self.until: int | None = None           # where the current emu_start stops
+        self.reg_read, self.reg_write = mu.reg_read, mu.reg_write
+        self.stopped = False                    # emu_stop was called since emu_start
+        self.watched = 0                        # the access kinds whose first hook runs _watch (hook_add)
+        mu.ctl_set_tlb_mode(uc.UC_TLB_VIRTUAL)
+        self.pool = pool_pages
+        mu.mem_map(0, pool_pages * PAGE)
+        self.pages: dict[int, int] = {}         # virtual page number -> pool page number
+        self.rev: list[int] = []                # pool page number -> virtual page number
+        self.deny: Callable[[int], bool] | None = None    # deny(page address): the unmapped hook would refuse it
+        self.readonly: tuple = ()
+        self.unmapped = None
+        self.writes: list = []                  # the write hooks, in the order they were added
+        self.denied: tuple[int, int] | None = None        # (page address, access) just refused
+        self.probe: int | None = None           # the pool page a refused instruction is being run on
+        self.found: tuple | None = None         # (access, address, size, value) of its access there
+        self.quiet = False                      # no hook of the caller's runs
+        self.rerun = False
+        self.last_new: int | None = None        # the page first touched and not yet accessed
+        self.raised: int | None = None          # errno of the UcError a caller's memory hook raised
+        mu.hook_add(uc.UC_HOOK_TLB_FILL, self._fill)
+
+    def emu_stop(self) -> None:
+        self.stopped = True
+        self.mu.emu_stop()
+
+    def _again(self) -> None:
+        self.rerun = self.quiet = True
+        self.mu.emu_stop()
+
+    def _fill(self, mu, vaddr, access, entry, user) -> bool:
+        try:
+            a = vaddr & MASK52 if self.x86 else vaddr
+            vp = a >> 12
+            top = vp == (X86_TOP_ALIAS if self.x86 else TOP_PAGE) >> 12
+            if top and (not self.x86 or (vp in self.pages and self.probe is None)):
+                self._again()
+                return False
+            pp = self.pages.get(vp)
+            if pp is None:
+                if self.quiet:
+                    return False
+                if access == uc.UC_MEM_FETCH:
+                    # QEMU also looks up pages it reads no code from: the page of the address the run stops at
+                    # and page 0 (more once the run is there), where the old engine does nothing. Give those the
+                    # spare page, for fetching only, and map nothing: a load or store there then raises, and an
+                    # instruction really run there is caught by the code hook (hook_add). Either goes to the old
+                    # engine, as does a fetch from any other page that isn't mapped (refused: it raises).
+                    if vp not in (self.until >> 12, 0) and self.reg_read(self.pc_id) != self.until:
+                        return False
+                    entry.paddr = (self.pool - 1) * PAGE + (a & (PAGE - 1))
+                    entry.perms = uc.UC_PROT_EXEC
+                    return True
+                if self.stopped:                # not known what the old engine maps after a stop
+                    self._again()
+                    return False
+                page = vp << 12
+                if top or self.deny(page):
+                    self.denied = (page, access)
+                    self.quiet = True
+                    return False
+                if not self._admit(vp, access):
+                    return False
+                pp = self.pages[vp]
+                self.last_new = vp
+            entry.paddr = pp * PAGE + (a & (PAGE - 1))
+            entry.perms = uc.UC_PROT_ALL
+            return True
+        except _Rerun:
+            self._again()
+            return False
+
+    def _admit(self, vp: int, access: int) -> bool:
+        """The unmapped hook on a new page that `deny` lets through."""
+        page = vp << 12
+        if any(lo < page + PAGE and page < hi for lo, hi in self.readonly) \
+                or not self.unmapped(self, _UNMAPPED_ACCESS[access], page, 1, 0, None):
+            self._again()
+            return False
+        return True
+
+    def _virtual(self, paddr: int) -> int:
+        return (self.rev[paddr >> 12] << 12) | (paddr & (PAGE - 1))
+
+    def _watch(self, access: int, paddr: int, size: int, value: int) -> None:
+        """Before the caller's first hook of each kind, in the same Unicorn hook: a hook of our own ahead of
+        them would change which run, since Unicorn calls no further hook of an access once one has stopped."""
+        if paddr >> 12 >= len(self.rev):        # not an address in the pool: not translated by us
+            self._again()
+            return
+        address = self._virtual(paddr)
+        first, last = address >> 12, (address + size - 1) >> 12
+        if self.probe is not None:
+            if self.found is None and paddr >> 12 == self.probe:
+                if first != last:
+                    self._again()
+                self.found = (access, address, size, value)
+                self.emu_stop()
+            elif self.found is not None and access == uc.UC_MEM_WRITE:
+                # The old engine goes on with a refused instruction's later stores (maskmovdqu, a byte at a
+                # time), and its write hook records them.
+                self._again()
+        elif not self.quiet:
+            # An access crossing into a new page. The old engine gives the unmapped hook both pages at once when
+            # the first is new too, and calls a store's write hooks before mapping the second: map it here. For a
+            # load from a page it had into a new one, it calls the read hooks first, with the second page not
+            # mapped (on_read then fails to seed a byte there, and the run restarts the instruction): leave it.
+            if first != last and last not in self.pages:
+                if self.stopped or (self.x86 and last >= X86_TOP_ALIAS >> 12) or self.deny(last << 12):
+                    self._again()
+                elif first == self.last_new or access == uc.UC_MEM_WRITE:
+                    self._admit(last, access)
+            self.last_new = None
+
+    def _add(self, vp: int) -> int:
+        if len(self.rev) >= self.pool - 1:      # the last pool page is kept for a probe
+            raise _Rerun("old")
+        pp = self.pages[vp] = len(self.rev)
+        self.rev.append(vp)
+        return pp
+
+    def mem_map(self, address: int, size: int) -> None:
+        for vp in range(address >> 12, (address + size) >> 12):
+            self._add(vp)
+
+    def _spans(self, address: int, size: int, error: int) -> list[tuple[int, int]]:
+        """[(physical address, length)] of the virtual range, or Unicorn's error when part of it isn't mapped."""
+        out = []
+        while size > 0:
+            pp = self.pages.get(address >> 12)
+            if pp is None:
+                raise uc.UcError(error)
+            n = min(size, PAGE - (address & (PAGE - 1)))
+            out.append((pp * PAGE + (address & (PAGE - 1)), n))
+            address += n
+            size -= n
+        return out
+
+    def mem_read(self, address: int, size: int) -> bytearray:
+        out = bytearray()
+        for pa, n in self._spans(address, size, uc.UC_ERR_READ_UNMAPPED):
+            out += self.mu.mem_read(pa, n)
+        return out
+
+    def mem_write(self, address: int, data: bytes) -> None:
+        done = 0
+        for pa, n in self._spans(address, len(data), uc.UC_ERR_WRITE_UNMAPPED):
+            self.mu.mem_write(pa, data[done:done + n])
+            done += n
+
+    def hook_add(self, htype: int, callback, user_data=None, begin: int = 1, end: int = 0, aux1: int = 0,
+                 aux2: int = 0) -> None:
+        if htype == uc.UC_HOOK_MEM_UNMAPPED:
+            self.unmapped = callback
+            return
+        if htype in (uc.UC_HOOK_MEM_READ, uc.UC_HOOK_MEM_WRITE):
+            if htype == uc.UC_HOOK_MEM_WRITE:
+                self.writes.append(callback)
+            first = not self.watched & htype
+            self.watched |= htype
+
+            def trampoline(mu, access, paddr, size, value, user):
+                if first:
+                    self._watch(access, paddr, size, value)
+                if not self.quiet:
+                    try:
+                        callback(self, access, self._virtual(paddr), size, value, user)
+                    except uc.UcError as e:
+                        self.raised = e.errno
+                        raise
+        elif htype in (uc.UC_HOOK_CODE, uc.UC_HOOK_BLOCK):
+            def trampoline(mu, address, size, user):
+                if not self.quiet:
+                    a = address & MASK52 if self.x86 else address
+                    if a >> 12 not in self.pages and address != self.until:
+                        self._again()           # running from a page that was never mapped (_fill)
+                        return
+                    callback(self, address, size, user)
+        else:                                   # UC_HOOK_INTR (intno), UC_HOOK_INSN (no argument)
+            def trampoline(mu, *args):
+                if not self.quiet:
+                    callback(self, *args)
+        self.mu.hook_add(htype, trampoline, user_data, begin, end, aux1, aux2)
+
+    def emu_start(self, begin: int, until: int, count: int = 0) -> None:
+        self.until = until
+        self.raised = None
+        self.stopped = False
+        for kind in (uc.UC_HOOK_MEM_READ, uc.UC_HOOK_MEM_WRITE):
+            if not self.watched & kind:         # the caller has no hook of this kind: one that only watches
+                self.hook_add(kind, lambda *args: None)
+        raised = False
+        try:
+            self.mu.emu_start(begin, until, count=count)
+        except uc.UcError as e:
+            raised = True
+            if self.denied is None:
+                if self.rerun or e.errno != self.raised:
+                    raise _Rerun("old")
+                raise                           # a hook's own error, which _execute handles as on "old"
+        if self.rerun or (self.denied is not None and not raised):
+            raise _Rerun("old")                 # (a refusal that stopped nothing left the hooks off)
+        if self.denied is not None:
+            self._refused()
+
+    def _refused(self) -> None:
+        page, access = self.denied
+        pp = self.pool - 1
+        self.pages[page >> 12] = pp
+        self.rev += [0] * (pp - len(self.rev)) + [page >> 12]
+        context = self.mu.context_save()
+        self.probe = pp
+        try:
+            self.mu.emu_start(self.reg_read(self.pc_id), 0, count=1)
+        except uc.UcError:
+            pass
+        self.mu.context_restore(context)
+        self.probe = None
+        del self.pages[page >> 12]
+        if self.rerun or self.found is None:
+            raise _Rerun("old")
+        access, address, size, value = self.found
+        self.quiet = False
+        store = access == uc.UC_MEM_WRITE
+        if store:
+            for hook in self.writes:
+                hook(self, access, address, size, value, None)
+        if self.unmapped(self, _UNMAPPED_ACCESS[access], address, size, value, None):
+            raise _Rerun("old")
+        raise uc.UcError(uc.UC_ERR_WRITE_UNMAPPED if store else uc.UC_ERR_READ_UNMAPPED)
+
+
 def execute(*args, **kw) -> Run:
-    """_execute (which says what the arguments mean), then the emulator's memory unmapped.
+    """_execute (which says what the arguments mean) on the engine ENGINE names, then the emulator's memory
+    unmapped.
 
     The emulator is in reference cycles (its hooks are closures over it, and the binding's callback thunks hold
     those), so it is freed only when Python's cycle collector next runs, and its pages stay mapped until then. A
@@ -545,16 +822,20 @@ def execute(*args, **kw) -> Run:
     benchmark, h3_st_free_header: "check_candidate crashed"). Unmapping at the end of each run keeps the count
     low; it costs what freeing the emulator would anyway.
     """
-    made: list = []
-    try:
-        return _execute(*args, _made=made, **kw)
-    finally:
-        for mu in made:
-            for lo, hi, _ in list(mu.mem_regions()):
-                try:
-                    mu.mem_unmap(lo, hi - lo + 1)
-                except uc.UcError:
-                    pass
+    engine = ENGINE
+    while True:
+        made: list = []
+        try:
+            return _execute(*args, _made=made, _engine=engine, **kw)
+        except _Rerun as again:     # a run is a function of its arguments, so running it again changes nothing
+            engine = again.engine
+        finally:
+            for mu in made:
+                for lo, hi, _ in list(mu.mem_regions()):
+                    try:
+                        mu.mem_unmap(lo, hi - lo + 1)
+                    except uc.UcError:
+                        pass
 
 
 def _execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scenario,
@@ -566,7 +847,7 @@ def _execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scen
             refused: Callable[..., str | None] | None = None, stack_layout: str = SLOTS,
             stack_need: dict[int, tuple[int, ...]] | None = None,
             format_reads: Callable[[int, list[int], Signature], int | None] | None = None,
-            _made: list | None = None) -> Run:
+            _made: list | None = None, _engine: str = "old") -> Run:
     """Run one function on a scenario.
 
     format_reads(address, argument registers, signature): for a call to a variadic callee, how many integer
@@ -616,6 +897,9 @@ def _execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scen
         mu = uc.Uc(uc.UC_ARCH_X86, uc.UC_MODE_64)
     if _made is not None:
         _made.append(mu)
+    if _engine == "vtlb":
+        known = sum(((a + len(d) + PAGE - 1) >> 12) - (a >> 12) for a, d in segments) + len(sc.overrides)
+        mu = _VtlbUc(mu, arch.name != "aarch64", known + MAX_RUN_PAGES + _POOL_SPARE)
     ids = _reg_ids(arch)
     mapped: set[int] = set()
 
@@ -740,6 +1024,7 @@ def _execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scen
     top_pending: set[int] = set()
     clock = checkbudget.current()
     demand_pages = [0]                          # pages on_unmapped has mapped (MAX_RUN_PAGES)
+    switch = [False]                            # "auto": this run goes over to "vtlb" (VTLB_AFTER_PAGES)
 
     def on_unmapped(mu_, access, address, size, value, user):
         # An access may wrap around the top of the address space: its last byte is then on page 0.
@@ -777,6 +1062,10 @@ def _execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scen
                                "may map (the emulator's time per page grows with the pages mapped)")
             mu_.emu_stop()
             return False
+        if _engine == "auto" and demand_pages[0] + fresh > VTLB_AFTER_PAGES:
+            switch[0] = True                    # raised after emu_start: the binding drops one raised here
+            mu_.emu_stop()
+            return False
         demand_pages[0] += fresh
         run.demand_pages = demand_pages[0]
         try:
@@ -789,6 +1078,10 @@ def _execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scen
             return False
 
     mu.hook_add(uc.UC_HOOK_MEM_UNMAPPED, ours(on_unmapped))
+    if _engine == "vtlb":
+        mu.readonly = tuple(readonly)
+        mu.deny = lambda page: page not in mapped and (clock.whole_expired()
+                                                       or demand_pages[0] + 1 > MAX_RUN_PAGES)
 
     # x86: the hooks see only the 52-bit cut of an address (Unicorn's CPU runs without paging). A full address
     # at or above 2^52 is fine on its own: the cut is then its stand-in, used consistently by this run. It
@@ -1584,6 +1877,8 @@ def _execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scen
                 mu.emu_start(start, ret_target, count=max_insns if steps_left[0] is None else max(steps_left[0], 1))
             finally:
                 clock.emulator = None
+                if switch[0]:
+                    raise _Rerun("vtlb")
             if clock.whole_expired() and mu.reg_read(pc_id) != ret_target and run.error is None \
                     and not run.noreturn:
                 limit(LIMIT_BUDGET, "the check's time budget ran out during this run")
