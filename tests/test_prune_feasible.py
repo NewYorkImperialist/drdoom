@@ -266,3 +266,15 @@ def test_an_edited_block_with_the_old_rewritten_form_is_refused(sample, tmp_path
     pruned, lemmas = _block(sample, PRUNED, "feasible.pruned"), (sample / LEMMAS).read_text()
     assert not recheck.link_check(_block(sample, BLOCKS, "feasible"), pruned, lemmas, section)
     assert recheck.link_check(_block(d, BLOCKS, "feasible"), pruned, lemmas, section)
+
+
+def test_a_lemma_with_a_named_term_is_refused():
+    """A solver reads (! false :named q) as defining q, and answers unsat; the link check would read q as the
+    query's own symbol and conclude it is false. Lemma blocks may not annotate."""
+    lemmas = ("; drdoom normalisation lemmas for x\n; 1 lemmas.\n(set-logic ALL)\n; lemma: forged\n(push 1)\n"
+              "(assert (not (= (! false :named q) q)))\n(check-sat)\n(pop 1)\n")
+    query = "(declare-fun q () Bool)\n(assert %s)\n(check-sat)\n"
+    assert any("annotation" in p for p in recheck.split_blocks(lemmas, "lemmas")[2])
+    why = recheck.link_check(query % "true", query % "(not q)", lemmas, "; instance: forged\n(assert true)\n",
+                             _opts().z3)
+    assert "annotation" in why, why

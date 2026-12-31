@@ -430,6 +430,10 @@ def split_blocks(text: str, kind: str) -> tuple[str, list[tuple[str, str]], list
                             "(needs exactly one, at the end)")
         if "assert" not in bheads:
             problems.append(f"block {name!r}: no assertion")
+        if kind == "lemmas" and any("!" in sexp_tokens(f) for _, f in body):
+            # (! t :named n) gives n the value t for a solver; the link check reads n as any symbol. A block a
+            # solver answers unsat that way would let the link conclude what does not follow.
+            problems.append(f"block {name!r}: an annotation (! ...), which a lemma may not have")
         blocks.append((name, "\n".join(f for _, f in body)))
         spans.append(m.span())
     # Everything outside the prelude and the blocks must be comments: no command may hide between blocks.
