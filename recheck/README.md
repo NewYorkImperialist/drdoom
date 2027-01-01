@@ -239,7 +239,11 @@ top-level README):
   `check-sat-assuming`, `define-fun`, a command written `( assert ...)`, a string literal) is a failure,
   and is left out of what the solver runs. The link queries are built from the same parsed commands. An
   answer counts only if it is the solver's whole output, one line per `(check-sat)`: any other output is
-  a failure.
+  a failure. **Labels** are accepted only as DrDoom writes them: `(assert (! TERM :named assume_...))`
+  at the top of a command, with no annotation inside `TERM`, each label once per script that a solver
+  runs and never mentioned anywhere else; a link or lemma file may not mention a label of the queries.
+  A solver reads a label as a name for its term, the link check as a free name, so any other use could
+  mean one thing to the solvers and another to the link.
 - `<name>.original.smt2`: solved only with `--originals`. Its header (bound, ASSUMES lines, and the
   `; never returns (A12)` and `(A18)` lines) must match the certificate's. It must exist whenever the
   certificate's header says the query was normalised.
@@ -265,7 +269,9 @@ report doesn't mention are listed as notes and checked on their own.
 
 **A folder with `verdict.json`** (the `examples/` layout): the answer each file should give comes
 from its `files` entry (`sat` for the counterexample query), and the verdict and bound are checked
-against the certificate header the same way.
+against the certificate header the same way. Those answers must fit the verdict: a PROVEN or BOUNDED
+verdict may list no file as `sat` but the assumptions, a COUNTEREXAMPLE verdict needs its query
+listed as `sat`, and any other verdict is a failure.
 
 **Not readable by cvc5.** Some queries use z3-only extensions (for floating point,
 `fp.to_ieee_bv`). cvc5 refuses to parse those. That is listed separately and is not a failure, as

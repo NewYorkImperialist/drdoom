@@ -1351,15 +1351,27 @@ def scripts_for(text: str, kind: str, res: FileResult) -> list[tuple[str, str]]:
     if kind in BLOCK_PATTERNS:
         prelude, blocks, problems = split_blocks(text, kind)
         res.problems += problems
+        for name, body in blocks:                   # each block is one solver script: prelude + its body
+            res.problems += [f"block {name!r}: {p}" for p in labels_in(prelude + "\n" + body)]
         return [(name, prelude + "\n" + body + "\n") for name, body in blocks]
     # A whole query (certificate, original, assumptions): run only the commands vet_forms lets through.
     forms, problems = vet_forms(text, QUERY_COMMANDS, "the query")
     res.problems += problems
+    res.problems += labels_in("\n".join(f for _, f in forms))
     heads = [h for h, _ in forms]
     if heads.count("check-sat") != 1 or heads[-1:] != ["check-sat"]:
         res.problems.append(f"{heads.count('check-sat')} (check-sat) commands, or not last (needs exactly one, at "
                             "the end)")
     return [("query", "\n".join(f for _, f in forms) + "\n")]
+
+
+def labels_in(text: str) -> list[str]:
+    """[what is wrong with the labels of text, the commands of one script that solvers run] (label_problem)."""
+    try:
+        _, problem = label_problem(parse_sexps(text))
+    except (ValueError, RecursionError) as e:
+        return [f"could not read the file's labels: {e}"]
+    return [problem] if problem else []
 
 
 def either_check(run, scripts: list[tuple[str, str]], others: dict[str, str]) -> tuple[Check, Check]:
@@ -2536,6 +2548,18 @@ def check_verdict_json(vj: Path, opts: Options) -> tuple[list[FileResult], list[
     for n in expect:
         if not (folder / n).is_file():
             mism.append(f"{vj}: lists {n}, which is missing")
+    # The answers verdict.json lists must be the ones its verdict needs: a PROVEN or BOUNDED claim rests on
+    # unsat answers (the assumption file, checked sat, is not read from here), a counterexample on a sat
+    # main query. Otherwise "sat" beside a certified verdict would pass the set (soundness review 11).
+    v = doc.get("verdict")
+    for n, e in expect.items():
+        main = not n.endswith(COMPANIONS)
+        if v in CERTIFIED and e == "sat" and not n.endswith(".assumptions.smt2"):
+            mism.append(f"{vj}: says {v} but lists {n} as sat")
+        elif v == "COUNTEREXAMPLE" and main and e != "sat":
+            mism.append(f"{vj}: says COUNTEREXAMPLE but lists {n} as unsat")
+        elif v not in CERTIFIED and v != "COUNTEREXAMPLE" and main:
+            mism.append(f"{vj}: a verdict {v!r} that recheck cannot check")
     for m in mains:
         if not m.is_file():
             continue
@@ -3169,6 +3193,66 @@ def _no_strings(e) -> bool:
     return True
 
 
+LABEL = re.compile(r"assume_[A-Za-z0-9_]+")
+
+
+def label_problem(forms: list) -> tuple[set[str], str]:
+    """(the labels, '' or what is wrong) of parsed top-level forms, all of one solver script. To a solver
+    (! t :named n) defines n as t; the link check reads n as a free symbol. So an annotation may only be
+    (assert (! TERM :named assume_...)) at the top, with no annotation inside TERM, and each label is
+    written once in the script, there: no other mention of it, in any form, can mean something else to a
+    solver than to the link (soundness review 11)."""
+    labels: set[str] = set()
+    for f in forms:
+        shaped = (isinstance(f, list) and len(f) == 2 and f[0] == "assert" and isinstance(f[1], list)
+                  and len(f[1]) == 4 and f[1][0] == "!" and f[1][2] == ":named" and isinstance(f[1][3], str))
+        inner = f[1][1] if shaped else f
+        todo = [] if isinstance(f, list) and f[:1] in (["set-info"], ["set-option"]) else [inner]
+        while todo:
+            x = todo.pop()
+            if isinstance(x, str):
+                if x == "!" or x.startswith(":"):
+                    return labels, (f"an annotation or keyword other than one (assert (! TERM :named assume_...)) "
+                                    f"at the top: {sexp_text(f)[:60]!r}")
+            else:
+                todo += x
+        if shaped:
+            name = f[1][3]
+            if not LABEL.fullmatch(name):
+                return labels, f"a label {name!r} not named assume_ followed by letters, digits or _"
+            if name in labels:
+                return labels, f"the label {name} is given twice"
+            labels.add(name)
+    if labels:
+        todo = [f for f in forms]
+        count: dict[str, int] = {}
+        while todo:
+            x = todo.pop()
+            if isinstance(x, str):
+                s = _symbol(x)
+                if s in labels:
+                    count[s] = count.get(s, 0) + 1
+            else:
+                todo += x
+        again = sorted(s for s, k in count.items() if k > 1)
+        if again:
+            return labels, f"the label {again[0]} is mentioned outside its (! ... :named {again[0]})"
+    return labels, ""
+
+
+def mentions(forms: list, names: set[str]) -> str:
+    """The first of names written (plain or |quoted|) anywhere in parsed forms, or ''."""
+    todo = list(forms)
+    while todo:
+        x = todo.pop()
+        if isinstance(x, str):
+            if _symbol(x) in names:
+                return _symbol(x)
+        else:
+            todo += x
+    return ""
+
+
 def _strip_named(e):
     while isinstance(e, list) and len(e) >= 2 and e[0] == "!":
         e = e[1]
@@ -3233,6 +3317,20 @@ def _link_check(original_text: str, main_text: str, lemmas_text: str, link_text:
     orig_forms, main_forms, link_forms = parse_sexps(original_text), parse_sexps(main_text), parse_sexps(link_text)
     if not all(_no_strings(f) for f in (orig_forms, main_forms, link_forms)):
         return "a string literal or a backslash in a quoted symbol in the queries or the link file"
+    # A label is a definition to a solver and a free symbol here: each query names its labels once and
+    # never mentions them again, and the link file (which solvers don't run) mentions none (review 11).
+    labels = set()
+    for what, forms in (("the original query", orig_forms), ("the normalised query", main_forms)):
+        found, problem = label_problem(forms)
+        if problem:
+            return f"{what}: {problem}"
+        labels |= found
+    _, problem = label_problem(link_forms)
+    if problem or mentions(link_forms, {"!"}):
+        return f"the link file: {problem or 'an annotation'}"
+    named = mentions(link_forms, labels)
+    if named:
+        return f"the link file mentions {named}, a label of the queries"
     decls = _decls(orig_forms)
     for name, sort in _decls(main_forms).items():
         if decls.setdefault(name, sort) != sort:
@@ -3271,6 +3369,8 @@ def _link_check(original_text: str, main_text: str, lemmas_text: str, link_text:
                     return (f"lemma {name!r} declares {sexp_text(f[1])} as a function of arguments; a lemma's "
                             "variables must be constants")
                 sorts[_symbol(f[1])] = _result_sort(f)
+        if mentions(forms, labels):
+            return f"lemma {name!r} mentions {mentions(forms, labels)}, a label of the queries"
         lemmas[name] = (_decls(forms), _assert_bodies(forms), sorts)
     # The instances: `; instance: NAME` then (assert (let (BINDINGS) ...)) or (assert ...) with no bindings.
     inst_asserts = []
