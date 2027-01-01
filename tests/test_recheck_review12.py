@@ -35,8 +35,8 @@ def test_a_commented_pair_block_does_not_cover_the_query():
 
 
 def test_the_queries_must_give_their_sorts_alike():
-    query = "(define-sort S () (_ BitVec %d))\n(declare-fun a () S)\n(declare-fun b () S)\n(declare-fun c () S)\n" \
-            "(assert (distinct a b c))\n(check-sat)\n"
+    query = "(define-sort S () (_ BitVec %d))\n(declare-fun a_0 () S)\n(declare-fun b_0 () S)\n(declare-fun c_0 () S)\n" \
+            "(assert (distinct a_0 b_0 c_0))\n(check-sat)\n"
     lemmas = "; drdoom normalisation lemmas for x\n; 0 lemmas.\n(set-logic ALL)\n"
     why = recheck.link_check(query % 8, query % 1, lemmas, "; instance: none\n(assert true)\n", _opts().z3)
     assert "declares or defines a sort" in why, why

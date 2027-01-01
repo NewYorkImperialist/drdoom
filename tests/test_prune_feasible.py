@@ -273,9 +273,9 @@ def test_a_lemma_with_a_named_term_is_refused():
     query's own symbol and conclude it is false. Lemma blocks may not annotate."""
     lemmas = ("; drdoom normalisation lemmas for x\n; 1 lemmas.\n(set-logic ALL)\n; lemma: forged\n(push 1)\n"
               "(assert (not (= (! false :named q) q)))\n(check-sat)\n(pop 1)\n")
-    query = "(declare-fun q () Bool)\n(assert %s)\n(check-sat)\n"
+    query = "(declare-fun q_0 () Bool)\n(assert %s)\n(check-sat)\n"
     assert any("annotation" in p for p in recheck.split_blocks(lemmas, "lemmas")[2])
-    why = recheck.link_check(query % "true", query % "(not q)", lemmas, "; instance: forged\n(assert true)\n",
+    why = recheck.link_check(query % "true", query % "(not q_0)", lemmas, "; instance: forged\n(assert true)\n",
                              _opts().z3)
     assert "annotation" in why, why
 
@@ -294,8 +294,8 @@ def test_a_rewritten_question_spelled_oddly_is_refused(planted, tmp_path):
 def test_a_lemma_spelled_oddly_is_refused(atom):
     lemmas = ("; drdoom normalisation lemmas for x\n; 1 lemmas.\n(set-logic ALL)\n; lemma: forged\n(push 1)\n"
               f"(assert (let ((x1 {atom[:3]})) (= {atom} {atom})))\n(check-sat)\n(pop 1)\n")
-    query = "(declare-fun q () Bool)\n(assert %s)\n(check-sat)\n"
+    query = "(declare-fun q_0 () Bool)\n(assert %s)\n(check-sat)\n"
     assert any("not spelled" in p for p in recheck.split_blocks(lemmas, "lemmas")[2])
-    why = recheck.link_check(query % "true", query % "(not q)", lemmas, "; instance: forged\n(assert true)\n",
+    why = recheck.link_check(query % "true", query % "(not q_0)", lemmas, "; instance: forged\n(assert true)\n",
                              _opts().z3)
     assert "not spelled" in why, why

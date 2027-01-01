@@ -174,14 +174,14 @@ def _link_parts(fs: list[z3.BoolRef]):
 
 
 def test_link_check_follows_the_rewrites_and_catches_a_tampered_query():
-    x, y = z3.BitVecs("x y", 32)
-    b = z3.BitVec("b", 8)
+    x, y = z3.BitVecs("x_0 y_0", 32)
+    b = z3.BitVec("b_0", 8)
     fs = [x * 3 == y + x + x + 1, z3.ULT(y, 10), (z3.ZeroExt(24, b) | (x << 8)) == y ^ 5]
     orig, main, lemmas, link = _link_parts(fs)
     assert "; instance:" in link
     assert recheck.link_check(orig, main, lemmas, link) == ""
     # A rewritten query that asks something else: an assertion the original doesn't imply.
-    tampered = main.replace("(check-sat)", "(assert (bvult y (_ bv3 32)))\n(check-sat)")
+    tampered = main.replace("(check-sat)", "(assert (bvult y_0 (_ bv3 32)))\n(check-sat)")
     assert "do not follow" in recheck.link_check(orig, tampered, lemmas, link)
     # The question replaced by `false` (unsat for the wrong reason).
     s = z3.Solver()
@@ -472,8 +472,8 @@ def _deep(depth: int, lets: bool) -> str:
     """A term nested depth levels deep: (bvadd (bvadd ... x ...) #x01), or the same as a chain of nested lets
     (how z3 prints a large term)."""
     if not lets:
-        return "(bvadd " * depth + "x" + " #x01)" * depth
-    binds = "".join(f"(let ((a!{i} (bvadd {'x' if i == 0 else f'a!{i - 1}'} #x01))) " for i in range(depth))
+        return "(bvadd " * depth + "x_0" + " #x01)" * depth
+    binds = "".join(f"(let ((a!{i} (bvadd {'x_0' if i == 0 else f'a!{i - 1}'} #x01))) " for i in range(depth))
     return binds + f"a!{depth - 1}" + ")" * depth
 
 
@@ -482,8 +482,8 @@ def test_link_check_reads_terms_deeper_than_the_recursion_limit(lets):
     """The walk certificate's original query nests lets far deeper than Python's recursion limit: the link
     check must read it (not fail with "could not read the link"), and still find what does not follow."""
     depth = 3 * sys.getrecursionlimit()
-    decls = "(declare-fun x () (_ BitVec 8))\n(declare-fun y () (_ BitVec 8))\n"
-    query = decls + f"(assert (= y {_deep(depth, lets)}))\n(check-sat)\n"
+    decls = "(declare-fun x_0 () (_ BitVec 8))\n(declare-fun y_0 () (_ BitVec 8))\n"
+    query = decls + f"(assert (= y_0 {_deep(depth, lets)}))\n(check-sat)\n"
     assert recheck.link_check(query, query, "", "") == ""
-    other = decls + f"(assert (= y {_deep(depth + 1, lets)}))\n(check-sat)\n"
+    other = decls + f"(assert (= y_0 {_deep(depth + 1, lets)}))\n(check-sat)\n"
     assert "do not follow" in recheck.link_check(query, other, "", "")

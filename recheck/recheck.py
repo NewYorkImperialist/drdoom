@@ -1390,8 +1390,30 @@ def labels_in(text: str) -> list[str]:
     _, problem = label_problem(forms)
     if problem:
         return [problem]
-    name = declared_twice(forms)
-    return [f"{name} is declared twice"] if name else []
+    problem = declaration_problem(forms)
+    return [problem] if problem else []
+
+
+DECLARED_NAME = re.compile(r"[A-Za-z0-9_]*[0-9_][A-Za-z0-9_]*")
+
+
+def declaration_problem(forms: list) -> str:
+    """What is wrong with the names forms declare, or ''. No name declared twice (declared_twice). Every name is
+    letters, digits and '_' with at least one digit or '_', as every name drdoom writes is, so it is no SMT-LIB
+    operator or constant; and a function of arguments is named drdoom_* (drdoom's only one is drdoom_pac_*).
+    z3 lets a file declare its own `and` over 1-bit vectors, a function apart from the built-in one, which the
+    checks here read as the built-in (soundness review 14)."""
+    twice = declared_twice(forms)
+    if twice:
+        return f"{twice} is declared twice"
+    for f in forms:
+        if isinstance(f, list) and len(f) >= 2 and f[0] in ("declare-fun", "declare-const"):
+            name = _symbol(f[1]) if isinstance(f[1], str) else sexp_text(f[1])
+            if not DECLARED_NAME.fullmatch(name):
+                return f"declares {name!r}, not a name drdoom writes (letters, digits and '_', with a digit or '_')"
+            if f[0] == "declare-fun" and len(f) >= 3 and f[2] != [] and not name.startswith("drdoom_"):
+                return f"declares {name} as a function of arguments; only drdoom_* functions are allowed"
+    return ""
 
 
 def declared_twice(forms: list) -> str:
@@ -2578,10 +2600,15 @@ def check_verdict_json(vj: Path, opts: Options) -> tuple[list[FileResult], list[
     folder = vj.parent
     doc = json.loads(vj.read_text())
     expect = {}
+    mism, notes, results = [], [], []
     for name, what in (doc.get("files") or {}).items():
         if name.endswith(".smt2"):
+            if Path(name).name != name or "\\" in name:
+                # check_set looks answers up by the file's own name: q/clamp.smt2's "sat" was never read, and
+                # the query was checked as unsat under a COUNTEREXAMPLE claim (soundness review 14).
+                mism.append(f"{vj}: lists {name}, which is not a plain file name in its folder")
+                continue
             expect[name] = "sat" if str(what).startswith("sat") else "unsat"
-    mism, notes, results = [], [], []
     mains = [folder / n for n in expect if not n.endswith(COMPANIONS)]
     for n in expect:
         if not (folder / n).is_file():
@@ -3386,9 +3413,9 @@ def _link_check(original_text: str, main_text: str, lemmas_text: str, link_text:
                         ("the link file", link_forms)):
         if any(isinstance(f, list) and f[:1] in (["declare-sort"], ["define-sort"]) for f in forms):
             return f"{what} declares or defines a sort"
-        twice = declared_twice(forms)
-        if twice:
-            return f"{what} declares {twice} twice"
+        problem = declaration_problem(forms)
+        if problem:
+            return f"{what}: {problem}"
     decls = _decls(orig_forms)
     for name, sort in _decls(main_forms).items():
         if decls.setdefault(name, sort) != sort:
@@ -3429,8 +3456,8 @@ def _link_check(original_text: str, main_text: str, lemmas_text: str, link_text:
                 sorts[_symbol(f[1])] = _result_sort(f)
         if mentions(forms, labels):
             return f"lemma {name!r} mentions {mentions(forms, labels)}, a label of the queries"
-        if declared_twice(forms):
-            return f"lemma {name!r} declares {declared_twice(forms)} twice"
+        if declaration_problem(forms):
+            return f"lemma {name!r}: {declaration_problem(forms)}"
         lemmas[name] = (_decls(forms), _assert_bodies(forms), sorts)
     # The instances: `; instance: NAME` then (assert (let (BINDINGS) ...)) or (assert ...) with no bindings.
     inst_asserts = []
