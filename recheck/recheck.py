@@ -3216,6 +3216,11 @@ class TermBuilder:
                     x[1][2:].isdigit():
                 vals.append(self.t.intern(("lit", int(x[1][2:]), int(x[2]))))
                 continue
+            if head == "_":
+                # Any other indexed identifier, such as (_ +zero 8 24), is one symbol: no let or definition
+                # renames its parts for a solver, so none may here (soundness review 15).
+                vals.append(self.t.intern(("indexed", sexp_text(x))))
+                continue
             if head in ("forall", "exists", "lambda"):
                 raise ValueError(f"{head} is not supported in the link check")
             op = _symbol(head) if isinstance(head, str) else sexp_text(head)
@@ -3328,6 +3333,46 @@ def mentions(forms: list, names: set[str]) -> str:
     return ""
 
 
+def bound_names(forms: list) -> set[str]:
+    """Every name forms give a meaning of their own: declared (declare-fun, declare-const), defined
+    (define-fun) or let-bound."""
+    out: set[str] = set()
+    todo = list(forms)
+    while todo:
+        x = todo.pop()
+        if not isinstance(x, list) or not x:
+            continue
+        if x[0] in ("declare-fun", "declare-const", "define-fun") and len(x) >= 2 and isinstance(x[1], str):
+            out.add(_symbol(x[1]))
+        elif x[0] == "let" and len(x) >= 2 and isinstance(x[1], list):
+            out |= {_symbol(b[0]) for b in x[1] if isinstance(b, list) and b and isinstance(b[0], str)}
+        todo += x
+    return out
+
+
+_Z3_KNOWS: dict[str, bool] = {}
+
+
+def z3_knows(names: set[str], z3: list[str]) -> set[str]:
+    """The names z3 reads without a declaration: a constant or operator of a theory (RNE, bit1, bv2nat, true).
+    A file may declare, define or let-bind such a name and z3 takes it, yet it can still read the name's other
+    uses as the built-in, or a let can rename it for the link check and not for z3 (soundness review 15: a link
+    file defining RTZ as RNE, or bit1 as #b0; a lemma about z3's bit1 applied to the queries' own bit1). z3 is
+    asked for every name at once: `(assert (= |n| |n|))` is an "unknown constant" error exactly when n has no
+    meaning yet. Fails closed: a name z3 was not asked about, or whose answer is unclear, counts as known."""
+    todo = sorted(n for n in names if n not in _Z3_KNOWS and not set(n) & set("|\\\n\r"))
+    if todo:
+        script = "(set-logic ALL)\n" + "".join(f"(assert (= |{n}| |{n}|))\n" for n in todo)
+        try:
+            p = subprocess.run(z3 + ["-smt2", "-in"], input=script, capture_output=True, text=True, timeout=120)
+            free = {int(m) for m in re.findall(r"line (\d+) column \d+: unknown constant", p.stdout)}
+        except (OSError, subprocess.SubprocessError):
+            free = set()
+        for i, n in enumerate(todo):
+            _Z3_KNOWS[n] = i + 2 not in free
+    return {n for n in names if _Z3_KNOWS.get(n, True)}
+
+
 def _strip_named(e):
     while isinstance(e, list) and len(e) >= 2 and e[0] == "!":
         e = e[1]
@@ -3416,6 +3461,19 @@ def _link_check(original_text: str, main_text: str, lemmas_text: str, link_text:
         problem = declaration_problem(forms)
         if problem:
             return f"{what}: {problem}"
+    for f in link_forms:
+        if isinstance(f, list) and len(f) >= 2 and f[0] == "define-fun":
+            name = _symbol(f[1]) if isinstance(f[1], str) else sexp_text(f[1])
+            if not DECLARED_NAME.fullmatch(name):
+                return (f"the link file defines {name!r}, not a name drdoom writes (letters, digits and '_', with "
+                        "a digit or '_')")
+    z3 = z3 or find_z3(None)
+    if z3 is None:
+        return "z3 not found (needed to check the link's names)"
+    known = z3_knows(bound_names(orig_forms) | bound_names(main_forms) | bound_names(link_forms), z3)
+    if known:
+        return (f"the queries or the link file declare, define or let-bind {min(known)}, a name z3 already "
+                "knows (a theory's constant or operator)")
     decls = _decls(orig_forms)
     for name, sort in _decls(main_forms).items():
         if decls.setdefault(name, sort) != sort:
@@ -3458,6 +3516,9 @@ def _link_check(original_text: str, main_text: str, lemmas_text: str, link_text:
             return f"lemma {name!r} mentions {mentions(forms, labels)}, a label of the queries"
         if declaration_problem(forms):
             return f"lemma {name!r}: {declaration_problem(forms)}"
+        known = z3_knows(bound_names(forms), z3)
+        if known:
+            return f"lemma {name!r} declares or let-binds {min(known)}, a name z3 already knows"
         lemmas[name] = (_decls(forms), _assert_bodies(forms), sorts)
     # The instances: `; instance: NAME` then (assert (let (BINDINGS) ...)) or (assert ...) with no bindings.
     inst_asserts = []

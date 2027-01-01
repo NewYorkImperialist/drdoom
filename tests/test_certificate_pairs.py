@@ -136,7 +136,7 @@ def test_check_pairs_catches_a_missing_whole_pair(str_len_orig):
 def _toy_split(tmp_path, parted=None) -> tuple[Path, str]:
     """A small split proof: y = 0 and x < 100 are the assumptions; pair 0 is x < 10 and x = 20, pair 1 is x > 50
     and (x = 5 or x = 200), both unsat. Returns (main path, pairs text); parted={1: 2} proves pair 1 by parts."""
-    x, y = z3.BitVecs("x y", 8)
+    x, y = z3.BitVecs("x_0 y_0", 8)
     assume = [y == 0, z3.ULT(x, 100)]
     pairs = [z3.And(z3.ULT(x, 10), x == 20), z3.And(z3.UGT(x, 50), z3.Or(x == 5, x == 200))]
     s = z3.Solver()
@@ -203,14 +203,14 @@ def test_pairs_prelude_must_be_the_main_declarations_and_assumptions(tmp_path):
     """F1: a declared constant turned into a define-fun that contradicts an assumption (y = 0) makes every
     block unsat for no reason, while the link, which reads the main's declarations, still holds."""
     main, text = _toy_split(tmp_path)
-    tampered = text.replace("(declare-fun y () (_ BitVec 8))", "(define-fun y () (_ BitVec 8) #x01)")
+    tampered = text.replace("(declare-fun y_0 () (_ BitVec 8))", "(define-fun y_0 () (_ BitVec 8) #x01)")
     assert tampered != text
     pairs = _recheck_pairs(main, tampered)
     assert not pairs.ok
     assert any("define-fun" in p for p in pairs.problems), pairs.problems
     assert any("declarations are not exactly" in p for p in pairs.problems), pairs.problems
     # An extra shared assertion (here a contradiction) is refused too, though every block is then unsat.
-    extra = text.replace("\n; pair 0\n", "\n(assert (= y #x01))\n; pair 0\n", 1)
+    extra = text.replace("\n; pair 0\n", "\n(assert (= y_0 #x01))\n; pair 0\n", 1)
     pairs = _recheck_pairs(main, extra)
     assert any("shared assertions are not" in p for p in pairs.problems), pairs.problems
 
@@ -238,7 +238,7 @@ def test_link_rejects_part_or_cover_terms_that_are_not_the_pairs(tmp_path):
     """F2's reproducer, on recheck: the pair (x < 10 and (x = 5 or x = 20)) is sat, but its part blocks are
     replaced by an unsat term (and then the cover block too). Every block is unsat and the shape is right; only
     the link (main AND NOT (shared AND some block)), which is sat, shows the file proves nothing."""
-    x = z3.BitVec("x", 8)
+    x = z3.BitVec("x_0", 8)
     assume = [z3.ULT(x, 100)]
     d = z3.And(z3.ULT(x, 10), z3.Or(x == 5, x == 20))
     s = z3.Solver()
@@ -246,7 +246,7 @@ def test_link_rejects_part_or_cover_terms_that_are_not_the_pairs(tmp_path):
     main = tmp_path / "f.smt2"
     main.write_text(s.to_smt2())
     text = equiv.pairs_certificate(s.to_smt2(), assume, [d], "toy", parted={0: 2})
-    fake = "(assert (and (bvult x #x0a) (= x #x14)))"
+    fake = "(assert (and (bvult x_0 #x0a) (= x_0 #x14)))"
     for blocks in (["pair 0 part 0", "pair 0 part 1"], ["pair 0 part 0", "pair 0 part 1", "pair 0 covered by its parts"]):
         tampered = text
         for name in blocks:
