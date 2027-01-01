@@ -3022,9 +3022,15 @@ class Executor:
         for n in self.arch.vector_arg_regs:
             v = self.reg(st, n)
             for j in range(0, v.size(), 64):
-                if self._carries_sp(simplify(z3.Extract(min(j + 63, v.size() - 1), j, v))):
-                    raise Unsupported(f"call {k} may be passed a value computed from the stack pointer in {n}, a "
-                                      "vector register; the prover does not model that")
+                part = simplify(z3.Extract(min(j + 63, v.size() - 1), j, v))
+                if not self._carries_sp(part):
+                    if self.frame_seen_from_above and self._may_hold_frame_address(st, part):
+                        # As for an integer argument: a frame address a callee that saw the frame handed back,
+                        # passed on as the bits of a double (review of b5a4a08: 100 vs 101 on hardware, PROVEN).
+                        self._frame_from_above = True
+                    continue
+                raise Unsupported(f"call {k} may be passed a value computed from the stack pointer in {n}, a "
+                                  "vector register; the prover does not model that")
         return out
 
     def _frame_address_stored(self, st: State, k: int, sp_call: z3.BitVecRef) -> bool:
