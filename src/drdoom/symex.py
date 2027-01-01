@@ -887,6 +887,9 @@ class CallEvent:
     # The frame is visible only because a frame address is stored in it (no argument points into it and no
     # earlier callee saw it): review F2-1.
     frame_stored_only: bool = False
+    # The callee was handed, or can read in the frame, the entry stack pointer plus a constant >= 0 (a stack
+    # argument's address, or the return address slot itself): it may hand back an address in that slot.
+    above: bool = False
     # A call whose callee has no signature (Part B item 1): where each argument register's value comes from
     # in this version, one entry per register of Arch.arg_regs (None when the callee has a signature):
     #   ENTRY    no byte of it was written since entry: the caller's value, a parameter or the caller's junk;
@@ -2781,7 +2784,8 @@ class Executor:
                                     if z3.is_app_of(b, z3.Z3_OP_EXTRACT) and b.arg(0).get_id() in ids}
             st.frame_visible = True
         st.events.append(CallEvent(simplify(target), args, st.mem, frame_ptrs=ptrs, frame=frame,
-                                   frame_stored_only=stored, reg_origin=origin, clobbered_by=clobbered_by,
+                                   frame_stored_only=stored, above=self._frame_from_above, reg_origin=origin,
+                                   clobbered_by=clobbered_by,
                                    var_origin=var_origin, site=site, raw=raw, al=al, stack_at=simplify(at), sret_ptr=x8,
                                    sret_declared=x8_declared, sret_origin=x8_origin, stack_bytes=stack_bytes,
                                    stack_last=stack_last, stack_full=stack_full, sret_by=x8_by, sig=csig,
@@ -3153,6 +3157,8 @@ class Executor:
                 if c is None or c < lo:
                     raise Unsupported(f"before call {k}, a pointer into this function's own stack frame that the "
                                       "prover can't place is stored where the callee can read it")
+                if c >= 0:
+                    self._frame_from_above = True   # the callee can read it: _handed_back_facts (review of 9ce9035)
             m = m.prev
 
     def _may_hold_frame_address(self, st: State, e: z3.BitVecRef) -> bool:
@@ -3475,15 +3481,18 @@ class Executor:
                     continue
                 rid = r.get_id()
                 slots += [(x, x + 1) for x in read if st.entry_regs_at.get(x, (None,))[0] == rid]
-        inp, out, given = self.inputs, [], set()
+        inp, out, given, above = self.inputs, [], set(), False
         sp0 = inp.sp0
         for k, ev in seen:
             given |= set(ev.frame_ptrs.values())
+            # A callee handed (or able to read) an address at or above the entry stack pointer may hand back one
+            # inside the return address slot: sp0 + 4 itself, or sp0 + 8 less 4 (review of 9ce9035).
+            above = above or ev.above
             # The whole slot of a register whose slot address a callee was given.
             gave = {st.entry_regs_at[c][0] for c in given if c in st.entry_regs_at}
             mine = [(lo, hi) for lo, hi in _merge_ranges([(x, y) for x, y in slots
                                                           if st.entry_regs_at[x][0] not in gave])]
-            if self.arch.call_pushes_return and 0 not in given:
+            if self.arch.call_pushes_return and 0 not in given and not above:
                 mine.append((0, self.arch.pointer_bytes))
             for v in (inp.call_result(k, ev.myself), inp.call_result_hi(k, ev.myself)):
                 out.append(z3.Not(z3.And(z3.ULE(sp0 - inp.stack_max, v), z3.ULT(v, sp0 + ev.frame[0]))))

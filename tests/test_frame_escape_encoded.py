@@ -83,3 +83,35 @@ def test_a_callee_handed_a_stack_argument_address_sees_the_frame(target):
     r = _pair(img, "f", "long g(void *x);\n" + src.replace("7 + a", "8 + a"), Signature(8, [8] * 9), sigs,
               ["g"]).prove(60_000)
     assert r.verdict not in (equiv.PROVEN, equiv.BOUNDED), (r.verdict, r.reason)
+
+
+ID = "__attribute__((noinline)) long id(long x) { long volatile v = x; return v; }\n"
+BACK = {
+    # handed sp0 + 4 (inside the return address slot) and hands it back
+    "handed": (ID, "long id(long x);\n", "long q = (long)__builtin_frame_address(0) + 12; long r = id(q);"),
+    # handed sp0 + 8 and hands back 4 bytes less
+    "less4": ("__attribute__((noinline)) long id(long x) { long volatile v = x - 4; return v; }\n", "long id(long x);\n",
+              "long q = (long)__builtin_frame_address(0) + 16; long r = id(q); q -= 4;"),
+    # the frame is already visible from an earlier call (main too)
+    "visible": ("__attribute__((noinline)) void g(long *p) { *(long volatile *)p += 0; }\n" + ID,
+                "void g(long *p);\nlong id(long x);\n",
+                "long loc = a; g(&loc); long q = (long)__builtin_frame_address(0) + 12; long r = id(q) + (loc - a);"),
+    # read from the frame by the callee (main too)
+    "stored": ("__attribute__((noinline)) long get(long *p) { return *(long volatile *)p; }\n", "long get(long *p);\n",
+               "long q = (long)__builtin_frame_address(0) + 12; long s = q; long r = get(&s);"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(BACK))
+def test_a_result_inside_the_return_address_slot_is_not_ruled_out(case):
+    """A callee handed (or able to read) an address at or above the entry stack pointer may hand back one inside
+    the return address slot; the fact (A7) that no callee does was applied, and a pair returning 1 against 2 on
+    hardware was PROVEN (review of 9ce9035; the last two forms on main too)."""
+    callees, decls, pre = BACK[case]
+    body = "long f(long a, long c) { " + pre + " return r == q ? a : c; }\n"
+    rec = "long f(long a, long c) { " + pre + " return r == q ? a + 1 : c; }\n"
+    img = original(callees + body, "x86_64-elf")
+    names = [n for n in ("g", "id", "get") if n in img.symbols and n + "(" in callees]
+    sigs = {img.symbols[n]: Signature(8, [8], no_stack_reads=True) for n in names}
+    r = _pair(img, "f", decls + rec, Signature(8, [8, 8]), sigs, names).prove(60_000)
+    assert r.verdict not in (equiv.PROVEN, equiv.BOUNDED), (r.verdict, r.reason)
