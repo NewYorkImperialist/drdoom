@@ -2983,6 +2983,18 @@ class Executor:
                 continue
             if -self.inputs.stack_max <= c < 0:
                 out[i] = c
+            elif not -self.inputs.stack_max <= c < STACK_ABOVE:
+                # The stack pointer plus a constant outside the stack window: a frame address in disguise (p ^ 1<<63,
+                # p + 4 GiB) that a callee can hand back to be decoded. Left out, the call was taken not to see the
+                # frame and a pair returning 9 vs 10 was PROVEN (A19 review 2).
+                raise Unsupported(f"call {k} passes argument {i}, the stack pointer plus {c:#x}, outside the stack "
+                                  "window (a frame address in another form?); the prover does not model that")
+        for n in self.arch.vector_arg_regs:
+            v = self.reg(st, n)
+            for j in range(0, v.size(), 64):
+                if self._carries_sp(simplify(z3.Extract(min(j + 63, v.size() - 1), j, v))):
+                    raise Unsupported(f"call {k} may be passed a value computed from the stack pointer in {n}, a "
+                                      "vector register; the prover does not model that")
         return out
 
     def _frame_address_stored(self, st: State, k: int, sp_call: z3.BitVecRef) -> bool:
