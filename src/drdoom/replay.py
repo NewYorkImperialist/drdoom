@@ -540,7 +540,8 @@ def _merge(ranges) -> list[tuple[int, int]]:
 #   "old"   every page a run touches is a Unicorn region of its own. Mapping and unmapping one costs time in
 #           proportion to how many there are, so a run's memory costs the square of its pages;
 #   "vtlb"  Unicorn's virtual TLB serves the pages from one mapped pool (_VtlbUc), at a flat cost per page. A run
-#           that meets anything _VtlbUc does not reproduce exactly is thrown away and run again on "old";
+#           that meets anything _VtlbUc does not reproduce exactly, or ends inconclusive (other than at the page cap
+#           or the time budget), is thrown away and run again on "old";
 #   "auto"  "old", and a run that maps more than VTLB_AFTER_PAGES pages is thrown away and run again as "vtlb":
 #           the runs that are cheap anyway never depend on the second engine.
 # The two give the same Run (tests/test_replay_engine_same.py).
@@ -598,6 +599,7 @@ class _VtlbUc:
         self.quiet = False                      # no hook of the caller's runs
         self.rerun = False
         self.last_new: int | None = None        # the page first touched and not yet accessed
+        self.spare: set[int] = set()            # pages not mapped that a fetch was given the spare page for
         self.raised: int | None = None          # errno of the UcError a caller's memory hook raised
         mu.hook_add(uc.UC_HOOK_TLB_FILL, self._fill)
 
@@ -629,6 +631,7 @@ class _VtlbUc:
                     # engine, as does a fetch from any other page that isn't mapped (refused: it raises).
                     if vp not in (self.until >> 12, 0) and self.reg_read(self.pc_id) != self.until:
                         return False
+                    self.spare.add(vp)
                     entry.paddr = (self.pool - 1) * PAGE + (a & (PAGE - 1))
                     entry.perms = uc.UC_PROT_EXEC
                     return True
@@ -776,15 +779,38 @@ class _VtlbUc:
         except uc.UcError as e:
             raised = True
             if self.denied is None:
-                if self.rerun or e.errno != self.raised:
+                if self.rerun or e.errno != self.raised or self._read_past_a_page():
                     raise _Rerun("old")
                 raise                           # a hook's own error, which _execute handles as on "old"
-        if self.rerun or (self.denied is not None and not raised):
+        if self.rerun or self._read_past_a_page() or (self.denied is not None and not raised):
             raise _Rerun("old")                 # (a refusal that stopped nothing left the hooks off)
         if self.denied is not None:
             self._refused()
 
+    def _read_past_a_page(self) -> bool:
+        """Whether code may have been read from a spare page: an instruction starting at the end of a mapped page
+        runs on into the next one, which the old engine then maps and counts (MAX_RUN_PAGES), unlike a look-up
+        that reads nothing. The two can't be told apart when the fetch is served, and no later one asks again, so
+        any such page after a mapped one counts."""
+        pages = MASK52 >> 12 if self.x86 else MASK64 >> 12
+        return any(vp not in self.pages and ((vp - 1) & pages) in self.pages for vp in self.spare)
+
+    def _goes_on(self) -> bool:
+        """Whether the x86 instruction at pc is one the old engine does not stop in the middle of when an access is
+        refused: an x87 one or maskmovq / maskmovdqu, which go on (more stores, x87 state, the next pc)."""
+        code, pc = bytearray(), self.reg_read(self.pc_id)
+        try:
+            for i in range(15):
+                code += self.mem_read((pc + i) & MASK52, 1)
+        except uc.UcError:
+            pass
+        op = bytes(code).lstrip(b"\x26\x2e\x36\x3e\x64\x65\x66\x67\xf0\xf2\xf3" + bytes(range(0x40, 0x50)))
+        return bool(op) and (0xD8 <= op[0] <= 0xDF or op[:2] == b"\x0f\xf7"
+                             or (op[0] == 0xC5 and op[2:3] == b"\xf7") or (op[0] == 0xC4 and op[3:4] == b"\xf7"))
+
     def _refused(self) -> None:
+        if self.x86 and self._goes_on():
+            raise _Rerun("old")
         page, access = self.denied
         pp = self.pool - 1
         self.pages[page >> 12] = pp
@@ -1975,6 +2001,11 @@ def _execute(arch: Arch, segments: list[tuple[int, bytes]], entry: int, sc: Scen
     run.final = {b: own[b] if b in own else base_at(run.ncalls, b) for b in writes if not win_lo <= b < sp0}
     if count_visits:
         run.max_visits = _max_visits(blocks)
+    if _engine == "vtlb" and run.emulator_limit is not None and run.limit_kind not in (LIMIT_PAGES, LIMIT_BUDGET):
+        # An inconclusive run: what it records past the access the emulator can't model (writes, calls, the
+        # error) depends on how the pages are served, so the old engine's is the one to give. Not for the page cap,
+        # the runs this engine is there for, nor the budget, which a second run would only meet again.
+        raise _Rerun("old")
     return run
 
 
