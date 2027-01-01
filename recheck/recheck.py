@@ -1467,6 +1467,17 @@ def check_file(path: Path, opts: Options, expect: str = "unsat", kind: str | Non
         res.problems.append(f"declares (set-logic {m.group(1)}), which has no floating point, but uses "
                             "floating-point terms: solvers may reject them")
     if scripts:
+        # A name z3 already knows (extract, const, bit1, RNE), declared or let-bound in a script a solver runs: z3
+        # can read its other uses as the built-in and cvc5 as the binding, or the reverse, so the two answers are
+        # about different questions (review 18: a let-bound extract made a sat query unsat to z3, and cvc5 could
+        # not read the file). The link check refuses these too.
+        try:
+            known = z3_knows(set().union(*(bound_names(parse_sexps(sc)) for _, sc in scripts)), opts.z3)
+        except ValueError as e:
+            known = set()
+            res.problems.append(f"could not read the file: {e}")
+        if known:
+            res.problems.append(f"declares or binds {', '.join(sorted(known)[:5])}, a name z3 already knows")
         limit = opts.block_timeout if kind in ("lemmas", "pairs", "recursion") else opts.timeout
         runs = [lambda s: z3_check(opts.z3, s, limit, opts.jobs)]
         if opts.use_cvc5:
@@ -1545,7 +1556,10 @@ def judge(res: FileResult, covered_by_pairs: dict[str, bool] | None = None) -> N
     for c in res.checks:
         if c.skipped:
             continue
-        if c.solver == "cvc5" and c.unreadable and not c.error:
+        # Unreadable blocks are excused, but not a block cvc5 did read and answered against expectation (review 18:
+        # one unreadable block hid cvc5's sat on another).
+        contrary = set(c.answers()) & ({"sat", "unsat"} - {res.expect})
+        if c.solver == "cvc5" and c.unreadable and not c.error and not contrary:
             res.notes.append(f"not readable by cvc5 ({c.unreadable[:100]})")
             continue                    # reported separately, not a failure
         if c.all_are(res.expect):
