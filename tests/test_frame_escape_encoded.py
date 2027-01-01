@@ -187,3 +187,32 @@ def test_a_frame_address_handed_back_then_passed_on_is_not_ruled_out(case):
 def test_a_frame_address_handed_back_then_stored_is_not_ruled_out(target):
     r = _prove_handed_on(target, *_handed_on(0, -272, True, stored=True))
     assert r.verdict not in (equiv.PROVEN, equiv.BOUNDED), (r.verdict, r.reason)
+
+
+# Review of b5a4a08: the same, passed on as the bits of a double (in XMM0 / d0). The range check keeps the
+# compiler using p (a pin lets it fold p back into &loc); the arm64 ninth argument keeps a copy of p out of x8.
+VECTOR_HANDED_ON = {"ret_slot_x86": ("x86_64-elf", 9), "below_sp_x86": ("x86_64-elf", -272),
+                    "below_sp_arm": ("aarch64-elf", -272)}
+
+
+@pytest.mark.parametrize("case", sorted(VECTOR_HANDED_ON))
+def test_a_frame_address_handed_back_then_passed_on_in_a_vector_register_is_not_ruled_out(case):
+    target, h = VECTOR_HANDED_ON[case]
+    n = 6 if target.startswith("x86") else 9
+    ps = ",".join("long z%d" % i for i in range(n))
+    zs = "0," * (n - 1) + ("0," if n == 6 else "1,")
+    sub = ("__attribute__((noinline)) long sub(%s,double x) { long volatile s = %s; (void)s; "
+           "long volatile v = __builtin_bit_cast(long, x); return v; }\n" % (ps, "|".join("z%d" % i for i in range(n))))
+    pre = ("long volatile loc = a; long p = id((long)&loc); "
+           "long q = p + ((long)__builtin_frame_address(0) + (%d) - (long)&loc); "
+           "if ((unsigned long)(p - (long)&loc) > 6) return 5; "
+           "long r = sub(%s __builtin_bit_cast(double, q));" % (h, zs))
+    body = "long f(long a, long c) { " + pre + " return r == q ? a : c; }\n"
+    rec = "long f(long a, long c) { " + pre + " return r == q ? a + 1 : c; }\n"
+    img = original(ID2 + sub + body, target)
+    sigs = {img.symbols["id"]: Signature(8, [8], no_stack_reads=True),
+            img.symbols["sub"]: Signature(8, [8] * n, has_float=True, float_args=((0, 8),), float_exact=True,
+                                          no_stack_reads=True)}
+    r = _pair(img, "f", "long id(long x);\nlong sub(%s,double x);\n" % ps + rec, Signature(8, [8, 8]), sigs,
+              ["id", "sub"]).prove(60_000)
+    assert r.verdict not in (equiv.PROVEN, equiv.BOUNDED), (r.verdict, r.reason)
