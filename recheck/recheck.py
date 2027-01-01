@@ -3232,6 +3232,8 @@ class TermBuilder:
                 raise ValueError("empty application")
             head = x[0]
             if head == "let":
+                if not well_formed_let(x):
+                    raise ValueError("a let that is not (let ((name term) ...) body) with distinct names")
                 binds = x[1]
                 work.append(("let", [_symbol(b[0]) for b in binds], env_, x[2]))
                 work += [("eval", b[1], env_) for b in reversed(binds)]
@@ -3403,6 +3405,15 @@ PRINTER_LET = re.compile(r"(?:\$x|\?x|a!)\d+")
 UNWRITTEN_BINDERS = ("forall", "exists", "lambda", "match", "par")
 
 
+def well_formed_let(x: list) -> bool:
+    """Whether x is (let ((n1 t1) ... (nk tk)) body), k >= 1, with distinct names: the one shape z3 and cvc5 both
+    read and the link check reads alike. z3 also takes a let with more bodies than one, reading the last where the
+    link check read the first, and cvc5 can't read it, so cvc5 was excused (review 20: a false PROVEN, exit 0)."""
+    return (len(x) == 3 and isinstance(x[1], list) and len(x[1]) >= 1
+            and all(isinstance(b, list) and len(b) == 2 and isinstance(b[0], str) for b in x[1])
+            and len({b[0] for b in x[1]}) == len(x[1]))
+
+
 def binder_problems(forms: list) -> list[str]:
     """What binds names in forms (a script a solver runs) that drdoom never writes: a quantifier, lambda, match or
     par term (their bound names are never probed, review 19), or a let binding a name z3's printer doesn't give."""
@@ -3413,7 +3424,9 @@ def binder_problems(forms: list) -> list[str]:
             continue
         if x[0] in UNWRITTEN_BINDERS:
             out.append(f"a {x[0]} term, which drdoom does not write")
-        elif x[0] == "let" and len(x) >= 2 and isinstance(x[1], list):
+        elif x[0] == "let" and not well_formed_let(x):
+            out.append("a let that is not (let ((name term) ...) body) with distinct names, which drdoom does not write")
+        elif x[0] == "let":
             for b in x[1]:
                 if not (isinstance(b, list) and b and isinstance(b[0], str) and PRINTER_LET.fullmatch(b[0])):
                     out.append(f"a let binds {sexp_text(b[0] if isinstance(b, list) and b else b)[:40]}, "
