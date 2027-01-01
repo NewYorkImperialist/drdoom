@@ -1430,6 +1430,11 @@ class Executor:
     # How far below inputs.sp0 the code is entered (borrow_ni.check of a target reached by a call: its caller's
     # frame lies between). 0 for a function proven on its own.
     entry_depth = 0
+    # Whether a call handed the entry stack pointer plus a constant c >= 0 (an address among this function's
+    # stack arguments) is compared with the whole frame visible to the callee (_frame_pointers). borrow_ni's runs
+    # refuse it instead: there, what lies above the entry stack pointer is what the jumper left.
+    frame_seen_from_above = True
+    _frame_from_above = False
     # Most entries of one instruction a path that fixes its trip count is followed to past the loop bound
     # (_goto; 0: cut at the bound as any other), and whether a path of this run was (equiv.check runs the bound
     # again without it when this run ends too big: following such loops never costs a verdict the cut gave).
@@ -2762,10 +2767,11 @@ class Executor:
             stack_full = dsig is not None and (len(dsig.arg_bytes) > nregs if fixed else len(dsig.arg_bytes) >= nregs)
         # A self-call reads only its declared arguments (equiv checks that), so it can't reach this frame
         # through another register or a frame slot; _check_self_call refused the arguments that could.
+        self._frame_from_above = False
         ptrs = {} if myself else self._frame_pointers(st, k, args, x8)
         frame = None
         stored = (not myself and not ptrs and not st.frame_visible
-                  and self._frame_address_stored(st, k, sp_call))
+                  and (self._frame_from_above or self._frame_address_stored(st, k, sp_call)))
         if ptrs or st.frame_visible or stored:
             frame = self._visible_frame(st, k, sp_call, ptrs)
             if not st.frame_visible:
@@ -2983,6 +2989,13 @@ class Executor:
             c = self._frame_offset(st, v)
             if c is not None and -self.inputs.stack_max <= c < 0:
                 out[i] = c
+                continue
+            if c is not None and c >= 0 and self.frame_seen_from_above:
+                # At or above the entry stack pointer: this function's stack arguments (&j of a 7th+ parameter,
+                # a field of a struct passed by value) or the return address. The callee may still decode the
+                # frame from it (p - 64), so it sees the whole frame, compared byte by byte, as when a frame
+                # address is stored where it can read it (review of 0958af1: refused, main proved these).
+                self._frame_from_above = True
                 continue
             if c is None and self._may_point_into_frame(st, v):
                 raise Unsupported(f"call {k} passes argument {i}, a pointer into this function's own stack "
