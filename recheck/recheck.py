@@ -2281,6 +2281,25 @@ def check_set(main: Path, opts: Options, expect: dict[str, str] | None = None,
             if others and not lres.ok:
                 others = {}
                 pres.notes.append(f"not used: {stem}.lemmas.smt2, which its link rests on, did not pass")
+    if not proof and (h.a16 or h.a16_sections):
+        # An --object given for a counterexample's build is matched here (a proof matches it in its A16 check).
+        local = [p for p in [folder / f"{stem}{s_}" for s_ in BUILD_SUFFIXES] +
+                 [q for s_, q in (also or {}).items() if s_ in BUILD_SUFFIXES] if p.is_file()]
+        builds, why = match_builds(h, opts.objects, list(dict.fromkeys(local)))
+        opts.objects_used.update(path for path, _, _ in builds)
+        mres.problems += why + a16_object_problems(h, builds)
+    # The files given are checked against the header's sha256 lines whatever the answer (soundness review 22: on
+    # a counterexample set, a wrong --source, --code-a or --code-b passed).
+    mres.problems += hash_problems(h, opts, source)
+    if h.sha_lines and (sorted(h.part_lines) != sorted(h.sha_lines) or len(set(h.sha_lines)) != len(h.sha_lines)):
+        # drdoom writes one "; sha256 A cold part" line per "; split-off cold part of A" line (review R4).
+        # (A header with no sha256 line at all is an older drdoom's: see the note below.)
+        mres.problems.append("the header's cold parts of A (" + ", ".join(f"{a:#x}" for a in h.part_lines)
+                             + ") and their sha256 lines (" + ", ".join(f"{a:#x}" for a in h.sha_lines)
+                             + ") do not name the same addresses one to one")
+    if opts.code_a is not None and h.a_parts and not h.sha_parts:
+        mres.notes.append("the header names cold parts of A but has no sha256 of them (a certificate from an "
+                          "older drdoom): --code-a checked the main part only")
     if proof:
         if h.normalised and ".lemmas.smt2" not in have:
             mres.problems.append(f"the header says it is normalised, but {stem}.lemmas.smt2 is missing")
@@ -2336,16 +2355,6 @@ def check_set(main: Path, opts: Options, expect: dict[str, str] | None = None,
                 else:
                     mres.problems.append(f"--object {o}: its sha256 is neither the header's object nor its "
                                          "placement link")
-        mres.problems += hash_problems(h, opts, source)
-        if h.sha_lines and (sorted(h.part_lines) != sorted(h.sha_lines) or len(set(h.sha_lines)) != len(h.sha_lines)):
-            # drdoom writes one "; sha256 A cold part" line per "; split-off cold part of A" line (review R4).
-            # (A header with no sha256 line at all is an older drdoom's: see the note below.)
-            mres.problems.append("the header's cold parts of A (" + ", ".join(f"{a:#x}" for a in h.part_lines)
-                                 + ") and their sha256 lines (" + ", ".join(f"{a:#x}" for a in h.sha_lines)
-                                 + ") do not name the same addresses one to one")
-        if opts.code_a is not None and h.a_parts and not h.sha_parts:
-            mres.notes.append("the header names cold parts of A but has no sha256 of them (a certificate from an "
-                              "older drdoom): --code-a checked the main part only")
         if ".assumptions.smt2" in have:
             p = have[".assumptions.smt2"]
             ares = check_file(p, opts, "sat", "assumptions")
@@ -3421,7 +3430,8 @@ def well_formed_let(x: list) -> bool:
 
 def binder_problems(forms: list) -> list[str]:
     """What binds names in forms (a script a solver runs) that drdoom never writes: a quantifier, lambda, match or
-    par term (their bound names are never probed, review 19), or a let binding a name z3's printer doesn't give."""
+    par term (their bound names are never probed, review 19), a let binding a name z3's printer doesn't give,
+    or an indexed identifier that is not a theory's."""
     out, todo = [], list(forms)
     while todo:
         x = todo.pop()
@@ -3429,6 +3439,12 @@ def binder_problems(forms: list) -> list[str]:
             continue
         if x[0] in UNWRITTEN_BINDERS:
             out.append(f"a {x[0]} term, which drdoom does not write")
+        elif x[0] == "_" and not (len(x) >= 3 and isinstance(x[1], str) and
+                                  (re.fullmatch(r"bv\d+", x[1]) or x[1] in INDEXED_CONSTANTS + INDEXED_OPERATORS)
+                                  and all(isinstance(i, str) and re.fullmatch(r"\d+", i) for i in x[2:])):
+            # z3 reads ((_ a 3) x), a declared array indexed, as (select a x) and cvc5 cannot read it, so cvc5 was
+            # excused (soundness review 22): an indexed identifier must be one of the theories' that drdoom writes.
+            out.append(f"an indexed identifier {sexp_text(x)[:40]}, which drdoom does not write")
         elif x[0] == "let" and not well_formed_let(x):
             out.append("a let that is not (let ((name term) ...) body) with distinct names, which drdoom does not write")
         elif x[0] == "let":
