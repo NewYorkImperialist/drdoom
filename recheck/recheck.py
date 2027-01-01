@@ -372,8 +372,8 @@ def _form_spans(text: str) -> tuple[list[tuple[int, int]], str]:
 def vet_forms(text: str, allowed: tuple[str, ...], where: str) -> tuple[list[tuple[str, str]], list[str]]:
     """([(command name, form text)] of the commands in text that may be run, problems). A form is kept only
     if its command is in allowed, written with the name right after the '(' (so the name read here is the
-    one a solver reads), with no string literal and no backslash in a |quoted| symbol (where solvers' lexers
-    may differ from this one)."""
+    one a solver reads), with no string literal, no backslash in a |quoted| symbol and every atom spelled as
+    SMT-LIB defines it (odd_spelling): where solvers' lexers may differ from this one."""
     spans, stray = _form_spans(text)
     problems = [f"{where}: {stray!r} outside any command"] if stray else []
     out = []
@@ -389,6 +389,11 @@ def vet_forms(text: str, allowed: tuple[str, ...], where: str) -> tuple[list[tup
             continue
         if any(t.startswith('"') or (t.startswith("|") and "\\" in t) for t in toks):
             problems.append(f"{where}: a string literal or a backslash in a quoted symbol: {form[:40]!r}")
+            continue
+        odd = odd_spelling(form, toks)
+        if odd:
+            problems.append(f"{where}: {odd[:40]!r} is not spelled as SMT-LIB defines it, so a solver may read "
+                            f"another term than this script: {form[:40]!r}")
             continue
         if head == "check-sat" and len(toks) != 3:
             problems.append(f"{where}: (check-sat) with arguments")
@@ -2734,10 +2739,47 @@ def sexp_tokens(text: str) -> list[str]:
     return out
 
 
+# Atoms spelled exactly as SMT-LIB defines them. z3 and cvc5 end a literal at the first character that cannot
+# continue it ("#x0x1" is the literal #x0 and then the symbol x1 to them, one atom to sexp_tokens), and read a
+# |quoted| reserved word as the word itself; either way a solver and this script would read different terms. A
+# control character such as a carriage return may end a comment for a solver and not here. So wherever this script
+# reads a form that a solver also reads, any other spelling is refused.
+_SYMBOL_CHARS = r"A-Za-z0-9~!@$%^&*_\-+=<>.?/"
+PLAIN_ATOM = re.compile(rf"0|[1-9][0-9]*|(?:0|[1-9][0-9]*)\.[0-9]+|#x[0-9A-Fa-f]+|#b[01]+"
+                        rf"|[A-Za-z~!@$%^&*_\-+=<>.?/][{_SYMBOL_CHARS}]*|:[{_SYMBOL_CHARS}]+|\|[^|\\]*\|")
+QUOTED_SIMPLE = re.compile(rf"[A-Za-z~!@$%^&*_\-+=<>.?/][{_SYMBOL_CHARS}]*")
+RESERVED_WORDS = frozenset({"!", "_", "as", "let", "exists", "forall", "match", "par", "BINARY", "DECIMAL",
+                            "HEXADECIMAL", "NUMERAL", "STRING"})
+CONTROL_CHAR = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def odd_spelling(text: str, toks: list[str] | None = None) -> str | None:
+    """The first atom of text (or of its tokens toks) not spelled as SMT-LIB defines it, or a description of a
+    control character in it; None if there is neither."""
+    m = CONTROL_CHAR.search(text)
+    if m:
+        return f"a control character {m[0]!r}"
+    for t in sexp_tokens(text) if toks is None else toks:
+        if t in ("(", ")"):
+            continue
+        if not PLAIN_ATOM.fullmatch(t):
+            return t
+        # A quoted symbol never spells a reserved word, a literal or a keyword (z3 reads |let| as let).
+        if t.startswith("|") and (QUOTED_SIMPLE.fullmatch(t[1:-1]) is None and PLAIN_ATOM.fullmatch(t[1:-1])
+                                  or t[1:-1] in RESERVED_WORDS or t == "||"):
+            return t
+    return None
+
+
 def parse_sexps(text: str) -> list:
-    """Top-level S-expressions as nested lists of atoms (strings)."""
+    """Top-level S-expressions as nested lists of atoms (strings). Refuses (ValueError) an atom not spelled as
+    SMT-LIB defines it (odd_spelling), where a solver could read another term than this script."""
+    toks = sexp_tokens(text)
+    odd = odd_spelling(text, [t for t in toks if not t.startswith('"')])
+    if odd:
+        raise ValueError(f"{odd[:40]!r} is not spelled as SMT-LIB defines it")
     stack: list[list] = [[]]
-    for t in sexp_tokens(text):
+    for t in toks:
         if t == "(":
             stack.append([])
         elif t == ")":
