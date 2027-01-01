@@ -232,3 +232,29 @@ def test_a_quoted_floor_name_is_still_a_floor():
     assert rc.floor_names(text) == {"ftfloor_24"}
     probs = rc.a19_problems(rc.parse_header(text), text, "q.smt2")
     assert any("no ASSUMES line stating A19" in p for p in probs), probs
+
+
+# Review of A19: a frame address built from what a callee returned or wrote was handed out below the floor without
+# lowering it, so s.lo[0] (7 vs 8) went unread by the comparison and the pair was proven. Now A19 is off on that path.
+GET = ("__attribute__((noinline)) int *get(int *p) { int *volatile v = p; return v; }\n"
+       "__attribute__((noinline)) void init(int *p) { *(int **)p = p + 1; }\n"
+       "__attribute__((noinline)) long use(int *p, long a, long b, long c, long d, long e) "
+       "{ return p[0] + a + b + c + d + e; }\n")
+HIDDEN = {"returned": "int *p = get(s.hi); return use(p - 4, 0, 0, 0, 0, 0);",
+          "written": "init(s.hi); return use(*(int **)s.hi - 5, 0, 0, 0, 0, 0);"}
+
+
+@pytest.mark.parametrize("how", sorted(HIDDEN))
+def test_a_frame_address_built_from_a_callee_output_turns_a19_off(how):
+    body = ("struct S { int lo[4]; int hi[4]; };\n"
+            "long f(int a) { struct S s = {{7, a}, {2}}; " + HIDDEN[how] + " }\n")
+    rec = ("#include <stddef.h>\nint *get(int *p);\nvoid init(int *p);\n"
+           "long use(int *p, long a, long b, long c, long d, long e);\n" + body.split("\n")[0] + "\n"
+           "_Static_assert(offsetof(struct S, hi) == 16, \"hi\");\n" + body.split("\n")[1].replace("{7, a}", "{8, a}"))
+    img = original(GET + body, TARGET)
+    sigs = {img.symbols["get"]: Signature(8, [8], no_stack_reads=True),
+            img.symbols["init"]: Signature(0, [8], no_stack_reads=True),
+            img.symbols["use"]: Signature(8, [8] * 6, no_stack_reads=True)}
+    p = _pair(img, "f", rec, SIG, sigs, ["get", "init", "use"])
+    r = p.prove(60_000, frame_temps=True)
+    assert r.verdict != equiv.PROVEN, (r.verdict, r.reason)
