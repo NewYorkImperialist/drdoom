@@ -1478,6 +1478,10 @@ def check_file(path: Path, opts: Options, expect: str = "unsat", kind: str | Non
             res.problems.append(f"could not read the file: {e}")
         if known:
             res.problems.append(f"declares or binds {', '.join(sorted(known)[:5])}, a name z3 already knows")
+        try:
+            res.problems += sorted({p for _, sc in scripts for p in binder_problems(parse_sexps(sc))})[:5]
+        except ValueError:
+            pass                        # reported above
         limit = opts.block_timeout if kind in ("lemmas", "pairs", "recursion") else opts.timeout
         runs = [lambda s: z3_check(opts.z3, s, limit, opts.jobs)]
         if opts.use_cvc5:
@@ -1558,8 +1562,10 @@ def judge(res: FileResult, covered_by_pairs: dict[str, bool] | None = None) -> N
             continue
         # Unreadable blocks are excused, but not a block cvc5 did read and answered against expectation (review 18:
         # one unreadable block hid cvc5's sat on another).
-        contrary = set(c.answers()) & ({"sat", "unsat"} - {res.expect})
-        if c.solver == "cvc5" and c.unreadable and not c.error and not contrary:
+        # Review 19: a timeout on a block cvc5 did read was excused too. Only the unreadable blocks are: every block
+        # cvc5 read must still give the expected answer, as when none is unreadable.
+        read = [a for _, a, _ in c.blocks if a != "unreadable"]
+        if c.solver == "cvc5" and c.unreadable and not c.error and all(a == res.expect for a in read):
             res.notes.append(f"not readable by cvc5 ({c.unreadable[:100]})")
             continue                    # reported separately, not a failure
         if c.all_are(res.expect):
@@ -3386,6 +3392,32 @@ def bound_names(forms: list) -> set[str]:
             out.add(_symbol(x[1]))
         elif x[0] == "let" and len(x) >= 2 and isinstance(x[1], list):
             out |= {_symbol(b[0]) for b in x[1] if isinstance(b, list) and b and isinstance(b[0], str)}
+        todo += x
+    return out
+
+
+# The names z3's printer gives let bindings, the only ones a script a solver runs may bind (review 19: z3's probe
+# missed `divisible`, which it reads at an indexed use as the binding, and a blacklist misses whatever it doesn't
+# know). Link files are read by recheck itself, with their own rules.
+PRINTER_LET = re.compile(r"(?:\$x|\?x|a!)\d+")
+UNWRITTEN_BINDERS = ("forall", "exists", "lambda", "match", "par")
+
+
+def binder_problems(forms: list) -> list[str]:
+    """What binds names in forms (a script a solver runs) that drdoom never writes: a quantifier, lambda, match or
+    par term (their bound names are never probed, review 19), or a let binding a name z3's printer doesn't give."""
+    out, todo = [], list(forms)
+    while todo:
+        x = todo.pop()
+        if not isinstance(x, list) or not x:
+            continue
+        if x[0] in UNWRITTEN_BINDERS:
+            out.append(f"a {x[0]} term, which drdoom does not write")
+        elif x[0] == "let" and len(x) >= 2 and isinstance(x[1], list):
+            for b in x[1]:
+                if not (isinstance(b, list) and b and isinstance(b[0], str) and PRINTER_LET.fullmatch(b[0])):
+                    out.append(f"a let binds {sexp_text(b[0] if isinstance(b, list) and b else b)[:40]}, "
+                               "a name z3's printer does not write")
         todo += x
     return out
 
