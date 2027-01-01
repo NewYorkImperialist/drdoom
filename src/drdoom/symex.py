@@ -2770,7 +2770,11 @@ class Executor:
             stack_full = dsig is not None and (len(dsig.arg_bytes) > nregs if fixed else len(dsig.arg_bytes) >= nregs)
         # A self-call reads only its declared arguments (equiv checks that), so it can't reach this frame
         # through another register or a frame slot; _check_self_call refused the arguments that could.
-        self._frame_from_above = False
+        # A callee that saw the frame may have left any frame address (the return address slot or a saved
+        # register's included) wherever a later callee can read it, in its own out-parameter or a global, not
+        # only where this function stored it: so every later call may hand one back, and no A7 fact holds for
+        # it (review of 51bf276: put(&loc, d, &out); get(&out), 100 vs 101 on hardware, PROVEN here and on main).
+        self._frame_from_above = st.frame_visible and self.frame_seen_from_above and not myself
         ptrs = {} if myself else self._frame_pointers(st, k, args, x8)
         frame = None
         stored = (not myself and not ptrs and not st.frame_visible

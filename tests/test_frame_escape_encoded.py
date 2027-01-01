@@ -216,3 +216,33 @@ def test_a_frame_address_handed_back_then_passed_on_in_a_vector_register_is_not_
     r = _pair(img, "f", "long id(long x);\nlong sub(%s,double x);\n" % ps + rec, Signature(8, [8, 8]), sigs,
               ["id", "sub"]).prove(60_000)
     assert r.verdict not in (equiv.PROVEN, equiv.BOUNDED), (r.verdict, r.reason)
+
+
+# Review of 51bf276: the address left in memory by the first callee (in the caller's own out-parameter, or in a
+# global), not stored by the function itself, and read back by a later callee.
+LEFT = {"out_x86_ret": ("x86_64-elf", 12, False), "out_x86_rbp": ("x86_64-elf", 4, False),
+        "out_arm": ("aarch64-elf", 12, False), "global_x86": ("x86_64-elf", 12, True)}
+
+
+@pytest.mark.parametrize("case", sorted(LEFT))
+def test_a_frame_address_a_callee_left_in_memory_is_not_ruled_out(case):
+    target, h, glob = LEFT[case]
+    if glob:
+        callees = ("long G;\n__attribute__((noinline)) void put(long *p, long d) { *(long volatile *)&G = (long)p + d; }\n"
+                   "__attribute__((noinline)) long get(void) { return *(long volatile *)&G; }\n")
+        decls = "extern long G;\nvoid put(long *p, long d);\nlong get(void);\n"
+        pre = "put((long *)&loc, q - (long)&loc); long r = get();"
+        sigs = {"put": Signature(0, [8, 8], no_stack_reads=True), "get": Signature(8, [], no_stack_reads=True)}
+    else:
+        callees = ("__attribute__((noinline)) void put(long *p, long d, long *out) { *(long volatile *)out = (long)p + d; }\n"
+                   "__attribute__((noinline)) long get(long *s) { return *(long volatile *)s; }\n")
+        decls = "void put(long *p, long d, long *out);\nlong get(long *s);\n"
+        pre = "long out; put((long *)&loc, q - (long)&loc, &out); long r = get(&out);"
+        sigs = {"put": Signature(0, [8, 8, 8], no_stack_reads=True), "get": Signature(8, [8], no_stack_reads=True)}
+    pre = "long volatile loc = a; long q = (long)__builtin_frame_address(0) + (%d); " % h + pre
+    body = "long f(long a, long c) { " + pre + " return r == q ? a : c; }\n"
+    rec = "long f(long a, long c) { " + pre + " return r == q ? a + 1 : c; }\n"
+    img = original(callees + body, target)
+    r = _pair(img, "f", decls + rec, Signature(8, [8, 8]), {img.symbols[n]: s for n, s in sigs.items()},
+              list(sigs)).prove(60_000)
+    assert r.verdict not in (equiv.PROVEN, equiv.BOUNDED), (r.verdict, r.reason)
