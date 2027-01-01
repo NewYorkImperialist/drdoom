@@ -890,6 +890,9 @@ class CallEvent:
     # The callee was handed, or can read in the frame, the entry stack pointer plus a constant >= 0 (a stack
     # argument's address, or the return address slot itself): it may hand back an address in that slot.
     above: bool = False
+    # Offsets of the frame addresses this function stored where the callee can read them (_check_frame_escapes):
+    # given to it as much as an argument is, so it may hand back the slot one points into (review of 166d3b5).
+    stored_given: frozenset = frozenset()
     # A call whose callee has no signature (Part B item 1): where each argument register's value comes from
     # in this version, one entry per register of Arch.arg_regs (None when the callee has a signature):
     #   ENTRY    no byte of it was written since entry: the caller's value, a parameter or the caller's junk;
@@ -1438,6 +1441,7 @@ class Executor:
     # refuse it instead: there, what lies above the entry stack pointer is what the jumper left.
     frame_seen_from_above = True
     _frame_from_above = False
+    _stored_given: frozenset = frozenset()
     # Most entries of one instruction a path that fixes its trip count is followed to past the loop bound
     # (_goto; 0: cut at the bound as any other), and whether a path of this run was (equiv.check runs the bound
     # again without it when this run ends too big: following such loops never costs a verdict the cut gave).
@@ -2775,6 +2779,7 @@ class Executor:
         # only where this function stored it: so every later call may hand one back, and no A7 fact holds for
         # it (review of 51bf276: put(&loc, d, &out); get(&out), 100 vs 101 on hardware, PROVEN here and on main).
         self._frame_from_above = st.frame_visible and self.frame_seen_from_above and not myself
+        self._stored_given = frozenset()
         ptrs = {} if myself else self._frame_pointers(st, k, args, x8)
         frame = None
         stored = (not myself and not ptrs and not st.frame_visible
@@ -2788,7 +2793,8 @@ class Executor:
                                     if z3.is_app_of(b, z3.Z3_OP_EXTRACT) and b.arg(0).get_id() in ids}
             st.frame_visible = True
         st.events.append(CallEvent(simplify(target), args, st.mem, frame_ptrs=ptrs, frame=frame,
-                                   frame_stored_only=stored, above=self._frame_from_above, reg_origin=origin,
+                                   frame_stored_only=stored, above=self._frame_from_above,
+                                   stored_given=self._stored_given, reg_origin=origin,
                                    clobbered_by=clobbered_by,
                                    var_origin=var_origin, site=site, raw=raw, al=al, stack_at=simplify(at), sret_ptr=x8,
                                    sret_declared=x8_declared, sret_origin=x8_origin, stack_bytes=stack_bytes,
@@ -3177,6 +3183,7 @@ class Executor:
                                       "prover can't place is stored where the callee can read it")
                 if c >= 0:
                     self._frame_from_above = True   # the callee can read it: _handed_back_facts (review of 9ce9035)
+                self._stored_given = self._stored_given | {c}
             m = m.prev
 
     def _may_hold_frame_address(self, st: State, e: z3.BitVecRef) -> bool:
@@ -3474,7 +3481,8 @@ class Executor:
         the entry value of a callee-saved or link register R, and R's value at this exit (the return target
         for the link register) is read back from it. A C local that merely holds such a value (a
         `__builtin_frame_address(1)`, review F2-2) is not restored into R. Nor does a slot count whose address
-        that callee, or an earlier one, was given (it may hand that back: review L1).
+        that callee, or an earlier one, was given, as an argument or stored where it can read it (it may hand that
+        back: review L1, review of 166d3b5).
 
         These constrain the callee's result only, never this function's accesses through it, which may land
         anywhere, save slots included (review H0). Pointers a callee leaves in memory are not constrained."""
@@ -3502,7 +3510,9 @@ class Executor:
         inp, out, given, above = self.inputs, [], set(), False
         sp0 = inp.sp0
         for k, ev in seen:
-            given |= set(ev.frame_ptrs.values())
+            # An address stored where the callee reads it is given as much as an argument (review of 166d3b5:
+            # s = fp + 4; get(&s) handed back the saved rbp / x29 slot, 100 vs 101 on hardware, PROVEN on main).
+            given |= set(ev.frame_ptrs.values()) | ev.stored_given
             # A callee handed (or able to read) an address at or above the entry stack pointer may hand back one
             # inside the return address slot: sp0 + 4 itself, or sp0 + 8 less 4 (review of 9ce9035).
             above = above or ev.above

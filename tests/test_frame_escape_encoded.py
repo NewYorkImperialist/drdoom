@@ -246,3 +246,24 @@ def test_a_frame_address_a_callee_left_in_memory_is_not_ruled_out(case):
     r = _pair(img, "f", decls + rec, Signature(8, [8, 8]), {img.symbols[n]: s for n, s in sigs.items()},
               list(sigs)).prove(60_000)
     assert r.verdict not in (equiv.PROVEN, equiv.BOUNDED), (r.verdict, r.reason)
+
+
+# The first call that sees the frame, handed the address of a local holding fp + h (inside the saved rbp / x29
+# slot): the slot address is stored where the callee reads it, so it was given as much as an argument and may come
+# back. It was taken as not given, A7 ruled the result out of the slot, and a pair returning 100 against 101 on
+# hardware was PROVEN with no label, here and on main (review of 166d3b5).
+STORED = {"x86_rbp": ("x86_64-elf", 4), "arm_fp": ("aarch64-elf", 4), "arm_lr": ("aarch64-elf", 12)}
+
+
+@pytest.mark.parametrize("case", sorted(STORED))
+def test_a_slot_address_stored_for_the_callee_counts_as_given(case):
+    target, h = STORED[case]
+    callee = "__attribute__((noinline)) long get(long *p) { return *(long volatile *)p; }\n"
+    pre = "long q = (long)__builtin_frame_address(0) + (%d); long s = q; long r = get(&s);" % h
+    body = "long f(long a, long c) { " + pre + " return r == q ? a : c; }\n"
+    rec = "long f(long a, long c) { " + pre + " return r == q ? a + 1 : c; }\n"
+    img = original(callee + body, target)
+    sig = Signature(8, [8], no_stack_reads=True)
+    r = _pair(img, "f", "long get(long *p);\n" + rec, Signature(8, [8, 8]), {img.symbols["get"]: sig},
+              ["get"]).prove(60_000)
+    assert r.verdict not in (equiv.PROVEN, equiv.BOUNDED), (r.verdict, r.reason)
