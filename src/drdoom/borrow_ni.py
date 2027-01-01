@@ -42,8 +42,8 @@ import z3
 
 from drdoom import equiv
 from drdoom.arch import Arch
-from drdoom.symex import (_CALL_CLOBBERED, OP, Inputs, Program, ReservedRead, Signature, Unsupported, budget,
-                          noreturn_jump_leftovers, register_table, simplify, sp_offset)
+from drdoom.symex import (_CALL_CLOBBERED, OP, FrameEscape, Inputs, Program, ReservedRead, Signature, Unsupported,
+                          budget, noreturn_jump_leftovers, register_table, simplify, sp_offset)
 
 # Registers a C function finds holding its caller's leftovers: caller-saved and no argument, and every other
 # register a call clobbers (_CALL_CLOBBERED; the SVE bytes above q0-q31 in leftover_bytes). R10 and x18 too: the
@@ -626,6 +626,11 @@ def _check(arch: Arch, code: bytes, base: int, sig: Signature, callee_sigs: dict
         return Outcome(UNDECIDED, f"the check ran out of its budget ({e})", stats)
     except equiv.LoopFound as e:
         return Outcome(UNDECIDED, f"a loop the check does not follow ({e})", stats)
+    except FrameEscape as e:
+        # Its callee may reach the stack through that value, its caller's frame included, which is what its
+        # jumper left: counted as a use of a leftover. Undecided, a target trusted under A17 was accepted.
+        stats["secs"] = round(time.monotonic() - t0, 2)
+        return Outcome(DEPENDS, f"it hands a callee a stack address in another form ({e})", stats)
     except Unsupported as e:
         stats["secs"] = round(time.monotonic() - t0, 2)
         return Outcome(UNDECIDED, str(e), stats)

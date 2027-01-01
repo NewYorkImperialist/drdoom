@@ -1,7 +1,9 @@
 """A frame address handed to a callee in another form (p ^ 1<<63, p + 4 GiB, or the bits of a double) that the callee
 hands back to be decoded: the prover read the argument as the stack pointer plus a constant outside the stack window
 and left it out, so the call was taken not to see the frame, and a pair returning 9 against 10 was PROVEN with no
-label (A19 review 2, on main). Such a call is now UNSUPPORTED."""
+label (A19 review 2, on main). The first fix still let p ^ 0x5555... (no constant offset at all) and p + 64 (just
+above the entry stack pointer) through: 7 against 8 PROVEN, on x86-64 and arm64 (its review). Any argument computed
+from the stack pointer that is not a plain address in the frame now makes the call UNSUPPORTED."""
 
 from __future__ import annotations
 
@@ -11,22 +13,39 @@ from drdoom import equiv
 from drdoom.symex import Signature
 from tests.helpers import _pair, original
 
-TARGET = "x86_64-elf"
 CALLEES = ("__attribute__((noinline)) long get(long h) { long volatile v = h; return v; }\n"
            "__attribute__((noinline)) long use(int *p, int *g) { return p[0] + g[0]; }\n")
 ENCODE = {"xor": ("(long)s.hi ^ (1UL << 63)", "h ^ (1UL << 63)"),
-          "bias": ("(long)s.hi + 0x100000000L", "h - 0x100000000L")}
+          "bias": ("(long)s.hi + 0x100000000L", "h - 0x100000000L"),
+          "xor5555": ("(long)s.hi ^ 0x5555555555555555L", "h ^ 0x5555555555555555L"),
+          "plus64": ("(long)s.hi + 64", "h - 64")}
 
 
+@pytest.mark.parametrize("target", ["x86_64-elf", "aarch64-elf"])
 @pytest.mark.parametrize("how", sorted(ENCODE))
-def test_an_encoded_frame_address_is_not_left_out(how):
+def test_an_encoded_frame_address_is_not_left_out(how, target):
     enc, dec = ENCODE[how]
     body = ("struct S { int lo[4]; int hi[4]; };\n"
             "long f(int a, int *g) { struct S s = {{7, a}, {2}}; long h = get(" + enc + "); "
             "return use((int *)(" + dec + ") - 4, g); }\n")
     rec = "long get(long h);\nlong use(int *p, int *g);\n" + body.replace("{7, a}", "{8, a}")
-    img = original(CALLEES + body, TARGET)
+    img = original(CALLEES + body, target)
     sigs = {img.symbols["get"]: Signature(8, [8], no_stack_reads=True),
             img.symbols["use"]: Signature(8, [8, 8], no_stack_reads=True)}
     r = _pair(img, "f", rec, Signature(8, [4, 8]), sigs, ["get", "use"]).prove(60_000)
+    assert r.verdict not in (equiv.PROVEN, equiv.BOUNDED), (r.verdict, r.reason)
+
+
+@pytest.mark.parametrize("how", ["xor5555", "plus64"])
+def test_a_callee_that_decodes_an_address_itself_is_not_left_out(how):
+    """The simpler form: the callee is handed the encoded value and decodes it itself."""
+    enc, dec = ENCODE[how]
+    callee = ("__attribute__((noinline)) long use(long h, int *g) { int *p = (int *)(" + dec + ") - 4; "
+              "return p[0] + g[0]; }\n")
+    body = ("struct S { int lo[4]; int hi[4]; };\n"
+            "long f(int a, int *g) { struct S s = {{7, a}, {2}}; return use(" + enc + ", g); }\n")
+    rec = "long use(long h, int *g);\n" + body.replace("{7, a}", "{8, a}")
+    img = original(callee + body, "x86_64-elf")
+    sigs = {img.symbols["use"]: Signature(8, [8, 8], no_stack_reads=True)}
+    r = _pair(img, "f", rec, Signature(8, [4, 8]), sigs, ["use"]).prove(60_000)
     assert r.verdict not in (equiv.PROVEN, equiv.BOUNDED), (r.verdict, r.reason)
