@@ -2989,6 +2989,12 @@ class Executor:
         out = {}
         for i, v in vals:
             if not self._carries_sp(v):
+                if self.frame_seen_from_above and self._may_hold_frame_address(st, v):
+                    # Built from what a callee that saw the frame handed back (p = id(&loc); ... p + d): not
+                    # computed from the stack pointer, yet any frame address, the return address slot or a saved
+                    # register's included. A7 must not rule out that this callee hands back what it was given
+                    # (review of ba7f03b: 100 vs 101 on hardware, PROVEN here and on main).
+                    self._frame_from_above = True
                 continue
             c = self._frame_offset(st, v)
             if c is not None and -self.inputs.stack_max <= c < 0:
@@ -3151,6 +3157,8 @@ class Executor:
         while m is not None:
             for _, sv, _ in m.stores:
                 if not self._carries_sp(sv):
+                    if self._may_hold_frame_address(st, sv):
+                        self._frame_from_above = True   # as in _frame_pointers: built from a callee's result
                     continue
                 src = sv.arg(0) if z3.is_app_of(sv, z3.Z3_OP_EXTRACT) else sv
                 c = sp_offset(src, self.inputs.sp0)

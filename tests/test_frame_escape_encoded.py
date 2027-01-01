@@ -140,3 +140,50 @@ def test_no_other_a7_fact_for_a_callee_handed_a_stack_argument_address(case):
     r = _pair(img, "f", "long id(long x);\n" + rec, Signature(8, [8, 8]),
               {img.symbols["id"]: Signature(8, [8], no_stack_reads=True)}, ["id"]).prove(60_000)
     assert r.verdict not in (equiv.PROVEN, equiv.BOUNDED), (r.verdict, r.reason)
+
+
+# A stack address that reaches a callee without being computed from the stack pointer: a callee that saw the frame
+# hands back &loc, f moves it by a constant and passes it on (or stores it where the next callee reads it). The
+# next callee may hand back what it was given, yet A7 ruled that out: f(100, 200) returns 100 against 101 natively
+# and in Unicorn, PROVEN here and on main (review of ba7f03b). (target, K, H, pin): sub adds K; frame + H.
+HANDED_ON = {
+    "ret_slot_x86": ("x86_64-elf", -8, 12, True),
+    "below_sp_x86": ("x86_64-elf", -272, -256, True),
+    "below_sp_arm": ("aarch64-elf", -272, -256, True),
+    "saved_slot_arm": ("aarch64-elf", -8, 8, True),
+    "unpinned_x86": ("x86_64-elf", -8, 12, False),
+}
+ID2 = "__attribute__((noinline)) long id(long x) { long volatile v = x; return v; }\n"
+
+
+def _handed_on(k, h, pin, stored=False):
+    sub = ("__attribute__((noinline)) long get(long *x) { return *(long volatile *)x + 8; }\n" if stored else
+           "__attribute__((noinline)) long sub(long x) { long volatile v = x + (%d); return v; }\n" % k)
+    call = "long volatile s = q - 8; long r = get((long *)&s);" if stored else "long r = sub(q - (%d));" % k
+    pre = ("long volatile loc = a; long volatile p = id((long)&loc); "
+           + ("if (p != (long)&loc) return 5; " if pin else "")
+           + "long d = (long)__builtin_frame_address(0) + (%d) - (long)&loc; long q = p + d; " % h + call)
+    decls = "long id(long x);\n" + ("long get(long *x);\n" if stored else "long sub(long x);\n")
+    return ID2 + sub, decls, pre
+
+
+def _prove_handed_on(target, callees, decls, pre):
+    body = "long f(long a, long c) { " + pre + " return r == q ? a : c; }\n"
+    rec = "long f(long a, long c) { " + pre + " return r == q ? a + 1 : c; }\n"
+    img = original(callees + body, target)
+    names = [n for n in ("id", "sub", "get") if n in img.symbols and n + "(" in callees]
+    sigs = {img.symbols[n]: Signature(8, [8], no_stack_reads=True) for n in names}
+    return _pair(img, "f", decls + rec, Signature(8, [8, 8]), sigs, names).prove(60_000)
+
+
+@pytest.mark.parametrize("case", sorted(HANDED_ON))
+def test_a_frame_address_handed_back_then_passed_on_is_not_ruled_out(case):
+    target, k, h, pin = HANDED_ON[case]
+    r = _prove_handed_on(target, *_handed_on(k, h, pin))
+    assert r.verdict not in (equiv.PROVEN, equiv.BOUNDED), (r.verdict, r.reason)
+
+
+@pytest.mark.parametrize("target", ["x86_64-elf", "aarch64-elf"])
+def test_a_frame_address_handed_back_then_stored_is_not_ruled_out(target):
+    r = _prove_handed_on(target, *_handed_on(0, -272, True, stored=True))
+    assert r.verdict not in (equiv.PROVEN, equiv.BOUNDED), (r.verdict, r.reason)
