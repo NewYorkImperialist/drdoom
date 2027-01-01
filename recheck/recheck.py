@@ -405,6 +405,11 @@ def vet_forms(text: str, allowed: tuple[str, ...], where: str) -> tuple[list[tup
                                        toks[3] in ("sat", "unsat", "unknown")):
             problems.append(f"{where}: a set-info other than :status: {form[:40]!r}")
             continue
+        # Only the logics drdoom writes (equiv.smt_logic, and ALL). z3 takes others cvc5 can't read (SMTFD, QF_FD,
+        # QF_BVRE), so cvc5 was excused and a z3 engine the file picked decided alone (soundness review 21).
+        if head == "set-logic" and toks[2:-1] not in (["ALL"], ["QF_ABV"], ["QF_ABVFP"]):
+            problems.append(f"{where}: a logic drdoom does not write: {form[:40]!r}")
+            continue
         out.append((head, form))
     return out, problems
 
