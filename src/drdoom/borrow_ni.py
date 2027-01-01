@@ -221,6 +221,7 @@ def _executor(second: bool, deadline: float, path_work: int, left: dict[int, str
 
         depth (not None: entered by a call, check's depth): the run enters `depth` bytes below its inputs' sp0
         (the second run's own, _SplitInputs)."""
+        frame_seen_from_above = False   # an address above the entry sp points at what the jumper left
 
         opaque = 0
         entry_depth = depth or 0
