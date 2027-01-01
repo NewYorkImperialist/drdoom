@@ -1217,6 +1217,11 @@ def cvc5_available() -> bool:
         return False
 
 
+# cvc5's parse error for fp.to_ieee_bv, a z3 extension drdoom writes for floating-point results (cvc5 has no such
+# operator): the only reason a script may be unreadable by cvc5 and still pass on z3's answer alone.
+CVC5_EXCUSED = re.compile(r"^Symbol 'fp\.to_ieee_bv' not declared")
+
+
 def cvc5_worker(timeout_ms: int) -> int:
     """Hidden mode: read JSON scripts from stdin (one per line), answer each with a JSON line."""
     import cvc5
@@ -1319,6 +1324,11 @@ def _cvc5_worker_run(scripts: list[tuple[str, str]], timeout: float) -> Check:
                 c.blocks.append((n2, why, 0.0))
             break
         r = json.loads(ln)
+        if r["unreadable"] and not CVC5_EXCUSED.search(r["unreadable"]):
+            # Only fp.to_ieee_bv, the one z3 extension drdoom writes, excuses cvc5. Anything else z3 reads and cvc5
+            # doesn't ((concat x), a unary bvadd, (as = Bool), an array applied as a function) took the second
+            # solver out at will (soundness review 23): it is a failure.
+            r["error"], r["unreadable"] = f"not readable by cvc5, and not for fp.to_ieee_bv: {r['unreadable']}", ""
         if r["unreadable"]:
             c.unreadable = c.unreadable or f"{name}: {r['unreadable']}"
         if r["error"]:
@@ -1359,6 +1369,9 @@ class Options:
     # The --object files some certificate matched (each file is used for the certificates whose header names its
     # sha256, and ignored for the others; one that matches none is a failure, see main).
     objects_used: set[str] = field(default_factory=set)
+    # The main certificates whose header was checked against --code-a, --code-b, --source (see main: those
+    # options given and no certificate checked against them is a failure, as a lone companion file is not).
+    hashes_checked: list[str] = field(default_factory=list)
     # True in a whole run (main): an --object file that is not a certificate's build is a note for that
     # certificate, and a failure of the run only if no certificate matched it. False (one check_set call): it
     # is a failure of the certificate, as there is no run to defer to.
@@ -1416,6 +1429,10 @@ def declaration_problem(forms: list) -> str:
             name = _symbol(f[1]) if isinstance(f[1], str) else sexp_text(f[1])
             if not DECLARED_NAME.fullmatch(name):
                 return f"declares {name!r}, not a name drdoom writes (letters, digits and '_', with a digit or '_')"
+            if re.fullmatch(r"bv\d+", name):
+                # z3 reads ((_ bv5 3) x), a declared array bv5 indexed, as (select bv5 x) and cvc5 cannot read it
+                # (soundness review 23); drdoom never names a variable so.
+                return f"declares {name}, the name of a bit-vector literal's head, which drdoom does not write"
             if f[0] == "declare-fun" and len(f) >= 3 and f[2] != [] and not name.startswith("drdoom_"):
                 return f"declares {name} as a function of arguments; only drdoom_* functions are allowed"
     return ""
@@ -1650,7 +1667,8 @@ def part_problems(h: Header, opts: Options) -> list[str]:
     part, which holds when both are in one segment, as a compiler's cold parts are."""
     parts = list(h.sha_parts)
     if not parts:
-        return []
+        # A file given for a hash the header doesn't have is a failure, as in hash_problems (soundness review 23).
+        return [f"--code-a-part given, but the header hashes no cold part of A"] if opts.code_a_parts else []
     out = []
     given = list(opts.code_a_parts)
     if given and len(given) != len(parts):
@@ -2291,6 +2309,7 @@ def check_set(main: Path, opts: Options, expect: dict[str, str] | None = None,
     # The files given are checked against the header's sha256 lines whatever the answer (soundness review 22: on
     # a counterexample set, a wrong --source, --code-a or --code-b passed).
     mres.problems += hash_problems(h, opts, source)
+    opts.hashes_checked.append(main.name)
     if h.sha_lines and (sorted(h.part_lines) != sorted(h.sha_lines) or len(set(h.sha_lines)) != len(h.sha_lines)):
         # drdoom writes one "; sha256 A cold part" line per "; split-off cold part of A" line (review R4).
         # (A header with no sha256 line at all is an older drdoom's: see the note below.)
@@ -2841,6 +2860,10 @@ def main(argv: list[str] | None = None) -> int:
         print("cvc5: not used" + (" (--no-cvc5)" if a.no_cvc5 else " (the cvc5 package is not importable)"))
     print(f"timeouts: {a.timeout:g} s per query, {a.block_timeout:g} s per lemma, pair or recursion block\n")
     results, mism, notes = collect(a.paths, opts)
+    given = [f for f, v in (("--code-a", opts.code_a), ("--code-b", opts.code_b), ("--source", opts.source),
+                            ("--code-a-part", opts.code_a_parts)) if v]
+    if given and not opts.hashes_checked:
+        mism.append(f"{', '.join(given)} given, but no main certificate was checked against them (soundness review 23)")
     for o in opts.objects:
         if o not in opts.objects_used:
             mism.append(f"--object {o}: its sha256 is neither the A16 object nor the placement link of any certificate "
