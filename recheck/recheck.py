@@ -1414,7 +1414,60 @@ def check_file(path: Path, opts: Options, expect: str = "unsat", kind: str | Non
                                      f"rewritten form in {others_res.path.name}")
             else:
                 res.checks.append(run(scripts))
+        if expect == "sat" and len(scripts) == 1:
+            confirm_sat_with_z3_values(res, scripts[0], opts)
     return res
+
+
+def z3_values(z3: list[str], script: str, timeout: float) -> dict[str, str]:
+    """{name: value} of the constants the script declares, as z3's model for it gives them (not the yes/no
+    ones: a :named assertion's label is one, and it is not a declared constant); {} unless z3 answers sat. The
+    values are read through parse_sexps and printed back, so each is one balanced term."""
+    try:
+        p = subprocess.run(z3 + ["-smt2", "-in", f"-T:{max(1, int(timeout))}"], input=script + "(get-model)\n",
+                           capture_output=True, text=True, timeout=timeout + 10)
+        out = p.stdout.lstrip()
+        if not out.startswith("sat"):
+            return {}
+        model = parse_sexps(out[3:])
+        declared = _decls(parse_sexps(script))
+    except (subprocess.TimeoutExpired, ValueError, IndexError):
+        return {}
+    if len(model) != 1 or not isinstance(model[0], list):
+        return {}
+    values = {}
+    for f in model[0]:
+        if (isinstance(f, list) and len(f) == 5 and f[0] == "define-fun" and f[2] == [] and f[3] != "Bool"
+                and isinstance(f[1], str) and declared.get(_symbol(f[1])) == sexp_text([[], f[3]])):
+            values[f[1]] = sexp_text(f[4])
+    return values
+
+
+def confirm_sat_with_z3_values(res: FileResult, script: tuple[str, str], opts: Options) -> None:
+    """A query claimed sat that z3 answers sat and cvc5 does not decide in time: cvc5 is asked again with the
+    declared constants pinned to z3's values. Pinning only adds assertions, so cvc5's sat then shows by itself
+    that the query is sat; z3's values are a hint, never trusted. cvc5's row is replaced only on sat."""
+    z3c = next((c for c in res.checks if c.solver == "z3"), None)
+    i = next((k for k, c in enumerate(res.checks) if c.solver == "cvc5"), None)
+    if z3c is None or i is None or not z3c.all_are("sat"):
+        return
+    cvc = res.checks[i]
+    if cvc.error or cvc.unreadable or set(cvc.answers()) - {"timeout", "unknown"}:
+        return
+    name, text = script
+    values = z3_values(opts.z3, text, opts.timeout)
+    if not values:
+        return
+    body = text.rstrip()
+    if not body.endswith("(check-sat)"):
+        return
+    pins = "".join(f"(assert (= {k} {v}))\n" for k, v in values.items())
+    pinned = body[: -len("(check-sat)")] + pins + "(check-sat)\n"
+    again = cvc5_check([(name, pinned)], opts.timeout)
+    if again.all_are("sat"):
+        res.checks[i] = again
+        res.notes.append(f"cvc5: timed out on its own search; answered sat with the {len(values)} declared "
+                         "constants pinned to z3's values, which shows the query is sat")
 
 
 def judge(res: FileResult, covered_by_pairs: dict[str, bool] | None = None) -> None:

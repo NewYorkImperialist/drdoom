@@ -274,6 +274,13 @@ floating-point terms is a failure, because z3 rejects it too. Constant arrays (`
 ...))`, which placed certificates use for the C's own read-only sections) are read: cvc5 runs with
 its `arrays-exp` option.
 
+**A `sat` claim that cvc5 can't decide in time.** A counterexample query can be easy for z3 and
+slow for cvc5's own search. When a file claimed `sat` gets `sat` from z3 and only a timeout or
+`unknown` from cvc5, recheck asks cvc5 again with every declared constant pinned to z3's value
+(`(assert (= x v))` for each). Pinning only adds assertions, so a `sat` from cvc5 then shows by
+itself that the query is satisfiable; z3's values are a hint, and wrong ones leave the file failed.
+The file's notes say when this happened.
+
 ## What a pass can't show, and what would close the gap
 
 A pass doesn't show that the files are DrDoom's, or that a query's question is about the hashed code
