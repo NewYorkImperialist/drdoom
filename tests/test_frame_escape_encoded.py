@@ -49,3 +49,37 @@ def test_a_callee_that_decodes_an_address_itself_is_not_left_out(how):
     sigs = {img.symbols["use"]: Signature(8, [8, 8], no_stack_reads=True)}
     r = _pair(img, "f", rec, Signature(8, [4, 8]), sigs, ["use"]).prove(60_000)
     assert r.verdict not in (equiv.PROVEN, equiv.BOUNDED), (r.verdict, r.reason)
+
+
+STACK_ARG = {
+    "ninth": ("long f(long a, long b, long c, long d, long e, long f_, long h, long i, long j) { return g(&j); }\n",
+              Signature(8, [8] * 9)),
+    "struct_field": ("struct B { long a, b, c; };\nlong f(struct B s) { return g(&s.b); }\n", Signature(8, [])),
+}
+
+
+@pytest.mark.parametrize("target", ["x86_64-elf", "aarch64-elf"])
+@pytest.mark.parametrize("case", sorted(STACK_ARG))
+def test_the_address_of_a_stack_argument_is_still_proven(case, target):
+    """The address of a parameter passed on the stack (a 9th argument, a field of a struct passed by value on
+    x86-64) is the entry stack pointer plus a constant >= 0. The stricter rule refused these, which main proved
+    (review of 0958af1): now the callee sees the whole frame, compared byte by byte."""
+    src, sig = STACK_ARG[case]
+    callee = "__attribute__((noinline)) long g(void *x) { return *(long volatile *)x; }\n"
+    img = original(callee + src, target)
+    sigs = {img.symbols["g"]: Signature(8, [8], no_stack_reads=True)}
+    r = _pair(img, "f", "long g(void *x);\n" + src, sig, sigs, ["g"]).prove(60_000)
+    assert r.verdict == equiv.PROVEN, (r.verdict, r.reason)
+
+
+@pytest.mark.parametrize("target", ["x86_64-elf", "aarch64-elf"])
+def test_a_callee_handed_a_stack_argument_address_sees_the_frame(target):
+    """From &j the callee can reach the frame (p - 64), so a frame byte that differs is not left out."""
+    src = ("long f(long a, long b, long c, long d, long e, long f_, long h, long i, long j) "
+           "{ long volatile loc = 7 + a; (void)loc; return g(&j); }\n")
+    callee = "__attribute__((noinline)) long g(void *x) { return *(long volatile *)x; }\n"
+    img = original(callee + src, target)
+    sigs = {img.symbols["g"]: Signature(8, [8], no_stack_reads=True)}
+    r = _pair(img, "f", "long g(void *x);\n" + src.replace("7 + a", "8 + a"), Signature(8, [8] * 9), sigs,
+              ["g"]).prove(60_000)
+    assert r.verdict not in (equiv.PROVEN, equiv.BOUNDED), (r.verdict, r.reason)
