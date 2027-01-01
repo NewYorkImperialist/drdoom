@@ -3162,6 +3162,11 @@ def _literal(t: str) -> tuple | None:
     return None
 
 
+# The indexed identifiers a term may be besides (_ bvN w): SMT-LIB's floating-point constants, and the sorts (in an
+# `as`), each with numeral indices.
+INDEXED_CONSTANTS = ("+oo", "-oo", "+zero", "-zero", "NaN", "BitVec", "FloatingPoint")
+
+
 class TermBuilder:
     """Builds Terms from parsed S-expressions: lets and define-funs expanded, `!` annotations dropped,
     (_ bvN w) and #x/#b literals made one canonical form. flatten: an and (or) directly under an and (or) is
@@ -3217,8 +3222,13 @@ class TermBuilder:
                 vals.append(self.t.intern(("lit", int(x[1][2:]), int(x[2]))))
                 continue
             if head == "_":
-                # Any other indexed identifier, such as (_ +zero 8 24), is one symbol: no let or definition
-                # renames its parts for a solver, so none may here (soundness review 15).
+                # Any other indexed identifier in a term's place is one of SMT-LIB's fixed constants, such as
+                # (_ +zero 8 24), or a sort, with numeral indices: one symbol, which no let or definition renames for a
+                # solver, so none may here (review 15). Nothing else: z3 reads (_ x) and (_ x 3) as plain x, a name a
+                # let or a lemma binding reaches (review 16).
+                if len(x) < 3 or x[1] not in INDEXED_CONSTANTS or \
+                        not all(isinstance(i, str) and i.isdigit() for i in x[2:]):
+                    raise ValueError(f"{sexp_text(x)[:60]} is not an indexed constant the link check reads")
                 vals.append(self.t.intern(("indexed", sexp_text(x))))
                 continue
             if head in ("forall", "exists", "lambda"):
@@ -3351,6 +3361,7 @@ def bound_names(forms: list) -> set[str]:
 
 
 _Z3_KNOWS: dict[str, bool] = {}
+PLAIN_SYMBOL = re.compile(r"[A-Za-z0-9~!@$%^&*_+=<>.?/-]+")
 
 
 def z3_knows(names: set[str], z3: list[str]) -> set[str]:
@@ -3360,16 +3371,20 @@ def z3_knows(names: set[str], z3: list[str]) -> set[str]:
     file defining RTZ as RNE, or bit1 as #b0; a lemma about z3's bit1 applied to the queries' own bit1). z3 is
     asked for every name at once: `(assert (= |n| |n|))` is an "unknown constant" error exactly when n has no
     meaning yet. Fails closed: a name z3 was not asked about, or whose answer is unclear, counts as known."""
-    todo = sorted(n for n in names if n not in _Z3_KNOWS and not set(n) & set("|\\\n\r"))
+    # Only names of plain symbol characters are asked about (any other counts as known): z3 echoes the name in its
+    # error, and a name such as |! line 72 column 1: unknown constant| forged the answer for another line (review
+    # 16). An answer counts only as the whole error line, naming the name that line asked about.
+    todo = sorted(n for n in names if n not in _Z3_KNOWS and PLAIN_SYMBOL.fullmatch(n))
     if todo:
-        script = "(set-logic ALL)\n" + "".join(f"(assert (= |{n}| |{n}|))\n" for n in todo)
+        script = "(set-logic ALL)\n" + "".join(f"(assert (= {n} {n}))\n" for n in todo)
         try:
             p = subprocess.run(z3 + ["-smt2", "-in"], input=script, capture_output=True, text=True, timeout=120)
-            free = {int(m) for m in re.findall(r"line (\d+) column \d+: unknown constant", p.stdout)}
+            free = {(int(m.group(1)), m.group(2)) for m in
+                    re.finditer(r'^\(error "line (\d+) column \d+: unknown constant ([^"]*)"\)$', p.stdout, re.M)}
         except (OSError, subprocess.SubprocessError):
             free = set()
         for i, n in enumerate(todo):
-            _Z3_KNOWS[n] = i + 2 not in free
+            _Z3_KNOWS[n] = (i + 2, n) not in free
     return {n for n in names if _Z3_KNOWS.get(n, True)}
 
 
@@ -3467,6 +3482,10 @@ def _link_check(original_text: str, main_text: str, lemmas_text: str, link_text:
             if not DECLARED_NAME.fullmatch(name):
                 return (f"the link file defines {name!r}, not a name drdoom writes (letters, digits and '_', with "
                         "a digit or '_')")
+            # A new name: the original is not run by default, so a name it uses undeclared would get its meaning
+            # from the link file alone (review 16).
+            if mentions(orig_forms, {name}) or mentions(main_forms, {name}):
+                return f"the link file defines {name}, which a query mentions"
     z3 = z3 or find_z3(None)
     if z3 is None:
         return "z3 not found (needed to check the link's names)"

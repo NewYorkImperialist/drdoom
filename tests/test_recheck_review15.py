@@ -26,7 +26,7 @@ def test_a_link_file_may_not_define_z3s_bit1():
     original = _query(decls, "(and (= x_0 #b0) (not (= x_0 #b1)))")                        # sat
     main = _query(decls, "(and (= x_0 bit1) (not (= x_0 #b1)))")                           # unsat to z3
     why = recheck.link_check(original, main, LEMMAS, "(define-fun bit1 () (_ BitVec 1) #b0)\n", _opts().z3)
-    assert "z3 already knows" in why, why
+    assert "z3 already knows" in why or "which a query mentions" in why, why
 
 
 def test_the_queries_may_not_declare_a_name_z3_knows():
