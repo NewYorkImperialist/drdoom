@@ -3165,6 +3165,8 @@ def _literal(t: str) -> tuple | None:
 # The indexed identifiers a term may be besides (_ bvN w): SMT-LIB's floating-point constants, and the sorts (in an
 # `as`), each with numeral indices.
 INDEXED_CONSTANTS = ("+oo", "-oo", "+zero", "-zero", "NaN", "BitVec", "FloatingPoint")
+INDEXED_OPERATORS = ("extract", "zero_extend", "sign_extend", "repeat", "rotate_left", "rotate_right", "to_fp",
+                     "to_fp_unsigned", "fp.to_sbv", "fp.to_ubv")
 
 
 class TermBuilder:
@@ -3233,7 +3235,21 @@ class TermBuilder:
                 continue
             if head in ("forall", "exists", "lambda"):
                 raise ValueError(f"{head} is not supported in the link check")
-            op = _symbol(head) if isinstance(head, str) else sexp_text(head)
+            # What is applied is read as a name, never through a binding: z3 applies a value of array sort (a
+            # select), and there it honours a let, a lemma's variable or a definition, where this reading kept
+            # the raw text, so two different arrays passed as one function (review 17). So an applied name may
+            # not be bound here, and an applied term must be one of the theory's indexed operators.
+            if isinstance(head, str):
+                op = _symbol(head)
+                if op in env_ or op in self.defs:
+                    raise ValueError(f"{op} is applied, and it is bound by a let, a lemma or a definition")
+            elif len(head) >= 3 and head[0] == "_" and head[1] in INDEXED_OPERATORS and \
+                    all(isinstance(i, str) and i.isdigit() for i in head[2:]):
+                op = sexp_text(head)
+            elif len(head) == 3 and head[0] == "as" and head[1] == "const" and len(x) == 2:
+                op = sexp_text(head)            # a constant array, ((as const (Array I E)) v): no name to rebind
+            else:
+                raise ValueError(f"{sexp_text(head)[:60]} is applied, and it is not an operator the link check reads")
             work.append(("app", op, len(x) - 1))
             work += [("eval", a, env_) for a in reversed(x[1:])]
         if len(vals) != 1:
