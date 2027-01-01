@@ -201,6 +201,10 @@ class Header:
     a16_keep_out: list[tuple[int, int]] = field(default_factory=list)
     a16_stack: tuple[str, int, int] | None = None
     a16_bad: list[str] = field(default_factory=list)      # "; A16" lines that don't parse
+    # A19, frame temporaries (see a19_problems): the n of each "; A19 floor ftfloor_<n>" line, and the "; A19 "
+    # lines that don't read as drdoom writes them.
+    a19: list[int] = field(default_factory=list)
+    a19_bad: list[str] = field(default_factory=list)
 
 
 A17_LINE = "; tail call to a function entry (A17): "
@@ -268,6 +272,13 @@ def parse_header(text: str) -> Header:
             h.a16 = True
         if ln.startswith("; A16 "):
             _parse_a16_line(h, ln)
+        if ln.startswith("; A19 "):
+            m = re.fullmatch(r"; A19 floor ftfloor_([1-9]\d*): this function's stack frame below entry sp-([1-9]\d*) "
+                             r"is left out at calls with this floor", ln)
+            if m and m.group(1) == m.group(2):
+                h.a19.append(int(m.group(1)))
+            else:
+                h.a19_bad.append(ln)
     return h
 
 
@@ -1837,7 +1848,7 @@ ASSUME_ARCH = {
 A2_BELOW = 0x10000      # the stack window A2 keeps clear of the images: [sp - below, sp + above) (equiv: stack_max,
 A2_ABOVE = 0x10000      # symex.STACK_ABOVE)
 ASSUME_NAME = re.compile(r"assume_(?:A2_(?:align|low|high|image_0x[0-9a-f]+)|A3_(\w+?)(_return_address)?|A5_DF|"
-                         r"rodata_(?:0x[0-9a-f]+(?:_\d+)?|\d+)|A16_\w+|cut_K\d+|cutB_K\d+|within_K\d+)")
+                         r"rodata_(?:0x[0-9a-f]+(?:_\d+)?|\d+)|A16_\w+|A19_ftfloor_[1-9]\d*|cut_K\d+|cutB_K\d+|within_K\d+)")
 
 
 def _literals(term: str) -> list[tuple[int, int]]:
@@ -1931,7 +1942,8 @@ def assumption_problems(h: Header, base_text: str, named: list[tuple[str, str]],
                 continue
             want.append((name, f"(= (select mem0 {_bv(addrs[0], 64)}) {_bv(bytes_[0], 8)})", term))
             rodata.append((name, addrs[0], bytes_[0]))
-        # A16_*: rebuilt from the header (a16_problems); cut_K*: a definition (cut_definitions)
+        # A16_*: rebuilt from the header (a16_problems); A19_*: likewise (a19_problems); cut_K*: a definition
+        # (cut_definitions)
     if want:
         forms = top_level_forms(base_text)
         decls = [f for f in forms if _head(f) in DECLARATIONS]
@@ -1963,6 +1975,49 @@ def assumption_problems(h: Header, base_text: str, named: list[tuple[str, str]],
                 notes.append(f"{len(unseen)} read-only data assumption(s) are at addresses {spec.group(1)} doesn't "
                              f"hold (the recompiled C's data?), e.g. {unseen[0]}: not compared")
     return probs, notes
+
+
+# A19 (drdoom/equiv.py): frame temporaries. recheck's own copy of the label: the certificate must state exactly it.
+A19_TEXT = ("callees neither read nor write this function's stack frame below the lowest frame address it has "
+            "handed out by that call, their stack arguments excepted (assumption A19; wrong for a callee that "
+            "reaches below a pointer it is given, walks the stack, or makes such an address itself)")
+FLOOR_VAR = re.compile(r"(?<![\w|])ftfloor_[A-Za-z0-9_]*")
+
+
+def a19_problems(h: Header, text: str, where: str) -> list[str]:
+    """What is wrong with a certificate's A19. The floors it leaves frame bytes out below are variables
+    ftfloor_<n> of the query: those it mentions, those its header's "; A19 floor" lines state and those its
+    assumptions assume_A19_ftfloor_<n> define must be the same; each definition must say exactly
+    ftfloor_<n> = -n; no other assumption may mention one; and the header must carry the ASSUMES line with
+    A19's text. That each floor is the right one for the code is drdoom's computation, not checked here."""
+    body = "\n".join(ln for ln in text.split("\n") if not ln.startswith(";"))
+    mentioned = set(FLOOR_VAR.findall(body))
+    named, _ = named_assertions(text)
+    defs = [(n, t) for n, t in named if n.startswith("assume_A19_")]
+    labelled = any(a.startswith("A19:") for a in h.assumes)
+    if not (mentioned or defs or h.a19 or h.a19_bad or labelled):
+        return []
+    probs = [f"{where}: the header line {ln[:60]!r} is not an \"; A19 floor\" line" for ln in h.a19_bad]
+    if f"A19: {A19_TEXT}" not in h.assumes:
+        probs.append(f"{where}: it rests on A19 but has no ASSUMES line stating A19 as recheck knows it")
+    stated = sorted(f"ftfloor_{n}" for n in h.a19)
+    defined = sorted(n[len("assume_A19_"):] for n, _ in defs)
+    if not stated or stated != defined or set(stated) != mentioned or len(set(stated)) != len(stated):
+        probs.append(f"{where}: the A19 floors of its header ({', '.join(stated) or 'none'}), of its assumptions "
+                     f"({', '.join(defined) or 'none'}) and of its query ({', '.join(sorted(mentioned)) or 'none'}) "
+                     "are not the same")
+        return probs
+    for name, term in defs:
+        var = name[len("assume_A19_"):]
+        n = int(var[len("ftfloor_"):])
+        want = (2**64 - n) % 2**64
+        values = (f"#x{want:016x}", f"(_ bv{want} 64)")           # z3 prints either side first
+        if not 0 < n <= A2_BELOW or " ".join(term.split()) not in [f"(= {a} {b})" for v in values
+                                                                   for a, b in ((var, v), (v, var))]:
+            probs.append(f"{where}: {name} does not define {var} as the floor its header states (entry sp-{n})")
+    probs += [f"{where}: {n} mentions an A19 floor; only its own definition may" for n, t in named
+              if not n.startswith("assume_A19_") and FLOOR_VAR.search(t)]
+    return probs
 
 
 # ---- a small ELF64 reader (little-endian), for --object
@@ -2247,7 +2302,7 @@ def check_set(main: Path, opts: Options, expect: dict[str, str] | None = None,
             pairs_res.problems.append(f"not linked to {main.name}: {link}")
         pairs_res.problems += [f"{p_} ({main.name})" for p_ in pairs_prelude_problems(main_text, text[".pairs.smt2"])]
         ph = parse_header(text[".pairs.smt2"])
-        if ph.assumes != h.assumes or ph.a17 != h.a17:
+        if ph.assumes != h.assumes or ph.a17 != h.a17 or ph.a19 != h.a19:
             pairs_res.problems.append(f"its ASSUMES (or A17) lines differ from {main.name}'s")
         judge(pairs_res)
         pairs_ok = {c.solver: c.all_are("unsat") for c in pairs_res.checks} if pairs_res.ok else {}
@@ -2257,6 +2312,7 @@ def check_set(main: Path, opts: Options, expect: dict[str, str] | None = None,
         # answers the certificate's question, so neither may stand as the certificate (soundness review 13).
         mres.problems.append(f"is a {mres.kind} file, not a certificate query")
     proof = mres.expect == "unsat"
+    mres.problems += a19_problems(h, main_text, main.name)
     if proof and h.noreturn_library:
         # A18 has no label (no ASSUMES line): say what the proof takes on the library functions' names.
         mres.notes.append("rests on drdoom's assumption A18 (library functions taken by their name to never return): "
@@ -2431,6 +2487,9 @@ def check_set(main: Path, opts: Options, expect: dict[str, str] | None = None,
         if (oh.bound, oh.bounded, oh.assumes, oh.unrolled, oh.a17) != (h.bound, h.bounded, h.assumes, h.unrolled,
                                                                        h.a17):
             ores.problems.append(f"its header (bound, ASSUMES lines) differs from {main.name}'s")
+        ores.problems += a19_problems(oh, text[".original.smt2"], p.name)
+        if oh.a19 != h.a19:
+            ores.problems.append(f"its header's A19 floor lines differ from {main.name}'s")
         if (oh.noreturn_code, oh.noreturn_library) != (h.noreturn_code, h.noreturn_library):
             ores.problems.append(f"its header's 'never returns' lines (A12, A18) differ from {main.name}'s")
         # The same functions and code (a hash only one of the two has, as in a header from before it, is not

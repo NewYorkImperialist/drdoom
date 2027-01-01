@@ -247,6 +247,23 @@ Assumptions (part of the trusted base, recorded in every certificate):
       code is in another binary and is not examined: the name is trusted, as C, POSIX and the C++ ABI reserve
       it. The certificate header names each such function the proof relies on, one line each, whether a path
       ends at a call of it or at code in the binary that ends in one (A12).
+  A19. (Stated only in a proof that uses it, which is labelled; off unless asked for, check's frame_temps.) At a
+      call that sees the frame (A7), let the floor be the lowest offset, from the entry stack pointer, of any frame
+      address the function has handed out by then: passed to this call or an earlier one (in an argument
+      register, x8, the static-chain register or a stack argument), or stored anywhere by the function before it
+      (a store later overwritten counts). The callee neither reads nor writes a byte of the caller's live frame
+      below the floor, its stack arguments excepted (the slots its signature declares, which it may also write,
+      and the bytes A11 says it reads). This narrows A7: such a byte is not compared at the call, and each
+      version finds its own value there afterwards. Nothing is left out at a call where no pointer into the
+      frame has been handed out, where a stored value computed from the stack pointer has no known offset, on a
+      path with a signed return address in the frame, nor at or after a call to code in the binary that is seen
+      to reach below one of its argument registers (drdoom/belowptr.py: a search for counterexamples to the
+      assumption, not a proof of it). Wrong for a callee that reaches below a pointer it is given (container_of,
+      p[-1], a header before a buffer) in a way that search misses (an imported function, an indirect call, a
+      pointer loaded from memory), that walks the stack (a backtrace, a conservative garbage collector), or that
+      reads below the floor through an address it makes or is handed back some other way. Both versions must
+      have the same floor at each call, else the verdict is UNSUPPORTED. The certificate defines each floor
+      (assume_A19_ftfloor_<n>) and states it in an "; A19 floor" header line.
 Relaxations (only with a label: Result.relaxed names them, the certificate header lists each place):
   "entry": at a call whose callee has no signature, an argument register the original never writes, past
       the function's own declared parameters, is the caller's junk and is not compared (trusts the declared
@@ -334,6 +351,18 @@ from drdoom.symex import (BACKSTOP_MS, CLOBBER, CLOBBER2, ENTRY, FRESULT, OP, RE
 STACK_LO = STACK_FLOOR
 STACK_HI = 0x7FFF_FFFF_0000
 RECOMPILED_BASE = 0x6000_0000_0000
+
+# The label of a proof under assumption A19. recheck/recheck.py has its own copy and demands this exact text.
+A19_LABEL = ("callees neither read nor write this function's stack frame below the lowest frame address it has "
+             "handed out by that call, their stack arguments excepted (assumption A19; wrong for a callee that "
+             "reaches below a pointer it is given, walks the stack, or makes such an address itself)")
+
+
+def a19_header_lines(floors) -> list[str]:
+    """The certificate header lines of A19 for the floors (negative offsets from the entry stack pointer)."""
+    return [f"; ASSUMES (not checked): A19: {A19_LABEL}",
+            *[f"; A19 floor ftfloor_{-f}: this function's stack frame below entry sp{f} is left out at calls "
+              "with this floor" for f in sorted(floors)]]
 
 PROVEN, BOUNDED, COUNTEREXAMPLE, UNKNOWN, UNSUPPORTED, LOOP = (
     "PROVEN", "BOUNDED", "COUNTEREXAMPLE", "UNKNOWN", "UNSUPPORTED", "LOOP")
@@ -1359,6 +1388,14 @@ class Differ:
             return [(LAYOUT + f"call {k}: the two versions keep saved registers in different frame slots",
                      z3.BoolVal(True))]
         out = []
+        # A19: CallEvent.ft = (floor, declared stack-argument offsets, offsets still compared below the floor).
+        # Both versions must leave out below the same floor: the memory after the call is built from it.
+        ta, tb = ea.ft or (None, frozenset(), frozenset()), eb.ft or (None, frozenset(), frozenset())
+        if ta[:2] != tb[:2]:
+            return [(LAYOUT + f"call {k}: the two versions hand out different lowest frame addresses, or pass "
+                     "different stack-argument slots (assumption A19)", z3.BoolVal(True))]
+        floor, kept = ta[0], ta[2] | tb[2]
+        sym = None if floor is None else self.inputs.ft_symbol(floor)
         below = fa[0]
         if self.frame_temp_blind and ea.frame_ptrs and eb.frame_ptrs:
             sp0 = self.inputs.sp0
@@ -1372,7 +1409,11 @@ class Differ:
                 # versions save registers in a different order (review F2-5a). Not a counterexample replay
                 # could show, so a layout difference.
                 tag = LAYOUT if x in fa[2] else ""
-                out.append((tag + f"call {k} stack frame byte at entry sp{x:+d}", va != vb))
+                differs = va != vb
+                if floor is not None and x < floor and x not in kept:
+                    # Left out by A19, as the certificate's definition of the floor says (false under it).
+                    differs = z3.And(z3.BitVecVal(x, 64) >= sym, differs)
+                out.append((tag + f"call {k} stack frame byte at entry sp{x:+d}", differs))
         return out
 
     def _parts(self, pa: PathResult, pb: PathResult) -> list[tuple[str, z3.BoolRef]]:
@@ -1748,7 +1789,7 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
           site_sigs: dict[int, Signature] | None = None, call_refusal=None,
           images: list[tuple[int, int]] | None = None, ends=None,
           self_sig: Signature | None = None, placement=None, apple: bool = False, tail_rax=None,
-          tail_assumed=None, frame_temp_blind: bool = False) -> Result:
+          tail_assumed=None, frame_temp_blind: bool = False, frame_temps=None) -> Result:
     """PROVEN, BOUNDED (loops: proven for inputs within the loop bound), COUNTEREXAMPLE, UNKNOWN,
     UNSUPPORTED, or LOOP (only with loop_bound=0).
 
@@ -1778,6 +1819,9 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     apple: the code runs on Apple arm64 (a Mach-O original), where x18 is the reserved platform register: a
     read or write of it is refused (on Linux it is a temporary that every call clobbers).
 
+    frame_temps: assumption A19 is on: a direct call target -> whether its code is seen to reach below a
+    pointer it is given. A result that left anything out under it is labelled A19_LABEL.
+
     readonly: [lo, hi) ranges where a store crashes (read-only data and code); default: the rodata ranges.
     rlimit: the final query's work budget in z3 resource units (UNKNOWN when used up). timeout_ms: the
     wall-clock backstop for each solver call (default BACKSTOP_MS, far off); every check has a work budget,
@@ -1795,7 +1839,7 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
     try:
         res = _check(arch, a, b, sig, callee_sigs, rodata, timeout_ms, loop_bound, readonly, rlimit, site_sigs,
                      call_refusal, images, ends, self_sig, placement, apple, tail_rax, tail_assumed,
-                     frame_temp_blind)
+                     frame_temp_blind, frame_temps)
         # G17: the query at bound K ran out of its share of the check's time: ask again at K/2, whose bounds are
         # explored again (cheap: each bound costs a fraction of the next) and whose query is smaller. Sound: a
         # check at a smaller bound, whose verdict states that bound.
@@ -1806,7 +1850,7 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
             clear_caches()
             res = _check(arch, a, b, sig, callee_sigs, rodata, timeout_ms, k, readonly, rlimit, site_sigs,
                          call_refusal, images, ends, self_sig, placement, apple, tail_rax, tail_assumed,
-                         frame_temp_blind)
+                         frame_temp_blind, frame_temps)
         if notes:
             res.budget_note = "; ".join(notes + ([res.budget_note] if res.budget_note else []))
         if res.verdict in (PROVEN, BOUNDED) and checkbudget.current().expired():
@@ -1835,7 +1879,7 @@ def check(arch: Arch, a: Version, b: Version, sig: Signature,
 def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, rodata, timeout_ms: int | None,
            loop_bound: int, readonly, rlimit: int, site_sigs=None, call_refusal=None, images=None,
            ends=None, self_sig=None, placement=None, apple=False, tail_rax=None, tail_assumed=None,
-           frame_temp_blind=False) -> Result:
+           frame_temp_blind=False, frame_temps=None) -> Result:
     t0 = time.monotonic()
     if float_refused(sig):
         return Result(UNSUPPORTED, "the prototype has floating-point or vector values the prover does not model "
@@ -1891,7 +1935,8 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             for trips in (_Executor.concrete_trips, 0):
                 ex_a = _Executor(Program(arch, a.code, a.base, a.parts), inputs, "A", callee_sigs, assume=base,
                                  loop_bound=k, ret_two_regs=two, call_refusal=call_refusal, ends=ends,
-                                 self_sig=me, self_target=a.base, self_mode=self_mode, apple=apple)
+                                 self_sig=me, self_target=a.base, self_mode=self_mode, apple=apple,
+                                 frame_temps=frame_temps)
                 ex_a.concrete_trips = trips
                 ex_a.falls_out = True
                 ex_b = None
@@ -1907,7 +1952,8 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                         ex_b = _Executor(Program(arch, b.code, b.base, b.parts), inputs, "B", callee_sigs,
                                          assume=assume, loop_bound=k, ret_two_regs=two, site_sigs=site_sigs,
                                          call_refusal=call_refusal, ends=ends, self_sig=me, self_target=a.base,
-                                         self_mode=self_mode, placement=placement, apple=apple)
+                                         self_mode=self_mode, placement=placement, apple=apple,
+                                         frame_temps=frame_temps)
                         ex_b.concrete_trips = trips
                         paths_b = ex_b.run()
                     finally:
@@ -1991,7 +2037,8 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             ex_b2 = _Executor(Program(arch, b.code, b.base, b.parts), inputs, "B", callee_sigs, assume=assume,
                               loop_bound=kb2, ret_two_regs=sig.ret_bytes > 8 and not sig.sret, site_sigs=site_sigs,
                               call_refusal=call_refusal, ends=ends, self_sig=me, self_target=a.base,
-                              self_mode=self_mode, placement=placement, apple=apple)
+                              self_mode=self_mode, placement=placement, apple=apple,
+                                         frame_temps=frame_temps)
             ex_b2.concrete_trips = ex_b.concrete_trips
             try:
                 with clock.slice(1 - checkbudget.QUERY_SHARE, f"unrolling the recovered C at K={kb2}"):
@@ -2064,6 +2111,12 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             if differ.twins:
                 twins.append((pa.cond + pb.cond, differ.twins))
 
+    # A19: the definitions of the floors left out below (the Differ's guards and the memory after those calls).
+    ft_floors = sorted(inputs.ft_floors)
+    if ft_floors:
+        named = [*named, *[(f"assume_A19_ftfloor_{-f}", inputs.ft_symbol(f) == z3.BitVecVal(f, 64))
+                           for f in ft_floors]]
+        assume, names = [f for _, f in named], [n for n, _ in named]
     floats = bool(ex_a.float_ops or ex_b.float_ops)
     note = k if cuts else None
     goal = z3.Or(*disjuncts) if len(disjuncts) > 1 else disjuncts[0]
@@ -2096,7 +2149,8 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             s = budget(z3.Solver(), rlimit, timeout_ms)
             s.add(*asked)
             smt2 = _certificate(s, arch, a, b, used_norm, note, rlimit, facts=code_facts,
-                                library=library, names=names, floats=floats, placement=placement, tails=tails)
+                                library=library, names=names, floats=floats, placement=placement, tails=tails,
+                                floors=ft_floors)
             t1 = time.monotonic()
             res, s = _solve(s, asked, query, floats, rlimit, timeout_ms)
             main_secs = time.monotonic() - t1
@@ -2106,7 +2160,8 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                 s = budget(z3.Solver(), rlimit, timeout_ms)
                 s.add(*query)
                 smt2 = _certificate(s, arch, a, b, False, note, rlimit, facts=code_facts,
-                                    library=library, names=names, floats=floats, placement=placement, tails=tails)
+                                    library=library, names=names, floats=floats, placement=placement, tails=tails,
+                                floors=ft_floors)
                 used_norm = False
                 t1 = time.monotonic()
                 res, s = _solve(s, query, query, floats, rlimit, timeout_ms)
@@ -2228,7 +2283,8 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
                 smt2 = _note(smt2, "; Stack tests that the path conditions and A2/A3 answer are replaced by their "
                              "value (drdoom/prune.py); lemmas and link cover those steps too.")
             original = _certificate(o, arch, a, b, False, note, rlimit, facts=code_facts,
-                                    library=library, names=names, floats=floats, placement=placement, tails=tails)
+                                    library=library, names=names, floats=floats, placement=placement, tails=tails,
+                                floors=ft_floors)
             original = _unrolled(original, k) if unreachable is not None else original
             if pruner is not None and feasibility is not None:
                 # The loop made the main query need the stack-test rewrite; its feasibility query does too
@@ -2258,12 +2314,17 @@ def _check(arch: Arch, a: Version, b: Version, sig: Signature, callee_sigs, roda
             backstop = backstop or dead_backstop
             if dead:
                 relaxed, detail = relaxed + [A6B_LABEL], detail + [A6B_LABEL]
+        if ft_floors:
+            relaxed = relaxed + [A19_LABEL]
+            detail = detail + list(dict.fromkeys(
+                f"A19: call {i}: the stack frame below entry sp{ev.ft[0]} is not compared"
+                for p in paths_a + paths_b for i, ev in enumerate(p.events) if ev.ft))
         if tails:
             relaxed = relaxed + [tail_entry_label(tails)]
             # One ASSUMES line per target (the pipeline writes relaxed_detail so): the certificate's own record of
             # the label, which recheck matches to it (review-borrow-f B1).
             detail = detail + [a17_assumes_line(ln) for ln in tails]
-        used = tuple(n for n, on in (("A17", tails), ("A18", library)) if on)     # _WHEN_USED this proof states
+        used = tuple(n for n, on in (("A17", tails), ("A18", library), ("A19", ft_floors)) if on)  # _WHEN_USED this proof states
         return Result(verdict, reason, paths=paths, seconds=time.monotonic() - t0, smt2=smt2,
                       pairs_smt2=pairs_smt2, assumptions=_assumption_text(arch, used),
                       bound=bound, backstop=backstop, relaxed=relaxed, relaxed_detail=detail, noreturn_facts=facts,
@@ -2674,6 +2735,8 @@ def pairs_certificate(main_smt2: str, assume: list[z3.BoolRef], pairs: list[z3.B
         *decls,
         *[f"(assert {f.sexpr()})" for f in assume],
     ]
+    claim = [ln for ln in main_smt2.splitlines() if ln.startswith(("; ASSUMES (not checked): A19:", "; A19 "))]
+    lines[-len(decls) - len(assume) - 1:-len(decls) - len(assume) - 1] = claim
     if parted:
         lines.insert(4, "; A pair proven part by part: one block per compared part, then one showing the parts "
                      "cover the pair.")
@@ -2805,7 +2868,7 @@ _ARM64_ONLY_CLAUSES = ("Apple arm64 or ", " or on Linux arm64", " (and arm64's s
 
 # Assumptions stated only in a proof that uses them (A17: tail calls to function entries, check's tail_assumed; A18:
 # library functions taken by name to never return, Result.noreturn_library).
-_WHEN_USED = ("A17", "A18")
+_WHEN_USED = ("A17", "A18", "A19")
 
 
 def _assumption_text(arch: Arch, used: tuple[str, ...] = ()) -> list[str]:
@@ -3258,7 +3321,7 @@ def uses_fp(smt2: str) -> bool:
 def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: bool,
                  bound: int | None = None, rlimit: int = MAIN_RLIMIT, facts: list[str] = (),
                  names: list[str] | None = None, floats: bool = False, placement=None, tails: list[str] = (),
-                 library: list[tuple[str, str]] = ()) -> str:
+                 library: list[tuple[str, str]] = (), floors: list[int] = ()) -> str:
     """The query in s as a certificate. tails: the tail-call targets taken for C functions (A17), one line
     each. facts: why each callee a path ends at never returns, for the code judged by its instructions (A12);
     library: (name, reason) of each library function taken by name to never return (A18), one line each; names:
@@ -3296,6 +3359,8 @@ def _certificate(s: z3.Solver, arch: Arch, a: Version, b: Version, normalised: b
     if library:
         header += ["; Each A18 line names an imported library function taken to never return by its name alone",
                    "; (assumption A18 in drdoom/equiv.py, the list in drdoom/noreturn.py): its code is not examined."]
+    if floors:
+        header += a19_header_lines(floors)
     header += [a17_header_line(line) for line in tails]
     if tails:
         header += ["; Each A17 line's target is assumed to read only what a call passes it (a stated assumption: the",
@@ -3540,7 +3605,7 @@ def _extract(m: z3.ModelRef, inputs: Inputs, differs: list[str], query: list[z3.
         lo, before, now = ev.frame
         saved = saved | now                # slots that held saved registers at an earlier call too
         for x, old in zip(range(lo, 0), before):
-            if x in saved:
+            if x in saved or (ev.ft and x < ev.ft[0] and x not in ev.ft[1]):   # A19: the callee wrote nothing
                 continue
             v = m.eval(z3.Select(inputs.frame_out(k, ev.myself), z3.BitVecVal(x, 64)), model_completion=True).as_long()
             if m.eval(old, model_completion=True).as_long() != v:

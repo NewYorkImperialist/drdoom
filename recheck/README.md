@@ -91,6 +91,11 @@ top-level README):
   the question. The header must carry the sha256 of the original
   and the recompiled bytes; with `--code-a`, `--code-b` or `--source` (or a report's `c_file`) the files
   are hashed and must match. A format-1 certificate fails these checks unless `--allow-legacy`.
+- Frame temporaries (assumption A19, in a certificate that mentions an `ftfloor_<n>` variable): the
+  header's `; A19 floor` lines, the assertions `assume_A19_ftfloor_<n>` and the variables of the query
+  must be the same set, each assertion must say exactly `ftfloor_<n> = -n`, no other assumption may
+  mention one, and the header must carry the `; ASSUMES` line with recheck's own copy of A19's label.
+  **Taken on trust**: that each floor is the right one for the code.
 - The placement of the recompiled C's own sections (assumption A16, in a certificate that declares
   `own<k>_<section>_shift` variables): the header's `; A16` lines give each section's address, size
   and alignment, each relocation fit (its type, the sections it ties, the range of its offsets), the
