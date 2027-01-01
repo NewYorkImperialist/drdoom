@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 
 import pypcode
 
-from drdoom import (abi_facts, binfmt, build, checkbudget, contract, decode_check, equiv, formats, noreturn, placement,
+from drdoom import (abi_facts, belowptr, binfmt, build, checkbudget, contract, decode_check, equiv, formats, noreturn, placement,
                     replay, symex)
 from drdoom.arch import Arch
 from drdoom.scribe import shown_name
@@ -806,9 +806,11 @@ class Pair:
         return out, False
 
     def prove(self, timeout_ms: int | None = None, loop_bound: int = equiv.DEFAULT_LOOP_BOUND,
-              rlimit: int = equiv.MAIN_RLIMIT, frame_temp_blind: bool = False) -> equiv.Result:
+              rlimit: int = equiv.MAIN_RLIMIT, frame_temp_blind: bool = False,
+              frame_temps: bool = False) -> equiv.Result:
         """timeout_ms: wall-clock backstop only; rlimit: the final query's work budget (equiv.check).
         frame_temp_blind: as equiv.check's (pipeline.prove_u3, after a counterexample in frame temporaries only).
+        frame_temps: prove under assumption A19 (equiv.check's frame_temps); the result is then labelled.
 
         The recompiled code's own sections are placed symbolically (placement.py, assumption A16): only the
         original's read-only data, read-only ranges and segments are concrete. Without them (no third link)
@@ -834,6 +836,7 @@ class Pair:
             tail_rax=self._rax_kept.__contains__,
             tail_assumed=self._a17.get,
             frame_temp_blind=frame_temp_blind,
+            frame_temps=((lambda t: belowptr.reaches_below_argument(self.original, t)) if frame_temps else None),
         )
         if res.verdict == equiv.COUNTEREXAMPLE and re.fullmatch(r"exit kind \((return vs tailcall|tailcall vs "
                                                                 r"return)\)", res.reason) and \
