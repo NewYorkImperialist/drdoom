@@ -222,3 +222,13 @@ def test_the_pairs_certificate_carries_the_claim():
     x = z3.Bool("x")
     h = recheck.parse_header(equiv.pairs_certificate(main, [x], [x, z3.Not(x)], "a vs b"))
     assert h.a19 == [16] and h.assumes == [f"A19: {equiv.A19_LABEL}"]
+
+
+def test_a_quoted_floor_name_is_still_a_floor():
+    """|ftfloor_24| is ftfloor_24 to a solver: a query using it with no A19 header or definition fails."""
+    from tests.test_certificate_hardening import recheck as rc
+    text = ("(set-logic QF_BV)\n(declare-fun |ftfloor_24| () (_ BitVec 64))\n"
+            "(assert (bvsge #x0000000000000000 |ftfloor_24|))\n(check-sat)\n")
+    assert rc.floor_names(text) == {"ftfloor_24"}
+    probs = rc.a19_problems(rc.parse_header(text), text, "q.smt2")
+    assert any("no ASSUMES line stating A19" in p for p in probs), probs
