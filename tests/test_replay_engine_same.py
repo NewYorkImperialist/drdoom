@@ -259,3 +259,70 @@ def test_random_scenarios(engines, monkeypatch, target):
     for i in range(12):
         engines(p, _scenario(img.arch, f"r{i}", {img.arch.arg_regs[2]: rng.randrange(60)} if i % 2 else None,
                              small=i % 4 == 0))
+
+
+# An instruction that runs over the end of a data page into the page of the return address, which the vtlb engine
+# gets a look-up for too, when nothing is read there: the old engine maps and counts that page.
+CALL_DATA = "  mov al, [rdi]\n  sub rsp, 8\n  call rdi\n  add rsp, 8\n  ret\n"
+
+
+@pytest.mark.parametrize("cap", [1, 2048])
+def test_x86_fetch_into_the_return_address_page(engines, monkeypatch, cap):
+    p = asm_pair(CALL_DATA, CALL_DATA, Signature(8, [8, 8, 8]))
+    monkeypatch.setattr(replay, "MAX_RUN_PAGES", cap)
+    page = 0x5000_0000_0000
+    pages = []
+    for off in (0x800, 0xff0, 0xffd, 0xfff):
+        make = _scenario(X86_64, "s", {"RDI": page + off})
+
+        def with_return(make=make):
+            sc = make()
+            for i, b in enumerate((page + 0x1000 + 0x28b).to_bytes(8, "little")):
+                sc.overrides[sc.regs["RSP"] + i] = b
+            return sc
+
+        ra, _ = engines(p, with_return)
+        pages.append((ra.demand_pages, ra.page_capped))
+    assert ((1, True) if cap == 1 else (2, False)) in pages      # an instruction did run over
+
+
+# Inconclusive runs, whose writes, calls and error depend on how the pages are served past the access the emulator
+# can't model: a store that lands, cut to 52 bits, on the code; and byte stores wrapping past the top of them.
+INCONCLUSIVE = {
+    "alias-code": ("  pop qword ptr [rbx-4096]\n  mov rdi, r8\n  rep stosq\n  ret\n",
+                   {"RBX": 0x10_0000_0040_0ff9, "R8": 0xf_ffff_ffff_f000, "RCX": 20}, replay.LIMIT_HIGH),
+    "maskmov-top": ("  pcmpeqb xmm1, xmm1\n  maskmovdqu xmm1, xmm2\n  ret\n",
+                    {"RDI": (1 << 52) - 4}, replay.LIMIT_TOP_PAGE),
+}
+
+
+@pytest.mark.parametrize("cap", [2, 2048])
+@pytest.mark.parametrize("case", sorted(INCONCLUSIVE))
+def test_x86_inconclusive_runs(engines, monkeypatch, case, cap):
+    text, regs, limit = INCONCLUSIVE[case]
+    p = asm_pair(text, text, Signature(8, [8, 8, 8]))
+    monkeypatch.setattr(replay, "MAX_RUN_PAGES", cap)
+    seen = [engines(p, _scenario(X86_64, seed, regs))[0].limit_kind for seed in "stu"]     # seeds draw the mask
+    assert limit in seen
+
+
+# An access refused at the page cap in an instruction the old engine does not stop in: maskmovdqu with one byte of
+# its mask set, and x87 stores crossing into the new page.
+REFUSED = {
+    "maskmov": ("  pcmpeqb xmm1, xmm1\n  mov rax, 0x80\n  movq xmm2, rax\n  maskmovdqu xmm1, xmm2\n", 0x100),
+    "maskmovq": ("  pcmpeqb mm1, mm1\n  mov rax, 0x80\n  movq mm2, rax\n  maskmovq mm1, mm2\n", 0x100),
+    "fstp": ("  fld1\n  fstp tbyte ptr [rdi]\n", 0xff8),
+    "fbstp": ("  fld1\n  fbstp tbyte ptr [rdi]\n", 0xff8),
+    "fnstenv": ("  fnstenv [rdi]\n", 0xffc),
+    "fnsave": ("  fnsave [rdi]\n", 0xffc),
+}
+
+
+@pytest.mark.parametrize("case", sorted(REFUSED))
+def test_x86_refused_in_an_instruction_that_goes_on(engines, monkeypatch, case):
+    body, off = REFUSED[case]
+    text = "  mov al, [rsi]\n" + body + "  mov byte ptr [rsi + 1], 1\n  ret\n"
+    p = asm_pair(text, text, Signature(8, [8, 8]))
+    monkeypatch.setattr(replay, "MAX_RUN_PAGES", 1)
+    ra, _ = engines(p, _scenario(X86_64, "s", {"RDI": 0x5000_0000_2000 + off, "RSI": 0x5000_0010_0000}))
+    assert ra.page_capped
