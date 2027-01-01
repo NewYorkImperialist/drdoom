@@ -309,7 +309,7 @@ def _parse_a16_line(h: Header, ln: str) -> None:
 # stops, resets, redirects output, defines, or answers in another way (echo, exit, reset, set-option,
 # set-info, check-sat-assuming, define-fun ...) can make a block look unsat.
 PRELUDE_COMMANDS = {
-    "pairs": ("set-logic", "declare-fun", "declare-const", "declare-sort", "define-sort", "assert"),
+    "pairs": ("set-logic", "declare-fun", "declare-const", "assert"),
     "lemmas": ("set-logic",),
     "feasible": ("set-logic",),
     "feasible.pruned": ("set-logic",),
@@ -322,8 +322,11 @@ BODY_COMMANDS = {
     "feasible.pruned": ("declare-fun", "declare-const", "assert", "check-sat"),
     "recursion": ("declare-fun", "declare-const", "assert", "check-sat"),
 }
-QUERY_COMMANDS = ("set-logic", "set-info", "declare-fun", "declare-const", "declare-sort", "define-sort", "assert",
+QUERY_COMMANDS = ("set-logic", "set-info", "declare-fun", "declare-const", "assert",
                   "check-sat")     # set-info only as (set-info :status sat/unsat/unknown), see vet_forms
+# No declare-sort or define-sort anywhere: drdoom writes none, and a sort name the checks read as text can mean
+# another sort to a solver (a define-sort of a built-in name such as RoundingMode, whose lemma file reads the
+# built-in one; soundness review 13).
 DECLARATIONS = ("declare-fun", "declare-const", "declare-sort", "define-sort")
 
 
@@ -1376,12 +1379,33 @@ def scripts_for(text: str, kind: str, res: FileResult) -> list[tuple[str, str]]:
 
 
 def labels_in(text: str) -> list[str]:
-    """[what is wrong with the labels of text, the commands of one script that solvers run] (label_problem)."""
+    """[what is wrong with the labels and declarations of text, the commands of one script that solvers run]
+    (label_problem; and no name declared twice: z3 and cvc5 take (declare-fun a () (_ BitVec 1)) then
+    (declare-fun a () (_ BitVec 8)) as two constants told apart by sort, the checks here as one name, soundness
+    review 13)."""
     try:
-        _, problem = label_problem(parse_sexps(text))
+        forms = parse_sexps(text)
     except (ValueError, RecursionError) as e:
         return [f"could not read the file's labels: {e}"]
-    return [problem] if problem else []
+    _, problem = label_problem(forms)
+    if problem:
+        return [problem]
+    name = declared_twice(forms)
+    return [f"{name} is declared twice"] if name else []
+
+
+def declared_twice(forms: list) -> str:
+    """The first name forms declare (declare-fun, declare-const, declare-sort, define-sort) more than once, or ''.
+    To a solver a name declared at two sorts can be two symbols told apart by sort; the checks here read names
+    alone (soundness review 13)."""
+    seen: set[str] = set()
+    for f in forms:
+        if isinstance(f, list) and len(f) >= 2 and f[0] in DECLARATIONS:
+            name = _symbol(f[1]) if isinstance(f[1], str) else sexp_text(f[1])
+            if name in seen:
+                return name
+            seen.add(name)
+    return ""
 
 
 def either_check(run, scripts: list[tuple[str, str]], others: dict[str, str]) -> tuple[Check, Check]:
@@ -2161,6 +2185,10 @@ def check_set(main: Path, opts: Options, expect: dict[str, str] | None = None,
         judge(pairs_res)
         pairs_ok = {c.solver: c.all_are("unsat") for c in pairs_res.checks} if pairs_res.ok else {}
     mres = check_file(main, opts, expect.get(main.name, "unsat"))
+    if mres.kind != "query":
+        # An .original.smt2 is not solved without --originals, and a block file's answers are its blocks': neither
+        # answers the certificate's question, so neither may stand as the certificate (soundness review 13).
+        mres.problems.append(f"is a {mres.kind} file, not a certificate query")
     proof = mres.expect == "unsat"
     if proof and h.noreturn_library:
         # A18 has no label (no ASSUMES line): say what the proof takes on the library functions' names.
@@ -2620,6 +2648,9 @@ def collect(paths: list[Path], opts: Options) -> tuple[list[FileResult], list[st
             mism.append(f"{p}: no such file or folder")
             continue
         for d in sorted({q.parent for q in p.rglob("*") if q.name in ("report.json", "verdict.json")} | {p}):
+            if (d / "report.json").is_file() and (d / "verdict.json").is_file():
+                mism.append(f"{d}: holds both report.json and verdict.json; which one the certificates answer to is "
+                            "not clear")
             if (d / "report.json").is_file():
                 add(*check_report(d / "report.json", opts))
             elif (d / "verdict.json").is_file():
@@ -3348,12 +3379,16 @@ def _link_check(original_text: str, main_text: str, lemmas_text: str, link_text:
     named = mentions(link_forms, labels)
     if named:
         return f"the link file mentions {named}, a label of the queries"
-    # Declarations are compared by their text, which names a sort: the same name must be the same sort in both
-    # queries, or (_ BitVec 8) in one and (_ BitVec 1) in the other would pass as one (soundness review 12).
-    sorts = [[sexp_text(f) for f in forms if isinstance(f, list) and f[:1] in (["declare-sort"], ["define-sort"])]
-             for forms in (orig_forms, main_forms)]
-    if sorts[0] != sorts[1]:
-        return "the two queries declare or define their sorts differently"
+    # Declarations are compared by their text, which names a sort, and by name alone: no sort of our own (a
+    # define-sort can give a built-in name such as RoundingMode another meaning, soundness reviews 12 and 13),
+    # and no name declared twice in one file (two constants g of different widths, review 13).
+    for what, forms in (("the original query", orig_forms), ("the normalised query", main_forms),
+                        ("the link file", link_forms)):
+        if any(isinstance(f, list) and f[:1] in (["declare-sort"], ["define-sort"]) for f in forms):
+            return f"{what} declares or defines a sort"
+        twice = declared_twice(forms)
+        if twice:
+            return f"{what} declares {twice} twice"
     decls = _decls(orig_forms)
     for name, sort in _decls(main_forms).items():
         if decls.setdefault(name, sort) != sort:
@@ -3394,6 +3429,8 @@ def _link_check(original_text: str, main_text: str, lemmas_text: str, link_text:
                 sorts[_symbol(f[1])] = _result_sort(f)
         if mentions(forms, labels):
             return f"lemma {name!r} mentions {mentions(forms, labels)}, a label of the queries"
+        if declared_twice(forms):
+            return f"lemma {name!r} declares {declared_twice(forms)} twice"
         lemmas[name] = (_decls(forms), _assert_bodies(forms), sorts)
     # The instances: `; instance: NAME` then (assert (let (BINDINGS) ...)) or (assert ...) with no bindings.
     inst_asserts = []

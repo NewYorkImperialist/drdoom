@@ -39,8 +39,9 @@ def test_the_queries_must_give_their_sorts_alike():
             "(assert (distinct a b c))\n(check-sat)\n"
     lemmas = "; drdoom normalisation lemmas for x\n; 0 lemmas.\n(set-logic ALL)\n"
     why = recheck.link_check(query % 8, query % 1, lemmas, "; instance: none\n(assert true)\n", _opts().z3)
-    assert "sorts differently" in why, why
-    assert recheck.link_check(query % 8, query % 8, lemmas, "", _opts().z3) == ""
+    assert "declares or defines a sort" in why, why
+    plain = query.split("\n", 1)[1].replace(" S)", " (_ BitVec 8))")
+    assert recheck.link_check(plain, plain, lemmas, "", _opts().z3) == ""
 
 
 def test_a_verdict_json_must_list_the_folders_certificates(tmp_path):
