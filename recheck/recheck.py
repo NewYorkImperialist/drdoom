@@ -969,12 +969,17 @@ def cover_parts(body: str) -> int | None:
 
 
 def top_level_forms(text: str) -> list[str]:
-    """The top-level S-expressions of an SMT-LIB script (comments, strings and |quoted| symbols handled)."""
+    """The top-level S-expressions of an SMT-LIB script (comments, strings and |quoted| symbols handled), each
+    with its comments cut out: callers splice these texts into other scripts, and a comment kept there would
+    hide whatever is joined after it on its line (soundness review 12)."""
     forms, depth, start, i, n = [], 0, 0, 0, len(text)
+    cuts: list[tuple[int, int]] = []
     while i < n:
         c = text[i]
         if c == ";":
             j = text.find("\n", i)
+            if depth > 0:
+                cuts.append((i, n if j < 0 else j))
             i = n if j < 0 else j
             continue
         if c == '"':
@@ -994,12 +999,17 @@ def top_level_forms(text: str) -> list[str]:
             continue
         if c == "(":
             if depth == 0:
-                start = i
+                start, cuts = i, []
             depth += 1
         elif c == ")":
             depth -= 1
             if depth == 0:
-                forms.append(text[start: i + 1])
+                out, pos = [], start
+                for a, b in cuts:
+                    out += [text[pos:a], " "]
+                    pos = b
+                out.append(text[pos: i + 1])
+                forms.append("".join(out))
         i += 1
     return forms
 
@@ -2552,6 +2562,13 @@ def check_verdict_json(vj: Path, opts: Options) -> tuple[list[FileResult], list[
     # unsat answers (the assumption file, checked sat, is not read from here), a counterexample on a sat
     # main query. Otherwise "sat" beside a certified verdict would pass the set (soundness review 11).
     v = doc.get("verdict")
+    # Every certificate in the folder is one verdict.json answers for: one it leaves out would be checked as a
+    # loose file, with no claim tied to its header (soundness review 12).
+    for q in sorted(folder.glob("*.smt2")):
+        if q.name not in expect:
+            mism.append(f"{vj}: does not list {q.name}, which the folder holds")
+    if not any(not n.endswith(COMPANIONS) for n in expect):
+        mism.append(f"{vj}: lists no main certificate")
     for n, e in expect.items():
         main = not n.endswith(COMPANIONS)
         if v in CERTIFIED and e == "sat" and not n.endswith(".assumptions.smt2"):
@@ -3331,6 +3348,12 @@ def _link_check(original_text: str, main_text: str, lemmas_text: str, link_text:
     named = mentions(link_forms, labels)
     if named:
         return f"the link file mentions {named}, a label of the queries"
+    # Declarations are compared by their text, which names a sort: the same name must be the same sort in both
+    # queries, or (_ BitVec 8) in one and (_ BitVec 1) in the other would pass as one (soundness review 12).
+    sorts = [[sexp_text(f) for f in forms if isinstance(f, list) and f[:1] in (["declare-sort"], ["define-sort"])]
+             for forms in (orig_forms, main_forms)]
+    if sorts[0] != sorts[1]:
+        return "the two queries declare or define their sorts differently"
     decls = _decls(orig_forms)
     for name, sort in _decls(main_forms).items():
         if decls.setdefault(name, sort) != sort:
