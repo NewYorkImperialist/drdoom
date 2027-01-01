@@ -129,5 +129,13 @@ Left for you: `README.md` and `docs/` still say the numbered assumptions are A1-
 
 ## Test results
 
-The new tests and `tests/test_prover_frame_temps.py`: 29 passed. `python recheck/recheck.py examples`: 70 ok,
-0 failed. The wider prover, recheck and replay files were still running at this commit.
+On x86-64 Linux with LLVM 23.1.8:
+
+- 62 prover, equivalence, recheck, certificate, replay and pipeline test files (the new one included):
+  1399 passed, 142 skipped, 0 failed.
+- `tests/test_frame_temps_proof.py` and `tests/test_prover_frame_temps.py` (part of the above): 29 passed.
+- `python recheck/recheck.py examples`: 70 ok, 0 failed, 15 skipped, 2 not readable by cvc5.
+- Not run: the rest of `tests/` (CLI, MCP, setup and so on), and Mach-O tests, which need macOS.
+
+Two tests in `tests/test_prover_frame_temps.py` changed: the pipeline now proves their spill-slot pair, so they
+switch that proof off to keep covering the labelled-testing fallback.
