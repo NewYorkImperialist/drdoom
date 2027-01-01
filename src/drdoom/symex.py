@@ -443,6 +443,8 @@ class Inputs:
         self._call_mems: dict[tuple[bool, int], z3.ArrayRef] = {}
         self._frame_outs: dict[tuple[bool, int], z3.ArrayRef] = {}
         self._args_outs: dict[tuple[bool, int], z3.ArrayRef] = {}
+        # A19: the floors some call left frame bytes out below (offsets from the entry stack pointer).
+        self.ft_floors: set[int] = set()
 
     @staticmethod
     def _call_name(k: int, what: str, myself: bool) -> str:
@@ -455,6 +457,11 @@ class Inputs:
         if off not in self._anon:
             self._anon[off] = z3.BitVec(f"in_regbyte_{off:x}", 8)
         return self._anon[off]
+
+    def ft_symbol(self, floor: int) -> z3.BitVecRef:
+        """A19: the name a certificate gives the floor `floor` (negative): ftfloor_<-floor>, defined by the
+        assumption assume_A19_ftfloor_<-floor>."""
+        return z3.BitVec(f"ftfloor_{-floor}", 64)
 
     def call_result(self, k: int, myself: bool = False) -> z3.BitVecRef:
         """What call k returns (myself: a call of the function to itself, see _call_results)."""
@@ -675,7 +682,9 @@ class Memory:
         self.prev = prev                     # pre-call memory when base is a call's memory effect
         self.stores = stores                 # ((addr, byte, split addr), ...) newest last
         self.below = below                   # after a call: (stack pointer at the call, this version's fresh bytes)
-        self.frame = frame                   # after a call that saw the frame: (frame_lo, outputs)
+        # After a call that saw the frame: (frame_lo, outputs, floor, declared). floor (A19, else None): below
+        # it the callee wrote nothing but `declared`, its declared stack-argument slots.
+        self.frame = frame
         self.argout = argout                 # after a call with stack arguments: (first slot, bytes, outputs)
         # In a recursive function: bytes from the entry stack pointer up that the callee leaves alone (x86-64:
         # this function's return address; A15).
@@ -693,13 +702,15 @@ class Memory:
 
     def after_call(self, k: int, sp_call: z3.BitVecRef, tag: str, frame_lo: int | None = None,
                    args_at: z3.BitVecRef | None = None, args_bytes: int = 0, kept: int = 0,
-                   myself: bool = False) -> "Memory":
+                   myself: bool = False, ft: tuple | None = None) -> "Memory":
         """The memory after call k, made by version `tag` with the stack pointer sp_call at the call.
         frame_lo: the callee could see the live frame [frame_lo, 0) (offsets from the entry stack pointer).
         args_at, args_bytes: the callee's declared stack-argument slots (used when it could not see the frame).
-        myself: call k is a call of the function to itself (its symbols are self<k>_...)."""
+        myself: call k is a call of the function to itself (its symbols are self<k>_...).
+        ft: CallEvent.ft (A19)."""
         below = (simplify(sp_call), z3.Array(f"{tag}_call{k}_below", BV64, z3.BitVecSort(8)))
-        frame = None if frame_lo is None else (frame_lo, self.inputs.frame_out(k, myself))
+        frame = None if frame_lo is None else (frame_lo, self.inputs.frame_out(k, myself),
+                                               *(ft[:2] if ft else (None, frozenset())))
         argout = None
         if frame is None and args_bytes > 0 and args_at is not None:
             at = simplify(args_at)
@@ -776,6 +787,9 @@ class Memory:
             if off < call_off:
                 return z3.Select(fresh, a)
             if self.frame is not None and off >= self.frame[0]:
+                floor, declared = self.frame[2], self.frame[3]
+                if floor is not None and off < floor and off not in declared:
+                    return self.prev.byte(a)            # A19: the callee wrote nothing here
                 return z3.Select(self.frame[1], z3.BitVecVal(off, 64))
             if self.argout is not None and self.argout[1] is not None:
                 rel = off - self.argout[1]
@@ -788,7 +802,10 @@ class Memory:
         expr = _mem_ite(inp, (a,), inp.in_stack_window(a), self.prev.byte(a), z3.Select(self.base, a))
         if self.frame is not None:
             d = simplify(a - inp.sp0)
-            seen = z3.And(d >= self.frame[0], d < 0)
+            floor, declared = self.frame[2], self.frame[3]
+            seen = z3.And(d >= (self.frame[0] if floor is None else floor), d < 0)
+            if declared and floor is not None:
+                seen = z3.Or(seen, *[d == x for x in sorted(declared)])
             expr = _mem_ite(inp, (a,), seen, z3.Select(self.frame[1], d), expr)
         if self.argout is not None:
             rel = simplify(a - self.argout[0])
@@ -881,6 +898,10 @@ class CallEvent:
     # The frame is visible only because a frame address is stored in it (no argument points into it and no
     # earlier callee saw it): review F2-1.
     frame_stored_only: bool = False
+    # A19, where it leaves frame bytes out at this call: (floor, declared, kept). floor: the lowest frame offset
+    # handed out by now (Executor._frame_floor); declared: the offsets of the callee's declared stack-argument
+    # slots; kept: those and the A11 bytes' slots. Bytes below floor and outside kept are not compared.
+    ft: tuple[int, frozenset, frozenset] | None = None
     # A call whose callee has no signature (Part B item 1): where each argument register's value comes from
     # in this version, one entry per register of Arch.arg_regs (None when the callee has a signature):
     #   ENTRY    no byte of it was written since entry: the caller's value, a parameter or the caller's junk;
@@ -1077,6 +1098,8 @@ class State:
     # modifier, byte index, last such call)} (Executor._unsigned_slot); what that callee left there is
     # authenticated as the signed value (Executor._return_address_auth).
     pac_saved: dict = field(default_factory=dict)
+    # A19: a callee seen to reach below a pointer it is given was called on this path: nothing is left out now.
+    ft_off: bool = False
     lazy_clobber: int | None = None     # the last call's index: Executor._unset_byte
 
     def fork(self) -> "State":
@@ -1086,7 +1109,7 @@ class State:
                      ro_faults=list(self.ro_faults), frame_visible=self.frame_visible, tainted=self.tainted,
                      entry_regs_at=self.entry_regs_at, exact_access=self.exact_access,
                      clobbers=dict(self.clobbers), accesses=list(self.accesses), fops=self.fops,
-                     fsegs=self.fsegs, returns=self.returns, pac_saved=self.pac_saved,
+                     fsegs=self.fsegs, returns=self.returns, pac_saved=self.pac_saved, ft_off=self.ft_off,
                      lazy_clobber=self.lazy_clobber, forks=self.forks, fork_at=dict(self.fork_at))
 
 
@@ -1446,8 +1469,12 @@ class Executor:
                  site_sigs: dict[int, Signature] | None = None,
                  call_refusal: "Callable[[int], str | None] | None" = None, ends=None,
                  self_sig: Signature | None = None, self_target: int | None = None, self_mode: str = "call",
-                 placement=None, apple: bool = False):
-        """apple: the code runs on Apple arm64, where x18 is reserved (a write to it is refused).
+                 placement=None, apple: bool = False,
+                 frame_temps: "Callable[[int], bool] | None" = None):
+        """frame_temps: assumption A19 is on; a direct call target -> whether its code is seen to reach below a
+        pointer it is given (belowptr.py), after which nothing is left out on that path. None: A19 is off.
+
+        apple: the code runs on Apple arm64, where x18 is reserved (a write to it is refused).
 
         placement: placement.Placement when this is the recompiled code whose own sections are placed
         (assumption A16): its constants and direct addresses that are addresses in its own sections are read as
@@ -1520,6 +1547,7 @@ class Executor:
         # A direct call target -> why the prover can't model a call to it (None: it can): a function that
         # returns twice (setjmp), a callee that breaks the calling convention (verify.Pair.call_refusal).
         self.call_refusal = call_refusal
+        self.frame_temps = frame_temps
         self.ends = ends
         self.noreturn_targets: set[int] = set()     # the never-returning callees some path ended at
         self.max_paths = max_paths
@@ -2768,7 +2796,15 @@ class Executor:
                                     for x, b in zip(range(frame[0], 0), frame[1])
                                     if z3.is_app_of(b, z3.Z3_OP_EXTRACT) and b.arg(0).get_id() in ids}
             st.frame_visible = True
-        st.events.append(CallEvent(simplify(target), args, st.mem, frame_ptrs=ptrs, frame=frame,
+        ft = None
+        if self.frame_temps is not None and frame is not None and not myself:
+            if z3.is_bv_value(t) and self.frame_temps(t.as_long()):
+                st.ft_off = True
+            if not st.ft_off and not st.pac_saved:
+                ft = self._frame_floor(st, frame[0], ptrs, simplify(at), csig or site, stack_bytes)
+                if ft is not None:
+                    self.inputs.ft_floors.add(ft[0])
+        st.events.append(CallEvent(simplify(target), args, st.mem, frame_ptrs=ptrs, frame=frame, ft=ft,
                                    frame_stored_only=stored, reg_origin=origin, clobbered_by=clobbered_by,
                                    var_origin=var_origin, site=site, raw=raw, al=al, stack_at=simplify(at), sret_ptr=x8,
                                    sret_declared=x8_declared, sret_origin=x8_origin, stack_bytes=stack_bytes,
@@ -2793,7 +2829,7 @@ class Executor:
             st.mem = st.mem.after_call(k, sp_call, self.tag, args_at=at, args_bytes=8 * nstack, kept=kept,
                                        myself=myself)
         else:
-            st.mem = st.mem.after_call(k, sp_call, self.tag, frame[0], myself=myself)
+            st.mem = st.mem.after_call(k, sp_call, self.tag, frame[0], myself=myself, ft=ft)
             self._resign_slots(st, k)
         if frame is not None:
             # This callee could see the frame, so what it returns or leaves in memory may be an address in it.
@@ -2996,6 +3032,40 @@ class Executor:
                     raise Unsupported(f"call {k} may be passed a value computed from the stack pointer in {n}, a "
                                       "vector register; the prover does not model that")
         return out
+
+    def _frame_floor(self, st: State, lo: int, ptrs: dict[int, int], at: z3.BitVecRef, sig,
+                     stack_bytes) -> tuple[int, frozenset, frozenset] | None:
+        """A19's floor at a call that sees the frame [lo, 0): CallEvent.ft, or None when nothing is left out.
+        The floor is the lowest offset of any frame address the function has handed out by now: in an argument
+        of this or an earlier call, or stored anywhere, ever (overwritten stores count). A stored value computed
+        from the stack pointer whose offset isn't known gives None."""
+        sp0 = self.inputs.sp0
+        found = [c for ev in st.events for c in ev.frame_ptrs.values()] + list(ptrs.values())
+        m = st.mem
+        while m is not None:
+            for _, sv, _ in m.stores:
+                if not self._carries_sp(sv):
+                    continue
+                c = sp_offset(sv.arg(0) if z3.is_app_of(sv, z3.Z3_OP_EXTRACT) else sv, sp0)
+                if c is None:
+                    return None
+                found.append(c)
+            m = m.prev
+        found = [c for c in found if c < 0]
+        if not found or min(found) <= lo:
+            return None
+        declared: set[int] = set()
+        kept: set[int] = set()
+        nstack = max(0, len(sig.arg_bytes) - len(self.arch.arg_regs)) if sig is not None else 0
+        if nstack or stack_bytes:
+            base = sp_offset(at, sp0)
+            if base is None:
+                base = self._frame_offset(st, at)
+            if base is None:
+                return None
+            declared = set(range(base, base + 8 * nstack))
+            kept = declared | {base + 8 * (d // 8) + j for d in (stack_bytes or ()) for j in range(8)}
+        return min(found), frozenset(declared), frozenset(kept)
 
     def _frame_address_stored(self, st: State, k: int, sp_call: z3.BitVecRef) -> bool:
         """Whether a byte of the live frame, from the stack pointer at call k (above the pushed return address

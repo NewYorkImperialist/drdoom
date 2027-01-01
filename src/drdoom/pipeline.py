@@ -1093,6 +1093,9 @@ class Proof:
     # A counterexample that differs only in frame temporaries (verify.Pair.frame_temps_only): its replayed
     # difference. `pair` is then the one testing with no proof uses, and the check goes on to random testing.
     frame_temps: str = ""
+    # `res` is a proof under assumption A19 (equiv.A19_LABEL, in res.relaxed): random testing of it leaves out the
+    # frame temporaries too.
+    temps_assumed: bool = False
 
 
 # Random testing reads no call-site type (replay leaves the slots above the stack pointer at a call through a
@@ -1137,7 +1140,8 @@ def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Rec
         p = pair("ret" in relaxed, "args" in relaxed, "cret" in relaxed, strict)
         return p, p.prove(opt.timeout_ms, opt.loop_bound)
 
-    def differs(r: equiv.Result, p: verify.Pair, full: equiv.Result | None = None) -> Proof:
+    def differs(r: equiv.Result, p: verify.Pair, full: equiv.Result | None = None,
+                types: set | frozenset = frozenset()) -> Proof:
         # A counterexample whose run differs only in frame bytes below everything a callee is pointed at (slots
         # where compilers keep temporaries, which change with how the C is written) goes on to random testing
         # with no proof, which leaves those bytes out and labels the result (replay.SKIP_FRAME_TEMP): never a
@@ -1148,6 +1152,13 @@ def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Rec
         temps = p.frame_temps_only(r.counterexample) if r.counterexample is not None and frame_only else ""
         if not temps:
             return Proof(r, p, full=full)
+        # First, a proof under assumption A19 (equiv.py): callees neither read nor write the frame below what
+        # they are handed. Taken only if random testing, leaving those slots out, agrees; else as before.
+        ra = p.prove(opt.timeout_ms, opt.loop_bound, frame_temps=True)
+        if ra.verdict in (equiv.PROVEN, equiv.BOUNDED) and equiv.A19_LABEL in ra.relaxed \
+                and p.fuzz(ctx.options.fuzz_proven, temp_blind=True).ok:
+            labels, header = _assumptions(plan, set(types), ctx.image.arch) if types else ([], [])
+            return Proof(ra, p, labels, header, full, set(types), temps_assumed=True)
         # One model differing only there can hide another difference on rarer inputs (review of 567e42d): ask
         # again with those bytes left out, and send back any counterexample that finds. Only a proof of the rest
         # (PROVEN or BOUNDED) lets the check go on: a re-prove that can't decide (UNKNOWN, a timeout, UNSUPPORTED)
@@ -1218,9 +1229,9 @@ def prove_u3(ctx: CheckContext, rep: FunctionReport, code: bytes, rec: build.Rec
             # this pass's doesn't (an artifact of the model) but the strict pass's inputs show a difference
             # here too, under the declared types, those are shown instead (coverage gap G14).
             if r.counterexample is None or p.replay_report(r.counterexample).diffs:
-                return differs(r, p, r1)
+                return differs(r, p, r1, relaxed)
             if r1.counterexample is not None and p.replay_report(r1.counterexample).diffs:
-                return differs(r1, p, r1)
+                return differs(r1, p, r1, relaxed)
             return Proof(r, p, full=r1)
         return Proof(r, pair(True, True), full=r1)
 
@@ -1693,7 +1704,7 @@ def _check_candidate(ctx: CheckContext, rep: FunctionReport, rnd: int, request: 
 
     if res.verdict in (equiv.PROVEN, equiv.BOUNDED):
         phase("fuzz")
-        fz = pair.fuzz(ctx.options.fuzz_proven)
+        fz = pair.fuzz(ctx.options.fuzz_proven, temp_blind=proof.temps_assumed)
         rep.fuzz = fz.to_dict()
         if not fz.ok and res.verdict == equiv.BOUNDED and not fz.within_bound(res.bound):
             # Inputs past the loop bound are outside the proof, so a difference there is a real one. (One whose
