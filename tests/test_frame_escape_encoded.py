@@ -115,3 +115,28 @@ def test_a_result_inside_the_return_address_slot_is_not_ruled_out(case):
     sigs = {img.symbols[n]: Signature(8, [8], no_stack_reads=True) for n in names}
     r = _pair(img, "f", decls + rec, Signature(8, [8, 8]), sigs, names).prove(60_000)
     assert r.verdict not in (equiv.PROVEN, equiv.BOUNDED), (r.verdict, r.reason)
+
+
+# A callee handed a stack argument's address that hands back an address in a saved register's slot or below the
+# stack pointer at the call: f(100, 200) returns 100 against 101 on hardware (x86-64 native, arm64 in Unicorn),
+# and the pair was PROVEN with no label, since the other A7 facts still applied to such a call (review of
+# 4b570d3; main found the difference). (target, K, Q, H): id adds K to what it is handed, frame + H.
+OTHER_SLOTS = {
+    "saved_rbp": ("x86_64-elf", -12, 4, 16),
+    "below_sp": ("x86_64-elf", -272, -256, 16),
+    "saved_x19": ("aarch64-elf", -4, 44, 48),
+}
+
+
+@pytest.mark.parametrize("case", sorted(OTHER_SLOTS))
+def test_no_other_a7_fact_for_a_callee_handed_a_stack_argument_address(case):
+    target, k, q, h = OTHER_SLOTS[case]
+    callee = ("__attribute__((noinline)) long id(long x) { long volatile v = x + (%d); return v; }\n" % k)
+    pre = ("long q = (long)__builtin_frame_address(0) + (%d); long r = id((long)__builtin_frame_address(0) + %d);"
+           % (q, h))
+    body = "long f(long a, long c) { " + pre + " return r == q ? a : c; }\n"
+    rec = "long f(long a, long c) { " + pre + " return r == q ? a + 1 : c; }\n"
+    img = original(callee + body, target)
+    r = _pair(img, "f", "long id(long x);\n" + rec, Signature(8, [8, 8]),
+              {img.symbols["id"]: Signature(8, [8], no_stack_reads=True)}, ["id"]).prove(60_000)
+    assert r.verdict not in (equiv.PROVEN, equiv.BOUNDED), (r.verdict, r.reason)
