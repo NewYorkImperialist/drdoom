@@ -1936,7 +1936,18 @@ def assumption_problems(h: Header, base_text: str, named: list[tuple[str, str]],
 A19_TEXT = ("callees neither read nor write this function's stack frame below the lowest frame address it has "
             "handed out by that call, their stack arguments excepted (assumption A19; wrong for a callee that "
             "reaches below a pointer it is given, walks the stack, or makes such an address itself)")
-FLOOR_VAR = re.compile(r"(?<![\w|])ftfloor_[A-Za-z0-9_]*")
+
+
+def floor_names(text: str) -> set[str]:
+    """The symbols named ftfloor_* that text mentions, read as a solver reads them (|ftfloor_8| is ftfloor_8)."""
+    out, todo = set(), parse_sexps(text)
+    while todo:
+        x = todo.pop()
+        if isinstance(x, list):
+            todo += x
+        elif isinstance(x, str) and _symbol(x).startswith("ftfloor_"):
+            out.add(_symbol(x))
+    return out
 
 
 def a19_problems(h: Header, text: str, where: str) -> list[str]:
@@ -1946,7 +1957,10 @@ def a19_problems(h: Header, text: str, where: str) -> list[str]:
     ftfloor_<n> = -n; no other assumption may mention one; and the header must carry the ASSUMES line with
     A19's text. That each floor is the right one for the code is drdoom's computation, not checked here."""
     body = "\n".join(ln for ln in text.split("\n") if not ln.startswith(";"))
-    mentioned = set(FLOOR_VAR.findall(body))
+    try:
+        mentioned = floor_names(body)
+    except (ValueError, RecursionError) as e:
+        return [f"{where}: could not read it for its A19 floors: {e}"]
     named, _ = named_assertions(text)
     defs = [(n, t) for n, t in named if n.startswith("assume_A19_")]
     labelled = any(a.startswith("A19:") for a in h.assumes)
@@ -1971,7 +1985,7 @@ def a19_problems(h: Header, text: str, where: str) -> list[str]:
                                                                    for a, b in ((var, v), (v, var))]:
             probs.append(f"{where}: {name} does not define {var} as the floor its header states (entry sp-{n})")
     probs += [f"{where}: {n} mentions an A19 floor; only its own definition may" for n, t in named
-              if not n.startswith("assume_A19_") and FLOOR_VAR.search(t)]
+              if not n.startswith("assume_A19_") and floor_names(t)]
     return probs
 
 
