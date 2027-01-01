@@ -61,6 +61,12 @@ class ReservedRead(Unsupported):
     """A read of Apple's reserved x18 (Executor._step): borrow_ni counts it as a read of a leftover."""
 
 
+class FrameEscape(Unsupported):
+    """A call handed a value computed from the stack pointer that is not a plain address in the frame
+    (Executor._frame_pointers). borrow_ni counts it as a use of a leftover, refusing: taken as undecided, a target
+    trusted under A17 was accepted though it passed on an address into its caller's frame."""
+
+
 # Read-only data stated lazily (Inputs.note_read; coverage gap G12). False: every byte, as before (tests).
 LAZY_RODATA = True
 # Most read-only bytes one read whose range is wide or unknown gets stated, from its lowest address (or its
@@ -2975,20 +2981,21 @@ class Executor:
             if not self._carries_sp(v):
                 continue
             c = self._frame_offset(st, v)
-            if c is None:
-                if self._may_point_into_frame(st, v):
-                    raise Unsupported(f"call {k} passes argument {i}, a pointer into this function's own stack "
-                                      "frame at an offset the prover can't pin down; the prover does not model "
-                                      "that yet")
-                continue
-            if -self.inputs.stack_max <= c < 0:
+            if c is not None and -self.inputs.stack_max <= c < 0:
                 out[i] = c
-            elif not -self.inputs.stack_max <= c < STACK_ABOVE:
-                # The stack pointer plus a constant outside the stack window: a frame address in disguise (p ^ 1<<63,
-                # p + 4 GiB) that a callee can hand back to be decoded. Left out, the call was taken not to see the
-                # frame and a pair returning 9 vs 10 was PROVEN (A19 review 2).
-                raise Unsupported(f"call {k} passes argument {i}, the stack pointer plus {c:#x}, outside the stack "
-                                  "window (a frame address in another form?); the prover does not model that")
+                continue
+            if c is None and self._may_point_into_frame(st, v):
+                raise Unsupported(f"call {k} passes argument {i}, a pointer into this function's own stack "
+                                  "frame at an offset the prover can't pin down; the prover does not model "
+                                  "that yet")
+            # Anything else computed from the stack pointer is a frame address the callee may decode: p ^ 1<<63 or
+            # p + 4 GiB (A19 review 2), p ^ 0x5555... or p + 64 just above the entry stack pointer (review of
+            # 0458d67). Left out, the call was taken not to see the frame, and pairs returning 9 vs 10 or 7 vs 8
+            # were PROVEN. Whether the value could land in the frame by itself doesn't matter: the callee can
+            # undo the encoding.
+            where = f"the stack pointer plus {c:#x}" if c is not None else "a value computed from the stack pointer"
+            raise FrameEscape(f"call {k} passes argument {i}, {where}, not a plain address in this function's stack "
+                              "frame (a frame address in another form?); the prover does not model that")
         for n in self.arch.vector_arg_regs:
             v = self.reg(st, n)
             for j in range(0, v.size(), 64):

@@ -222,9 +222,10 @@ def test_a_target_using_its_stack_pointer_as_a_number_is_refused(fmt):
     p = _pair(img, "f", REC, S(4, []), {nr: S(0, [8], trusted=True)} if nr else {}, ["T"])
     t = img.symbols.get("T", img.symbols.get("_T"))
     res = p.prove()
-    # (arm64 ELF: the executor takes the shifted stack pointer for a frame address at an unknown offset and can't
-    # follow it, so the check is undecided and T rests on A17 with that line.)
-    assert (res.verdict == equiv.UNSUPPORTED and "its stack pointer" in res.reason) or \
+    # (T passes the shifted stack pointer to its callee: a stack address in another form, which the check counts
+    # as a use of a leftover. Before that was refused, arm64 ELF left the check undecided and T rested on A17.)
+    assert (res.verdict == equiv.UNSUPPORTED and ("its stack pointer" in res.reason
+                                                  or "stack address in another form" in res.reason)) or \
         (res.verdict == equiv.PROVEN and _t_line(res.tail_assumed, t) and "stack frame" in str(res.tail_assumed)), \
         (res.verdict, res.tail_assumed, res.reason)
 
