@@ -3488,11 +3488,16 @@ class Executor:
             # A callee handed (or able to read) an address at or above the entry stack pointer may hand back one
             # inside the return address slot: sp0 + 4 itself, or sp0 + 8 less 4 (review of 9ce9035).
             above = above or ev.above
+            if above:
+                # Nor any other fact: such a callee may hand back a saved register's slot or an address below the
+                # stack pointer at the call just as well (review of 4b570d3). Main took a call handed only such an
+                # address not to see the frame, and so assumed nothing about its result either.
+                continue
             # The whole slot of a register whose slot address a callee was given.
             gave = {st.entry_regs_at[c][0] for c in given if c in st.entry_regs_at}
             mine = [(lo, hi) for lo, hi in _merge_ranges([(x, y) for x, y in slots
                                                           if st.entry_regs_at[x][0] not in gave])]
-            if self.arch.call_pushes_return and 0 not in given and not above:
+            if self.arch.call_pushes_return and 0 not in given:
                 mine.append((0, self.arch.pointer_bytes))
             for v in (inp.call_result(k, ev.myself), inp.call_result_hi(k, ev.myself)):
                 out.append(z3.Not(z3.And(z3.ULE(sp0 - inp.stack_max, v), z3.ULT(v, sp0 + ev.frame[0]))))
