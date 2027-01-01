@@ -2800,6 +2800,8 @@ class Executor:
         if self.frame_temps is not None and frame is not None and not myself:
             if z3.is_bv_value(t) and self.frame_temps(t.as_long()):
                 st.ft_off = True
+            if not st.ft_off and self._hidden_frame_address(st):
+                st.ft_off = True
             if not st.ft_off and not st.pac_saved:
                 ft = self._frame_floor(st, frame[0], ptrs, simplify(at), csig or site, stack_bytes)
                 if ft is not None:
@@ -3032,6 +3034,30 @@ class Executor:
                     raise Unsupported(f"call {k} may be passed a value computed from the stack pointer in {n}, a "
                                       "vector register; the prover does not model that")
         return out
+
+    def _hidden_frame_address(self, st: State) -> bool:
+        """A19: whether this call is handed a value that may be a frame address the floor can't see: built from a
+        callee's output (Executor._may_hold_frame_address) in an argument register (x8, x18 or R10 too), in a
+        stored byte (a stack argument, or memory the callee can read), or a frame address in a vector register.
+        A callee that returns the pointer it is given, or leaves it in memory, lets the function hand out an
+        address below the floor in a way _frame_floor doesn't count (review of A19: 7 vs 8 PROVEN_ASSUMING).
+        Then nothing is left out on this path from here on."""
+        extra = ("x8", "x18") if self.arch.name == "aarch64" else ("R10",)
+        for n in (*self.arch.arg_regs, *extra):
+            if self._may_hold_frame_address(st, self.reg(st, n)):
+                return True
+        for n in self.arch.vector_arg_regs:
+            v = self.reg(st, n)
+            for i in range(0, v.size(), 64):
+                chunk = simplify(z3.Extract(min(i + 63, v.size() - 1), i, v))
+                if self._carries_sp(chunk) or self._may_hold_frame_address(st, chunk):
+                    return True
+        m = st.mem
+        while m is not None:
+            if any(self._may_hold_frame_address(st, sv) for _, sv, _ in m.stores):
+                return True
+            m = m.prev
+        return False
 
     def _frame_floor(self, st: State, lo: int, ptrs: dict[int, int], at: z3.BitVecRef, sig,
                      stack_bytes) -> tuple[int, frozenset, frozenset] | None:
