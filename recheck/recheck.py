@@ -1217,9 +1217,11 @@ def cvc5_available() -> bool:
         return False
 
 
-# cvc5's parse error for fp.to_ieee_bv, a z3 extension drdoom writes for floating-point results (cvc5 has no such
-# operator): the only reason a script may be unreadable by cvc5 and still pass on z3's answer alone.
-CVC5_EXCUSED = re.compile(r"^Symbol 'fp\.to_ieee_bv' not declared")
+# cvc5's parse errors for the z3 extensions drdoom writes, which cvc5 has no operator for: fp.to_ieee_bv (floating-point
+# results) and bvudiv_i, bvsdiv_i, bvurem_i, bvsrem_i, bvsmod_i (z3.simplify's spelling of division by a variable,
+# which z3 reads as bvudiv and the rest, division by zero included). The only reasons a script may be unreadable by
+# cvc5 and still pass on z3's answer alone.
+CVC5_EXCUSED = re.compile(r"^Symbol '(?:fp\.to_ieee_bv|bv(?:udiv|sdiv|urem|srem|smod)_i)' not declared")
 
 
 def cvc5_worker(timeout_ms: int) -> int:
@@ -1325,10 +1327,10 @@ def _cvc5_worker_run(scripts: list[tuple[str, str]], timeout: float) -> Check:
             break
         r = json.loads(ln)
         if r["unreadable"] and not CVC5_EXCUSED.search(r["unreadable"]):
-            # Only fp.to_ieee_bv, the one z3 extension drdoom writes, excuses cvc5. Anything else z3 reads and cvc5
+            # Only the z3 extensions drdoom writes (CVC5_EXCUSED) excuse cvc5. Anything else z3 reads and cvc5
             # doesn't ((concat x), a unary bvadd, (as = Bool), an array applied as a function) took the second
             # solver out at will (soundness review 23): it is a failure.
-            r["error"], r["unreadable"] = f"not readable by cvc5, and not for fp.to_ieee_bv: {r['unreadable']}", ""
+            r["error"], r["unreadable"] = f"not readable by cvc5, and not for a z3 extension drdoom writes: {r['unreadable']}", ""
         if r["unreadable"]:
             c.unreadable = c.unreadable or f"{name}: {r['unreadable']}"
         if r["error"]:

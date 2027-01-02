@@ -274,8 +274,9 @@ verdict may list no file as `sat` but the assumptions, a COUNTEREXAMPLE verdict 
 listed as `sat`, and any other verdict is a failure.
 
 **Not readable by cvc5.** Some queries use z3-only extensions (for floating point,
-`fp.to_ieee_bv`). cvc5 refuses to parse those. That is listed separately and is not a failure, as
-long as z3 answers as claimed. A file that declares a logic without floating point but uses
+`fp.to_ieee_bv`; for division by a variable, `bvudiv_i`, `bvsdiv_i`, `bvurem_i`, `bvsrem_i` and
+`bvsmod_i`). cvc5 refuses to parse those. That is listed separately and is not a failure, as
+long as z3 answers as claimed. A file cvc5 cannot read for any other reason is a failure. A file that declares a logic without floating point but uses
 floating-point terms is a failure, because z3 rejects it too. Constant arrays (`(as const (Array
 ...))`, which placed certificates use for the C's own read-only sections) are read: cvc5 runs with
 its `arrays-exp` option.
