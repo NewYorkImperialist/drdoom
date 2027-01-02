@@ -1217,11 +1217,16 @@ def cvc5_available() -> bool:
         return False
 
 
-# cvc5's parse errors for the z3 extensions drdoom writes, which cvc5 has no operator for: fp.to_ieee_bv (floating-point
-# results) and bvudiv_i, bvsdiv_i, bvurem_i, bvsrem_i, bvsmod_i (z3.simplify's spelling of division by a variable,
-# which z3 reads as bvudiv and the rest, division by zero included). The only reasons a script may be unreadable by
-# cvc5 and still pass on z3's answer alone.
-CVC5_EXCUSED = re.compile(r"^Symbol '(?:fp\.to_ieee_bv|bv(?:udiv|sdiv|urem|srem|smod)_i)' not declared")
+# cvc5's parse error for fp.to_ieee_bv, a z3 extension drdoom writes for floating-point results (cvc5 has no such
+# operator): the only reason a script may be unreadable by cvc5 and still pass on z3's answer alone.
+CVC5_EXCUSED = re.compile(r"^Symbol 'fp\.to_ieee_bv' not declared")
+
+# z3.simplify writes bvudiv_i, bvsdiv_i, bvurem_i, bvsrem_i and bvsmod_i for division by a variable. z3 reads each as
+# the SMT-LIB operator without the suffix, division by zero included (checked at widths 8, 32 and 64), and cvc5 has
+# no such names: the copy cvc5 reads spells them the SMT-LIB way, so cvc5 checks these scripts too instead of being
+# excused (an excused first error hid any later one cvc5 could not read, soundness review 25). Only a whole token
+# (between spaces or parentheses) is renamed; a declared name like these is refused (declaration_problem).
+Z3_DIVISION = re.compile(r"(?<![^\s()])(bv(?:udiv|sdiv|urem|srem|smod))_i(?![^\s()])")
 
 
 def cvc5_worker(timeout_ms: int) -> int:
@@ -1240,7 +1245,7 @@ def cvc5_worker(timeout_ms: int) -> int:
             s.setOption("arrays-exp", "true")
             p = cvc5.InputParser(s)
             sm = p.getSymbolManager()
-            p.setStringInput(cvc5.InputLanguage.SMT_LIB_2_6, script, "certificate")
+            p.setStringInput(cvc5.InputLanguage.SMT_LIB_2_6, Z3_DIVISION.sub(r"\1", script), "certificate")
             while True:
                 try:
                     cmd = p.nextCommand()
@@ -1327,7 +1332,8 @@ def _cvc5_worker_run(scripts: list[tuple[str, str]], timeout: float) -> Check:
             break
         r = json.loads(ln)
         if r["unreadable"] and not CVC5_EXCUSED.search(r["unreadable"]):
-            # Only the z3 extensions drdoom writes (CVC5_EXCUSED) excuse cvc5. Anything else z3 reads and cvc5
+            # Only fp.to_ieee_bv, the z3 extension drdoom writes that cvc5 has no equivalent for, excuses cvc5
+            # (CVC5_EXCUSED; z3's division names are renamed for cvc5, Z3_DIVISION). Anything else z3 reads and cvc5
             # doesn't ((concat x), a unary bvadd, (as = Bool), an array applied as a function) took the second
             # solver out at will (soundness review 23): it is a failure.
             r["error"], r["unreadable"] = f"not readable by cvc5, and not for a z3 extension drdoom writes: {r['unreadable']}", ""
